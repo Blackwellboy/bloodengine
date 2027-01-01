@@ -107,3 +107,298 @@ pub fn release_model_lease(
     tracker.total_releases += 1u64
     model_handle
 }
+
+// ============================================================================
+// Apple Silicon UMA Hardening: Two-Regime Ceilings + 5% Unwired Floor +
+// 2 s Decaying VM Return-Lag Credit + Pressure Hysteresis Shrinker
+// ============================================================================
+
+pub const UMA_OS_RESERVE_MIN_BYTES: u64 = 2u64 * 1_073_741_824u64
+pub const UMA_OS_RESERVE_MAX_BYTES: u64 = 8u64 * 1_073_741_824u64
+pub const UMA_ELEVATED_WIRED_MARGIN_BYTES: u64 = 8u64 * 1_073_741_824u64
+pub const UMA_VM_RETURN_LAG_MS: u64 = 2_000u64
+pub const UMA_WARNING_SHRINK_MS: u64 = 5_000u64
+pub const UMA_CRITICAL_SHRINK_COUNT: u32 = 2u32
+pub const UMA_NORMAL_EXPAND_MS: u64 = 30_000u64
+
+/// OS memory pressure notification level observed by `UmaMemoryGuard`.
+@derive(Copy, Eq, Show)
+pub enum UmaPressureLevel {
+    Normal,
+    Warning,
+    Critical,
+}
+
+/// Hysteresis control action returned by `UmaMemoryGuard.observe_pressure`.
+@derive(Copy, Eq, Show)
+pub enum UmaHysteresisAction {
+    Hold,
+    Shrink,
+    Expand,
+}
+
+/// Snapshot of Apple Silicon UMA VM byte counters for two-regime ceiling computation.
+@derive(Copy, Eq, Show)
+pub struct UmaVmSnapshot {
+    pub total_ram_bytes: u64,
+    pub wired_bytes: u64,
+    pub compressed_bytes: u64,
+    pub free_bytes: u64,
+    pub speculative_bytes: u64,
+    pub file_backed_bytes: u64,
+    pub purgeable_bytes: u64,
+    pub elevated_wired_limit_bytes: u64 = 0u64,
+}
+
+/// Two-regime UMA memory ceilings computed by `UmaMemoryGuard.compute_ceilings`.
+@derive(Copy, Eq, Show)
+pub struct UmaRegimeCeilings {
+    pub os_reserve_bytes: u64,
+    pub safe_wired_cap_bytes: u64,
+    pub active_request_ceiling_bytes: u64,
+    pub idle_cache_ceiling_bytes: u64,
+    pub return_lag_credit_bytes: u64,
+    pub effective_active_ceiling_bytes: u64,
+    pub scaled_idle_cache_ceiling_bytes: u64,
+}
+
+@inline(always)
+priv fn sat_sub_u64(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0u64 }
+}
+
+/// Zero-allocation Apple Silicon UMA memory guard implementing:
+/// 1. Two-regime ceilings: active request ceiling (`min(total_ram - wired - compressed - os_reserve,
+///    safe_wired_cap)` with `os_reserve = clamp(RAM/8, 2 GiB, 8 GiB)`, hard `<= 95%` wired floor,
+///    and `~8 GiB` margin below elevated wired limit) vs idle cache ceiling (`(free - speculative) +
+///    file_backed + purgeable`).
+/// 2. Decaying 2 s VM return-lag credit (`max(0, gpu_freed - observed_free_gain - new_gpu_alloc)`)
+///    preventing spurious rejections right after cache/KV eviction.
+/// 3. Pressure hysteresis (`>= 5 s` warning or `2` criticals -> shrink; `>= 30 s` normal -> expand).
+@derive(Eq, Show)
+pub struct UmaMemoryGuard {
+    pub gpu_freed_bytes: u64,
+    pub baseline_free_bytes: u64,
+    pub new_gpu_alloc_bytes: u64,
+    pub credit_start_ms: u64,
+    pub credit_active: bool,
+    pub warning_since_ms: u64,
+    pub in_warning: bool,
+    pub critical_count: u32,
+    pub normal_since_ms: u64,
+    pub in_normal: bool,
+    pub budget_scale_bps: u32,
+    pub shrink_events: u64,
+    pub expand_events: u64,
+}
+
+pub fn UmaMemoryGuard.new() -> UmaMemoryGuard {
+    UmaMemoryGuard {
+        gpu_freed_bytes: 0u64,
+        baseline_free_bytes: 0u64,
+        new_gpu_alloc_bytes: 0u64,
+        credit_start_ms: 0u64,
+        credit_active: false,
+        warning_since_ms: 0u64,
+        in_warning: false,
+        critical_count: 0u32,
+        normal_since_ms: 0u64,
+        in_normal: false,
+        budget_scale_bps: 10_000u32,
+        shrink_events: 0u64,
+        expand_events: 0u64,
+    }
+}
+
+/// Record a GPU eviction/free event to seed the decaying 2 s VM return-lag credit (`0` allocs!).
+@inline
+pub fn UmaMemoryGuard.record_gpu_free(
+    mut guard: UmaMemoryGuard,
+    freed_bytes: u64,
+    current_free_bytes: u64,
+    now_ms: u64,
+) {
+    if freed_bytes == 0u64 {
+        return
+    }
+    if guard.credit_active && now_ms >= guard.credit_start_ms && (now_ms - guard.credit_start_ms) < UMA_VM_RETURN_LAG_MS {
+        let remaining = guard.return_lag_credit(current_free_bytes, now_ms)
+        guard.gpu_freed_bytes = remaining + freed_bytes
+    } else {
+        guard.gpu_freed_bytes = freed_bytes
+    }
+    guard.baseline_free_bytes = current_free_bytes
+    guard.new_gpu_alloc_bytes = 0u64
+    guard.credit_start_ms = now_ms
+    guard.credit_active = true
+}
+
+/// Record a subsequent GPU allocation so return-lag credit cannot be double-spent (`0` allocs!).
+@inline
+pub fn UmaMemoryGuard.record_gpu_alloc(
+    mut guard: UmaMemoryGuard,
+    alloc_bytes: u64,
+    now_ms: u64,
+) {
+    if !guard.credit_active {
+        return
+    }
+    if now_ms < guard.credit_start_ms || (now_ms - guard.credit_start_ms) >= UMA_VM_RETURN_LAG_MS {
+        guard.credit_active = false
+        guard.gpu_freed_bytes = 0u64
+        guard.new_gpu_alloc_bytes = 0u64
+        return
+    }
+    guard.new_gpu_alloc_bytes += alloc_bytes
+}
+
+/// Compute decaying 2 s VM return-lag credit:
+/// `credit = max(0, gpu_freed - observed_free_gain - new_gpu_alloc) * (2000 - elapsed) / 2000`.
+@inline
+pub fn UmaMemoryGuard.return_lag_credit(
+    guard: UmaMemoryGuard,
+    current_free_bytes: u64,
+    now_ms: u64,
+) -> u64 {
+    if !guard.credit_active || now_ms < guard.credit_start_ms {
+        return 0u64
+    }
+    let elapsed = now_ms - guard.credit_start_ms
+    if elapsed >= UMA_VM_RETURN_LAG_MS {
+        return 0u64
+    }
+    let observed_free_gain = sat_sub_u64(current_free_bytes, guard.baseline_free_bytes)
+    let consumed = observed_free_gain + guard.new_gpu_alloc_bytes
+    let raw_credit = sat_sub_u64(guard.gpu_freed_bytes, consumed)
+    let remain_ms = UMA_VM_RETURN_LAG_MS - elapsed
+    (raw_credit / UMA_VM_RETURN_LAG_MS) * remain_ms
+        + ((raw_credit % UMA_VM_RETURN_LAG_MS) * remain_ms) / UMA_VM_RETURN_LAG_MS
+}
+
+/// Compute two-regime active-request and idle-cache ceilings with 5% unwired floor, 8 GiB elevated
+/// wired margin, decaying 2 s return-lag credit, and hysteresis scaling (`0` heap allocs!).
+@inline
+pub fn UmaMemoryGuard.compute_ceilings(
+    guard: UmaMemoryGuard,
+    snap: UmaVmSnapshot,
+    now_ms: u64,
+) -> UmaRegimeCeilings {
+    let eighth = snap.total_ram_bytes / 8u64
+    let os_reserve = if eighth < UMA_OS_RESERVE_MIN_BYTES {
+        UMA_OS_RESERVE_MIN_BYTES
+    } else if eighth > UMA_OS_RESERVE_MAX_BYTES {
+        UMA_OS_RESERVE_MAX_BYTES
+    } else {
+        eighth
+    }
+
+    // Hard 5% unwired floor: wired capacity NEVER exceeds 95% of physical RAM!
+    let hard_95_wired = (snap.total_ram_bytes / 100u64) * 95u64
+        + ((snap.total_ram_bytes % 100u64) * 95u64) / 100u64
+    // Maintain ~8 GiB margin below elevated `iogpu.wired_limit_mb` when configured!
+    let elevated_cap = if snap.elevated_wired_limit_bytes > 0u64 {
+        sat_sub_u64(snap.elevated_wired_limit_bytes, UMA_ELEVATED_WIRED_MARGIN_BYTES)
+    } else {
+        hard_95_wired
+    }
+    let safe_wired_cap = if elevated_cap < hard_95_wired { elevated_cap } else { hard_95_wired }
+
+    // Regime 1: Active request ceiling (`min(total_ram - wired - compressed - os_reserve, safe_wired_cap)`)
+    // also bounded by remaining wired headroom (`safe_wired_cap - wired`) so wired never crosses safe cap!
+    let active_free_headroom = sat_sub_u64(
+        snap.total_ram_bytes,
+        snap.wired_bytes + snap.compressed_bytes + os_reserve,
+    )
+    let wired_room = sat_sub_u64(safe_wired_cap, snap.wired_bytes)
+    let cap_bound = if wired_room < safe_wired_cap { wired_room } else { safe_wired_cap }
+    let active_ceiling = if active_free_headroom < cap_bound { active_free_headroom } else { cap_bound }
+
+    // Regime 2: Idle cache ceiling = `(free - speculative) + file_backed + purgeable`
+    let idle_ceiling = sat_sub_u64(snap.free_bytes, snap.speculative_bytes)
+        + snap.file_backed_bytes
+        + snap.purgeable_bytes
+
+    let credit = guard.return_lag_credit(snap.free_bytes, now_ms)
+    let eff_active_raw = active_ceiling + credit
+    let eff_active = if eff_active_raw > safe_wired_cap { safe_wired_cap } else { eff_active_raw }
+
+    let bps = guard.budget_scale_bps.to_u64()
+    let scaled_idle = (idle_ceiling / 10_000u64) * bps + ((idle_ceiling % 10_000u64) * bps) / 10_000u64
+
+    UmaRegimeCeilings {
+        os_reserve_bytes: os_reserve,
+        safe_wired_cap_bytes: safe_wired_cap,
+        active_request_ceiling_bytes: active_ceiling,
+        idle_cache_ceiling_bytes: idle_ceiling,
+        return_lag_credit_bytes: credit,
+        effective_active_ceiling_bytes: eff_active,
+        scaled_idle_cache_ceiling_bytes: scaled_idle,
+    }
+}
+
+/// Update pressure hysteresis state (`>= 5 s` warning or `2` criticals -> `.Shrink`;
+/// `>= 30 s` normal -> `.Expand` up to `10000 bps`, `0` heap allocs!).
+@inline
+pub fn UmaMemoryGuard.observe_pressure(
+    mut guard: UmaMemoryGuard,
+    level: UmaPressureLevel,
+    now_ms: u64,
+) -> UmaHysteresisAction {
+    match level {
+        .Critical => {
+            guard.in_normal = false
+            guard.critical_count += 1u32
+            if guard.critical_count >= UMA_CRITICAL_SHRINK_COUNT {
+                guard.critical_count = 0u32
+                guard.in_warning = false
+                guard.budget_scale_bps = if guard.budget_scale_bps > 4500u32 {
+                    guard.budget_scale_bps - 2000u32
+                } else {
+                    2500u32
+                }
+                guard.shrink_events += 1u64
+                return .Shrink
+            }
+            .Hold
+        },
+        .Warning => {
+            guard.in_normal = false
+            if !guard.in_warning {
+                guard.in_warning = true
+                guard.warning_since_ms = now_ms
+                return .Hold
+            }
+            if now_ms >= guard.warning_since_ms && (now_ms - guard.warning_since_ms) >= UMA_WARNING_SHRINK_MS {
+                guard.warning_since_ms = now_ms
+                guard.budget_scale_bps = if guard.budget_scale_bps > 4000u32 {
+                    guard.budget_scale_bps - 1500u32
+                } else {
+                    2500u32
+                }
+                guard.shrink_events += 1u64
+                return .Shrink
+            }
+            .Hold
+        },
+        .Normal => {
+            guard.in_warning = false
+            guard.critical_count = 0u32
+            if !guard.in_normal {
+                guard.in_normal = true
+                guard.normal_since_ms = now_ms
+                return .Hold
+            }
+            if guard.budget_scale_bps < 10_000u32
+                && now_ms >= guard.normal_since_ms
+                && (now_ms - guard.normal_since_ms) >= UMA_NORMAL_EXPAND_MS
+            {
+                guard.normal_since_ms = now_ms
+                let next_bps = guard.budget_scale_bps + 1000u32
+                guard.budget_scale_bps = if next_bps > 10_000u32 { 10_000u32 } else { next_bps }
+                guard.expand_events += 1u64
+                return .Expand
+            }
+            .Hold
+        },
+    }
+}

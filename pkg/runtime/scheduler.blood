@@ -36,6 +36,32 @@ pub struct BatchSlotRow {
     pub reserved: u8,
 }
 
+/// Compact 24-byte companion `@derive(std.SoA)` table tracking live mid-flight Producer-Follower
+/// shared prefix boundaries and Sibling CoW memory promises while keeping `BatchSlotRow == 64 B`!
+@derive(Copy, Eq, Show, std.SoA)
+pub struct BatchSlotCoalesceRow {
+    pub shared_prefix_hash: u64,
+    pub promised_kv_bytes: u64,
+    pub shared_block_boundary_tokens: u32,
+    pub reserved: u32,
+}
+
+/// Columnar `@derive(std.SoA)` waiting-queue entry for Live Mid-Flight Prefix Producer-Follower
+/// Coalescing, Sibling Promise Ledger accounting, and Anti-Starvation Drain control.
+@derive(Copy, Eq, Show, std.SoA)
+pub struct WaitingRequestRow {
+    pub request_id: u64,
+    pub shared_prefix_hash: u64,
+    pub following_producer_id: u64,
+    pub enqueue_ms: u64,
+    pub promised_kv_bytes: u64,
+    pub shared_block_count: u32,
+    pub shared_block_boundary_tokens: u32,
+    pub prompt_tokens: u32,
+    pub max_tokens: u32,
+    pub active: bool,
+}
+
 /// Backward-compatible struct alias for single-slot inspection.
 @derive(Copy, Show)
 pub struct RequestSlot {
@@ -49,7 +75,7 @@ pub struct RequestSlot {
 }
 
 /// Extended continuous-batching admission parameters (VL isolation, T==0 greedy flag, per-slot RNG, KV/FSM handles).
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct BatchAdmitSpec {
     pub request_id: u64,
     pub prompt_tokens: u32,
@@ -61,6 +87,9 @@ pub struct BatchAdmitSpec {
     pub kv_page_start: u32 = 0u32,
     pub kv_page_count: u32 = 0u32,
     pub active_fsm_idx: u32 = 4294967295u32,
+    pub shared_prefix_hash: u64 = 0u64,
+    pub shared_block_boundary_tokens: u32 = 0u32,
+    pub promised_kv_bytes: u64 = 0u64,
 }
 
 /// One lockstep engine execution step planned by the continuous batcher.
@@ -85,11 +114,18 @@ priv fn phase_to_u8(p: SlotPhase) -> u8 {
 }
 
 /// Columnar `@derive(std.SoA)` continuous batching scheduler managing B=1..64 concurrent requests
-/// with 64 B `BatchSlotRow.SoA`, VL/greedy-T0 flags, exact per-slot RNG preservation across
-/// solo↔batch transitions, and zero-allocation in-place compaction!
+/// with `BatchSlotRow.SoA`, live Producer-Follower prefix coalescing, Sibling Promise Ledger,
+/// Anti-Starvation Drain mode, VL/greedy-T0 flags, and zero-allocation in-place compaction!
 pub struct BatchScheduler {
     pub slots: BatchSlotRow.SoA,
+    pub slot_coalesce: BatchSlotCoalesceRow.SoA,
+    pub waiting: WaitingRequestRow.SoA,
     pub prefill_chunk_size: u32,
+    pub max_wait_ms: u64,
+    pub drain_mode: bool,
+    pub total_promised_sibling_bytes: u64,
+    pub coalesced_followers: u64,
+    pub drain_activations: u64,
     pub steps_planned: u64,
     pub completed_slots: u64,
     pub cancelled_slots: u64,
@@ -99,7 +135,14 @@ pub fn BatchScheduler.new(prefill_chunk_size: u32) -> BatchScheduler {
     let chunk = if prefill_chunk_size == 0 { 2048 } else { prefill_chunk_size }
     BatchScheduler {
         slots: BatchSlotRow.SoA.new(),
+        slot_coalesce: BatchSlotCoalesceRow.SoA.new(),
+        waiting: WaitingRequestRow.SoA.new(),
         prefill_chunk_size: chunk,
+        max_wait_ms: 5_000u64,
+        drain_mode: false,
+        total_promised_sibling_bytes: 0u64,
+        coalesced_followers: 0u64,
+        drain_activations: 0u64,
         steps_planned: 0,
         completed_slots: 0,
         cancelled_slots: 0,
@@ -107,7 +150,7 @@ pub fn BatchScheduler.new(prefill_chunk_size: u32) -> BatchScheduler {
 }
 
 @inline
-priv fn copy_slot_row(mut s: BatchSlotRow.SoA, dst: u64, src: u64) {
+priv fn copy_slot_row(mut s: BatchSlotRow.SoA, mut c: BatchSlotCoalesceRow.SoA, dst: u64, src: u64) {
     s.request_id[dst] = s.request_id[src]
     s.rng_state[dst] = s.rng_state[src]
     s.prompt_tokens[dst] = s.prompt_tokens[src]
@@ -122,6 +165,10 @@ priv fn copy_slot_row(mut s: BatchSlotRow.SoA, dst: u64, src: u64) {
     s.flags[dst] = s.flags[src]
     s.phase_code[dst] = s.phase_code[src]
     s.reserved[dst] = s.reserved[src]
+    c.shared_prefix_hash[dst] = c.shared_prefix_hash[src]
+    c.promised_kv_bytes[dst] = c.promised_kv_bytes[src]
+    c.shared_block_boundary_tokens[dst] = c.shared_block_boundary_tokens[src]
+    c.reserved[dst] = c.reserved[src]
 }
 
 /// Remove all `.Finished` and `.Cancelled` slots in-place across columnar `BatchSlotRow.SoA` (`0` allocs!).
@@ -141,7 +188,7 @@ pub fn BatchScheduler.compact(mut sched: BatchScheduler) -> u32 {
             removed += 1u32
         } else {
             if write_idx != read_idx {
-                copy_slot_row(mut sched.slots, write_idx, read_idx)
+                copy_slot_row(mut sched.slots, mut sched.slot_coalesce, write_idx, read_idx)
             }
             write_idx += 1u64
         }
@@ -149,6 +196,9 @@ pub fn BatchScheduler.compact(mut sched: BatchScheduler) -> u32 {
     }
     while sched.slots.len() > write_idx {
         let _ = sched.slots.pop()
+    }
+    while sched.slot_coalesce.len() > write_idx {
+        let _ = sched.slot_coalesce.pop()
     }
     removed
 }
@@ -193,6 +243,12 @@ pub fn BatchScheduler.admit_spec(mut sched: BatchScheduler, spec: BatchAdmitSpec
         flags: spec.flags,
         phase_code: init_ph,
         reserved: 0u8,
+    })
+    sched.slot_coalesce.push(BatchSlotCoalesceRow {
+        shared_prefix_hash: spec.shared_prefix_hash,
+        promised_kv_bytes: spec.promised_kv_bytes,
+        shared_block_boundary_tokens: spec.shared_block_boundary_tokens,
+        reserved: 0u32,
     })
 }
 
@@ -363,5 +419,367 @@ pub fn BatchScheduler.plan_next_step(mut sched: BatchScheduler) -> StepPlan {
         total_active_slots: active,
         greedy_t0_decode_slots: greedy_t0,
         vl_prefill_slots: vl_prefill,
+    }
+}
+
+// ============================================================================
+// Live Mid-Flight Prefix Producer-Follower Coalescing, Sibling Promise Ledger,
+// Anti-Starvation Drain, Wall-Time Contended Prefill Chunker & Paced KV Growth
+// ============================================================================
+
+/// Enqueue a waiting request into `BatchScheduler`:
+/// - Automatically detects if an active prefilling Producer A shares `>= 1` block
+///   (`shared_prefix_hash != 0 && shared_block_count >= 1`) and has not yet crossed
+///   `shared_block_boundary_tokens`; if so, defers Request B as a coalesced follower!
+/// - Records unallocated sibling CoW memory in `total_promised_sibling_bytes` (Sibling Promise Ledger)
+///   so concurrent admissions cannot overcommit memory!
+/// Returns `true` iff Request B was coalesced behind a live mid-flight producer.
+pub fn BatchScheduler.enqueue_waiting(
+    mut sched: BatchScheduler,
+    request_id: u64,
+    shared_prefix_hash: u64,
+    shared_block_count: u32,
+    shared_block_boundary_tokens: u32,
+    prompt_tokens: u32,
+    max_tokens: u32,
+    promised_kv_bytes: u64,
+    now_ms: u64,
+) -> bool {
+    let producer_id: u64 = 0u64
+    let boundary_toks = shared_block_boundary_tokens
+    if shared_prefix_hash != 0u64 && shared_block_count >= 1u32 {
+        let i: u64 = 0u64
+        let n = sched.slots.len()
+        while i < n {
+            if sched.slots.phase_code[i] == 0u8 && sched.slot_coalesce.shared_prefix_hash[i] == shared_prefix_hash {
+                let prod_bound = if sched.slot_coalesce.shared_block_boundary_tokens[i] > 0u32 {
+                    sched.slot_coalesce.shared_block_boundary_tokens[i]
+                } else {
+                    boundary_toks
+                }
+                if sched.slots.computed_tokens[i] < prod_bound {
+                    producer_id = sched.slots.request_id[i]
+                    boundary_toks = prod_bound
+                    break
+                }
+            }
+            i += 1u64
+        }
+    }
+
+    if producer_id != 0u64 {
+        sched.coalesced_followers += 1u64
+    }
+    sched.total_promised_sibling_bytes += promised_kv_bytes
+
+    // Reuse an inactive waiting slot if available to keep steady-state allocs at 0!
+    let wlen = sched.waiting.len()
+    let wi: u64 = 0u64
+    while wi < wlen {
+        if !sched.waiting.active[wi] {
+            sched.waiting.request_id[wi] = request_id
+            sched.waiting.shared_prefix_hash[wi] = shared_prefix_hash
+            sched.waiting.following_producer_id[wi] = producer_id
+            sched.waiting.enqueue_ms[wi] = now_ms
+            sched.waiting.promised_kv_bytes[wi] = promised_kv_bytes
+            sched.waiting.shared_block_count[wi] = shared_block_count
+            sched.waiting.shared_block_boundary_tokens[wi] = boundary_toks
+            sched.waiting.prompt_tokens[wi] = prompt_tokens
+            sched.waiting.max_tokens[wi] = max_tokens
+            sched.waiting.active[wi] = true
+            return producer_id != 0u64
+        }
+        wi += 1u64
+    }
+
+    sched.waiting.push(WaitingRequestRow {
+        request_id: request_id,
+        shared_prefix_hash: shared_prefix_hash,
+        following_producer_id: producer_id,
+        enqueue_ms: now_ms,
+        promised_kv_bytes: promised_kv_bytes,
+        shared_block_count: shared_block_count,
+        shared_block_boundary_tokens: boundary_toks,
+        prompt_tokens: prompt_tokens,
+        max_tokens: max_tokens,
+        active: true,
+    })
+    producer_id != 0u64
+}
+
+/// Effective free KV bytes after deducting unallocated Sibling CoW Promise Ledger reservations (`0` allocs!).
+@inline(always)
+pub fn BatchScheduler.effective_free_kv_bytes(
+    sched: BatchScheduler,
+    physical_free_kv_bytes: u64,
+) -> u64 {
+    if physical_free_kv_bytes > sched.total_promised_sibling_bytes {
+        physical_free_kv_bytes - sched.total_promised_sibling_bytes
+    } else {
+        0u64
+    }
+}
+
+@inline
+priv fn producer_has_crossed_boundary(
+    sched: BatchScheduler,
+    producer_id: u64,
+    boundary_tokens: u32,
+) -> bool {
+    let i: u64 = 0u64
+    let n = sched.slots.len()
+    while i < n {
+        if sched.slots.request_id[i] == producer_id {
+            // Still in prefill before boundary -> keep follower deferred!
+            if sched.slots.phase_code[i] == 0u8 && sched.slots.computed_tokens[i] < boundary_tokens {
+                return false
+            }
+            return true
+        }
+        i += 1u64
+    }
+    // Producer finished and compacted out -> shared blocks are ready in prefix cache!
+    true
+}
+
+/// Update Anti-Starvation Drain mode: enters drain mode whenever a waiting large request
+/// (`prompt_tokens >= large_prompt_threshold`) has waited `>= max_wait_ms` (`0` allocs!).
+@inline
+pub fn BatchScheduler.update_anti_starvation_drain(
+    mut sched: BatchScheduler,
+    now_ms: u64,
+    large_prompt_threshold: u32,
+) -> bool {
+    let starving_large = false
+    let n = sched.waiting.len()
+    let i: u64 = 0u64
+    while i < n {
+        if sched.waiting.active[i]
+            && sched.waiting.prompt_tokens[i] >= large_prompt_threshold
+            && now_ms >= sched.waiting.enqueue_ms[i]
+            && (now_ms - sched.waiting.enqueue_ms[i]) >= sched.max_wait_ms
+        {
+            starving_large = true
+            break
+        }
+        i += 1u64
+    }
+    if starving_large && !sched.drain_mode {
+        sched.drain_activations += 1u64
+    }
+    sched.drain_mode = starving_large
+    starving_large
+}
+
+/// Try to admit eligible waiting requests honoring:
+/// 1. Producer-Follower Coalescing (followers wait until Producer A crosses `shared_block_boundary_tokens`,
+///    then admit immediately with `cached_tokens = shared_block_boundary_tokens`!).
+/// 2. Anti-Starvation Drain mode (when active, blocks smaller requests from jumping ahead of a
+///    starving large waiting request!).
+/// 3. Sibling Promise Ledger memory accounting.
+pub fn BatchScheduler.try_admit_waiting(
+    mut sched: BatchScheduler,
+    available_kv_bytes: u64,
+    now_ms: u64,
+    large_prompt_threshold: u32,
+) -> u32 {
+    let _ = sched.update_anti_starvation_drain(now_ms, large_prompt_threshold)
+    let rem_kv = available_kv_bytes
+    let admitted: u32 = 0u32
+    let n = sched.waiting.len()
+    let i: u64 = 0u64
+
+    while i < n {
+        if sched.waiting.active[i] {
+            let ptok = sched.waiting.prompt_tokens[i]
+            let is_large = ptok >= large_prompt_threshold
+            // Anti-starvation drain: block small arrivals while draining for a starving large request!
+            if sched.drain_mode && !is_large {
+                i += 1u64
+                continue
+            }
+
+            let prod_id = sched.waiting.following_producer_id[i]
+            let bound = sched.waiting.shared_block_boundary_tokens[i]
+            let inherited_cached: u32 = 0u32
+            if prod_id != 0u64 {
+                if !producer_has_crossed_boundary(sched, prod_id, bound) {
+                    i += 1u64
+                    continue
+                }
+                inherited_cached = bound
+            }
+
+            let need_kv = sched.waiting.promised_kv_bytes[i]
+            if need_kv <= rem_kv {
+                rem_kv -= need_kv
+                if sched.total_promised_sibling_bytes >= need_kv {
+                    sched.total_promised_sibling_bytes -= need_kv
+                } else {
+                    sched.total_promised_sibling_bytes = 0u64
+                }
+                let rid = sched.waiting.request_id[i]
+                let max_t = sched.waiting.max_tokens[i]
+                let sp_hash = sched.waiting.shared_prefix_hash[i]
+                sched.waiting.active[i] = false
+                sched.waiting.following_producer_id[i] = 0u64
+                sched.waiting.promised_kv_bytes[i] = 0u64
+
+                sched.admit_spec(BatchAdmitSpec {
+                    request_id: rid,
+                    prompt_tokens: ptok,
+                    cached_tokens: inherited_cached,
+                    max_tokens: max_t,
+                    shared_prefix_hash: sp_hash,
+                    shared_block_boundary_tokens: bound,
+                    promised_kv_bytes: need_kv,
+                })
+                admitted += 1u32
+            }
+        }
+        i += 1u64
+    }
+
+    let _ = sched.update_anti_starvation_drain(now_ms, large_prompt_threshold)
+    admitted
+}
+
+/// Output of `plan_contended_prefill_chunk`.
+@derive(Copy, Show)
+pub struct ContendedPrefillChunkPlan {
+    pub chunk_tokens: u32,
+    pub grid_bucket_tokens: u32,
+    pub estimated_stall_ms: f64,
+    pub contended: bool,
+}
+
+/// Wall-Time Stall-Target Contended Prefill Chunker + Floor-Grid Snapping (`0` heap allocs!):
+/// When decode slots are active (`active_decode_slots > 0`), computes `target_stall_ms * measured_prefill_tps`
+/// and snaps down to an exact multiple of `min_chunk_floor` so GPU scratch buffer pools hit reusable
+/// size buckets (`> 95%` pool reuse) while capping decode inter-token stalls!
+@inline
+pub fn plan_contended_prefill_chunk(
+    remaining_prefill_tokens: u32,
+    active_decode_slots: u32,
+    target_stall_ms: f64,
+    measured_prefill_tps: f64,
+    min_chunk_floor: u32,
+    max_chunk_cap: u32,
+) -> ContendedPrefillChunkPlan {
+    if remaining_prefill_tokens == 0u32 {
+        return ContendedPrefillChunkPlan {
+            chunk_tokens: 0u32,
+            grid_bucket_tokens: 0u32,
+            estimated_stall_ms: 0.0,
+            contended: active_decode_slots > 0u32,
+        }
+    }
+    let floor = if min_chunk_floor == 0u32 { 128u32 } else { min_chunk_floor }
+    let cap = if max_chunk_cap < floor { floor } else { max_chunk_cap }
+    let tps = if !std.f64.is_finite(measured_prefill_tps) || measured_prefill_tps <= 1.0 {
+        2000.0
+    } else {
+        measured_prefill_tps
+    }
+    let stall_ms = if !std.f64.is_finite(target_stall_ms) || target_stall_ms <= 0.5 {
+        25.0
+    } else {
+        target_stall_ms
+    }
+
+    let contended = active_decode_slots > 0u32
+    let grid_target: u32 = if contended {
+        let raw_f = (stall_ms / 1000.0) * tps
+        let raw_u = if raw_f < floor.to_f64() {
+            floor
+        } else if raw_f > cap.to_f64() {
+            cap
+        } else {
+            raw_f.to_u32()
+        }
+        let snapped = (raw_u / floor) * floor
+        if snapped < floor { floor } else { snapped }
+    } else {
+        let snapped_cap = (cap / floor) * floor
+        if snapped_cap < floor { floor } else { snapped_cap }
+    }
+
+    let chunk = if remaining_prefill_tokens < grid_target {
+        remaining_prefill_tokens
+    } else {
+        grid_target
+    }
+    let est_ms = (chunk.to_f64() * 1000.0) / tps
+
+    ContendedPrefillChunkPlan {
+        chunk_tokens: chunk,
+        grid_bucket_tokens: grid_target,
+        estimated_stall_ms: est_ms,
+        contended: contended,
+    }
+}
+
+pub const PACED_KV_BANK_THRESHOLD_BYTES: u64 = 256u64 * 1_048_576u64
+
+/// Output of `plan_paced_kv_growth`.
+@derive(Copy, Eq, Show)
+pub struct PacedKvGrowthPlan {
+    pub target_capacity_tokens: u32,
+    pub layer_start: u32,
+    pub layers_this_step: u32,
+    pub next_layer_after: u32,
+    pub is_paced_single_layer: bool,
+    pub sync_required: bool,
+    pub growth_complete: bool,
+}
+
+/// Paced Single-Layer Geometric KV Growth Planner (`0` heap allocs!):
+/// Computes geometric `+25%` capacity growth (`current + max(1, current / 4)`). For large KV banks
+/// (`>= 256 MiB`), paces reallocation strictly `1` layer per sync step to prevent multi-GB UMA
+/// transient peak spikes and command-buffer timeouts!
+@inline
+pub fn plan_paced_kv_growth(
+    current_capacity_tokens: u32,
+    needed_tokens: u32,
+    kv_bank_bytes: u64,
+    num_layers: u32,
+    next_layer_to_grow: u32,
+    max_increment_tokens: u32,
+) -> PacedKvGrowthPlan {
+    let layers = if num_layers == 0u32 { 1u32 } else { num_layers }
+    let base = if current_capacity_tokens == 0u32 { 256u32 } else { current_capacity_tokens }
+    let quarter = base / 4u32
+    let geom_inc = if quarter == 0u32 { 1u32 } else { quarter }
+    let capped_inc = if max_increment_tokens > 0u32 && geom_inc > max_increment_tokens {
+        max_increment_tokens
+    } else {
+        geom_inc
+    }
+    let geom_target = base + capped_inc
+    let target = if needed_tokens > geom_target { needed_tokens } else { geom_target }
+
+    if kv_bank_bytes >= PACED_KV_BANK_THRESHOLD_BYTES && layers > 1u32 {
+        let start = if next_layer_to_grow < layers { next_layer_to_grow } else { 0u32 }
+        let after = start + 1u32
+        let done = after >= layers
+        return PacedKvGrowthPlan {
+            target_capacity_tokens: target,
+            layer_start: start,
+            layers_this_step: 1u32,
+            next_layer_after: if done { 0u32 } else { after },
+            is_paced_single_layer: true,
+            sync_required: true,
+            growth_complete: done,
+        }
+    }
+
+    PacedKvGrowthPlan {
+        target_capacity_tokens: target,
+        layer_start: 0u32,
+        layers_this_step: layers,
+        next_layer_after: 0u32,
+        is_paced_single_layer: false,
+        sync_required: false,
+        growth_complete: true,
     }
 }

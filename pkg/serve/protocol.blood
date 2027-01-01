@@ -78,12 +78,22 @@ pub struct OpenAiDelta {
     pub reasoning_content: str = ""
 }
 
+/// Structured finish detail emitted on `finish_reason: "stop"` recovery/guard stops
+/// (e.g., `finish_details: {"type": "repetition_loop"}`).
+@derive(std.Json, Eq, Show)
+pub struct FinishDetails {
+    @std.Json(rename: "type")
+    pub detail_type: str
+}
+
 @derive(std.Json, Eq, Show)
 pub struct OpenAiChoiceDelta {
     pub index: u32
     pub delta: OpenAiDelta
     @std.Json(omit_empty)
     pub finish_reason: str = ""
+    @std.Json(omit_empty)
+    pub finish_details: Option<FinishDetails> = .None
 }
 
 @derive(std.Json, Eq, Show)
@@ -153,7 +163,7 @@ pub struct OpenAiToolFunctionDelta {
 
 /// Single indexed tool-call entry inside an OpenAI streaming delta.
 /// `id` and `call_type` (`"type"`) are `@std.Json(omit_empty)` so chunk-0 emits them and
-/// subsequent argument-delta chunks omit them per OpenAI streaming wire spec (`vmlx#434`)!
+/// subsequent argument-delta chunks omit them per OpenAI streaming wire spec!
 @derive(std.Json, Eq, Show)
 pub struct OpenAiToolCallDeltaItem {
     pub index: u32
@@ -226,6 +236,29 @@ pub fn build_openai_finish_chunk(id: str, model: str, finish_reason: str) -> Ope
                     reasoning_content: "",
                 },
                 finish_reason: finish_reason.clone(),
+                finish_details: .None,
+            },
+        ],
+    }
+}
+
+/// Build an OpenAI finish chunk for repetition-loop termination:
+/// `finish_reason: "stop"` + `finish_details: {"type": "repetition_loop"}`.
+pub fn build_openai_repetition_loop_finish_chunk(id: str, model: str) -> OpenAiStreamChunk {
+    OpenAiStreamChunk {
+        id: id.clone(),
+        object: "chat.completion.chunk",
+        model: model.clone(),
+        choices: [
+            OpenAiChoiceDelta {
+                index: 0u32,
+                delta: OpenAiDelta {
+                    role: "",
+                    content: "",
+                    reasoning_content: "",
+                },
+                finish_reason: "stop",
+                finish_details: .Some(FinishDetails { detail_type: "repetition_loop" }),
             },
         ],
     }
@@ -290,7 +323,7 @@ pub fn build_openai_usage_chunk(
     )
 }
 
-/// Strict chunk-0 OpenAI tool-call builder (`vmlx#434`):
+/// Strict chunk-0 OpenAI tool-call builder:
 /// Requires a non-empty `fn_name` (returns `.None` instead of emitting broken `{"name":"","arguments":""}`!).
 pub fn build_openai_tool_call_chunk0(
     id: str,
@@ -485,7 +518,7 @@ pub fn format_anthropic_sse_event(event_name: str, json_body: str) -> str {
 }
 
 // ============================================================================
-// Anthropic `/v1/messages` SSE Protocol Builders (`vmlx#428/#432`, `osaurus#3842`)
+// Anthropic `/v1/messages` SSE Protocol Builders
 // ============================================================================
 
 /// Anthropic `/v1/messages` token usage with prompt/cache-read split.
@@ -510,6 +543,38 @@ pub fn AnthropicUsage.split(prompt_tokens: u32, cache_read_tokens: u32, output_t
         cache_read_input_tokens: cache_read_tokens,
         output_tokens: output_tokens,
         cache_creation_input_tokens: .None,
+    }
+}
+
+/// Anthropic disjoint `cache_control` accounting:
+/// - ONLY splits `cache_read_input_tokens` / `cache_creation_input_tokens` when `has_cache_control == true`
+///   (disjoint invariant: `input_tokens + cache_read_input_tokens + cache_creation_input_tokens == prompt_tokens`)!
+/// - When `has_cache_control == false`, reports `cache_read_input_tokens = 0`, `cache_creation_input_tokens = .None`,
+///   and full `input_tokens = prompt_tokens`!
+pub fn AnthropicUsage.for_request(
+    prompt_tokens: u32,
+    cached_tokens: u32,
+    cache_creation_tokens: u32,
+    output_tokens: u32,
+    has_cache_control: bool,
+) -> AnthropicUsage {
+    if !has_cache_control {
+        return AnthropicUsage {
+            input_tokens: prompt_tokens,
+            cache_read_input_tokens: 0u32,
+            output_tokens: output_tokens,
+            cache_creation_input_tokens: .None,
+        }
+    }
+    let read_toks = if cached_tokens > prompt_tokens { prompt_tokens } else { cached_tokens }
+    let rem = prompt_tokens - read_toks
+    let create_toks = if cache_creation_tokens > rem { rem } else { cache_creation_tokens }
+    let uncached_input = rem - create_toks
+    AnthropicUsage {
+        input_tokens: uncached_input,
+        cache_read_input_tokens: read_toks,
+        output_tokens: output_tokens,
+        cache_creation_input_tokens: .Some(create_toks),
     }
 }
 
@@ -635,7 +700,7 @@ pub fn format_anthropic_message_stop() -> str {
 }
 
 // ============================================================================
-// OpenAI `/v1/responses` SSE Protocol Builders (`vmlx#435/#452`)
+// OpenAI `/v1/responses` SSE Protocol Builders
 // ============================================================================
 
 /// Structured `incomplete_details` payload emitted on `response.incomplete` events.
@@ -1027,7 +1092,7 @@ pub fn format_ollama_generate_ndjson(line: OllamaGenerateLine) -> str {
     out
 }
 
-/// Validate Ollama `/api/embed` `truncate=false` contract (`vmlx#440`): returns HTTP 400 when
+/// Validate Ollama `/api/embed` `truncate=false` contract: returns HTTP 400 when
 /// `truncate == false` and `input_tokens > max_context`!
 pub fn validate_ollama_embed_truncate(
     input_tokens: u32,
@@ -1460,7 +1525,7 @@ pub fn ToolChoiceConstraint.is_complete(c: ToolChoiceConstraint) -> bool {
         && c.suffix_matched >= c.required_suffix.len()
 }
 
-/// Options for raw-byte JSON Schema preflight + `strictWire` validation (`osaurus#3669`).
+/// Options for raw-byte JSON Schema preflight + `strictWire` validation.
 @derive(Copy, Eq, Show)
 pub struct JsonSchemaPreflightOptions {
     pub max_bytes: u64 = 65536u64,
@@ -1504,7 +1569,7 @@ priv fn validate_strict_wire_schema_node(cur: std.json.Cursor, depth: u32, max_d
         }
     }
     if props_opt is .Some(pcur) {
-        // Under strictWire (`osaurus#3669`), every object schema with `properties` MUST declare `additionalProperties: false`!
+        // Under strictWire, every object schema with `properties` MUST declare `additionalProperties: false`!
         let ap_opt = cur.get_field("additionalProperties") catch {
             std.json.Bad { .. } => {
                 return .Err(.InvalidRequest { param: "response_format.json_schema", message: "invalid additionalProperties" })
@@ -1576,7 +1641,7 @@ priv fn validate_strict_wire_schema_node(cur: std.json.Cursor, depth: u32, max_d
     .Ok(())
 }
 
-/// Raw-byte JSON Schema preflight validator (`osaurus#3669`):
+/// Raw-byte JSON Schema preflight validator:
 /// Checks UTF-8, byte cap, non-finite rejection, balanced nesting `<= max_depth`, strict single
 /// JSON object root (no trailing garbage), and optional `strictWire` enforcement!
 pub fn preflight_json_schema_raw_bytes(
@@ -1642,7 +1707,7 @@ pub fn preflight_json_schema_raw_bytes(
     .Ok(())
 }
 
-/// Validated media URL source kind allowed by the local SSRF guard (`osaurus#3577`).
+/// Validated media URL source kind allowed by the local SSRF guard.
 @derive(Copy, Eq, Show)
 pub enum LocalMediaUrlKind {
     DataUriBase64,
@@ -1681,7 +1746,7 @@ priv fn is_valid_nonempty_base64(payload: str) -> bool {
     non_ws >= 4u64
 }
 
-/// Strict SSRF & local-file-read guard (`osaurus#3577`):
+/// Strict SSRF & local-file-read guard:
 /// Rejects `file://`, `http://`, `https://`, `ftp://`, `gopher://`, and filesystem paths (`/etc/passwd`, `../...`).
 /// Allows ONLY inline `data:<image|audio|video>/...;base64,<payload>` URIs and valid bare base64 payloads!
 pub fn validate_local_media_url(url: str) -> Result<LocalMediaUrlKind, TypedApiError> {
@@ -1789,4 +1854,310 @@ pub fn is_json_object_tool_args(raw_args: str) -> bool {
         idx += 1u64
     }
     true
+}
+
+// ============================================================================
+// Wave 14G Protocol Hardening: Classifier Thinking-Budget Headroom,
+// Deterministic Tool-Schema Key Ordering & JSON Nesting-Depth Pre-Scan (<= 4096)
+// ============================================================================
+
+pub const MAX_HTTP_JSON_NESTING_DEPTH: u32 = 4096u32
+
+/// Single-pass zero-allocation JSON nesting-depth pre-scan (`<= max_depth`, default `4096`):
+/// Tracks JSON string quotes and backslash escapes so brackets inside strings never count, and
+/// rejects pathological deeply-nested payloads BEFORE `std.json.Cursor` touches the buffer!
+@inline
+pub fn prescan_json_nesting_depth(raw: [u8], max_depth: u32) -> Result<u32, TypedApiError> {
+    let lim = if max_depth == 0u32 { MAX_HTTP_JSON_NESTING_DEPTH } else { max_depth }
+    let depth: u32 = 0u32
+    let max_seen: u32 = 0u32
+    let in_str = false
+    let esc = false
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw[i]
+        if in_str {
+            if esc {
+                esc = false
+            } else if b == 92u8 {
+                esc = true
+            } else if b == 34u8 {
+                in_str = false
+            }
+        } else {
+            if b == 34u8 {
+                in_str = true
+            } else if b == 123u8 || b == 91u8 {
+                depth += 1u32
+                if depth > max_seen {
+                    max_seen = depth
+                }
+                if depth > lim {
+                    return .Err(.InvalidRequest {
+                        param: "body",
+                        message: "JSON nesting depth exceeds maximum allowed",
+                    })
+                }
+            } else if b == 125u8 || b == 93u8 {
+                if depth == 0u32 {
+                    return .Err(.InvalidRequest {
+                        param: "body",
+                        message: "unbalanced JSON closing bracket",
+                    })
+                }
+                depth -= 1u32
+            }
+        }
+        i += 1u64
+    }
+    .Ok(max_seen)
+}
+
+/// Output of `plan_classifier_thinking_headroom`.
+@derive(Copy, Eq, Show)
+pub struct ThinkingBudgetHeadroomPlan {
+    pub requested_max_tokens: u32,
+    pub effective_max_tokens: u32,
+    pub effective_thinking_budget: u32,
+    pub reserved_answer_headroom: u32,
+    pub headroom_expanded: bool,
+}
+
+/// Classifier Thinking-Budget `max_tokens` Headroom Planner (`0` heap allocs!):
+/// Guarantees that when thinking is enabled or adaptive on short-output requests (e.g., classifiers
+/// requesting `max_tokens = 16`), `effective_max_tokens` reserves sufficient answer headroom beyond
+/// `effective_thinking_budget` (clamped by `max_context_remaining`) so thinking never starves the
+/// visible answer to 0 tokens!
+@inline
+pub fn plan_classifier_thinking_headroom(
+    requested_max_tokens: u32,
+    thinking: AnthropicThinkingMode,
+    min_answer_headroom: u32,
+    max_context_remaining: u32,
+) -> ThinkingBudgetHeadroomPlan {
+    let ctx_cap = if max_context_remaining == 0u32 { 4096u32 } else { max_context_remaining }
+    let req_clamped = if requested_max_tokens > ctx_cap { ctx_cap } else { requested_max_tokens }
+    let headroom = if min_answer_headroom == 0u32 { 256u32 } else { min_answer_headroom }
+
+    match thinking {
+        .Disabled => ThinkingBudgetHeadroomPlan {
+            requested_max_tokens: requested_max_tokens,
+            effective_max_tokens: req_clamped,
+            effective_thinking_budget: 0u32,
+            reserved_answer_headroom: req_clamped,
+            headroom_expanded: false,
+        },
+        .Enabled { budget_tokens } => {
+            let need_total = budget_tokens + headroom
+            let eff_max = if req_clamped >= need_total {
+                req_clamped
+            } else if need_total <= ctx_cap {
+                need_total
+            } else {
+                ctx_cap
+            }
+            let eff_budget = if eff_max > headroom {
+                let avail_think = eff_max - headroom
+                if budget_tokens < avail_think { budget_tokens } else { avail_think }
+            } else {
+                0u32
+            }
+            let eff_answer = if eff_max > eff_budget { eff_max - eff_budget } else { 0u32 }
+            ThinkingBudgetHeadroomPlan {
+                requested_max_tokens: requested_max_tokens,
+                effective_max_tokens: eff_max,
+                effective_thinking_budget: eff_budget,
+                reserved_answer_headroom: eff_answer,
+                headroom_expanded: eff_max > requested_max_tokens,
+            }
+        },
+        .Auto => {
+            // Short classifier / routing requests (`requested <= headroom`): expand total ceiling so
+            // adaptive thinking gets a bounded budget while preserving full `requested_max_tokens` answer room!
+            let auto_think: u32 = if req_clamped <= headroom {
+                512u32
+            } else {
+                let half = req_clamped / 2u32
+                if half > 1024u32 { 1024u32 } else { half }
+            }
+            let want_answer = if req_clamped <= headroom { req_clamped } else { headroom }
+            let need_total = auto_think + want_answer
+            let eff_max = if req_clamped >= need_total {
+                req_clamped
+            } else if need_total <= ctx_cap {
+                need_total
+            } else {
+                ctx_cap
+            }
+            let eff_budget = if eff_max > want_answer {
+                let avail_think = eff_max - want_answer
+                if auto_think < avail_think { auto_think } else { avail_think }
+            } else {
+                0u32
+            }
+            let eff_answer = if eff_max > eff_budget { eff_max - eff_budget } else { 0u32 }
+            ThinkingBudgetHeadroomPlan {
+                requested_max_tokens: requested_max_tokens,
+                effective_max_tokens: eff_max,
+                effective_thinking_budget: eff_budget,
+                reserved_answer_headroom: eff_answer,
+                headroom_expanded: eff_max > requested_max_tokens,
+            }
+        },
+    }
+}
+
+@inline
+priv fn schema_key_priority(key: str) -> u8 {
+    match key {
+        "type" => 0u8,
+        "description" => 1u8,
+        "properties" => 2u8,
+        "required" => 3u8,
+        _ => 4u8,
+    }
+}
+
+priv fn ascii_str_less(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let lim = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+    let i: u64 = 0u64
+    while i < lim {
+        if ab[i] != bb[i] {
+            return ab[i] < bb[i]
+        }
+        i += 1u64
+    }
+    ab.len() < bb.len()
+}
+
+priv fn schema_key_comes_before(a: str, b: str) -> bool {
+    let pa = schema_key_priority(a)
+    let pb = schema_key_priority(b)
+    if pa != pb {
+        return pa < pb
+    }
+    ascii_str_less(a, b)
+}
+
+priv fn canonicalize_schema_cursor(
+    cur: std.json.Cursor,
+    depth: u32,
+    mut out: str,
+) -> Result<(), TypedApiError> {
+    if depth > 64u32 {
+        return .Err(.InvalidRequest { param: "tools", message: "tool schema exceeds max depth 64" })
+    }
+    let kind = cur.kind() catch {
+        std.json.Bad { .. } => {
+            return .Err(.InvalidRequest { param: "tools", message: "malformed tool schema JSON" })
+        }
+    }
+    if kind == .Object {
+        let keys: Vec<str> = []
+        let vals: Vec<Vec<u8>> = []
+        let it = cur
+        while true {
+            let f_opt = it.next_field() catch {
+                std.json.Bad { .. } => {
+                    return .Err(.InvalidRequest { param: "tools", message: "malformed schema object field" })
+                }
+            }
+            let .Some(f) = f_opt else { break }
+            let k = f.key_str() catch {
+                std.json.Bad { .. } => {
+                    return .Err(.InvalidRequest { param: "tools", message: "malformed schema key" })
+                }
+            }
+            let raw_v = f.value.raw() catch {
+                std.json.Bad { .. } => {
+                    return .Err(.InvalidRequest { param: "tools", message: "malformed schema field value" })
+                }
+            }
+            keys.push(k)
+            vals.push(raw_v.to_vec())
+        }
+
+        // Insertion sort index order by deterministic schema priority (`type`, `description`,
+        // `properties`, `required` first, then deterministic ASCII order for remaining keys!).
+        let order: Vec<u64> = Vec.with_capacity(keys.len())
+        let i: u64 = 0u64
+        while i < keys.len() {
+            order.push(i)
+            i += 1u64
+        }
+        let a: u64 = 1u64
+        while a < order.len() {
+            let cur_idx = order[a]
+            let b = a
+            while b > 0u64 && schema_key_comes_before(keys[cur_idx], keys[order[b - 1u64]]) {
+                order[b] = order[b - 1u64]
+                b -= 1u64
+            }
+            order[b] = cur_idx
+            a += 1u64
+        }
+
+        out.push("{")
+        let oi: u64 = 0u64
+        while oi < order.len() {
+            if oi > 0u64 {
+                out.push(",")
+            }
+            let idx = order[oi]
+            out.push(std.json.encode(keys[idx]))
+            out.push(":")
+            let vcur = std.json.Cursor.new(vals[idx])
+            canonicalize_schema_cursor(vcur, depth + 1u32, mut out)?
+            oi += 1u64
+        }
+        out.push("}")
+        return .Ok(())
+    }
+
+    if kind == .Array {
+        out.push("[")
+        let it = cur
+        let first = true
+        while true {
+            let e_opt = it.next_elem() catch {
+                std.json.Bad { .. } => {
+                    return .Err(.InvalidRequest { param: "tools", message: "malformed schema array element" })
+                }
+            }
+            let .Some(ec) = e_opt else { break }
+            if !first {
+                out.push(",")
+            }
+            first = false
+            canonicalize_schema_cursor(ec, depth + 1u32, mut out)?
+        }
+        out.push("]")
+        return .Ok(())
+    }
+
+    let raw_leaf = cur.raw() catch {
+        std.json.Bad { .. } => {
+            return .Err(.InvalidRequest { param: "tools", message: "malformed schema leaf value" })
+        }
+    }
+    let leaf_str = std.text.from_utf8_slice(raw_leaf) catch {
+        std.Malformed { .. } => {
+            return .Err(.InvalidRequest { param: "tools", message: "invalid UTF-8 in schema value" })
+        }
+    }
+    out.push(leaf_str)
+    .Ok(())
+}
+
+/// Deterministic Tool-Schema Key Ordering (`type`, `description`, `properties`, `required` first,
+/// followed by ASCII-sorted remaining keys recursively) so client JSON map order NEVER busts KV prefix cache!
+pub fn canonicalize_tool_schema_json(raw_schema: str) -> Result<str, TypedApiError> {
+    let raw: [u8] = raw_schema
+    let _ = prescan_json_nesting_depth(raw, 64u32)?
+    let cur = std.json.Cursor.new(raw)
+    let out = ""
+    canonicalize_schema_cursor(cur, 0u32, mut out)?
+    .Ok(out)
 }

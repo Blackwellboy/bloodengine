@@ -2,16 +2,18 @@ namespace bloodengine.runtime
 
 // Zero-allocation Paged KV Block Pool with `@derive(std.SoA)` columnar storage
 // (32 `ref_count` rows per 128 B Apple Silicon cache line = 16x fewer cache-line fills!),
-// O(1) Free-List, O(1) Prefix Hash Sharing, and O(1) Intrusive Oldest-Unpinned LRU Eviction.
+// O(1) Free-List, O(1) Prefix Hash Sharing, Leaf-First Prefix DAG Eviction + Unrooted-Orphan
+// Demotion, Workload-Keyed Partitioning, and 8-Slot Queue-Lookahead Pinning.
 
 pub const KV_NULL_IDX: u32 = 4294967295
 pub const KV_HASH_BUCKETS: u32 = 256
 
-@derive(Copy, Eq, Show, std.SoA)
+@derive(Eq, Show, std.SoA)
 pub struct KvPageMeta {
     pub active: bool,
     pub block_hash: u64,
     pub parent_hash: u64,
+    pub workload_group_hash: u64 = 0u64,
     pub ref_count: u32,
     pub token_count: u32,
     pub last_touch: u64,
@@ -19,6 +21,10 @@ pub struct KvPageMeta {
     pub next_lru: u32,
     pub next_free: u32,
     pub next_hash: u32,
+    pub parent_slot: u32 = 4294967295u32,
+    pub child_count: u16 = 0u16,
+    pub rooted: u8 = 1u8,
+    pub lookahead_pin_mask: u8 = 0u8,
 }
 
 @derive(Copy, Eq, Show)
@@ -55,6 +61,7 @@ pub fn PagedKvBlockPool.new(capacity: u32) -> PagedKvBlockPool {
             active: false,
             block_hash: 0,
             parent_hash: 0,
+            workload_group_hash: 0u64,
             ref_count: 0,
             token_count: 0,
             last_touch: 0,
@@ -62,6 +69,10 @@ pub fn PagedKvBlockPool.new(capacity: u32) -> PagedKvBlockPool {
             next_lru: KV_NULL_IDX,
             next_free: nxt,
             next_hash: KV_NULL_IDX,
+            parent_slot: KV_NULL_IDX,
+            child_count: 0u16,
+            rooted: 1u8,
+            lookahead_pin_mask: 0u8,
         })
         i += 1
     }
@@ -78,6 +89,39 @@ pub fn PagedKvBlockPool.new(capacity: u32) -> PagedKvBlockPool {
         evictions: 0,
         prefix_hits: 0,
         prefix_misses: 0,
+    }
+}
+
+@inline
+priv fn kv_find_slot_by_hash(pool: PagedKvBlockPool, block_hash: u64) -> u32 {
+    if block_hash == 0u64 {
+        return KV_NULL_IDX
+    }
+    let b = block_hash & 255u64
+    let cur = pool.hash_heads[b]
+    while cur != KV_NULL_IDX {
+        let cu = cur.to_u64()
+        if pool.blocks.active[cu] && pool.blocks.block_hash[cu] == block_hash {
+            return cur
+        }
+        cur = pool.blocks.next_hash[cu]
+    }
+    KV_NULL_IDX
+}
+
+@inline
+priv fn kv_demote_children_to_orphans(mut pool: PagedKvBlockPool, evicted_slot: u32, evicted_hash: u64) {
+    let cap = pool.capacity.to_u64()
+    let i: u64 = 0u64
+    while i < cap {
+        if pool.blocks.active[i]
+            && (pool.blocks.parent_slot[i] == evicted_slot
+                || (evicted_hash != 0u64 && pool.blocks.parent_hash[i] == evicted_hash))
+        {
+            pool.blocks.rooted[i] = 0u8
+            pool.blocks.parent_slot[i] = KV_NULL_IDX
+        }
+        i += 1u64
     }
 }
 
@@ -194,14 +238,76 @@ pub fn PagedKvBlockPool.release(mut pool: PagedKvBlockPool, idx: u32) {
     }
 }
 
-/// Acquire a physical KV block in O(1): pops free list if available, else evicts the oldest
-/// unpinned (`ref_count == 0`) block from `lru_tail` scanning columnar `ref_count` (`0` allocs!).
+/// Pin a KV block (and its live parent chain) in the 8-slot queue-lookahead bitmask (`queue_pos in 0..8`)
+/// so prefixes awaited by the next 8 queued requests are NEVER evicted (`0` allocs!).
 @inline
-pub fn PagedKvBlockPool.acquire_or_evict(
+pub fn PagedKvBlockPool.set_lookahead_pin(
+    mut pool: PagedKvBlockPool,
+    block_hash: u64,
+    queue_pos: u8,
+) -> bool {
+    if queue_pos >= 8u8 {
+        return false
+    }
+    let slot = kv_find_slot_by_hash(pool, block_hash)
+    if slot == KV_NULL_IDX {
+        return false
+    }
+    let bit: u8 = 1u8 << queue_pos
+    let cur = slot
+    let depth: u32 = 0u32
+    while cur != KV_NULL_IDX && depth < 64u32 {
+        let cu = cur.to_u64()
+        if !pool.blocks.active[cu] {
+            break
+        }
+        pool.blocks.lookahead_pin_mask[cu] = pool.blocks.lookahead_pin_mask[cu] | bit
+        cur = pool.blocks.parent_slot[cu]
+        depth += 1u32
+    }
+    true
+}
+
+/// Clear queue-lookahead pin bit `queue_pos` (`0..8`) across all active KV blocks (`0` allocs!).
+@inline
+pub fn PagedKvBlockPool.clear_lookahead_slot(mut pool: PagedKvBlockPool, queue_pos: u8) {
+    if queue_pos >= 8u8 {
+        return
+    }
+    let keep_mask: u8 = 255u8 ^ (1u8 << queue_pos)
+    let cap = pool.capacity.to_u64()
+    let i: u64 = 0u64
+    while i < cap {
+        if pool.blocks.active[i] {
+            pool.blocks.lookahead_pin_mask[i] = pool.blocks.lookahead_pin_mask[i] & keep_mask
+        }
+        i += 1u64
+    }
+}
+
+/// Mark a block (and its direct children) as unrooted orphans so they are demoted ahead of intact prefixes.
+@inline
+pub fn PagedKvBlockPool.mark_unrooted(mut pool: PagedKvBlockPool, block_hash: u64) -> bool {
+    let slot = kv_find_slot_by_hash(pool, block_hash)
+    if slot == KV_NULL_IDX {
+        return false
+    }
+    pool.blocks.rooted[slot.to_u64()] = 0u8
+    kv_demote_children_to_orphans(mut pool, slot, block_hash)
+    true
+}
+
+/// Acquire a physical KV block in O(1) free-list or single-pass Leaf-First Prefix DAG +
+/// Unrooted-Orphan + Workload-Keyed + Queue-Lookahead-Safe eviction (`0` heap allocs!).
+/// Always reclaims `ref_count == 0 && lookahead_pin_mask == 0 && child_count == 0` leaves first
+/// (and unrooted orphans ahead of intact shared prefixes) so tail churn never decapitates shared roots!
+@inline
+pub fn PagedKvBlockPool.acquire_or_evict_in_group(
     mut pool: PagedKvBlockPool,
     block_hash: u64,
     parent_hash: u64,
     token_count: u32,
+    workload_group_hash: u64,
 ) -> Option<u32> {
     let chosen = KV_NULL_IDX
     if pool.free_head != KV_NULL_IDX {
@@ -210,20 +316,71 @@ pub fn PagedKvBlockPool.acquire_or_evict(
         pool.used_blocks += 1
     } else {
         let cur = pool.lru_tail
+        let best_rank: u8 = 255u8
         while cur != KV_NULL_IDX {
             let cu = cur.to_u64()
-            if pool.blocks.ref_count[cu] == 0 {
-                chosen = cur
-                break
+            if pool.blocks.ref_count[cu] == 0u32 && pool.blocks.lookahead_pin_mask[cu] == 0u8 {
+                let is_leaf = pool.blocks.child_count[cu] == 0u16
+                let is_orphan = pool.blocks.rooted[cu] == 0u8
+                let same_wg = workload_group_hash != 0u64 && pool.blocks.workload_group_hash[cu] == workload_group_hash
+                let rank: u8 = if is_leaf && is_orphan && same_wg {
+                    0u8
+                } else if is_leaf && is_orphan {
+                    1u8
+                } else if is_leaf && same_wg {
+                    2u8
+                } else if is_leaf {
+                    3u8
+                } else if is_orphan {
+                    4u8
+                } else {
+                    5u8
+                }
+                if rank < best_rank {
+                    best_rank = rank
+                    chosen = cur
+                    if rank == 0u8 {
+                        break
+                    }
+                }
             }
             cur = pool.blocks.prev_lru[cu]
         }
         if chosen == KV_NULL_IDX {
             return .None
         }
+
+        let chu = chosen.to_u64()
+        let old_parent_slot = pool.blocks.parent_slot[chu]
+        let old_block_hash = pool.blocks.block_hash[chu]
+        let had_children = pool.blocks.child_count[chu] > 0u16
+        if old_parent_slot != KV_NULL_IDX {
+            let opu = old_parent_slot.to_u64()
+            if opu < pool.capacity.to_u64() && pool.blocks.active[opu] && pool.blocks.child_count[opu] > 0u16 {
+                pool.blocks.child_count[opu] = pool.blocks.child_count[opu] - 1u16
+            }
+        }
+        if had_children {
+            kv_demote_children_to_orphans(mut pool, chosen, old_block_hash)
+        }
         kv_unlink_lru(mut pool, chosen)
         kv_unlink_hash(mut pool, chosen)
         pool.evictions += 1
+    }
+
+    // Link DAG parent if present; missing non-zero parent starts unrooted (`rooted = 0u8`)!
+    let resolved_parent_slot = KV_NULL_IDX
+    let resolved_rooted: u8 = 1u8
+    if parent_hash != 0u64 {
+        let pslot = kv_find_slot_by_hash(pool, parent_hash)
+        if pslot != KV_NULL_IDX && pslot != chosen {
+            resolved_parent_slot = pslot
+            let pu = pslot.to_u64()
+            pool.blocks.child_count[pu] = pool.blocks.child_count[pu] + 1u16
+            resolved_rooted = pool.blocks.rooted[pu]
+        } else {
+            resolved_rooted = 0u8
+        }
     }
 
     pool.tick += 1
@@ -231,6 +388,7 @@ pub fn PagedKvBlockPool.acquire_or_evict(
     pool.blocks.active[ch] = true
     pool.blocks.block_hash[ch] = block_hash
     pool.blocks.parent_hash[ch] = parent_hash
+    pool.blocks.workload_group_hash[ch] = workload_group_hash
     pool.blocks.ref_count[ch] = 1
     pool.blocks.token_count[ch] = token_count
     pool.blocks.last_touch[ch] = pool.tick
@@ -238,10 +396,25 @@ pub fn PagedKvBlockPool.acquire_or_evict(
     pool.blocks.next_lru[ch] = KV_NULL_IDX
     pool.blocks.next_free[ch] = KV_NULL_IDX
     pool.blocks.next_hash[ch] = KV_NULL_IDX
+    pool.blocks.parent_slot[ch] = resolved_parent_slot
+    pool.blocks.child_count[ch] = 0u16
+    pool.blocks.rooted[ch] = resolved_rooted
+    pool.blocks.lookahead_pin_mask[ch] = 0u8
     pool.pinned_blocks += 1
     kv_push_newest(mut pool, chosen)
     kv_link_hash(mut pool, chosen, block_hash)
     .Some(chosen)
+}
+
+/// Acquire a physical KV block in O(1) using Leaf-First Prefix DAG + Unrooted-Orphan eviction (`0` allocs!).
+@inline
+pub fn PagedKvBlockPool.acquire_or_evict(
+    mut pool: PagedKvBlockPool,
+    block_hash: u64,
+    parent_hash: u64,
+    token_count: u32,
+) -> Option<u32> {
+    pool.acquire_or_evict_in_group(block_hash, parent_hash, token_count, 0u64)
 }
 
 pub fn PagedKvBlockPool.stats(pool: PagedKvBlockPool) -> KvPoolStats {

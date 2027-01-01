@@ -2080,7 +2080,7 @@ test "wave12a: fixed Ernie HunYuan prefix-growth MuseGlimmer MiniMaxM3 Inkling K
 }
 
 test "wave12a: backtick-quoted </think>, interleaved blocks, tool-<think> protection, EOS promotion & token counter" {
-    // 1. Backtick-quoted `</think>` across chunk boundary MUST NOT close reasoning (`jangq#126`)!
+    // 1. Backtick-quoted `</think>` across chunk boundary MUST NOT close reasoning!
     let bp = StreamingReasoningParser.new(.DeepSeekThink, .High, .Enabled, 1024u32, "", [])
     let b1 = bp.feed("<think>Do not emit `</think>")
     let b2 = bp.feed("` prematurely.</think>Final answer")
@@ -2112,7 +2112,7 @@ test "wave12a: backtick-quoted </think>, interleaved blocks, tool-<think> protec
     assert !prompt_has_implicit_think_open(.Qwen3Think, "<think>old</think>\n")
     assert prompt_has_implicit_think_open(.HunYuanThink, "<think:opensource>done</think:opensource><think>")
 
-    // 5. `finish_with_native_eos_promotion(true)` clears provisional reasoning & promotes (`vmlx#454`)!
+    // 5. `finish_with_native_eos_promotion(true)` clears provisional reasoning & promotes!
     let promo = StreamingReasoningParser.new(.Qwen3Think, .High, .Enabled, 1024u32, "<think>\n", [])
     let _ = promo.feed("Direct unclosed answer")
     let p_fin = promo.finish_with_native_eos_promotion(true)
@@ -2163,7 +2163,7 @@ test "wave12a: nesting-aware tool scanner, trailing-newline preservation, schema
     // Trailing `\n` and leading 2-space indent preserved (NOT trimmed!)
     assert d.tool_calls[0].arguments_json.contains("\\n  let x = 1;\\n\"")
 
-    // 2. GLM4 / Spark2.5 trailing-newline preservation without leading framing newline (`vmlx#453`)
+    // 2. GLM4 / Spark2.5 trailing-newline preservation without leading framing newline
     let glm_nl = "<tool_call>write_file\n<arg_key>content</arg_key><arg_value>line1\n</arg_value><arg_key>flag</arg_key><arg_value>true</arg_value></tool_call>"
     let tp_glm = StreamingToolParser.new(true)
     tp_glm.set_tool_schemas([
@@ -2188,14 +2188,14 @@ test "wave12a: nesting-aware tool scanner, trailing-newline preservation, schema
 }
 
 test "wave12a: per-call NaN rejection, quote-safe JSON repair, strip_only, canonicalization & outside_open_json_object" {
-    // 1. Per-call NaN/Infinity rejection keeps valid sibling calls AND allows quoted `"NaN"` (`vmlx#455`)!
+    // 1. Per-call NaN/Infinity rejection keeps valid sibling calls AND allows quoted `"NaN"`!
     let batch = "<tool_calls:opensource>[{\"name\":\"bad1\",\"arguments\":{\"x\":NaN}},{\"name\":\"good1\",\"arguments\":{\"msg\":\"NaN\",\"v\":3}},{\"name\":\"bad2\",\"arguments\":{\"y\":-Infinity}}]</tool_calls:opensource>"
     let br = feed_tool_1byte(true, batch)
     assert br.1.len() == 1u64
     assert br.1[0].name == "good1" && br.1[0].arguments_json == "{\"msg\":\"NaN\",\"v\":3}"
     assert br.2 == 2u32
 
-    // 2. Quote-safe single-pass JSON repair (`vmlx#446/#447`): preserves `"is None allowed"` & top-level `[...]`!
+    // 2. Quote-safe single-pass JSON repair: preserves `"is None allowed"` & top-level `[...]`!
     let rep = repair_json_single_pass("[{'q': \"is None allowed\", 'ok': True, 'x': None,}]")
     assert rep == "[{\"q\": \"is None allowed\", \"ok\": true, \"x\": null}]"
 
@@ -2311,7 +2311,7 @@ test "wave12a: OpenAI nested usage details, strict chunk-0 vs arg-delta, ping, A
     assert au.input_tokens == 50u32 && au.cache_read_input_tokens == 150u32 && au.output_tokens == 40u32
     assert map_anthropic_thinking_mode("adaptive", .None) == .Auto
     assert resolve_anthropic_stop_reason(AnthropicStopOutcome { saw_tool_use: true, hit_max_tokens: true, matched_stop_seq: true }) == "tool_use"
-    assert format_anthropic_message_start("msg_1", "claude-compat", au).contains("\"cache_read_input_tokens\":150")
+    assert format_anthropic_message_start("msg_1", "messages-compat", au).contains("\"cache_read_input_tokens\":150")
     assert format_anthropic_thinking_delta(0u32, "think").contains("\"thinking_delta\"")
     assert format_anthropic_signature_delta(0u32, "sig123").contains("\"signature_delta\"")
     // `#3842` empty input_json_delta fallback -> "{}"!
@@ -2400,7 +2400,7 @@ test "wave12a: embeddings base64/L2, rerank, 4-door typed errors, effort, tool_c
     }
     assert tcc.is_complete()
 
-    // 6. Raw-byte JSON Schema preflight + `strictWire` (`osaurus#3669`)
+    // 6. Raw-byte JSON Schema preflight + `strictWire`
     let good_strict: [u8] = "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"}},\"required\":[\"a\"],\"additionalProperties\":false}"
     let bad_strict_ap: [u8] = "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"}},\"required\":[\"a\"]}"
     let bad_strict_ref: [u8] = "{\"$$ref\":\"https://evil.test/s.json\"}"
@@ -2647,7 +2647,7 @@ test "wave12a2: BpeMergeTable 4-way u64x4 SIMD probe, u32x8 reduce_min encode & 
     assert count == 6u32
     assert out_toks == [257i32, 116i32, 101i32, 115i32, 116i32, 259i32]
 
-    // `ignore_merges == true` (`vmlx-swift#686`) returns exact whole-word ID directly in O(1)!
+    // `ignore_merges == true` returns exact whole-word ID directly in O(1)!
     let tbl_ig = BpeMergeTable.with_capacity(16u64, true)
     assert tbl_ig.insert(116i32, 104i32, 0u32, 256i32)
     let count_ig = zero_alloc_bpe_encode_word(tbl_ig, word, .Some(9999i32), mut out_toks, mut sc_ranks, mut sc_merged)
@@ -2771,7 +2771,7 @@ test "wave12a3: native tokenizer.json loader parses ByteLevel string/array merge
     let r2 = tok.encode_with_prefix_cache("hi\nhi", "\n")
     assert r2.1 && r2.0 == [3i32, 13i32, 3i32]
 
-    // 2. `ignore_merges: true` (`vmlx-swift#686`) emits whole-word ID directly in O(1)!
+    // 2. `ignore_merges: true` emits whole-word ID directly in O(1)!
     let ig_json: [u8] = "{\"model\":{\"type\":\"BPE\",\"ignore_merges\":true,\"vocab\":{\"h\":1,\"i\":2,\"hi\":99},\"merges\":[]},\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false},\"decoder\":{\"type\":\"ByteLevel\"}}"
     let .Ok(ig_tok) = parse_tokenizer_json(ig_json) else { assert false; return }
     assert ig_tok.ignore_merges && ig_tok.encode("hi") == [99i32]
@@ -2788,7 +2788,7 @@ test "wave12a3: native tokenizer.json loader parses ByteLevel string/array merge
     assert parse_tokenizer_json("{}").is_err()
 }
 
-test "wave12a3: RenderMemoCache O(new_turn) templates, strict folding vmlx#415, tool order vmlx-swift#809, APPLE-MACOS-5NQ, utility off & 5-schema effort parser" {
+test "wave12a3: RenderMemoCache O(new_turn) templates, strict folding, tool property order, deepseek history trim, utility off & 5-schema effort parser" {
     // 1. Auto-detect all major template families
     assert detect_chat_template_family("qwen3_5", "Qwen/Qwen3.5-35B") == .ChatMlQwen
     assert detect_chat_template_family("deepseek_v4", "deepseek-ai/DeepSeek-V4.1") == .DeepSeekV4
@@ -2802,7 +2802,7 @@ test "wave12a3: RenderMemoCache O(new_turn) templates, strict folding vmlx#415, 
     assert detect_chat_template_family("inkling2", "inkling/Inkling-2") == .Inkling2
     assert detect_chat_template_family("llama", "meta-llama/Llama-3.3-70B") == .Llama3
 
-    // 2. `_vmlx_tool_property_order` (`vmlx-swift#809`): preserves exact declared property order!
+    // 2. Declared tool property order preservation: preserves exact declared property order!
     let tools: Vec<ToolDefSpec> = [
         ToolDefSpec {
             name: "write_file",
@@ -2819,7 +2819,7 @@ test "wave12a3: RenderMemoCache O(new_turn) templates, strict folding vmlx#415, 
     let tool_wire = serialize_tools_preserving_order(tools)
     assert tool_wire.contains("\"z_last\":{\"type\":\"boolean\"},\"a_first\":{\"type\":\"string\"},\"m_mid\":{\"type\":\"integer\"}")
 
-    // 3. Strict-alternation `system`/`developer` folding (`vmlx#415`) preserving multimodal parts!
+    // 3. Strict-alternation `system`/`developer` folding preserving multimodal parts!
     let gemma_msgs: Vec<ChatMessage> = [
         ChatMessage { role: "system", content: "Be precise." },
         ChatMessage { role: "developer", content: "Keep short." },
@@ -2880,7 +2880,7 @@ test "wave12a3: RenderMemoCache O(new_turn) templates, strict folding vmlx#415, 
     assert r2.cache_hit_turns == 2u32 && r2.newly_rendered_turns == 2u32 && memo.hits == 1u64
     assert r2.boundaries.pre_final_user_end > r2.boundaries.stable_prefix_end
 
-    // 6. `applying_utility_thinking_off` (`osaurus#3980`) disables thinking deterministically!
+    // 6. `applying_utility_thinking_off` disables thinking deterministically!
     let util_opts = (ChatRenderOptions {}).applying_utility_thinking_off()
     let ur_qwen = memo.render_incremental(.ChatMlQwen, [ChatMessage { role: "user", content: "Title?" }], [], util_opts)
     assert ur_qwen.prompt.ends_with("<think>\n\n</think>\n")
@@ -2946,7 +2946,7 @@ test "wave12a3: 5-door HTTP/1.1+SSE router covers all 21 routes, security guards
     })
     let auth: Vec<(str, str)> = [("Authorization", "Bearer secret-key-42")]
 
-    // 1. Security guards: loopback, Origin CSRF 403 (`osaurus#3851`), constant-time API key auth, SSRF `#3577`!
+    // 1. Security guards: loopback, Origin CSRF 403, constant-time API key auth, SSRF!
     let r_remote = dispatch_http_request(mut state, make_test_http_req(.Get, "/v1/models", "", auth, false))
     assert r_remote.status == 403u16 && std.text.from_utf8_lossy(r_remote.body).contains("loopback_only")
 
@@ -3238,7 +3238,7 @@ test "wave13c1: live 5-door pipeline wires RenderMemo, LoadedTokenizer, SpecDec,
         let req_anth = make_test_http_req(
             .Post,
             "/v1/messages",
-            "{\"model\":\"llama3-live\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true,\"max_tokens\":16}",
+            "{\"model\":\"llama3-live\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\",\"cache_control\":{\"type\":\"ephemeral\"}}]}],\"stream\":true,\"max_tokens\":16}",
             [],
             true,
         )
@@ -3318,5 +3318,347 @@ test "wave13c1: live 5-door pipeline wires RenderMemo, LoadedTokenizer, SpecDec,
             assert wire_resp.contains("\"name\":\"ping\"")
             assert wire_resp.contains("data: [DONE]\n\n")
         }
+    }
+}
+
+// ============================================================================
+// Wave 14G-Blood Pillar 4: RepetitionLoopDetector, ToolNameWindowTrie,
+// Leading-Thinking Guard, Gemma-4 Strip & Protocol/HTTP Hardening Tests + Benches
+// ============================================================================
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_repetition_observe_block(
+    mut det: RepetitionLoopDetector,
+    block: [i32],
+    ctx: RepetitionStreamContext,
+) -> RepetitionCheckResult {
+    det.observe_spec_block(block, ctx)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_tool_name_mask(
+    trie: ToolNameWindowTrie,
+    prefix: [u8],
+    vocab: [Vec<u8>],
+    mut mask: [u8],
+) -> u32 {
+    trie.mask_vocab_pieces_into(prefix, vocab, mut mask)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_json_depth_prescan(raw: [u8]) -> Result<u32, TypedApiError> {
+    prescan_json_nesting_depth(raw, MAX_HTTP_JSON_NESTING_DEPTH)
+}
+
+/// Hardware microbenchmark (`blood bench`): Zero-alloc 4-tier `RepetitionLoopDetector.observe_token` (`0` allocs).
+@overflow(wrap)
+pub fn bench_serve_repetition_loop_detector(mut b: std.perf.Bencher) -> u64 {
+    let det = RepetitionLoopDetector.new()
+    let t: i32 = 1000i32
+    let acc: u64 = 0u64
+    while b.step() {
+        let r = det.observe_token(t, .VisibleAnswer)
+        acc += if r.action == .Continue { 1u64 } else { 2u64 }
+        t = 1000i32 + ((t * 1103515245i32 + 12345i32) & 65535i32)
+    }
+    acc
+}
+
+/// Hardware microbenchmark (`blood bench`): Declared-tool `ToolNameWindowTrie.mask_vocab_pieces_into` (`0` allocs).
+pub fn bench_serve_tool_name_window_trie(mut b: std.perf.Bencher) -> u64 {
+    let trie = ToolNameWindowTrie.from_declared_names(
+        ["read_file", "write_file", "edit_file", "run_command", "search_files", "list_dir", "grep_search", "fetch_url"],
+        62u8,
+    )
+    let vocab: Vec<Vec<u8>> = [
+        std.bytes.of_str("read_"),
+        std.bytes.of_str("file>"),
+        std.bytes.of_str("write_file>"),
+        std.bytes.of_str("hallucinated_tool>"),
+        std.bytes.of_str("run_"),
+        std.bytes.of_str("delete_everything>"),
+        std.bytes.of_str("search_files>"),
+        std.bytes.of_str("foo"),
+    ]
+    let mask: Vec<u8> = Vec.filled(8u64, 0u8)
+    let pfx: [u8] = "read_"
+    let acc: u64 = 0u64
+    while b.step() {
+        acc += trie.mask_vocab_pieces_into(pfx, vocab, mut mask).to_u64()
+    }
+    acc
+}
+
+test "wave14g-p4: 4-tier RepetitionLoopDetector, spec-block check, tool-call abstention, one-shot think recovery & ToolNameWindowTrie" {
+    // 1. Tier 1: Exact short cycle (`>= 128` tokens) + One-Shot Think-Block Recovery!
+    let det1 = RepetitionLoopDetector.new()
+    let cycle4: Vec<i32> = [10i32, 20i32, 30i32, 40i32]
+    let triggered_think = false
+    let r: u32 = 0u32
+    while r < 40u32 {
+        let res = zero_alloc_repetition_observe_block(mut det1, cycle4, .OpenReasoning)
+        if res.action == .EmitThinkRecoveryCloser {
+            assert res.tier == .Tier1ExactShortCycle && res.detected_period == 4u32
+            triggered_think = true
+            break
+        }
+        r += 1u32
+    }
+    assert triggered_think && det1.think_recovery_used && det1.think_recoveries == 1u64
+
+    // Inside `.OpenToolCall`, the exact same 128+ cycle MUST abstain cleanly!
+    let tc_r: u32 = 0u32
+    while tc_r < 40u32 {
+        let res = zero_alloc_repetition_observe_block(mut det1, cycle4, .OpenToolCall)
+        assert res.action == .Continue
+        tc_r += 1u32
+    }
+
+    // Second loop in `.VisibleAnswer` (or post-recovery) triggers `.StopRepetitionLoop` + `finish_details`!
+    let stopped_vis = false
+    let vr: u32 = 0u32
+    while vr < 40u32 {
+        let res = zero_alloc_repetition_observe_block(mut det1, cycle4, .VisibleAnswer)
+        if res.action == .StopRepetitionLoop {
+            assert res.tier == .Tier1ExactShortCycle
+            stopped_vis = true
+            break
+        }
+        vr += 1u32
+    }
+    assert stopped_vis && det1.loop_stops == 1u64
+    let fin_chunk = format_openai_sse_chunk(build_openai_repetition_loop_finish_chunk("chatcmpl-loop", "m"))
+    assert fin_chunk.contains("\"finish_reason\":\"stop\"")
+    assert fin_chunk.contains("\"finish_details\":{\"type\":\"repetition_loop\"}")
+
+    // 2. Tier 2: Exact long cycle (`>= 1024` tokens, period `200`)!
+    let det2 = RepetitionLoopDetector.new()
+    let hit_t2 = false
+    let i2: u32 = 0u32
+    while i2 < 1100u32 {
+        // Unique 200-token block repeated 5.5x (high distinct count prevents Tier 3, period 200 > 64 skips Tier 1!)
+        let tok = 5000i32 + (i2 % 200u32).to_i32()
+        let res = det2.observe_token(tok, .VisibleAnswer)
+        if res.action == .StopRepetitionLoop {
+            assert res.tier == .Tier2ExactLongCycle && res.detected_period == 200u32
+            hit_t2 = true
+            break
+        }
+        i2 += 1u32
+    }
+    assert hit_t2
+
+    // 3. Tier 3: 3-metric near-repeat (distinct_ratio < 0.20 + 4-gram diversity < 0.35 + novelty < 0.10)
+    //    Eulerian cycle over all 25 directed edges of K_5 (period 100 > 64 -> skips Tier 1, < 1024 -> skips Tier 2,
+    //    each 8-token transition occurs <= 3x in 256 tokens -> skips Tier 4, breaches all 3 Tier 3 metrics at 256!)
+    let det3 = RepetitionLoopDetector.new()
+    let hit_t3 = false
+    let phrases: Vec<Vec<i32>> = [
+        [10i32, 11i32, 12i32, 13i32],
+        [20i32, 21i32, 22i32, 23i32],
+        [30i32, 31i32, 32i32, 33i32],
+        [40i32, 41i32, 42i32, 43i32],
+        [50i32, 51i32, 52i32, 53i32],
+    ]
+    let euler25: Vec<u64> = [
+        0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 0, 2, 4, 1, 3, 0, 3, 1, 4, 2, 0, 4, 3, 2, 1,
+    ]
+    let si3: u64 = 0u64
+    while si3 < 70u64 && !hit_t3 {
+        let ph = phrases[euler25[si3 % 25u64]]
+        let res = det3.observe_spec_block(ph, .VisibleAnswer)
+        if res.action == .StopRepetitionLoop {
+            assert res.tier == .Tier3NearRepeat
+            hit_t3 = true
+            break
+        }
+        si3 += 1u64
+    }
+    assert hit_t3
+
+    // 4. Tier 4: Fixed-head / reworded-tail recurring span (`>= 4` occurrences of same 6-token head with distinct tails!)
+    let det4 = RepetitionLoopDetector.new()
+    let hit_t4 = false
+    let rep_idx: u32 = 0u32
+    while rep_idx < 5u32 && !hit_t4 {
+        let block: Vec<i32> = [901, 902, 903, 904, 905, 906]
+        let res_h = det4.observe_spec_block(block, .VisibleAnswer)
+        if res_h.action == .StopRepetitionLoop {
+            assert res_h.tier == .Tier4FixedHeadRecurring && res_h.trigger_token_offset == 5u32
+            hit_t4 = true
+            break
+        }
+        // Distinct 20-token reworded tail per repetition (keeps distinct ratio high -> pure Tier 4!)
+        let tail: Vec<i32> = []
+        let k: u32 = 0u32
+        while k < 20u32 {
+            tail.push(10_000i32 + (rep_idx * 100u32 + k).to_i32())
+            k += 1u32
+        }
+        let _ = det4.observe_spec_block(tail, .VisibleAnswer)
+        rep_idx += 1u32
+    }
+    assert hit_t4
+
+    // 5. `ToolNameWindowTrie`: masks `<function=NAME>` candidate pieces against declared tool names (`@budget(0, 0)`)!
+    let trie = ToolNameWindowTrie.from_declared_names(["read_file", "run_shell"], 62u8)
+    let vocab: Vec<Vec<u8>> = [
+        std.bytes.of_str("file>"),
+        std.bytes.of_str("file_extra>"),
+        std.bytes.of_str("dir>"),
+        std.bytes.of_str("fi"),
+    ]
+    let mask: Vec<u8> = Vec.filled(4u64, 0u8)
+    let allowed = zero_alloc_tool_name_mask(trie, "read_", vocab, mut mask)
+    assert allowed == 2u32 && mask == [1u8, 0u8, 0u8, 1u8]
+    assert trie.token_piece_allowed("", "run_shell>")
+    assert !trie.token_piece_allowed("", "delete_db>")
+}
+
+test "wave14g-p4: leading-thinking guard, unclosed-think stop vs length, Gemma-4 strip, disjoint Anthropic cache_control, schema order, headers & new routes" {
+    // 1. Leading-Thinking-Only Guard: leading `<think>..</think>` parses; `<think>` after visible text stays literal!
+    let lp = StreamingReasoningParser.new(.DeepSeekThink, .High, .Enabled, 1024u32, "", [])
+    lp.set_leading_thinking_only(true)
+    let ld1 = lp.feed("<think>Plan</think>Use <think>tag</think> in docs.")
+    let ld2 = lp.finish()
+    let l_reason = ld1.reasoning_delta
+    l_reason.push(ld2.reasoning_delta)
+    let l_vis = ld1.visible_delta
+    l_vis.push(ld2.visible_delta)
+    assert l_reason == "Plan"
+    assert l_vis == "Use <think>tag</think> in docs."
+
+    // 2. Unclosed-Think Recovery: `"stop"` -> visible vs `"length"` -> reasoning!
+    let up_stop = StreamingReasoningParser.new(.DeepSeekThink, .High, .Enabled, 1024u32, "", [])
+    let _ = up_stop.feed("<think>Actual answer without close")
+    let fin_stop = up_stop.finish_with_stop_reason("stop")
+    assert fin_stop.unclosed_reasoning && fin_stop.visible_delta == "Actual answer without close" && fin_stop.reasoning_delta == ""
+
+    let up_len = StreamingReasoningParser.new(.DeepSeekThink, .High, .Enabled, 1024u32, "", [])
+    let _ = up_len.feed("<think>Cut off mid-thought")
+    let fin_len = up_len.finish_with_stop_reason("length")
+    assert fin_len.unclosed_reasoning && fin_len.visible_delta == "" && fin_len.in_reasoning
+
+    // 3. Gemma-4 History Thought Stripping (`<|channel>thought` + `\u{2B55}thought`)
+    let g4_hist = "<|channel>thought\nSecret step 1<channel|>\nHello there!"
+    assert strip_gemma4_history_thoughts(g4_hist) == "Hello there!"
+    let g4_alias = "\u{2B55}thought\nStep 2<channel|>\nDone."
+    assert strip_gemma4_history_thoughts(g4_alias) == "Done."
+    let g4_msgs = strip_gemma4_history_thoughts_in_messages([
+        ChatMessage { role: "user", content: "<|channel>thought\nkeep user text<channel|>" },
+        ChatMessage { role: "assistant", content: g4_hist, reasoning_content: "old" },
+    ])
+    assert g4_msgs[0].content.contains("keep user text")
+    assert g4_msgs[1].content == "Hello there!" && g4_msgs[1].reasoning_content == ""
+
+    // 4. Anthropic Disjoint `cache_control` Accounting (`AnthropicUsage.for_request`)
+    let au_no_cc = AnthropicUsage.for_request(200u32, 120u32, 80u32, 30u32, false)
+    assert au_no_cc.input_tokens == 200u32 && au_no_cc.cache_read_input_tokens == 0u32 && au_no_cc.cache_creation_input_tokens is .None
+    let au_cc = AnthropicUsage.for_request(200u32, 120u32, 50u32, 30u32, true)
+    assert au_cc.input_tokens == 30u32 && au_cc.cache_read_input_tokens == 120u32 && au_cc.cache_creation_input_tokens == .Some(50u32)
+
+    // 5. Classifier Thinking-Budget `max_tokens` Headroom
+    let hp_auto = plan_classifier_thinking_headroom(16u32, .Auto, 128u32, 4096u32)
+    assert hp_auto.headroom_expanded && hp_auto.effective_max_tokens > 16u32 && hp_auto.reserved_answer_headroom >= 16u32
+    let hp_en = plan_classifier_thinking_headroom(100u32, .Enabled { budget_tokens: 1024u32 }, 256u32, 4096u32)
+    assert hp_en.headroom_expanded && hp_en.effective_max_tokens == 1280u32 && hp_en.effective_thinking_budget == 1024u32
+
+    // 6. Deterministic Tool-Schema Key Ordering (`type`, `description`, `properties`, `required` first!)
+    let sch_a = "{\"required\":[\"path\"],\"additionalProperties\":false,\"properties\":{\"path\":{\"description\":\"Path\",\"type\":\"string\"}},\"description\":\"Read a file\",\"type\":\"object\"}"
+    let sch_b = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Path\"}},\"description\":\"Read a file\",\"required\":[\"path\"],\"additionalProperties\":false}"
+    let .Ok(canon_a) = canonicalize_tool_schema_json(sch_a) else { assert false; return }
+    let .Ok(canon_b) = canonicalize_tool_schema_json(sch_b) else { assert false; return }
+    assert canon_a == canon_b
+    assert canon_a == "{\"type\":\"object\",\"description\":\"Read a file\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Path\"}},\"required\":[\"path\"],\"additionalProperties\":false}"
+
+    // 7. JSON Nesting-Depth Pre-Scan (`<= 4096` ok, `4097` rejected BEFORE Cursor, `@budget(0, 0)`)!
+    let deep_ok: Vec<u8> = Vec.with_capacity(8192u64)
+    let di: u32 = 0u32
+    while di < 4096u32 { deep_ok.push(91u8); di += 1u32 }
+    di = 0u32
+    while di < 4096u32 { deep_ok.push(93u8); di += 1u32 }
+    assert zero_alloc_json_depth_prescan(deep_ok) == .Ok(4096u32)
+
+    let deep_bad: Vec<u8> = Vec.with_capacity(8200u64)
+    di = 0u32
+    while di < 4097u32 { deep_bad.push(91u8); di += 1u32 }
+    di = 0u32
+    while di < 4097u32 { deep_bad.push(93u8); di += 1u32 }
+    assert zero_alloc_json_depth_prescan(deep_bad).is_err()
+
+    // 8. HTTP Server Hardening: `X-Cache-Control: no-store|bypass`, `X-Cache-Group`, `X-Session-Key`,
+    //    Anthropic `cache_control` gating, nesting-depth 400, and `/tokenize`, `/detokenize`, `/props`, `/metrics`!
+    let tok_json: [u8] = "{\"model\":{\"type\":\"BPE\",\"unk_token\":\"<unk>\",\"ignore_merges\":false,\"vocab\":{\"<unk>\":0,\"h\":1,\"i\":2,\"hi\":3,\"<think>\":20,\"plan\":21,\"</think>\":22,\"Hi\":23,\"<tool_call>\":24,\"{\\\"name\\\":\\\"ping\\\",\\\"arguments\\\":{}}\":25,\"</tool_call>\":26},\"merges\":[\"h i\"]},\"added_tokens\":[{\"id\":100,\"content\":\"<|im_start|>\",\"special\":true},{\"id\":101,\"content\":\"<|im_end|>\",\"special\":true}],\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false},\"decoder\":{\"type\":\"ByteLevel\"}}"
+    let .Ok(tok) = parse_tokenizer_json(tok_json) else { assert false; return }
+
+    let state = HttpServerState.new(HttpServerConfig {
+        model_id: "wave14g-model",
+        max_context: 4096u32,
+        prefix_cache_mode: "ssd",
+    })
+    state.attach_live_engine(777u64)
+    state.attach_tokenizer(move tok)
+
+    // Nesting-depth 4097 rejected immediately with HTTP 400!
+    let r_deep = dispatch_http_request(mut state, HttpRequest {
+        method: .Post,
+        path: "/v1/chat/completions",
+        query: "",
+        headers: [],
+        body: deep_bad,
+        remote_is_loopback: true,
+    })
+    assert r_deep.status == 400u16 && std.text.from_utf8_lossy(r_deep.body).contains("nesting depth")
+
+    // `POST /tokenize`, `POST /detokenize`, `GET /props`, `GET /metrics`!
+    let r_tok = dispatch_http_request(mut state, make_test_http_req(.Post, "/tokenize", "{\"content\":\"hi\"}", [], true))
+    assert r_tok.status == 200u16 && std.text.from_utf8_lossy(r_tok.body).contains("\"tokens\":[3]")
+    let r_detok = dispatch_http_request(mut state, make_test_http_req(.Post, "/detokenize", "{\"tokens\":[3]}", [], true))
+    assert r_detok.status == 200u16 && std.text.from_utf8_lossy(r_detok.body).contains("\"content\":\"hi\"")
+    let r_props = dispatch_http_request(mut state, make_test_http_req(.Get, "/props", "", [], true))
+    assert r_props.status == 200u16 && std.text.from_utf8_lossy(r_props.body).contains("\"n_ctx\":4096")
+    let r_met = dispatch_http_request(mut state, make_test_http_req(.Get, "/metrics", "", [], true))
+    assert r_met.status == 200u16 && r_met.content_type.contains("text/plain")
+    assert std.text.from_utf8_lossy(r_met.body).contains("bloodengine_requests_total")
+
+    // Live cache-header enforcement (`X-Cache-Control: bypass, no-store`) & Anthropic `cache_control` gating!
+    provide { LiveInferenceEngine.Wave13Mock(true) } {
+        let saves_before = state.ssd_prefix_saves
+        let loads_before = state.ssd_prefix_loads
+        let r_bypass = dispatch_http_request_live(mut state, make_test_http_req(
+            .Post,
+            "/v1/chat/completions",
+            "{\"model\":\"wave14g-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":8}",
+            [("X-Cache-Control", "bypass, no-store"), ("X-Cache-Group", "eval"), ("X-Session-Key", "s1")],
+            true,
+        ))
+        assert r_bypass.status == 200u16
+        assert state.ssd_prefix_loads == loads_before && state.ssd_prefix_saves == saves_before
+
+        // Anthropic `/v1/messages` WITHOUT `cache_control`: MUST report `cache_read_input_tokens: 0` & full `input_tokens`!
+        let r_anth_plain = dispatch_http_request_live(mut state, make_test_http_req(
+            .Post,
+            "/v1/messages",
+            "{\"model\":\"wave14g-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":false,\"max_tokens\":8}",
+            [],
+            true,
+        ))
+        assert r_anth_plain.status == 200u16
+        let plain_body = std.text.from_utf8_lossy(r_anth_plain.body)
+        assert plain_body.contains("\"cache_read_input_tokens\":0")
+        assert !plain_body.contains("cache_creation_input_tokens")
+
+        // Anthropic `/v1/messages` WITH `cache_control`: reports disjoint `cache_read_input_tokens: 4` + `cache_creation_input_tokens`!
+        let r_anth_cc = dispatch_http_request_live(mut state, make_test_http_req(
+            .Post,
+            "/v1/messages",
+            "{\"model\":\"wave14g-model\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\",\"cache_control\":{\"type\":\"ephemeral\"}}]}],\"stream\":false,\"max_tokens\":8}",
+            [],
+            true,
+        ))
+        assert r_anth_cc.status == 200u16
+        let cc_body = std.text.from_utf8_lossy(r_anth_cc.body)
+        assert cc_body.contains("\"cache_read_input_tokens\":4")
+        assert cc_body.contains("\"cache_creation_input_tokens\":")
     }
 }

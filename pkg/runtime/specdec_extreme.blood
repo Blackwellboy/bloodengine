@@ -243,7 +243,8 @@ priv fn backward_match_len_simd8(history: [i32], cand_end: u64, total: u64, max_
 }
 
 /// Exact 0-ULP O(1) Dual Ring-Hash Skeleton SAM (`8192`-bucket 4-gram primary + `4096`-bucket
-/// 3-gram fallback + `std.simd.i32x8` 8-token backward match, `COPY <= 32` tokens, `0` allocs!).
+/// 3-gram fallback + `std.simd.i32x8` 8-token backward match + exponential verbatim escalation
+/// `7 -> 15 -> 63 -> 255 -> 511`, `0` allocs on hot propose!).
 pub struct SkeletonSam {
     pub history: Vec<i32>,
     pub anchor4_heads: Vec<u32>,
@@ -254,6 +255,8 @@ pub struct SkeletonSam {
     pub min_ngram: u32,
     pub max_ngram: u32,
     pub max_probe_steps: u32,
+    pub verbatim_rung_idx: u8 = 0u8,
+    pub consecutive_full_accepts: u32 = 0u32,
 }
 
 pub fn SkeletonSam.new(max_copy_len: u32) -> SkeletonSam {
@@ -268,7 +271,67 @@ pub fn SkeletonSam.new(max_copy_len: u32) -> SkeletonSam {
         min_ngram: 3,
         max_ngram: 8,
         max_probe_steps: 64,
+        verbatim_rung_idx: 0u8,
+        consecutive_full_accepts: 0u32,
     }
+}
+
+/// Exponential verbatim copy escalation ladder: `7 -> 15 -> 63 -> 255 -> 511` tokens!
+@inline(always)
+pub fn verbatim_escalation_cap_for_rung(rung_idx: u8) -> u32 {
+    match rung_idx {
+        0u8 => 7u32,
+        1u8 => 15u32,
+        2u8 => 63u32,
+        3u8 => 255u32,
+        _ => 511u32,
+    }
+}
+
+/// Current exponential verbatim draft cap (`7 -> 15 -> 63 -> 255 -> 511`) (`0` allocs!).
+@inline(always)
+pub fn SkeletonSam.current_verbatim_cap(sam: SkeletonSam) -> u32 {
+    verbatim_escalation_cap_for_rung(sam.verbatim_rung_idx)
+}
+
+/// Update `SkeletonSam` exponential verbatim ladder from `(proposed, accepted)` verification (`0` allocs!):
+/// - Full accept (`accepted >= proposed > 0`): climbs one rung (`7 -> 15 -> 63 -> 255 -> 511`)!
+/// - Sharp divergence (`accepted * 2 < proposed`): resets immediately to rung 0 (`7`).
+/// - Partial accept: steps down 1 rung if above 0.
+@inline
+pub fn SkeletonSam.record_copy_verification(mut sam: SkeletonSam, proposed: u32, accepted: u32) -> u32 {
+    if proposed == 0u32 {
+        return sam.current_verbatim_cap()
+    }
+    if accepted >= proposed {
+        sam.consecutive_full_accepts += 1u32
+        if sam.verbatim_rung_idx < 4u8 {
+            sam.verbatim_rung_idx += 1u8
+        }
+    } else if accepted * 2u32 < proposed {
+        sam.consecutive_full_accepts = 0u32
+        sam.verbatim_rung_idx = 0u8
+    } else {
+        sam.consecutive_full_accepts = 0u32
+        if sam.verbatim_rung_idx > 0u8 {
+            sam.verbatim_rung_idx -= 1u8
+        }
+    }
+    let next_cap = sam.current_verbatim_cap()
+    sam.max_copy_len = next_cap
+    next_cap
+}
+
+/// Propose verbatim context-copy tokens up to the active exponential escalation cap (`0` allocs!).
+@inline
+pub fn SkeletonSam.propose_verbatim_copy_into(
+    mut sam: SkeletonSam,
+    neural_top_logprob: f64,
+    force_neural_guard: bool,
+    mut out: Vec<i32>,
+) -> u32 {
+    sam.max_copy_len = sam.current_verbatim_cap()
+    sam.propose_copy_into(neural_top_logprob, force_neural_guard, mut out)
 }
 
 /// Feed committed prompt/generated tokens into `SkeletonSam` updating BOTH 4-gram (8192) & 3-gram (4096) chains.
@@ -686,4 +749,505 @@ pub fn RatioEmaSpecGovernor.observe_step(
         gov.parked_in_ar = false
     }
     !gov.parked_in_ar
+}
+
+// ============================================================================
+// SpecDec v2.1: Empirical AdaptiveDraftWidthController, Context-Copy Sanitizer,
+// Opt-In Entropy-Typical / Top-Margin Verifiers & Sampled-Stop Guard
+// ============================================================================
+
+pub const SPEC_CTX_BUCKET_COUNT: u64 = 4u64
+pub const SPEC_MAX_DRAFT_POSITIONS: u64 = 32u64
+pub const SPEC_MAX_COHORT_BATCH: u64 = 64u64
+pub const SPEC_INITIAL_ROW_COST_RATIO: f64 = 0.03
+pub const SPEC_PERIODIC_SHORT_RETRY_STEPS: u32 = 16u32
+
+/// Map active context length to one of 4 cost buckets:
+/// `0` = `4K` (`<= 4096`), `1` = `16K` (`<= 16384`), `2` = `64K` (`<= 65536`), `3` = `256K+` (`> 65536`).
+@inline(always)
+pub fn spec_context_cost_bucket(ctx_tokens: u32) -> u64 {
+    if ctx_tokens <= 4096u32 {
+        0u64
+    } else if ctx_tokens <= 16384u32 {
+        1u64
+    } else if ctx_tokens <= 65536u32 {
+        2u64
+    } else {
+        3u64
+    }
+}
+
+/// Empirical Adaptive Draft-Length Controller (`@budget(0, 0)` hot path!):
+/// - Empirical Bayes shrinkage of rare deep draft positions toward reply-wide acceptance prior (`all_acc / all_obs`)
+/// - `3%/row` initial verify cost pricing until each context bucket is empirically measured
+/// - 4× Context-Range Cost Buckets (`4K / 16K / 64K / 256K+`)
+/// - Cross-Cohort Monotonic Parking Ledger keyed by active batch size `B` (`1..=64`) so joins/exits
+///   never re-burn losing calibration rounds
+/// - Periodic short-draft retry after `16` AR steps
+/// - Proportional Multi-Slot Cost Accounting (`observe_multi_slot_round`)
+pub struct AdaptiveDraftWidthController {
+    pub pos_acc: Vec<f64>,
+    pub pos_obs: Vec<f64>,
+    pub all_acc: f64,
+    pub all_obs: f64,
+    pub prior_strength: f64,
+    pub ctx_row_cost: Vec<f64>,
+    pub ctx_ar_ms: Vec<f64>,
+    pub ctx_measured: Vec<bool>,
+    pub cohort_parked: Vec<bool>,
+    pub cohort_ar_steps: Vec<u32>,
+    pub cohort_slower_streak: Vec<u32>,
+    pub total_rounds: u64,
+    pub periodic_retries: u64,
+}
+
+pub fn AdaptiveDraftWidthController.new(initial_ar_ms: f64) -> AdaptiveDraftWidthController {
+    let ar = if initial_ar_ms <= 0.0 || !std.f64.is_finite(initial_ar_ms) { 10.0 } else { initial_ar_ms }
+    AdaptiveDraftWidthController {
+        pos_acc: Vec.filled(SPEC_MAX_DRAFT_POSITIONS, 0.0),
+        pos_obs: Vec.filled(SPEC_MAX_DRAFT_POSITIONS, 0.0),
+        all_acc: 6.0,
+        all_obs: 10.0,
+        prior_strength: 4.0,
+        ctx_row_cost: Vec.filled(SPEC_CTX_BUCKET_COUNT, SPEC_INITIAL_ROW_COST_RATIO),
+        ctx_ar_ms: Vec.filled(SPEC_CTX_BUCKET_COUNT, ar),
+        ctx_measured: Vec.filled(SPEC_CTX_BUCKET_COUNT, false),
+        cohort_parked: Vec.filled(SPEC_MAX_COHORT_BATCH + 1u64, false),
+        cohort_ar_steps: Vec.filled(SPEC_MAX_COHORT_BATCH + 1u64, 0u32),
+        cohort_slower_streak: Vec.filled(SPEC_MAX_COHORT_BATCH + 1u64, 0u32),
+        total_rounds: 0u64,
+        periodic_retries: 0u64,
+    }
+}
+
+@inline(always)
+priv fn clamp_cohort_b(batch_size: u32) -> u64 {
+    if batch_size == 0u32 {
+        1u64
+    } else if batch_size.to_u64() > SPEC_MAX_COHORT_BATCH {
+        SPEC_MAX_COHORT_BATCH
+    } else {
+        batch_size.to_u64()
+    }
+}
+
+/// Reply-wide acceptance prior (`all_acc / all_obs`) shrunk into rare deep position `pos` (`0` allocs!).
+@inline(always)
+pub fn AdaptiveDraftWidthController.shrunk_position_accept_prob(
+    ctrl: AdaptiveDraftWidthController,
+    pos: u64,
+) -> f64 {
+    let reply_prior = if ctrl.all_obs > 1.0e-9 { ctrl.all_acc / ctrl.all_obs } else { 0.5 }
+    if pos >= ctrl.pos_obs.len() {
+        return reply_prior
+    }
+    let obs = ctrl.pos_obs[pos]
+    let acc = ctrl.pos_acc[pos]
+    (acc + ctrl.prior_strength * reply_prior) / (obs + ctrl.prior_strength)
+}
+
+/// Verify cost ratio for drafting `width` rows in context bucket `ctx_bucket` (`0` allocs!).
+@inline(always)
+pub fn AdaptiveDraftWidthController.verify_cost_multiplier(
+    ctrl: AdaptiveDraftWidthController,
+    ctx_tokens: u32,
+    width: u32,
+    batch_size: u32,
+) -> f64 {
+    let b = spec_context_cost_bucket(ctx_tokens)
+    let per_row = ctrl.ctx_row_cost[b]
+    let batch_mult = if batch_size <= 1u32 {
+        1.0
+    } else {
+        1.0 + 0.08 * (batch_size - 1u32).to_f64()
+    }
+    1.0 + (per_row * batch_mult * width.to_f64())
+}
+
+/// Select the empirically optimal draft width `0..=max_width` for `(ctx_tokens, batch_size)` (`@budget(0, 0)`!):
+/// - Honors Cross-Cohort Monotonic Parking Ledger (if batch size `B` is parked, returns `0` until
+///   `16` AR steps elapse, then triggers a short-draft retry of width `2`!).
+/// - Maximizes `E[emitted_tokens | K] / verify_cost_multiplier(ctx_bucket, K, B)`.
+@inline
+pub fn AdaptiveDraftWidthController.choose_width(
+    mut ctrl: AdaptiveDraftWidthController,
+    ctx_tokens: u32,
+    batch_size: u32,
+    max_width: u32,
+) -> u32 {
+    let cap = if max_width.to_u64() > SPEC_MAX_DRAFT_POSITIONS {
+        SPEC_MAX_DRAFT_POSITIONS.to_u32()
+    } else {
+        max_width
+    }
+    if cap == 0u32 {
+        return 0u32
+    }
+    let cb = clamp_cohort_b(batch_size)
+    if ctrl.cohort_parked[cb] {
+        ctrl.cohort_ar_steps[cb] = ctrl.cohort_ar_steps[cb] + 1u32
+        if ctrl.cohort_ar_steps[cb] >= SPEC_PERIODIC_SHORT_RETRY_STEPS {
+            ctrl.cohort_ar_steps[cb] = 0u32
+            ctrl.periodic_retries += 1u64
+            return if cap < 2u32 { cap } else { 2u32 }
+        }
+        return 0u32
+    }
+
+    let best_k: u32 = 0u32
+    let best_gain: f64 = 1.02
+    let surv: f64 = 1.0
+    let exp_emitted: f64 = 1.0
+
+    let k: u32 = 1u32
+    while k <= cap {
+        let pk = ctrl.shrunk_position_accept_prob((k - 1u32).to_u64())
+        surv = surv * pk
+        exp_emitted = exp_emitted + surv
+        let cost = ctrl.verify_cost_multiplier(ctx_tokens, k, batch_size)
+        let gain = exp_emitted / cost
+        if gain > best_gain {
+            best_gain = gain
+            best_k = k
+        }
+        k += 1u32
+    }
+    best_k
+}
+
+/// Observe one speculative (or AR) round with proportional multi-slot cost accounting (`@budget(0, 0)`!):
+/// - `slot_verify_rows`: verify rows contributed by this slot (`drafted + 1` for SpecDec, `1` for AR)
+/// - `total_batch_verify_rows`: total verify rows across all co-batched slots in the step
+///   (`slot_cost_ms = batch_step_ms * (slot_verify_rows / total_batch_verify_rows)`)
+/// - Updates per-position acceptance + reply-wide prior, context-bucket row cost EMA, and
+///   Cross-Cohort Monotonic Parking Ledger (parking `B` monotonically parks all `B' >= B`!).
+@inline
+pub fn AdaptiveDraftWidthController.observe_multi_slot_round(
+    mut ctrl: AdaptiveDraftWidthController,
+    ctx_tokens: u32,
+    batch_size: u32,
+    drafted: u32,
+    accepted: u32,
+    batch_step_ms: f64,
+    slot_verify_rows: u32,
+    total_batch_verify_rows: u32,
+) -> f64 {
+    ctrl.total_rounds += 1u64
+    if batch_step_ms <= 0.0 || !std.f64.is_finite(batch_step_ms) {
+        return 0.0
+    }
+    let b_idx = spec_context_cost_bucket(ctx_tokens)
+    let cb = clamp_cohort_b(batch_size)
+
+    // Proportional multi-slot cost attribution!
+    let eff_slot_rows = if slot_verify_rows == 0u32 { drafted + 1u32 } else { slot_verify_rows }
+    let eff_total_rows = if total_batch_verify_rows < eff_slot_rows {
+        eff_slot_rows
+    } else {
+        total_batch_verify_rows
+    }
+    let slot_cost_ms = batch_step_ms * (eff_slot_rows.to_f64() / eff_total_rows.to_f64())
+
+    if drafted == 0u32 {
+        // Pure AR observation updates this context bucket's AR baseline!
+        ctrl.ctx_ar_ms[b_idx] = 0.70 * ctrl.ctx_ar_ms[b_idx] + 0.30 * slot_cost_ms
+        return slot_cost_ms
+    }
+
+    let clamped_acc = if accepted <= drafted { accepted } else { drafted }
+    // Update empirical per-position acceptance & reply-wide prior (position `k` observed iff `k <= clamped_acc` and `k < drafted`)
+    let k: u32 = 0u32
+    while k < drafted && k.to_u64() < SPEC_MAX_DRAFT_POSITIONS {
+        let ku = k.to_u64()
+        if k < clamped_acc {
+            ctrl.pos_obs[ku] = ctrl.pos_obs[ku] * 0.96 + 1.0
+            ctrl.pos_acc[ku] = ctrl.pos_acc[ku] * 0.96 + 1.0
+            ctrl.all_obs = ctrl.all_obs * 0.98 + 1.0
+            ctrl.all_acc = ctrl.all_acc * 0.98 + 1.0
+        } else {
+            ctrl.pos_obs[ku] = ctrl.pos_obs[ku] * 0.96 + 1.0
+            ctrl.pos_acc[ku] = ctrl.pos_acc[ku] * 0.96
+            ctrl.all_obs = ctrl.all_obs * 0.98 + 1.0
+            ctrl.all_acc = ctrl.all_acc * 0.98
+            break
+        }
+        k += 1u32
+    }
+
+    // Update 4-bucket empirical per-row verify cost ratio!
+    let ar_base = ctrl.ctx_ar_ms[b_idx]
+    if ar_base > 1.0e-6 {
+        let raw_ratio = (slot_cost_ms / ar_base) - 1.0
+        let obs_per_row = if raw_ratio <= 0.0 {
+            0.005
+        } else {
+            let r = raw_ratio / drafted.to_f64()
+            if r > 0.50 { 0.50 } else { r }
+        }
+        if !ctrl.ctx_measured[b_idx] {
+            ctrl.ctx_row_cost[b_idx] = obs_per_row
+            ctrl.ctx_measured[b_idx] = true
+        } else {
+            ctrl.ctx_row_cost[b_idx] = 0.75 * ctrl.ctx_row_cost[b_idx] + 0.25 * obs_per_row
+        }
+    }
+
+    // Compare effective ms/token against AR baseline to drive Cross-Cohort Monotonic Parking Ledger!
+    let emitted = (clamped_acc + 1u32).to_f64()
+    let spec_ms_per_tok = slot_cost_ms / emitted
+    if spec_ms_per_tok > ar_base * 1.02 {
+        ctrl.cohort_slower_streak[cb] = ctrl.cohort_slower_streak[cb] + 1u32
+        if ctrl.cohort_slower_streak[cb] >= 3u32 {
+            // Monotonically park cohort `cb` AND every larger cohort `b' >= cb`!
+            let j = cb
+            while j <= SPEC_MAX_COHORT_BATCH {
+                ctrl.cohort_parked[j] = true
+                ctrl.cohort_ar_steps[j] = 0u32
+                j += 1u64
+            }
+        }
+    } else {
+        ctrl.cohort_slower_streak[cb] = 0u32
+        if ctrl.cohort_parked[cb] {
+            // Successful retry unparks `cb` and strictly smaller cohorts `<= cb`!
+            let j: u64 = 1u64
+            while j <= cb {
+                ctrl.cohort_parked[j] = false
+                ctrl.cohort_ar_steps[j] = 0u32
+                ctrl.cohort_slower_streak[j] = 0u32
+                j += 1u64
+            }
+        }
+    }
+
+    slot_cost_ms
+}
+
+/// Convenience single-slot wrapper around `AdaptiveDraftWidthController.observe_multi_slot_round`.
+@inline
+pub fn AdaptiveDraftWidthController.observe_round(
+    mut ctrl: AdaptiveDraftWidthController,
+    ctx_tokens: u32,
+    batch_size: u32,
+    drafted: u32,
+    accepted: u32,
+    step_ms: f64,
+) -> f64 {
+    ctrl.observe_multi_slot_round(ctx_tokens, batch_size, drafted, accepted, step_ms, drafted + 1u32, drafted + 1u32)
+}
+
+@inline
+priv fn hex_nibble_val(b: u8) -> Option<u32> {
+    if b >= 48u8 && b <= 57u8 { return .Some((b - 48u8).to_u32()) }
+    if b >= 65u8 && b <= 70u8 { return .Some((b - 55u8).to_u32()) }
+    if b >= 97u8 && b <= 102u8 { return .Some((b - 87u8).to_u32()) }
+    .None
+}
+
+/// JSON-unescape and strip line-number gutter prefixes (`   42 | `, `42: `, `  123→`, `  123\t`)
+/// from tool outputs before feeding `SkeletonSam` so verbatim code/file-copy drafts match!
+pub fn sanitize_tool_output_for_copy(raw: str) -> str {
+    let bs: [u8] = raw
+    let n = bs.len()
+    // Pass 1: JSON-unescape `\n`, `\t`, `\r`, `\"`, `\\`, `\/`, and ASCII `\u00XX` sequences!
+    let unesc = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b = bs[i]
+        if b == 92u8 && i + 1u64 < n {
+            let nx = bs[i + 1u64]
+            if nx == 110u8 { unesc.push_byte(10u8); i += 2u64; continue }
+            if nx == 114u8 { unesc.push_byte(13u8); i += 2u64; continue }
+            if nx == 116u8 { unesc.push_byte(9u8); i += 2u64; continue }
+            if nx == 34u8 { unesc.push_byte(34u8); i += 2u64; continue }
+            if nx == 92u8 { unesc.push_byte(92u8); i += 2u64; continue }
+            if nx == 47u8 { unesc.push_byte(47u8); i += 2u64; continue }
+            if nx == 117u8 && i + 5u64 < n {
+                if hex_nibble_val(bs[i + 2u64]) is .Some(h0) {
+                    if hex_nibble_val(bs[i + 3u64]) is .Some(h1) {
+                        if hex_nibble_val(bs[i + 4u64]) is .Some(h2) {
+                            if hex_nibble_val(bs[i + 5u64]) is .Some(h3) {
+                                let cp = (h0 << 12u32) | (h1 << 8u32) | (h2 << 4u32) | h3
+                                if cp >= 32u32 && cp <= 126u32 {
+                                    unesc.push_byte(cp.to_u8())
+                                    i += 6u64
+                                    continue
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        unesc.push_byte(b)
+        i += 1u64
+    }
+
+    // Pass 2: Strip line-number gutters (`[spaces]<digits>(<space>?|<space>?|:<space>?|\t|→)`) line-by-line!
+    let ub = unesc.view_of()
+    let ulen = ub.len()
+    let out = std.bytes.Bytes.with_capacity(ulen)
+    let pos: u64 = 0u64
+    while pos < ulen {
+        let line_end = pos
+        while line_end < ulen && ub[line_end] != 10u8 {
+            line_end += 1u64
+        }
+        let scan = pos
+        while scan < line_end && ub[scan] == 32u8 {
+            scan += 1u64
+        }
+        let dig_start = scan
+        while scan < line_end && ub[scan] >= 48u8 && ub[scan] <= 57u8 {
+            scan += 1u64
+        }
+        let content_start = pos
+        if scan > dig_start && (scan - dig_start) <= 7u64 {
+            let sep = scan
+            // Optional single space before `|`
+            if sep < line_end && ub[sep] == 32u8 && (sep + 1u64) < line_end && ub[sep + 1u64] == 124u8 {
+                sep += 1u64
+            }
+            if sep < line_end && (ub[sep] == 124u8 || ub[sep] == 58u8 || ub[sep] == 9u8) {
+                let after = sep + 1u64
+                if ub[sep] != 9u8 && after < line_end && ub[after] == 32u8 {
+                    after += 1u64
+                }
+                content_start = after
+            } else if sep + 2u64 < line_end && ub[sep] == 0xE2u8 && ub[sep + 1u64] == 0x86u8 && ub[sep + 2u64] == 0x92u8 {
+                // UTF-8 `→` (`cat -n` / read-tool arrow gutter)
+                content_start = sep + 3u64
+            }
+        }
+        if content_start < line_end {
+            out.push_bytes(ub[content_start..line_end])
+        }
+        if line_end < ulen && ub[line_end] == 10u8 {
+            out.push_byte(10u8)
+            pos = line_end + 1u64
+        } else {
+            pos = line_end
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => raw.clone() }
+}
+
+/// Opt-in speculative verification acceptance rule (default `.Exact`).
+@derive(Copy, Show)
+pub enum SpecVerifyMode {
+    /// Strict exact token match (`draft_token == target_top1_token`).
+    Exact,
+    /// Opt-in entropy-typical acceptance: `p > min(eps, delta * exp(-H))`.
+    EntropyTypical { eps: f64, delta: f64 },
+    /// Opt-in top-margin envelope acceptance: `p >= (1 - alpha) * p_max`.
+    TopMarginEnvelope { alpha: f64 },
+}
+
+/// Policy passed to `verify_draft_token_acceptance`.
+/// CRITICAL: Setting `is_copy_draft: true` ALWAYS forces strict `.Exact` acceptance to prevent echo loops!
+@derive(Copy, Show)
+pub struct SpecVerifyPolicy {
+    pub mode: SpecVerifyMode,
+    pub is_copy_draft: bool,
+}
+
+/// Evaluate whether `draft_token` is accepted under `policy` (`0` heap allocs!).
+/// - **Copy-Draft Exact Guard**: when `policy.is_copy_draft == true`, ALWAYS enforces strict exact
+///   verification (`draft_token == target_top1_token`) regardless of opt-in relaxation to prevent echo loops!
+/// - **Entropy-Typical**: accepts iff `draft_prob > min(eps, delta * exp(-entropy_nats))`.
+/// - **Top-Margin Envelope**: accepts iff `draft_prob >= (1.0 - alpha) * target_max_prob`.
+@inline
+pub fn verify_draft_token_acceptance(
+    policy: SpecVerifyPolicy,
+    draft_token: i32,
+    target_top1_token: i32,
+    draft_prob: f64,
+    target_max_prob: f64,
+    entropy_nats: f64,
+) -> bool {
+    if draft_token == target_top1_token {
+        return true
+    }
+    // NEVER relax acceptance on context-copy drafts — prevents self-reinforcing echo loops!
+    if policy.is_copy_draft {
+        return false
+    }
+    if !std.f64.is_finite(draft_prob) || draft_prob <= 0.0 {
+        return false
+    }
+    match policy.mode {
+        .Exact => false,
+        .EntropyTypical { eps, delta } => {
+            if !std.f64.is_finite(eps) || !std.f64.is_finite(delta) || !std.f64.is_finite(entropy_nats)
+                || eps <= 0.0 || delta <= 0.0 || entropy_nats < 0.0
+            {
+                return false
+            }
+            let h_term = delta * std.f64.exp(-entropy_nats)
+            let thresh = if eps < h_term { eps } else { h_term }
+            draft_prob > thresh
+        },
+        .TopMarginEnvelope { alpha } => {
+            if !std.f64.is_finite(alpha) || !std.f64.is_finite(target_max_prob)
+                || alpha <= 0.0 || alpha >= 1.0 || target_max_prob <= 0.0
+            {
+                return false
+            }
+            draft_prob >= (1.0 - alpha) * target_max_prob
+        },
+    }
+}
+
+/// Outcome of `verify_spec_block_with_stop_guard`.
+@derive(Copy, Eq, Show)
+pub struct SampledStopGuardOutcome {
+    pub valid_count: u32,
+    pub hit_stop: bool,
+    pub stop_token_id: i32,
+    pub truncated_trailing_tokens: u32,
+}
+
+/// Sampled-Stop Verification Guard (`0` heap allocs!):
+/// Inspects every token in a verified speculative block (`committed_tokens`) left-to-right and
+/// truncates immediately at the first `eos_token_id` or `stop_token_ids` match so speculative
+/// bonus/tail tokens NEVER leak past a sampled stop token!
+@inline
+pub fn verify_spec_block_with_stop_guard(
+    committed_tokens: [i32],
+    eos_token_id: i32,
+    stop_token_ids: [i32],
+) -> SampledStopGuardOutcome {
+    let n = committed_tokens.len()
+    let i: u64 = 0u64
+    while i < n {
+        let tok = committed_tokens[i]
+        let is_stop = (eos_token_id >= 0i32 && tok == eos_token_id)
+        if !is_stop {
+            let j: u64 = 0u64
+            while j < stop_token_ids.len() {
+                if tok == stop_token_ids[j] {
+                    is_stop = true
+                    break
+                }
+                j += 1u64
+            }
+        }
+        if is_stop {
+            let valid = (i + 1u64).to_u32()
+            let trunc = (n - (i + 1u64)).to_u32()
+            return SampledStopGuardOutcome {
+                valid_count: valid,
+                hit_stop: true,
+                stop_token_id: tok,
+                truncated_trailing_tokens: trunc,
+            }
+        }
+        i += 1u64
+    }
+    SampledStopGuardOutcome {
+        valid_count: n.to_u32(),
+        hit_stop: false,
+        stop_token_id: -1i32,
+        truncated_trailing_tokens: 0u32,
+    }
 }

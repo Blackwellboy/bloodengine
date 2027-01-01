@@ -248,3 +248,70 @@ pub fn bench_media_embed_cache_soa_dedup(mut b: std.perf.Bencher) -> u64 {
     }
     acc
 }
+
+/// Hardware microbenchmark (`blood bench`): Leaf-First Prefix DAG + Unrooted-Orphan + Workload-Keyed
+/// KV block eviction & recycling across a 64-block tree (`0` heap allocs, `0` buffer copies).
+pub fn bench_leaf_first_dag_evict(mut b: std.perf.Bencher) -> u64 {
+    let kv = PagedKvBlockPool.new(64u32)
+    let root = kv.acquire_or_evict_in_group(1u64, 0u64, 64u32, 10u64) ?? 0u32
+    kv.release(root)
+    let i: u64 = 2u64
+    while i <= 64u64 {
+        let parent = if i <= 32u64 { 1u64 } else { i - 31u64 }
+        let slot = kv.acquire_or_evict_in_group(i, parent, 64u32, 10u64 + (i & 3u64)) ?? 0u32
+        kv.release(slot)
+        i += 1u64
+    }
+    let acc: u64 = 0u64
+    let h: u64 = 1000u64
+    while b.step() {
+        if kv.acquire_or_evict_in_group(h, 2u64, 64u32, 10u64 + (h & 3u64)) is .Some(slot) {
+            kv.release(slot)
+            acc += slot.to_u64() + 1u64
+        }
+        h += 1u64
+    }
+    acc
+}
+
+/// Hardware microbenchmark (`blood bench`): `AdaptiveDraftWidthController` width selection +
+/// empirical Bayes shrinkage + 4-bucket proportional multi-slot cost update (`0` heap allocs).
+pub fn bench_adaptive_draft_width_controller(mut b: std.perf.Bencher) -> u64 {
+    let ctrl = AdaptiveDraftWidthController.new(10.0)
+    let _ = ctrl.observe_round(8192u32, 1u32, 6u32, 5u32, 14.0)
+    let acc: u64 = 0u64
+    let step: u32 = 0u32
+    while b.step() {
+        let ctx = 4096u32 + ((step & 3u32) * 20000u32)
+        let w = ctrl.choose_width(ctx, 1u32, 16u32)
+        let _ = ctrl.observe_multi_slot_round(ctx, 1u32, 4u32, 3u32, 13.0, 5u32, 5u32)
+        acc += w.to_u64()
+        step += 1u32
+    }
+    acc
+}
+
+/// Hardware microbenchmark (`blood bench`): `UmaMemoryGuard` two-regime ceiling calculation +
+/// decaying 2 s VM return-lag credit + pressure hysteresis check (`0` heap allocs).
+pub fn bench_uma_memory_guard_ceilings(mut b: std.perf.Bencher) -> u64 {
+    let guard = UmaMemoryGuard.new()
+    guard.record_gpu_free(4u64 * RUNTIME_GIB, 20u64 * RUNTIME_GIB, 1000u64)
+    let snap = UmaVmSnapshot {
+        total_ram_bytes: 128u64 * RUNTIME_GIB,
+        wired_bytes: 48u64 * RUNTIME_GIB,
+        compressed_bytes: 4u64 * RUNTIME_GIB,
+        free_bytes: 21u64 * RUNTIME_GIB,
+        speculative_bytes: 2u64 * RUNTIME_GIB,
+        file_backed_bytes: 28u64 * RUNTIME_GIB,
+        purgeable_bytes: 4u64 * RUNTIME_GIB,
+        elevated_wired_limit_bytes: 116u64 * RUNTIME_GIB,
+    }
+    let acc: u64 = 0u64
+    let t: u64 = 1200u64
+    while b.step() {
+        let c = guard.compute_ceilings(snap, t)
+        acc += (c.effective_active_ceiling_bytes >> 20u64) + (c.scaled_idle_cache_ceiling_bytes >> 20u64)
+        t = 1200u64 + ((t + 17u64) & 1023u64)
+    }
+    acc
+}

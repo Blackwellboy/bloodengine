@@ -44,7 +44,7 @@ pub struct DownloadJobStatus {
 }
 
 /// Live 5-door HTTP/1.1 + SSE server configuration with loopback, constant-time API key auth,
-/// browser `Origin` CSRF refusal (`osaurus#3851`), and capability toggles.
+/// browser `Origin` CSRF refusal, and capability toggles.
 @derive(Eq, Show)
 pub struct HttpServerConfig {
     pub host: str = "127.0.0.1",
@@ -307,6 +307,102 @@ priv fn http_reason_phrase(status: u16) -> str {
     }
 }
 
+priv fn text_plain_response(status: u16, content_type: str, text_body: str) -> HttpResponse {
+    HttpResponse {
+        status: status,
+        reason: http_reason_phrase(status),
+        content_type: content_type.clone(),
+        is_sse: false,
+        extra_headers: [],
+        body: std.bytes.of_str(text_body),
+    }
+}
+
+/// Parsed per-request prefix-cache directives from `X-Cache-Control`, `X-Cache-Group`, and `X-Session-Key`.
+@derive(Eq, Show)
+pub struct RequestCacheDirectives {
+    pub bypass_read: bool,
+    pub no_store: bool,
+    pub cache_group: str,
+    pub session_key: str,
+    pub workload_group_hash: u64,
+}
+
+/// Parse `X-Cache-Control` (`bypass`, `no-store`, `no-cache`), `X-Cache-Group`, and `X-Session-Key`
+/// headers and derive deterministic `workload_group_hash` via `bloodengine.runtime.compute_workload_group_hash`.
+pub fn parse_request_cache_directives(
+    req: HttpRequest,
+    prompt_cache_key: str,
+    user_id: str,
+    system_hash: u64,
+) -> RequestCacheDirectives {
+    let bypass = false
+    let no_store = false
+    if req.header("x-cache-control") is .Some(cc) {
+        let lower = std.text.ascii_lower_str(cc)
+        if lower.contains("bypass") || lower.contains("no-cache") {
+            bypass = true
+        }
+        if lower.contains("no-store") {
+            no_store = true
+        }
+    }
+    let grp = req.header("x-cache-group") ?? ""
+    let sess = req.header("x-session-key") ?? ""
+    let wg_hash = bloodengine.runtime.compute_workload_group_hash(
+        prompt_cache_key,
+        user_id,
+        system_hash,
+        grp,
+        sess,
+    )
+    RequestCacheDirectives {
+        bypass_read: bypass,
+        no_store: no_store,
+        cache_group: grp,
+        session_key: sess,
+        workload_group_hash: wg_hash,
+    }
+}
+
+/// Recursively detect whether an Anthropic `/v1/messages` request JSON explicitly declares `"cache_control"`.
+priv fn scan_cursor_for_cache_control(cur: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let k = cur.kind()?
+    if k == .Object {
+        let it = cur
+        while true {
+            let .Some(f) = it.next_field()? else { break }
+            let key = f.key_str()?
+            if key == "cache_control" {
+                return true
+            }
+            if scan_cursor_for_cache_control(f.value)? {
+                return true
+            }
+        }
+    } else if k == .Array {
+        let it = cur
+        while true {
+            let .Some(elem) = it.next_elem()? else { break }
+            if scan_cursor_for_cache_control(elem)? {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Return `true` iff the request body explicitly declares any `"cache_control"` block.
+pub fn json_body_declares_cache_control(body: [u8]) -> bool {
+    if body.is_empty() {
+        return false
+    }
+    let cur = std.json.Cursor.new(body)
+    scan_cursor_for_cache_control(cur) catch {
+        std.json.Bad { .. } => false
+    }
+}
+
 priv fn json_response(status: u16, json_body: str) -> HttpResponse {
     HttpResponse {
         status: status,
@@ -551,7 +647,7 @@ pub fn verify_api_key_constant_time(expected_key: str, req: HttpRequest) -> bool
     false
 }
 
-/// Browser `Origin` CSRF guard (`osaurus#3851`): refuses cross-origin browser requests not listed
+/// Browser `Origin` CSRF guard: refuses cross-origin browser requests not listed
 /// in `config.allowed_origins` with HTTP `403` and `"browser_origin_refused"`.
 pub fn check_browser_origin_guard(config: HttpServerConfig, req: HttpRequest) -> Result<(), str> {
     let .Some(origin) = req.header("origin") else {
@@ -641,6 +737,12 @@ priv struct ParsedInferenceRequest {
     tool_choice_mode: str,
     simulate_empty_tool: bool,
     simulate_no_tool: bool,
+    prompt_cache_key: str,
+    user_id: str,
+    bypass_cache_read: bool,
+    no_store_cache: bool,
+    cache_group: str,
+    session_key: str,
 }
 
 priv fn parse_effort_str(raw: str) -> ReasoningEffort {
@@ -820,6 +922,14 @@ priv fn extract_inference_request(body: [u8]) -> Result<ParsedInferenceRequest, 
         .Some(v) => v.to_u32(),
         .None => ((prompt_text.len() / 4u64) + 1u64).to_u32(),
     }
+    let prompt_cache_key = match cur.opt_str("prompt_cache_key") catch { std.json.Bad { .. } => .None } {
+        .Some(v) => v,
+        .None => "",
+    }
+    let user_id = match cur.opt_str("user") catch { std.json.Bad { .. } => .None } {
+        .Some(v) => v,
+        .None => "",
+    }
 
     .Ok(ParsedInferenceRequest {
         model: model,
@@ -839,7 +949,21 @@ priv fn extract_inference_request(body: [u8]) -> Result<ParsedInferenceRequest, 
         tool_choice_mode: tool_choice_mode,
         simulate_empty_tool: simulate_empty_tool,
         simulate_no_tool: simulate_no_tool_emitted,
+        prompt_cache_key: prompt_cache_key,
+        user_id: user_id,
+        bypass_cache_read: false,
+        no_store_cache: false,
+        cache_group: "",
+        session_key: "",
     })
+}
+
+priv fn apply_cache_headers_to_parsed(req: HttpRequest, mut parsed: ParsedInferenceRequest) {
+    let dir = parse_request_cache_directives(req, parsed.prompt_cache_key, parsed.user_id, 0u64)
+    parsed.bypass_cache_read = dir.bypass_read
+    parsed.no_store_cache = dir.no_store
+    parsed.cache_group = dir.cache_group
+    parsed.session_key = dir.session_key
 }
 
 priv struct LiveTurnOutput {
@@ -965,6 +1089,14 @@ priv fn execute_live_turn_with(
         prefix_fnv = bloodengine.runtime.fnv1a_64(raw_p)
     }
 
+    // Partition cache key by explicit `X-Cache-Group` / `X-Session-Key` so isolated groups never collide!
+    if !parsed.cache_group.is_empty() || !parsed.session_key.is_empty() {
+        let part_str = "${cache_key_hex}|grp=${parsed.cache_group}|sess=${parsed.session_key}"
+        let part_raw = std.bytes.of_str(part_str)
+        cache_key_hex = sha256_hex_raw(part_raw)
+        prefix_fnv = bloodengine.runtime.fnv1a_64(part_raw)
+    }
+
     // 2. Tokenize with native `LoadedTokenizer` (or byte-ID fallback when no tokenizer.json)
     let has_tok = !state.tokenizers.is_empty()
     let prompt_ids: Vec<i32> = if has_tok {
@@ -975,12 +1107,12 @@ priv fn execute_live_turn_with(
     }
     let prompt_tokens = prompt_ids.len().to_u32()
 
-    // 3. SSD Prefix Cache load (`be_metal_v2_load_prefix_ssd`) before prefill
+    // 3. SSD Prefix Cache load (`be_metal_v2_load_prefix_ssd`) before prefill (honors `X-Cache-Control: bypass`!)
     let session_id = state.next_session_id
     state.next_session_id += 1u64
     let cached_tokens: u32 = 0u32
     let pfx_enabled = state.config.prefix_cache_mode != "off"
-    if pfx_enabled && !cache_key_hex.is_empty() {
+    if pfx_enabled && !parsed.bypass_cache_read && !cache_key_hex.is_empty() {
         let lres = match on_engine(.LoadPrefixSsd {
             engine_handle: state.engine_handle,
             session_id: session_id,
@@ -1171,42 +1303,45 @@ priv fn execute_live_turn_with(
     if fin_ev.stopped_by_sequence { matched_stop = true }
     append_turn_event(fin_ev, mut vis_chunks, mut reason_chunks, mut vis_text, mut reason_text, mut tool_calls)
 
-    // 6. TerminalWaitCacheController + `be_metal_v2_save_prefix_ssd` on finish / tool-wait!
-    let wait_out = state.terminal_wait_cache.on_tool_call_pause(
-        mut state.ssd_cache_pool,
-        prefix_fnv,
-        0u64,
-        session_id,
-        kv_bytes,
-    )
-    let should_save_ssd = pfx_enabled && !cache_key_hex.is_empty()
-        && (wait_out.flushed_to_ssd || !tool_calls.is_empty() || state.config.prefix_cache_mode == "ssd" || state.config.prefix_cache_mode == "auto" || state.config.prefix_cache_mode == "pure-ssd")
-    if should_save_ssd {
-        let sstats = match on_engine(.SavePrefixSsd {
-            engine_handle: state.engine_handle,
-            session_id: session_id,
-            cache_key_hex: cache_key_hex.clone(),
-        }) {
-            .SavePrefix { stats } => stats,
-            _ => LiveStepTelemetry {
-                emitted_count: 0u32,
-                specdec_accepted: 0u32,
-                prefix_hit_tokens: 0u32,
-                status_code: -1i32,
-                ttft_or_step_us: 0.0,
-                phys_footprint_bytes: 0u64,
-                kv_bytes_resident: 0u64,
-                ssd_read_bytes: 0u64,
-                ssd_write_bytes: 0u64,
-                total_tokens_in_ctx: 0u64,
-            },
-        }
-        if sstats.status_code == 0i32 {
-            state.ssd_prefix_saves += 1u64
-            state.total_ssd_write_bytes += sstats.ssd_write_bytes
-            state.saved_prefix_keys.insert(cache_key_hex.clone(), prompt_tokens.to_u64())
-            if sstats.phys_footprint_bytes > 0u64 {
-                state.last_phys_footprint_bytes = sstats.phys_footprint_bytes
+    // 6. TerminalWaitCacheController + `be_metal_v2_save_prefix_ssd` on finish / tool-wait
+    //    (honors `X-Cache-Control: no-store` by skipping all cache persistence!)
+    if !parsed.no_store_cache {
+        let wait_out = state.terminal_wait_cache.on_tool_call_pause(
+            mut state.ssd_cache_pool,
+            prefix_fnv,
+            0u64,
+            session_id,
+            kv_bytes,
+        )
+        let should_save_ssd = pfx_enabled && !cache_key_hex.is_empty()
+            && (wait_out.flushed_to_ssd || !tool_calls.is_empty() || state.config.prefix_cache_mode == "ssd" || state.config.prefix_cache_mode == "auto" || state.config.prefix_cache_mode == "pure-ssd")
+        if should_save_ssd {
+            let sstats = match on_engine(.SavePrefixSsd {
+                engine_handle: state.engine_handle,
+                session_id: session_id,
+                cache_key_hex: cache_key_hex.clone(),
+            }) {
+                .SavePrefix { stats } => stats,
+                _ => LiveStepTelemetry {
+                    emitted_count: 0u32,
+                    specdec_accepted: 0u32,
+                    prefix_hit_tokens: 0u32,
+                    status_code: -1i32,
+                    ttft_or_step_us: 0.0,
+                    phys_footprint_bytes: 0u64,
+                    kv_bytes_resident: 0u64,
+                    ssd_read_bytes: 0u64,
+                    ssd_write_bytes: 0u64,
+                    total_tokens_in_ctx: 0u64,
+                },
+            }
+            if sstats.status_code == 0i32 {
+                state.ssd_prefix_saves += 1u64
+                state.total_ssd_write_bytes += sstats.ssd_write_bytes
+                state.saved_prefix_keys.insert(cache_key_hex.clone(), prompt_tokens.to_u64())
+                if sstats.phys_footprint_bytes > 0u64 {
+                    state.last_phys_footprint_bytes = sstats.phys_footprint_bytes
+                }
             }
         }
     }
@@ -1277,6 +1412,7 @@ priv fn handle_chat_completions(
         .Ok(v) => v,
         .Err(e) => { return error_door_response(.OpenAi, e) },
     }
+    apply_cache_headers_to_parsed(req, mut parsed)
     let model = if parsed.model.is_empty() { state.config.model_id.clone() } else { parsed.model.clone() }
     let stream = parsed.stream
     let prompt_tokens = parsed.est_tokens
@@ -1415,6 +1551,7 @@ priv fn handle_responses(
         .Ok(v) => v,
         .Err(e) => { return error_door_response(.Responses, e) },
     }
+    apply_cache_headers_to_parsed(req, mut parsed)
     let model = if parsed.model.is_empty() { state.config.model_id.clone() } else { parsed.model.clone() }
     let stream = parsed.stream
     let prompt_tokens = parsed.est_tokens
@@ -1503,6 +1640,7 @@ priv fn handle_completions(
         .Ok(v) => v,
         .Err(e) => { return error_door_response(.OpenAi, e) },
     }
+    apply_cache_headers_to_parsed(req, mut parsed)
     let model = if parsed.model.is_empty() { state.config.model_id.clone() } else { parsed.model.clone() }
     let stream = parsed.stream
     let prompt_tokens = parsed.est_tokens
@@ -1544,6 +1682,8 @@ priv fn handle_anthropic_messages(
         .Ok(v) => v,
         .Err(e) => { return error_door_response(.Anthropic, e) },
     }
+    apply_cache_headers_to_parsed(req, mut parsed)
+    let has_cache_control = json_body_declares_cache_control(req.body)
     let model = if parsed.model.is_empty() { state.config.model_id.clone() } else { parsed.model.clone() }
     let stream = parsed.stream
     let prompt_tokens = parsed.est_tokens
@@ -1556,7 +1696,18 @@ priv fn handle_anthropic_messages(
     let mid = "msg_${state.total_requests}"
 
     if execute_live_turn_with(mut state, parsed, model, on_engine) is .Some(turn) {
-        let au = AnthropicUsage.split(turn.prompt_tokens, turn.cached_tokens, turn.completion_tokens)
+        let created_toks: u32 = if has_cache_control && !parsed.no_store_cache && turn.prompt_tokens > turn.cached_tokens {
+            turn.prompt_tokens - turn.cached_tokens
+        } else {
+            0u32
+        }
+        let au = AnthropicUsage.for_request(
+            turn.prompt_tokens,
+            turn.cached_tokens,
+            created_toks,
+            turn.completion_tokens,
+            has_cache_control,
+        )
         let stop_reason = resolve_anthropic_stop_reason(AnthropicStopOutcome {
             saw_tool_use: !turn.tool_calls.is_empty(),
             hit_max_tokens: turn.hit_max_tokens,
@@ -1595,11 +1746,15 @@ priv fn handle_anthropic_messages(
             for b in std.bytes.of_str(format_anthropic_message_stop()) { out.push(b) }
             return sse_response(move out)
         }
-        let body = "{\"id\":${std.json.encode(mid)},\"type\":\"message\",\"role\":\"assistant\",\"model\":${std.json.encode(model)},\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(turn.visible_text)}}],\"stop_reason\":${std.json.encode(stop_reason)},\"usage\":{\"input_tokens\":${au.input_tokens},\"cache_read_input_tokens\":${au.cache_read_input_tokens},\"output_tokens\":${turn.completion_tokens}}}"
+        let body = "{\"id\":${std.json.encode(mid)},\"type\":\"message\",\"role\":\"assistant\",\"model\":${std.json.encode(model)},\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(turn.visible_text)}}],\"stop_reason\":${std.json.encode(stop_reason)},\"usage\":{\"input_tokens\":${au.input_tokens},\"cache_read_input_tokens\":${au.cache_read_input_tokens}"
+        if au.cache_creation_input_tokens is .Some(cc) {
+            body.push(",\"cache_creation_input_tokens\":${cc}")
+        }
+        body.push(",\"output_tokens\":${turn.completion_tokens}}}")
         return json_response(200u16, body)
     }
 
-    let au = AnthropicUsage.split(prompt_tokens, 0u32, 2u32)
+    let au = AnthropicUsage.for_request(prompt_tokens, 0u32, 0u32, 2u32, has_cache_control)
     state.total_tokens_generated += 2u64
 
     if stream {
@@ -1625,6 +1780,7 @@ priv fn handle_ollama_chat(
         .Ok(v) => v,
         .Err(e) => { return error_door_response(.Ollama, e) },
     }
+    apply_cache_headers_to_parsed(req, mut parsed)
     let model = if parsed.model.is_empty() { state.config.model_id.clone() } else { parsed.model.clone() }
     let est_tokens = parsed.est_tokens
 
@@ -1681,6 +1837,7 @@ priv fn handle_ollama_generate(
         .Ok(v) => v,
         .Err(e) => { return error_door_response(.Ollama, e) },
     }
+    apply_cache_headers_to_parsed(req, mut parsed)
     let model = if parsed.model.is_empty() { state.config.model_id.clone() } else { parsed.model.clone() }
     let est_tokens = parsed.est_tokens
 
@@ -1832,6 +1989,127 @@ priv fn handle_probe_choice() -> HttpResponse {
     json_response(200u16, body)
 }
 
+priv fn handle_tokenize(state: HttpServerState, req: HttpRequest) -> HttpResponse {
+    if req.body.is_empty() {
+        return error_door_response(.OpenAi, .InvalidRequest { message: "request body is empty", param: "body" })
+    }
+    let cur = std.json.Cursor.new(req.body)
+    let text = match cur.opt_str("content") catch {
+        std.json.Bad { .. } => { return error_door_response(.OpenAi, .InvalidRequest { message: "invalid JSON body", param: "body" }) }
+    } {
+        .Some(c) => c,
+        .None => match cur.opt_str("prompt") catch { std.json.Bad { .. } => .None } {
+            .Some(p) => p,
+            .None => { return error_door_response(.OpenAi, .InvalidRequest { message: "content or prompt is required", param: "content" }) },
+        },
+    }
+    let ids: Vec<i32> = if !state.tokenizers.is_empty() {
+        state.tokenizers[0].encode(text)
+    } else {
+        encode_bytes_fallback_ids(text)
+    }
+    let out = "{\"tokens\":["
+    let i: u64 = 0u64
+    while i < ids.len() {
+        if i > 0u64 { out.push(",") }
+        out.push("${ids[i]}")
+        i += 1u64
+    }
+    out.push("],\"count\":${ids.len()}}")
+    json_response(200u16, out)
+}
+
+priv fn handle_detokenize(state: HttpServerState, req: HttpRequest) -> HttpResponse {
+    if req.body.is_empty() {
+        return error_door_response(.OpenAi, .InvalidRequest { message: "request body is empty", param: "body" })
+    }
+    let cur = std.json.Cursor.new(req.body)
+    let toks_opt = cur.opt_field("tokens") catch {
+        std.json.Bad { .. } => { return error_door_response(.OpenAi, .InvalidRequest { message: "invalid JSON body", param: "body" }) }
+    }
+    let .Some(tcur) = toks_opt else {
+        return error_door_response(.OpenAi, .InvalidRequest { message: "tokens array is required", param: "tokens" })
+    }
+    let tk = tcur.kind() catch { std.json.Bad { .. } => .Null }
+    if tk != .Array {
+        return error_door_response(.OpenAi, .InvalidRequest { message: "tokens must be an array", param: "tokens" })
+    }
+    let ids: Vec<i32> = []
+    let it = tcur
+    while true {
+        let elem = it.next_elem() catch { std.json.Bad { .. } => .None }
+        let .Some(ec) = elem else { break }
+        let iv = ec.as_i64() catch {
+            std.json.Bad { .. } => { return error_door_response(.OpenAi, .InvalidRequest { message: "tokens entries must be integers", param: "tokens" }) }
+        }
+        ids.push(iv.to_i32())
+    }
+    let skip_special = cur.bool_or("skip_special_tokens", true) catch { std.json.Bad { .. } => true }
+    let text = if !state.tokenizers.is_empty() {
+        state.tokenizers[0].decode_all(ids, skip_special)
+    } else {
+        let fb = ""
+        for id in ids {
+            if id >= 1i32 && id <= 127i32 {
+                let b: Vec<u8> = [(id - 1i32).to_u8()]
+                fb.push(std.text.from_utf8_lossy(b))
+            } else {
+                fb.push(decode_fallback_token_str(id))
+            }
+        }
+        fb
+    }
+    let body = "{\"content\":${std.json.encode(text)}}"
+    json_response(200u16, body)
+}
+
+priv fn handle_props(state: HttpServerState) -> HttpResponse {
+    let model = std.json.encode(state.config.model_id)
+    let kv_p = std.json.encode(state.config.kv_precision)
+    let pfx_m = std.json.encode(state.config.prefix_cache_mode)
+    let backend = std.json.encode(state.config.metal_backend_name)
+    let live = state.engine_handle != 0u64
+    let body = "{\"model_id\":${model},\"model_path\":${model},\"schema_version\":${state.schema_version},\"total_slots\":16,\"n_ctx\":${state.config.max_context},\"max_context\":${state.config.max_context},\"kv_precision\":${kv_p},\"prefix_cache_mode\":${pfx_m},\"backend\":${backend},\"live_engine\":${live},\"default_generation_settings\":{\"n_ctx\":${state.config.max_context},\"temperature\":0.0,\"top_p\":1.0,\"stream\":false}}"
+    json_response(200u16, body)
+}
+
+priv fn handle_metrics(state: HttpServerState) -> HttpResponse {
+    let out = "# HELP bloodengine_requests_total Total HTTP requests handled\n"
+    out.push("# TYPE bloodengine_requests_total counter\n")
+    out.push("bloodengine_requests_total ${state.total_requests}\n")
+    out.push("# HELP bloodengine_requests_active Currently active HTTP requests\n")
+    out.push("# TYPE bloodengine_requests_active gauge\n")
+    out.push("bloodengine_requests_active ${state.active_requests}\n")
+    out.push("# HELP bloodengine_tokens_generated_total Total generated tokens\n")
+    out.push("# TYPE bloodengine_tokens_generated_total counter\n")
+    out.push("bloodengine_tokens_generated_total ${state.total_tokens_generated}\n")
+    out.push("# HELP bloodengine_prefix_cache_hits_total Prefix cache hits\n")
+    out.push("# TYPE bloodengine_prefix_cache_hits_total counter\n")
+    out.push("bloodengine_prefix_cache_hits_total ${state.prefix_cache_hits}\n")
+    out.push("# HELP bloodengine_prefix_cache_misses_total Prefix cache misses\n")
+    out.push("# TYPE bloodengine_prefix_cache_misses_total counter\n")
+    out.push("bloodengine_prefix_cache_misses_total ${state.prefix_cache_misses}\n")
+    out.push("# HELP bloodengine_ssd_prefix_saves_total SSD prefix saves\n")
+    out.push("# TYPE bloodengine_ssd_prefix_saves_total counter\n")
+    out.push("bloodengine_ssd_prefix_saves_total ${state.ssd_prefix_saves}\n")
+    out.push("# HELP bloodengine_ssd_prefix_loads_total SSD prefix loads\n")
+    out.push("# TYPE bloodengine_ssd_prefix_loads_total counter\n")
+    out.push("bloodengine_ssd_prefix_loads_total ${state.ssd_prefix_loads}\n")
+    out.push("# HELP bloodengine_ssd_read_bytes_total Total SSD prefix bytes read\n")
+    out.push("# TYPE bloodengine_ssd_read_bytes_total counter\n")
+    out.push("bloodengine_ssd_read_bytes_total ${state.total_ssd_read_bytes}\n")
+    out.push("# HELP bloodengine_ssd_write_bytes_total Total SSD prefix bytes written\n")
+    out.push("# TYPE bloodengine_ssd_write_bytes_total counter\n")
+    out.push("bloodengine_ssd_write_bytes_total ${state.total_ssd_write_bytes}\n")
+    out.push("# HELP bloodengine_phys_footprint_bytes Current process physical memory footprint\n")
+    out.push("# TYPE bloodengine_phys_footprint_bytes gauge\n")
+    out.push("bloodengine_phys_footprint_bytes ${state.last_phys_footprint_bytes}\n")
+    out.push("# HELP bloodengine_specdec_accept_rate Current speculative decoding acceptance rate\n")
+    out.push("# TYPE bloodengine_specdec_accept_rate gauge\n")
+    out.push("bloodengine_specdec_accept_rate ${state.specdec_accept_rate}\n")
+    text_plain_response(200u16, "text/plain; version=0.0.4; charset=utf-8", out)
+}
+
 priv fn handle_admin_downloads_cancel(mut state: HttpServerState, req: HttpRequest) -> HttpResponse {
     let cur = std.json.Cursor.new(req.body)
     let target_id = cur.str_or("id", "") catch {
@@ -1887,7 +2165,7 @@ pub fn dispatch_http_request_with(
         return json_response(403u16, "{\"error\":{\"type\":\"forbidden\",\"code\":\"loopback_only\",\"message\":\"remote connections disabled\"}}")
     }
 
-    // 2. Browser `Origin` CSRF guard (`osaurus#3851`) -> HTTP 403 `browser_origin_refused`!
+    // 2. Browser `Origin` CSRF guard -> HTTP 403 `browser_origin_refused`!
     if check_browser_origin_guard(state.config, req) is .Err(msg) {
         return json_response(403u16, "{\"error\":{\"type\":\"forbidden\",\"code\":\"browser_origin_refused\",\"message\":${std.json.encode(msg)}}}")
     }
@@ -1897,11 +2175,22 @@ pub fn dispatch_http_request_with(
         return json_response(401u16, "{\"error\":{\"type\":\"authentication_error\",\"code\":\"invalid_api_key\",\"message\":\"missing or invalid API key\"}}")
     }
 
+    // 4. Single-pass JSON nesting-depth pre-scan (`<= 4096`) on all POST payloads before touching Cursor!
+    if req.method == .Post && !req.body.is_empty() {
+        if prescan_json_nesting_depth(req.body, MAX_HTTP_JSON_NESTING_DEPTH) is .Err(e) {
+            return error_door_response(door, e)
+        }
+    }
+
     state.active_requests += 1u64
     state.total_requests += 1u64
 
     let resp: HttpResponse = match (req.method, req.path) {
         (.Get, "/health") => handle_health(state),
+        (.Get, "/props") => handle_props(state),
+        (.Get, "/metrics") => handle_metrics(state),
+        (.Post, "/tokenize") => handle_tokenize(state, req),
+        (.Post, "/detokenize") => handle_detokenize(state, req),
         (.Get, "/v1/models") => json_response(200u16, "{\"object\":\"list\",\"data\":[{\"id\":${std.json.encode(state.config.model_id)},\"object\":\"model\",\"owned_by\":\"bloodengine\"}]}"),
         (.Get, "/api/tags") => json_response(200u16, "{\"models\":[{\"name\":${std.json.encode(state.config.model_id)},\"model\":${std.json.encode(state.config.model_id)}}]}"),
         (.Post, "/api/show") => json_response(200u16, "{\"modelfile\":\"\",\"model\":${std.json.encode(state.config.model_id)},\"details\":{\"format\":\"bloodengine\"}}"),

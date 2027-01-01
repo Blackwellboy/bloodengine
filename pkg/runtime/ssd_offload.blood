@@ -22,7 +22,7 @@ pub fn TerminalWaitCachePolicy.extreme_default() -> TerminalWaitCachePolicy {
     }
 }
 
-/// Extreme SSD expert offloading & lookahead tuning knobs (Strata-class).
+/// Extreme SSD expert offloading & lookahead tuning knobs.
 @derive(Copy, Eq, Show)
 pub struct LookaheadOffloadPolicy {
     pub enable_lookahead_router: bool,
@@ -351,7 +351,7 @@ pub fn ExpertDmaRing.close(move ring: ExpertDmaRing) -> (u64, u64) {
     (committed_bytes, cancelled_count + extra_cancelled)
 }
 
-/// Strata-class 3-tier SSD MoE expert manager backed by 64 B `@derive(std.SoA)` `ExpertSlotRow.SoA`
+/// 3-tier GDSF SSD MoE expert manager backed by 64 B `@derive(std.SoA)` `ExpertSlotRow.SoA`
 /// supporting all 15 quant codecs, Apple Silicon UMA (`ram_slot_budget == 0`), and O(1) direct lookup!
 pub struct SsdExpertManager {
     pub soa: ExpertSlotRow.SoA,
@@ -632,7 +632,7 @@ pub fn SsdExpertManager.plan_lookahead_prefetch(
 // 4K Merkle Block `@derive(std.SoA)` 64 B Table (1024-Bucket Zero-Alloc Hash!)
 // ============================================================================
 
-/// MFlashKV 4K-block delta SSD prefix cache descriptor.
+/// 4K-block Merkle delta SSD prefix cache descriptor.
 @derive(Copy, Eq, Show)
 pub struct SsdDeltaBlock {
     pub block_index: u32,
@@ -906,18 +906,23 @@ pub fn MerkleBlock4kTable.release_block(
 // `@derive(std.SoA)` O(1) Oldest-Cache SSD Evictor (`13 B/slot` Chain Scan!)
 // ============================================================================
 
-/// Columnar `@derive(std.SoA)` NVMe slab slot (`13 B/slot` chain-aware eviction scan vs `72 B` AoS!).
-@derive(Copy, Eq, Show, std.SoA)
+/// Columnar `@derive(std.SoA)` NVMe slab slot with Leaf-First Prefix DAG tracking
+/// (`child_count`, `rooted`), Workload-Keyed partitioning, and 8-slot Queue-Lookahead Pinning.
+@derive(Eq, Show, std.SoA)
 pub struct SsdOldestCacheSlot {
     pub slot_id: u32,
     pub key_hash: u64,
     pub parent_hash: u64,
     pub chain_id: u64 = 0u64,
+    pub workload_group_hash: u64 = 0u64,
     pub aligned_bytes: u64,
     pub last_tick: u64,
     pub prev: u32,
     pub next: u32,
     pub next_hash: u32,
+    pub child_count: u16 = 0u16,
+    pub rooted: u8 = 1u8,
+    pub lookahead_pin_mask: u8 = 0u8,
     pub pinned: bool,
     pub active: bool,
 }
@@ -961,11 +966,15 @@ pub fn SsdOldestCachePool.new(budget_bytes: u64, max_slots: u32) -> SsdOldestCac
             key_hash: 0,
             parent_hash: 0,
             chain_id: 0,
+            workload_group_hash: 0u64,
             aligned_bytes: 0,
             last_tick: 0,
             prev: SSD_SLOT_NONE,
             next: nxt,
             next_hash: SSD_SLOT_NONE,
+            child_count: 0u16,
+            rooted: 1u8,
+            lookahead_pin_mask: 0u8,
             pinned: false,
             active: false,
         })
@@ -1077,36 +1086,104 @@ priv fn find_slot_by_key(pool: SsdOldestCachePool, key_hash: u64) -> u32 {
     SSD_SLOT_NONE
 }
 
-/// Evict the single oldest unpinned entry from `tail` in O(1), scanning only `pinned`, `chain_id`,
-/// and `prev` columns (`13 B/slot` in SoA vs `72 B` AoS!).
+/// Pin an SSD prefix slot (and its live parent chain) in the 8-slot queue-lookahead mask (`0` allocs!).
 @inline
-pub fn SsdOldestCachePool.evict_one_oldest_excluding_chain(
+pub fn SsdOldestCachePool.set_lookahead_pin(
+    mut pool: SsdOldestCachePool,
+    key_hash: u64,
+    queue_pos: u8,
+) -> bool {
+    if queue_pos >= 8u8 {
+        return false
+    }
+    let idx = find_slot_by_key(pool, key_hash)
+    if idx == SSD_SLOT_NONE {
+        return false
+    }
+    let bit: u8 = 1u8 << queue_pos
+    let cur = idx
+    let depth: u32 = 0u32
+    while cur != SSD_SLOT_NONE && depth < 64u32 {
+        let cu = cur.to_u64()
+        if !pool.slots.active[cu] {
+            break
+        }
+        pool.slots.lookahead_pin_mask[cu] = pool.slots.lookahead_pin_mask[cu] | bit
+        let ph = pool.slots.parent_hash[cu]
+        if ph == 0u64 || ph == pool.slots.key_hash[cu] {
+            break
+        }
+        cur = find_slot_by_key(pool, ph)
+        depth += 1u32
+    }
+    true
+}
+
+/// Clear queue-lookahead pin bit `queue_pos` (`0..8`) across all SSD cache slots (`0` allocs!).
+@inline
+pub fn SsdOldestCachePool.clear_lookahead_slot(mut pool: SsdOldestCachePool, queue_pos: u8) {
+    if queue_pos >= 8u8 {
+        return
+    }
+    let keep_mask: u8 = 255u8 ^ (1u8 << queue_pos)
+    let n = pool.slots.len()
+    let i: u64 = 0u64
+    while i < n {
+        if pool.slots.active[i] {
+            pool.slots.lookahead_pin_mask[i] = pool.slots.lookahead_pin_mask[i] & keep_mask
+        }
+        i += 1u64
+    }
+}
+
+/// Evict one unpinned, non-lookahead-pinned SSD entry using single-pass Leaf-First Prefix DAG +
+/// Unrooted-Orphan Demotion + Chain/Workload-Keyed priority (`0` heap allocs!).
+@inline
+pub fn SsdOldestCachePool.evict_one_leaf_first_for_workload(
     mut pool: SsdOldestCachePool,
     protected_chain_id: u64,
+    prefer_workload_group: u64,
     keep_for_reuse: bool,
 ) -> u32 {
     let victim = SSD_SLOT_NONE
-    if protected_chain_id != 0u64 {
-        let cur = pool.tail
-        while cur != SSD_SLOT_NONE {
-            let cu = cur.to_u64()
-            if !pool.slots.pinned[cu] && pool.slots.chain_id[cu] != protected_chain_id {
-                victim = cur
-                break
+    let best_rank: u8 = 255u8
+    let cur = pool.tail
+    while cur != SSD_SLOT_NONE {
+        let cu = cur.to_u64()
+        if !pool.slots.pinned[cu] && pool.slots.lookahead_pin_mask[cu] == 0u8 {
+            let is_leaf = pool.slots.child_count[cu] == 0u16
+            let is_orphan = pool.slots.rooted[cu] == 0u8
+            let is_foreign_chain = protected_chain_id == 0u64 || pool.slots.chain_id[cu] != protected_chain_id
+            let same_wg = prefer_workload_group != 0u64 && pool.slots.workload_group_hash[cu] == prefer_workload_group
+
+            let rank: u8 = if is_leaf && is_orphan && is_foreign_chain {
+                0u8
+            } else if is_leaf && is_orphan {
+                1u8
+            } else if is_leaf && is_foreign_chain && same_wg {
+                2u8
+            } else if is_leaf && is_foreign_chain {
+                3u8
+            } else if is_leaf && same_wg {
+                4u8
+            } else if is_leaf {
+                5u8
+            } else if is_orphan && is_foreign_chain {
+                6u8
+            } else if is_foreign_chain {
+                7u8
+            } else {
+                8u8
             }
-            cur = pool.slots.prev[cu]
-        }
-    }
-    if victim == SSD_SLOT_NONE {
-        let cur = pool.tail
-        while cur != SSD_SLOT_NONE {
-            let cu = cur.to_u64()
-            if !pool.slots.pinned[cu] {
+            if rank < best_rank {
+                best_rank = rank
                 victim = cur
-                break
+                if rank == 0u8 {
+                    break
+                }
             }
-            cur = pool.slots.prev[cu]
         }
+        cur = pool.slots.prev[cu]
     }
     if victim == SSD_SLOT_NONE {
         return SSD_SLOT_NONE
@@ -1114,6 +1191,32 @@ pub fn SsdOldestCachePool.evict_one_oldest_excluding_chain(
 
     let vu = victim.to_u64()
     let old_key = pool.slots.key_hash[vu]
+    let old_parent = pool.slots.parent_hash[vu]
+    let had_children = pool.slots.child_count[vu] > 0u16
+
+    // Decrement parent's `child_count` so parent becomes an evictable leaf once all children finish!
+    if old_parent != 0u64 && old_parent != old_key {
+        let pidx = find_slot_by_key(pool, old_parent)
+        if pidx != SSD_SLOT_NONE {
+            let pu = pidx.to_u64()
+            if pool.slots.child_count[pu] > 0u16 {
+                pool.slots.child_count[pu] = pool.slots.child_count[pu] - 1u16
+            }
+        }
+    }
+
+    // If a non-leaf was forced out, demote direct children to unrooted orphans!
+    if had_children {
+        let n = pool.slots.len()
+        let ci: u64 = 0u64
+        while ci < n {
+            if pool.slots.active[ci] && pool.slots.parent_hash[ci] == old_key {
+                pool.slots.rooted[ci] = 0u8
+            }
+            ci += 1u64
+        }
+    }
+
     unlink_lru(mut pool, victim)
     ssd_unlink_hash(mut pool, victim, old_key)
     let freed = pool.slots.aligned_bytes[vu]
@@ -1122,7 +1225,11 @@ pub fn SsdOldestCachePool.evict_one_oldest_excluding_chain(
     pool.slots.key_hash[vu] = 0
     pool.slots.parent_hash[vu] = 0
     pool.slots.chain_id[vu] = 0
+    pool.slots.workload_group_hash[vu] = 0u64
     pool.slots.aligned_bytes[vu] = 0
+    pool.slots.child_count[vu] = 0u16
+    pool.slots.rooted[vu] = 1u8
+    pool.slots.lookahead_pin_mask[vu] = 0u8
     if pool.active_entries > 0 {
         pool.active_entries -= 1
     }
@@ -1134,6 +1241,16 @@ pub fn SsdOldestCachePool.evict_one_oldest_excluding_chain(
     pool.slots.next[vu] = pool.free_head
     pool.free_head = victim
     victim
+}
+
+/// Evict the single oldest unpinned entry from `tail` using Leaf-First DAG + Chain protection (`0` allocs!).
+@inline
+pub fn SsdOldestCachePool.evict_one_oldest_excluding_chain(
+    mut pool: SsdOldestCachePool,
+    protected_chain_id: u64,
+    keep_for_reuse: bool,
+) -> u32 {
+    pool.evict_one_leaf_first_for_workload(protected_chain_id, 0u64, keep_for_reuse)
 }
 
 @inline
@@ -1168,11 +1285,12 @@ pub fn SsdOldestCachePool.touch(mut pool: SsdOldestCachePool, key_hash: u64) -> 
     .Some(idx)
 }
 
-pub fn SsdOldestCachePool.insert_or_recycle_in_chain(
+pub fn SsdOldestCachePool.insert_or_recycle_dag(
     mut pool: SsdOldestCachePool,
     key_hash: u64,
     parent_hash: u64,
     chain_id: u64,
+    workload_group_hash: u64,
     raw_bytes: u64,
     pinned: bool,
 ) -> SsdPutOutcome {
@@ -1193,6 +1311,13 @@ pub fn SsdOldestCachePool.insert_or_recycle_in_chain(
 
     if slot_idx != SSD_SLOT_NONE {
         let su = slot_idx.to_u64()
+        let old_p = pool.slots.parent_hash[su]
+        if old_p != 0u64 && old_p != key_hash {
+            let opi = find_slot_by_key(pool, old_p)
+            if opi != SSD_SLOT_NONE && pool.slots.child_count[opi.to_u64()] > 0u16 {
+                pool.slots.child_count[opi.to_u64()] = pool.slots.child_count[opi.to_u64()] - 1u16
+            }
+        }
         unlink_lru(mut pool, slot_idx)
         ssd_unlink_hash(mut pool, slot_idx, key_hash)
         let old_b = pool.slots.aligned_bytes[su]
@@ -1210,7 +1335,7 @@ pub fn SsdOldestCachePool.insert_or_recycle_in_chain(
             || (pool.used_bytes + aligned > pool.low_watermark_bytes && pool.active_entries > 0)
         {
             let keep = slot_idx == SSD_SLOT_NONE
-            let victim = pool.evict_one_oldest_excluding_chain(chain_id, keep)
+            let victim = pool.evict_one_leaf_first_for_workload(chain_id, workload_group_hash, keep)
             if victim == SSD_SLOT_NONE {
                 break
             }
@@ -1240,7 +1365,7 @@ pub fn SsdOldestCachePool.insert_or_recycle_in_chain(
             slot_idx = pool.free_head
             pool.free_head = pool.slots.next[slot_idx.to_u64()]
         } else {
-            let victim = pool.evict_one_oldest_excluding_chain(chain_id, true)
+            let victim = pool.evict_one_leaf_first_for_workload(chain_id, workload_group_hash, true)
             if victim == SSD_SLOT_NONE {
                 return SsdPutOutcome {
                     ok: false,
@@ -1256,13 +1381,30 @@ pub fn SsdOldestCachePool.insert_or_recycle_in_chain(
         }
     }
 
+    // Resolve parent DAG link & rooted status (`parent_hash != 0` without live parent -> unrooted orphan!)
+    let resolved_rooted: u8 = 1u8
+    if parent_hash != 0u64 && parent_hash != key_hash {
+        let pidx = find_slot_by_key(pool, parent_hash)
+        if pidx != SSD_SLOT_NONE && pidx != slot_idx {
+            let pu = pidx.to_u64()
+            pool.slots.child_count[pu] = pool.slots.child_count[pu] + 1u16
+            resolved_rooted = pool.slots.rooted[pu]
+        } else {
+            resolved_rooted = 0u8
+        }
+    }
+
     pool.tick += 1
     let su = slot_idx.to_u64()
     pool.slots.key_hash[su] = key_hash
     pool.slots.parent_hash[su] = parent_hash
     pool.slots.chain_id[su] = chain_id
+    pool.slots.workload_group_hash[su] = workload_group_hash
     pool.slots.aligned_bytes[su] = aligned
     pool.slots.last_tick[su] = pool.tick
+    pool.slots.child_count[su] = 0u16
+    pool.slots.rooted[su] = resolved_rooted
+    pool.slots.lookahead_pin_mask[su] = 0u8
     pool.slots.pinned[su] = pinned
     pool.slots.active[su] = true
     push_head_lru(mut pool, slot_idx)
@@ -1277,6 +1419,17 @@ pub fn SsdOldestCachePool.insert_or_recycle_in_chain(
         evicted_count: evicted_cnt,
         used_bytes: pool.used_bytes,
     }
+}
+
+pub fn SsdOldestCachePool.insert_or_recycle_in_chain(
+    mut pool: SsdOldestCachePool,
+    key_hash: u64,
+    parent_hash: u64,
+    chain_id: u64,
+    raw_bytes: u64,
+    pinned: bool,
+) -> SsdPutOutcome {
+    pool.insert_or_recycle_dag(key_hash, parent_hash, chain_id, 0u64, raw_bytes, pinned)
 }
 
 pub fn SsdOldestCachePool.insert_or_recycle(
@@ -1757,5 +1910,271 @@ pub fn TerminalWaitCacheController.on_tool_call_pause(
                 active_ram_cache_bytes: ctrl.active_ram_cache_bytes,
             }
         }
+    }
+}
+
+// ============================================================================
+// Quiet-Window Dirty Gate (`60 s`) + Superseded-Export Cancellation &
+// Mid-Chain Fault Walk-Back Planner (`plan_midchain_fault_walkback`)
+// ============================================================================
+
+pub const DEFAULT_QUIET_WINDOW_MS: u64 = 60_000u64
+pub const CHECKPOINT_FLAG_CORRUPT: u8 = 1u8
+
+/// Columnar `@derive(std.SoA)` pending SSD flush row for `QuietWindowFlushGate`.
+@derive(Copy, Eq, Show, std.SoA)
+pub struct PendingFlushRow {
+    pub chain_id: u64,
+    pub key_hash: u64,
+    pub export_gen: u64,
+    pub dirty_since_ms: u64,
+    pub last_activity_ms: u64,
+    pub byte_size: u64,
+    pub alive: bool,
+}
+
+/// Zero-allocation Quiet-Window Dirty Gate (`quiet_ms`, default `60_000 ms`) with Superseded-Export
+/// Cancellation: defers active-turn SSD writes until a conversation chain is quiet, cancels superseded
+/// pending flushes on rapid consecutive tool turns, and supports immediate flush on RAM eviction or shutdown!
+pub struct QuietWindowFlushGate {
+    pub quiet_ms: u64,
+    pub rows: PendingFlushRow.SoA,
+    pub next_gen: u64,
+    pub cancelled_superseded: u64,
+    pub flushed_quiet: u64,
+    pub flushed_immediate: u64,
+}
+
+pub fn QuietWindowFlushGate.new(quiet_ms: u64, capacity: u32) -> QuietWindowFlushGate {
+    let q = if quiet_ms == 0u64 { DEFAULT_QUIET_WINDOW_MS } else { quiet_ms }
+    let cap = if capacity == 0u32 { 64u32 } else { capacity }
+    let rows = PendingFlushRow.SoA.new()
+    let i: u32 = 0u32
+    while i < cap {
+        rows.push(PendingFlushRow {
+            chain_id: 0u64,
+            key_hash: 0u64,
+            export_gen: 0u64,
+            dirty_since_ms: 0u64,
+            last_activity_ms: 0u64,
+            byte_size: 0u64,
+            alive: false,
+        })
+        i += 1u32
+    }
+    QuietWindowFlushGate {
+        quiet_ms: q,
+        rows: rows,
+        next_gen: 1u64,
+        cancelled_superseded: 0u64,
+        flushed_quiet: 0u64,
+        flushed_immediate: 0u64,
+    }
+}
+
+/// Mark `chain_id` dirty at `now_ms`, returning `(export_gen, superseded_prior)` (`0` allocs!).
+/// If `chain_id` already has a pending deferred export, cancels the superseded export in O(1)
+/// and resets the quiet timer so rapid consecutive tool turns avoid redundant NVMe writes!
+@inline
+pub fn QuietWindowFlushGate.mark_dirty(
+    mut gate: QuietWindowFlushGate,
+    chain_id: u64,
+    key_hash: u64,
+    byte_size: u64,
+    now_ms: u64,
+) -> (u64, bool) {
+    let n = gate.rows.len()
+    let free_slot = n
+    let oldest_slot: u64 = 0u64
+    let oldest_ms = std.u64.MAX
+
+    let i: u64 = 0u64
+    while i < n {
+        if gate.rows.alive[i] {
+            if gate.rows.chain_id[i] == chain_id {
+                let gen = gate.next_gen
+                gate.next_gen += 1u64
+                gate.rows.key_hash[i] = key_hash
+                gate.rows.export_gen[i] = gen
+                gate.rows.last_activity_ms[i] = now_ms
+                gate.rows.byte_size[i] = byte_size
+                gate.cancelled_superseded += 1u64
+                return (gen, true)
+            }
+            if gate.rows.last_activity_ms[i] < oldest_ms {
+                oldest_ms = gate.rows.last_activity_ms[i]
+                oldest_slot = i
+            }
+        } else if free_slot == n {
+            free_slot = i
+        }
+        i += 1u64
+    }
+
+    let target = if free_slot < n { free_slot } else { oldest_slot }
+    let gen = gate.next_gen
+    gate.next_gen += 1u64
+    gate.rows.chain_id[target] = chain_id
+    gate.rows.key_hash[target] = key_hash
+    gate.rows.export_gen[target] = gen
+    gate.rows.dirty_since_ms[target] = now_ms
+    gate.rows.last_activity_ms[target] = now_ms
+    gate.rows.byte_size[target] = byte_size
+    gate.rows.alive[target] = true
+    (gen, false)
+}
+
+/// Verify whether an async background SSD writer's `(chain_id, export_gen)` is still current
+/// (returns `false` if a newer tool turn superseded it, allowing zero-waste cancellation!).
+@inline
+pub fn QuietWindowFlushGate.is_export_current(
+    gate: QuietWindowFlushGate,
+    chain_id: u64,
+    export_gen: u64,
+) -> bool {
+    let n = gate.rows.len()
+    let i: u64 = 0u64
+    while i < n {
+        if gate.rows.alive[i] && gate.rows.chain_id[i] == chain_id {
+            return gate.rows.export_gen[i] == export_gen
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Collect all pending SSD flush keys whose quiet window elapsed (`now_ms - last_activity_ms >= quiet_ms`),
+/// or ALL pending keys immediately when `force_shutdown == true` (`0` allocs when `out_keys` pre-reserved!).
+@inline
+pub fn QuietWindowFlushGate.collect_due_flushes_into(
+    mut gate: QuietWindowFlushGate,
+    now_ms: u64,
+    force_shutdown: bool,
+    mut out_keys: Vec<u64>,
+) -> u32 {
+    out_keys.clear()
+    let count: u32 = 0u32
+    let n = gate.rows.len()
+    let i: u64 = 0u64
+    while i < n {
+        if gate.rows.alive[i] {
+            let quiet_elapsed = now_ms >= gate.rows.last_activity_ms[i]
+                && (now_ms - gate.rows.last_activity_ms[i]) >= gate.quiet_ms
+            if force_shutdown || quiet_elapsed {
+                out_keys.push(gate.rows.key_hash[i])
+                gate.rows.alive[i] = false
+                count += 1u32
+                if force_shutdown {
+                    gate.flushed_immediate += 1u64
+                } else {
+                    gate.flushed_quiet += 1u64
+                }
+            }
+        }
+        i += 1u64
+    }
+    count
+}
+
+/// Immediately drain a chain's pending dirty entry on RAM eviction (bypasses quiet window!).
+@inline
+pub fn QuietWindowFlushGate.flush_immediately_on_eviction(
+    mut gate: QuietWindowFlushGate,
+    chain_id: u64,
+) -> Option<(u64, u64)> {
+    let n = gate.rows.len()
+    let i: u64 = 0u64
+    while i < n {
+        if gate.rows.alive[i] && gate.rows.chain_id[i] == chain_id {
+            let kh = gate.rows.key_hash[i]
+            let eg = gate.rows.export_gen[i]
+            gate.rows.alive[i] = false
+            gate.flushed_immediate += 1u64
+            return .Some((kh, eg))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Recovery plan computed by `plan_midchain_fault_walkback` upon detecting a corrupted SSD block.
+@derive(Copy, Eq, Show)
+pub struct MidChainWalkbackPlan {
+    pub can_recover: bool,
+    pub bad_block: u32,
+    pub truncated_to_block: u32,
+    pub truncated_to_token_pos: u64,
+    pub surviving_checkpoint_idx: u32,
+    pub surviving_state_hash: u64,
+    pub discarded_blocks: u32,
+}
+
+/// Mid-Chain Fault Walk-Back Planner (`0` heap allocs!):
+/// Given a corrupted SSD block index `bad_block` (with `tokens_per_block`) and a `HybridCheckpointRow.SoA`
+/// table of `active_len` checkpoints, walks back to the newest surviving intact stateful checkpoint
+/// strictly `< bad_block` instead of abandoning the entire cached prefix!
+@inline
+pub fn plan_midchain_fault_walkback(
+    bad_block: u32,
+    tokens_per_block: u32,
+    checkpoints: HybridCheckpointRow.SoA,
+    active_len: u64,
+) -> MidChainWalkbackPlan {
+    let tpb = if tokens_per_block == 0u32 { 64u32 } else { tokens_per_block }
+    let limit = if active_len < checkpoints.len() { active_len } else { checkpoints.len() }
+    if bad_block == 0u32 || limit == 0u64 {
+        return MidChainWalkbackPlan {
+            can_recover: false,
+            bad_block: bad_block,
+            truncated_to_block: 0u32,
+            truncated_to_token_pos: 0u64,
+            surviving_checkpoint_idx: SSD_SLOT_NONE,
+            surviving_state_hash: 0u64,
+            discarded_blocks: bad_block,
+        }
+    }
+
+    let bad_tok_pos = bad_block.to_u64() * tpb.to_u64()
+    let best_idx = SSD_SLOT_NONE
+    let best_pos: u64 = 0u64
+    let best_hash: u64 = 0u64
+    let found = false
+
+    let i: u64 = 0u64
+    while i < limit {
+        let pos = checkpoints.token_pos[i]
+        let corrupt = (checkpoints.flags[i] & CHECKPOINT_FLAG_CORRUPT) != 0u8
+        if !corrupt && pos < bad_tok_pos {
+            if !found || pos >= best_pos {
+                found = true
+                best_idx = i.to_u32()
+                best_pos = pos
+                best_hash = checkpoints.state_hash[i]
+            }
+        }
+        i += 1u64
+    }
+
+    if !found {
+        return MidChainWalkbackPlan {
+            can_recover: false,
+            bad_block: bad_block,
+            truncated_to_block: 0u32,
+            truncated_to_token_pos: 0u64,
+            surviving_checkpoint_idx: SSD_SLOT_NONE,
+            surviving_state_hash: 0u64,
+            discarded_blocks: bad_block,
+        }
+    }
+
+    let trunc_blk = (best_pos / tpb.to_u64()).to_u32()
+    MidChainWalkbackPlan {
+        can_recover: true,
+        bad_block: bad_block,
+        truncated_to_block: trunc_blk,
+        truncated_to_token_pos: best_pos,
+        surviving_checkpoint_idx: best_idx,
+        surviving_state_hash: best_hash,
+        discarded_blocks: if bad_block > trunc_blk { bad_block - trunc_blk } else { 0u32 },
     }
 }

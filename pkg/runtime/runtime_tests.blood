@@ -180,7 +180,7 @@ test "kv policy defaults to int8 on mac metal and fp8 or faster lossless on cuda
     assert glm_cuda.reason == .CudaLosslessDcpBf16
 }
 
-test "strata ssd expert offload uses gdsf eviction and 4k delta prefix hashing" {
+test "three-tier ssd expert offload uses gdsf eviction and 4k delta prefix hashing" {
     let mgr = SsdExpertManager.new(2, 1)
     mgr.register_expert(0, 0, .GpuHot, 16_777_216)
     mgr.register_expert(0, 1, .GpuHot, 16_777_216)
@@ -204,7 +204,7 @@ test "strata ssd expert offload uses gdsf eviction and 4k delta prefix hashing" 
     assert st2.ssd_reads == 0
     assert st2.zero_host_sync
 
-    // MFlashKV 4K-block delta hashing detects only mutated tail blocks (odd 5000-byte payload)
+    // 4K-block delta hashing detects only mutated tail blocks (odd 5000-byte payload)
     let buf1: Vec<u8> = Vec.filled(5000, 7u8)
     let first = plan_4k_delta_blocks(buf1, [])
     assert first.0.len() == 2
@@ -1217,7 +1217,7 @@ test "wave12a: SSD conversation-chain protection, off-lock .evict.rm staging + l
     assert dig.ancestor_hashes[0] == 17u64 && dig.ancestor_hashes[63] == 80u64
     assert PersistedChainDigest.shared_ancestor_depth(dig, dig) == 64u32
 
-    // 4. DeepSeek Metal native FP16 KV policy exception (`osaurus#3818`) + Metal default Q8_0 (`gs=64`) + Tq4 opt-in
+    // 4. DeepSeek Metal native FP16 KV policy exception + Metal default Q8_0 (`gs=64`) + Tq4 opt-in
     let base_cfg = bloodengine.core.ModelConfig {
         model_type: "deepseek_v3",
         family: .DeepSeekMla,
@@ -1512,4 +1512,417 @@ test "wave12a2: BatchSlotRow VL/greedy-T0 flags, ItemEmbedCache chronological de
     let _ = gov.observe_step(4u32, 35.0, 1u32, 0u32)
     let _ = gov.observe_step(4u32, 35.0, 1u32, 0u32)
     assert !gov.observe_step(4u32, 35.0, 1u32, 0u32) && gov.parked_in_ar
+}
+
+// ============================================================================
+// Wave 14G-Blood: Zero-Alloc `@budget(0, 0)` Helpers & Comprehensive Tests
+// ============================================================================
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_prefix_dag_evict(mut pool: PrefixCachePool, wg_hash: u64) -> Option<(u64, u64)> {
+    pool.evict_for_workload_with_bytes(wg_hash)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_kv_dag_acquire(
+    mut pool: PagedKvBlockPool,
+    block_hash: u64,
+    parent_hash: u64,
+    wg_hash: u64,
+) -> Option<u32> {
+    pool.acquire_or_evict_in_group(block_hash, parent_hash, 64u32, wg_hash)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_quiet_gate_collect(
+    mut gate: QuietWindowFlushGate,
+    now_ms: u64,
+    force_shutdown: bool,
+    mut out_keys: Vec<u64>,
+) -> u32 {
+    gate.collect_due_flushes_into(now_ms, force_shutdown, mut out_keys)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_uma_ceilings(
+    guard: UmaMemoryGuard,
+    snap: UmaVmSnapshot,
+    now_ms: u64,
+) -> UmaRegimeCeilings {
+    guard.compute_ceilings(snap, now_ms)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_adaptive_width_step(
+    mut ctrl: AdaptiveDraftWidthController,
+    ctx_tokens: u32,
+    batch_size: u32,
+) -> u32 {
+    let w = ctrl.choose_width(ctx_tokens, batch_size, 16u32)
+    let _ = ctrl.observe_multi_slot_round(ctx_tokens, batch_size, 4u32, 3u32, 12.0, 5u32, 10u32)
+    w
+}
+
+test "wave14g-p1: leaf-first prefix DAG eviction, unrooted orphans, workload ARC, lookahead pins, BPE respelling, quiet gate, walkback & DeferredDonationLease" {
+    // 1. Leaf-First Prefix DAG Eviction + Unrooted-Orphan Demotion in `PagedKvBlockPool` (`@budget(0, 0)`)
+    let kv = PagedKvBlockPool.new(4u32)
+    let wg_a = compute_workload_group_hash("pck_a", "u_a", 10u64, "", "")
+    let wg_b = compute_workload_group_hash("pck_b", "u_b", 20u64, "", "")
+    // Verify workload hash precedence: X-Cache-Group / X-Session-Key > prompt_cache_key > user_id > system_hash!
+    assert compute_workload_group_hash("pck_a", "u_a", 10u64, "grp_x", "") != wg_a
+    assert compute_workload_group_hash("pck_a", "u_a", 10u64, "", "sess_1") != wg_a
+    assert compute_workload_group_hash("", "u_a", 10u64, "", "") != 10u64
+    assert compute_workload_group_hash("", "", 777u64, "", "") == 777u64
+
+    let .Some(s_root) = kv.acquire_or_evict_in_group(100u64, 0u64, 64u32, wg_a) else { assert false; return }
+    let .Some(s_mid) = kv.acquire_or_evict_in_group(200u64, 100u64, 64u32, wg_a) else { assert false; return }
+    let .Some(s_leaf) = kv.acquire_or_evict_in_group(300u64, 200u64, 64u32, wg_a) else { assert false; return }
+    // Orphan block whose parent `9999` is absent -> `rooted == 0`!
+    let .Some(s_orphan) = kv.acquire_or_evict_in_group(400u64, 9999u64, 64u32, wg_b) else { assert false; return }
+    assert kv.blocks.child_count[s_root.to_u64()] == 1u16
+    assert kv.blocks.child_count[s_mid.to_u64()] == 1u16
+    assert kv.blocks.child_count[s_leaf.to_u64()] == 0u16
+    assert kv.blocks.rooted[s_orphan.to_u64()] == 0u8
+    kv.release(s_root)
+    kv.release(s_mid)
+    kv.release(s_leaf)
+    kv.release(s_orphan)
+
+    // Even though `s_root` is OLDEST in LRU, unrooted orphan `s_orphan` MUST be evicted first!
+    let .Some(ev0) = zero_alloc_kv_dag_acquire(mut kv, 500u64, 200u64, wg_a) else { assert false; return }
+    assert ev0 == s_orphan
+    assert kv.blocks.child_count[s_mid.to_u64()] == 2u16
+    kv.release(ev0)
+
+    // Pin `s_leaf` for queued request #0 (lookahead pin protects `s_leaf` AND its ancestors!)
+    assert kv.set_lookahead_pin(300u64, 0u8)
+    // Next eviction MUST evict unpinned leaf `500` (`ev0`), NEVER `s_root`, `s_mid`, or lookahead-pinned `s_leaf`!
+    let .Some(ev1) = zero_alloc_kv_dag_acquire(mut kv, 600u64, 0u64, wg_b) else { assert false; return }
+    assert ev1 == ev0
+    kv.clear_lookahead_slot(0u8)
+    kv.release(ev1)
+
+    // 2. `PrefixCachePool`: Leaf-First DAG + Workload-Keyed ARC + Lookahead Pin + `linear struct DeferredDonationLease`
+    let pp = PrefixCachePool.new()
+    let id_root = pp.park_dag(1u64, 0u64, wg_a, 0u64, true, [1, 2, 3, 4, 5, 6, 7, 8], .GpuRam, 8192u64)
+    let id_child_a = pp.park_dag(1u64, 0u64, wg_a, id_root, true, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], .GpuRam, 4096u64)
+    let id_leaf_b = pp.park_dag(2u64, 0u64, wg_b, 0u64, true, [20, 21, 22, 23, 24, 25, 26, 27], .GpuRam, 4096u64)
+    let id_orphan = pp.park_dag(3u64, 0u64, wg_b, 999999u64, true, [30, 31, 32, 33, 34, 35, 36, 37], .GpuRam, 4096u64)
+    // Touch `id_leaf_b` so it promotes from ARC T1 -> T2!
+    assert pp.lookup(2u64, 0u64, [20, 21, 22, 23, 24, 25, 26, 27], false).hit
+    // Evict under workload A: unrooted orphan leaf MUST go first!
+    let e_orp = zero_alloc_prefix_dag_evict(mut pp, wg_a)
+    assert e_orp == .Some((id_orphan, 4096u64))
+    // Next eviction for workload A MUST evict workload A's own leaf `id_child_a` (NOT `id_root` parent, NOT foreign `id_leaf_b`!)
+    let e_a = zero_alloc_prefix_dag_evict(mut pp, wg_a)
+    assert e_a == .Some((id_child_a, 4096u64))
+    // Pin `id_root` via queue-lookahead slot 3 -> `id_root` is now protected while `id_leaf_b` can be evicted!
+    assert pp.set_lookahead_pin(id_root, 3u8)
+    let e_b = zero_alloc_prefix_dag_evict(mut pp, wg_a)
+    assert e_b == .Some((id_leaf_b, 4096u64))
+    // With only lookahead-pinned `id_root` left, eviction returns `.None`!
+    assert zero_alloc_prefix_dag_evict(mut pp, wg_a) is .None
+    pp.clear_lookahead_slot(3u8)
+
+    // `linear struct DeferredDonationLease`: return_intact keeps prefix warm; commit_donation consumes cleanly!
+    let lease_fail = pp.checkout_deferred_donation(id_root) catch { NotFound { .. } => { assert false; return } }
+    assert DeferredDonationLease.byte_size(lease_fail) == 8192u64
+    // While checked out, `id_root` is pinned and CANNOT be evicted!
+    assert zero_alloc_prefix_dag_evict(mut pp, 0u64) is .None
+    assert pp.return_intact(move lease_fail)
+    assert pp.lookup(1u64, 0u64, [1, 2, 3, 4, 5, 6, 7, 8], false).hit
+
+    let lease_ok = pp.checkout_deferred_donation(id_root) catch { NotFound { .. } => { assert false; return } }
+    assert pp.commit_donation(move lease_ok) == 8192u64
+    assert !pp.lookup(1u64, 0u64, [1, 2, 3, 4, 5, 6, 7, 8], false).hit
+
+    // 3. `SsdOldestCachePool` Leaf-First DAG + Unrooted Orphan + Lookahead Pin
+    let ssd = SsdOldestCachePool.new(16384u64, 8u32)
+    let _ = ssd.insert_or_recycle_dag(10u64, 0u64, 1u64, wg_a, 4096u64, false)
+    let _ = ssd.insert_or_recycle_dag(20u64, 10u64, 1u64, wg_a, 4096u64, false)
+    let _ = ssd.insert_or_recycle_dag(30u64, 999u64, 2u64, wg_b, 4096u64, false) // orphan!
+    assert ssd.set_lookahead_pin(20u64, 1u8)
+    // Evicting from SSD reclaims orphan `30` first and protects root `10` + lookahead-pinned `20`!
+    let ev_ssd = ssd.evict_one_leaf_first_for_workload(1u64, wg_b, false)
+    assert ev_ssd != SSD_SLOT_NONE && ssd.touch(10u64).is_some() && ssd.touch(20u64).is_some() && ssd.touch(30u64).is_none()
+    ssd.clear_lookahead_slot(1u8)
+
+    // 4. UTF-8-Preserving BPE Token-Boundary Respelling (`respell_tokens_to_cached_prefix`)
+    // Prompt `"hello world<img0>!"` tokenized as `["he", "llo", " ", "world", "<img0>", "!"]` (6 toks; media at idx 4 len 1)
+    // Cached `"hello world?"` tokenized as `["hello", " world", "?"]` (3 toks -> identical UTF-8 `"hello world"` = 11 bytes!)
+    let p_utf8: [u8] = "hello world<img0>!"
+    let c_utf8: [u8] = "hello world?"
+    let r_ok = respell_tokens_to_cached_prefix(
+        [10i32, 11i32, 12i32, 13i32, 500i32, 14i32],
+        [2u32, 5u32, 6u32, 11u32, 17u32, 18u32],
+        [0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+        p_utf8,
+        [100i32, 101i32, 102i32],
+        [5u32, 11u32, 12u32],
+        [0u8, 0u8, 0u8],
+        c_utf8,
+        [4u32],
+        [1u32],
+        false,
+    )
+    assert r_ok.applied && r_ok.adopted_cached_tokens == 2u32 && r_ok.replaced_prompt_tokens == 4u32
+    assert r_ok.tokens == [100i32, 101i32, 500i32, 14i32]
+    // Media span shifted in lockstep from index 4 -> index 2 (`4 + (2 - 4) = 2`)!
+    assert r_ok.shifted_media_starts == [2u32] && r_ok.shifted_media_lens == [1u32]
+
+    // Disabled on deterministic/greedy or seeded runs!
+    let r_det = respell_tokens_to_cached_prefix(
+        [10i32, 11i32, 12i32, 13i32, 500i32, 14i32],
+        [2u32, 5u32, 6u32, 11u32, 17u32, 18u32],
+        [0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+        p_utf8,
+        [100i32, 101i32, 102i32],
+        [5u32, 11u32, 12u32],
+        [0u8, 0u8, 0u8],
+        c_utf8,
+        [4u32],
+        [1u32],
+        true,
+    )
+    assert !r_det.applied && r_det.tokens.len() == 6u64 && r_det.shifted_media_starts == [4u32]
+
+    // Never crosses a special token!
+    let r_spec = respell_tokens_to_cached_prefix(
+        [10i32, 11i32],
+        [2u32, 5u32],
+        [1u8, 0u8],
+        "hello",
+        [100i32],
+        [5u32],
+        [0u8],
+        "hello",
+        [],
+        [],
+        false,
+    )
+    assert !r_spec.applied
+
+    // 5. `QuietWindowFlushGate` (`60 s` quiet window + superseded-export cancellation + immediate eviction/shutdown flush)
+    let qgate = QuietWindowFlushGate.new(60_000u64, 16u32)
+    let m1 = qgate.mark_dirty(7u64, 1001u64, 8192u64, 1_000u64)
+    assert !m1.1 && qgate.is_export_current(7u64, m1.0)
+    // Rapid consecutive tool turn at `t=5_000 ms` supersedes `m1`!
+    let m2 = qgate.mark_dirty(7u64, 1002u64, 16384u64, 5_000u64)
+    assert m2.1 && !qgate.is_export_current(7u64, m1.0) && qgate.is_export_current(7u64, m2.0)
+    assert qgate.cancelled_superseded == 1u64
+
+    let due_keys: Vec<u64> = Vec.with_capacity(16u64)
+    // At `t=64_999 ms` (59.999 s since `m2`), still active -> 0 due flushes (`@budget(0, 0)`)!
+    assert zero_alloc_quiet_gate_collect(mut qgate, 64_999u64, false, mut due_keys) == 0u32
+    // At `t=65_000 ms` (60 s quiet!), `1002` flushes cleanly!
+    assert zero_alloc_quiet_gate_collect(mut qgate, 65_000u64, false, mut due_keys) == 1u32
+    assert due_keys == [1002u64] && qgate.flushed_quiet == 1u64
+
+    // RAM eviction flushes immediately; shutdown flushes all remaining pending entries!
+    let _ = qgate.mark_dirty(8u64, 2001u64, 4096u64, 70_000u64)
+    let _ = qgate.mark_dirty(9u64, 3001u64, 4096u64, 70_000u64)
+    assert qgate.flush_immediately_on_eviction(8u64) is .Some((2001u64, _))
+    assert zero_alloc_quiet_gate_collect(mut qgate, 71_000u64, true, mut due_keys) == 1u32
+    assert due_keys == [3001u64] && qgate.flushed_immediate == 2u64
+
+    // 6. Mid-Chain Fault Walk-Back Planner (`plan_midchain_fault_walkback`)
+    let ladder = OnlineThinnedCheckpointLadder.new(16u32)
+    ladder.record(64u64, 0xA1u64)   // block 1
+    ladder.record(256u64, 0xA2u64)  // block 4
+    ladder.record(512u64, 0xA3u64)  // block 8 (mark corrupt!)
+    ladder.checkpoints.flags[2] = CHECKPOINT_FLAG_CORRUPT
+    ladder.record(768u64, 0xA4u64)  // block 12
+    // Bad block = 10 (token 640): skips corrupt block 8 and recovers intact block 4 (token 256, hash 0xA2)!
+    let wb = plan_midchain_fault_walkback(10u32, 64u32, ladder.checkpoints, ladder.len())
+    assert wb.can_recover && wb.truncated_to_block == 4u32 && wb.truncated_to_token_pos == 256u64
+    assert wb.surviving_state_hash == 0xA2u64 && wb.discarded_blocks == 6u32
+    assert !plan_midchain_fault_walkback(0u32, 64u32, ladder.checkpoints, ladder.len()).can_recover
+}
+
+test "wave14g-p2: UmaMemoryGuard two-regime ceilings, 5% floor, 2s return-lag credit, hysteresis, contended chunker, producer-follower coalescing & paced KV growth" {
+    // 1. `UmaMemoryGuard`: two-regime ceilings + 5% unwired floor + 8 GiB elevated margin + 2 s return-lag credit (`@budget(0, 0)`)
+    let guard = UmaMemoryGuard.new()
+    let snap128 = UmaVmSnapshot {
+        total_ram_bytes: 128u64 * RUNTIME_GIB,
+        wired_bytes: 40u64 * RUNTIME_GIB,
+        compressed_bytes: 4u64 * RUNTIME_GIB,
+        free_bytes: 20u64 * RUNTIME_GIB,
+        speculative_bytes: 2u64 * RUNTIME_GIB,
+        file_backed_bytes: 30u64 * RUNTIME_GIB,
+        purgeable_bytes: 6u64 * RUNTIME_GIB,
+        elevated_wired_limit_bytes: 116u64 * RUNTIME_GIB,
+    }
+    let c0 = zero_alloc_uma_ceilings(guard, snap128, 1000u64)
+    // `os_reserve = clamp(128/8=16, 2, 8) = 8 GiB`
+    assert c0.os_reserve_bytes == 8u64 * RUNTIME_GIB
+    // `safe_wired_cap = min(95% of 128 = 121.6 GiB, 116 - 8 = 108 GiB) = 108 GiB`
+    assert c0.safe_wired_cap_bytes == 108u64 * RUNTIME_GIB
+    // `wired_room = 108 - 40 = 68 GiB` vs `128 - 40 - 4 - 8 = 76 GiB` -> `active_request_ceiling = 68 GiB`!
+    assert c0.active_request_ceiling_bytes == 68u64 * RUNTIME_GIB
+    // Idle cache ceiling = `(20 - 2) + 30 + 6 = 54 GiB`
+    assert c0.idle_cache_ceiling_bytes == 54u64 * RUNTIME_GIB
+
+    // Verify 2 GiB min clamp on 8 GiB Mac + 5% unwired floor when `elevated_wired_limit_bytes == 0`!
+    let snap8 = UmaVmSnapshot {
+        total_ram_bytes: 8u64 * RUNTIME_GIB,
+        wired_bytes: 4u64 * RUNTIME_GIB,
+        compressed_bytes: 0u64,
+        free_bytes: 2u64 * RUNTIME_GIB,
+        speculative_bytes: 0u64,
+        file_backed_bytes: 1u64 * RUNTIME_GIB,
+        purgeable_bytes: 0u64,
+        elevated_wired_limit_bytes: 0u64,
+    }
+    let c8 = zero_alloc_uma_ceilings(guard, snap8, 1000u64)
+    assert c8.os_reserve_bytes == 2u64 * RUNTIME_GIB
+    assert c8.safe_wired_cap_bytes == (8u64 * RUNTIME_GIB * 95u64) / 100u64
+
+    // Decaying 2 s VM return-lag credit: free 4 GiB at `t=1000 ms`, observe 1 GiB free gain & 1 GiB new alloc -> 2 GiB raw credit!
+    guard.record_gpu_free(4u64 * RUNTIME_GIB, 20u64 * RUNTIME_GIB, 1000u64)
+    guard.record_gpu_alloc(1u64 * RUNTIME_GIB, 1200u64)
+    // At `t=2000 ms` (halfway through 2000 ms decay window) with free = 21 GiB (+1 GiB gain): credit = 2 GiB * 0.5 = 1 GiB!
+    assert guard.return_lag_credit(21u64 * RUNTIME_GIB, 2000u64) == 1u64 * RUNTIME_GIB
+    // At `t=3000 ms` (window expired): credit == 0!
+    assert guard.return_lag_credit(21u64 * RUNTIME_GIB, 3000u64) == 0u64
+
+    // Pressure hysteresis: warning `< 5 s` holds, `>= 5 s` shrinks; 2 criticals shrinks; `>= 30 s` normal expands!
+    assert guard.observe_pressure(.Warning, 10_000u64) == .Hold
+    assert guard.observe_pressure(.Warning, 14_999u64) == .Hold
+    assert guard.observe_pressure(.Warning, 15_000u64) == .Shrink
+    assert guard.budget_scale_bps == 8500u32 && guard.shrink_events == 1u64
+    assert guard.observe_pressure(.Critical, 16_000u64) == .Hold
+    assert guard.observe_pressure(.Critical, 16_500u64) == .Shrink
+    assert guard.budget_scale_bps == 6500u32 && guard.shrink_events == 2u64
+    assert guard.observe_pressure(.Normal, 20_000u64) == .Hold
+    assert guard.observe_pressure(.Normal, 49_999u64) == .Hold
+    assert guard.observe_pressure(.Normal, 50_000u64) == .Expand
+    assert guard.budget_scale_bps == 7500u32 && guard.expand_events == 1u64
+
+    // 2. Wall-Time Stall-Target Contended Prefill Chunker + Floor-Grid Snapping
+    // `25 ms * 15000 tok/s = 375` -> snaps down to `256` (multiple of `min_chunk_floor = 128`)!
+    let ch_cont = plan_contended_prefill_chunk(4096u32, 3u32, 25.0, 15_000.0, 128u32, 2048u32)
+    assert ch_cont.contended && ch_cont.chunk_tokens == 256u32 && (ch_cont.chunk_tokens % 128u32) == 0u32
+    let ch_uncont = plan_contended_prefill_chunk(4096u32, 0u32, 25.0, 15_000.0, 128u32, 2048u32)
+    assert !ch_uncont.contended && ch_uncont.chunk_tokens == 2048u32
+
+    // 3. `BatchScheduler`: Live Mid-Flight Producer-Follower Coalescing + Sibling Promise Ledger + Anti-Starvation Drain
+    let sched = BatchScheduler.new(512u32)
+    sched.max_wait_ms = 5_000u64
+    // Producer A starts prefilling 1024-token prompt with 512-token shared prefix boundary!
+    sched.admit_spec(BatchAdmitSpec {
+        request_id: 1u64,
+        prompt_tokens: 1024u32,
+        cached_tokens: 0u32,
+        max_tokens: 8u32,
+        shared_prefix_hash: 0xABCDu64,
+        shared_block_boundary_tokens: 512u32,
+        promised_kv_bytes: 0u64,
+    })
+    // Follower B shares the same prefix hash (`>= 1` block) -> coalesced behind Producer A!
+    let coalesced = sched.enqueue_waiting(2u64, 0xABCDu64, 8u32, 512u32, 768u32, 8u32, 32_768u64, 1_000u64)
+    assert coalesced && sched.coalesced_followers == 1u64
+    assert sched.total_promised_sibling_bytes == 32_768u64
+    assert sched.effective_free_kv_bytes(100_000u64) == 67_232u64
+
+    // Before Producer A crosses 512 tokens, Follower B stays deferred!
+    assert sched.try_admit_waiting(1_000_000u64, 1_100u64, 2048u32) == 0u32
+    // Step 1 advances Producer A to `computed_tokens = 512` (crossed shared boundary!)
+    let _ = sched.plan_next_step()
+    assert sched.try_admit_waiting(1_000_000u64, 1_200u64, 2048u32) == 1u32
+    assert sched.total_promised_sibling_bytes == 0u64
+    // Verify Follower B inherited `cached_tokens == 512` (zero duplicate prefill)!
+    assert sched.slots.request_id[1] == 2u64 && sched.slots.cached_tokens[1] == 512u32
+
+    // Anti-starvation drain: enqueue large request (4096 tok) at `t=2000` (insufficient KV) + small request at `t=8000`
+    let _ = sched.enqueue_waiting(3u64, 0u64, 0u32, 0u32, 4096u32, 8u32, 500_000u64, 2_000u64)
+    let _ = sched.enqueue_waiting(4u64, 0u64, 0u32, 0u32, 128u32, 8u32, 8_000u64, 8_000u64)
+    // At `t=8000` (large waited 6000 ms >= 5000 ms), `drain_mode` activates and BLOCKS small request `4` even though 50_000 B fits `4`!
+    assert sched.try_admit_waiting(50_000u64, 8_000u64, 2048u32) == 0u32
+    assert sched.drain_mode && sched.drain_activations == 1u64
+    // Once 600_000 B frees up, large request `3` admits and `drain_mode` clears!
+    assert sched.try_admit_waiting(600_000u64, 8_100u64, 2048u32) >= 1u32 && !sched.drain_mode
+
+    // 4. Paced Single-Layer Geometric KV Growth Planner (`>= 256 MiB` -> strictly 1 layer/sync step, `+25%`)
+    let pg0 = plan_paced_kv_growth(4096u32, 4200u32, 512u64 * RUNTIME_MIB, 32u32, 0u32, 0u32)
+    assert pg0.target_capacity_tokens == 5120u32 && pg0.is_paced_single_layer && pg0.layers_this_step == 1u32 && pg0.sync_required
+    assert pg0.layer_start == 0u32 && pg0.next_layer_after == 1u32 && !pg0.growth_complete
+    let pg_last = plan_paced_kv_growth(4096u32, 4200u32, 512u64 * RUNTIME_MIB, 32u32, 31u32, 0u32)
+    assert pg_last.growth_complete && pg_last.next_layer_after == 0u32
+    // Small KV bank (`< 256 MiB`) grows all layers at once without pacing overhead!
+    let pg_small = plan_paced_kv_growth(4096u32, 4200u32, 64u64 * RUNTIME_MIB, 32u32, 0u32, 0u32)
+    assert !pg_small.is_paced_single_layer && pg_small.layers_this_step == 32u32 && pg_small.growth_complete
+}
+
+test "wave14g-p3: AdaptiveDraftWidthController, sanitized SkeletonSam escalation, entropy-typical/top-margin verifiers & stop guard" {
+    // 1. `AdaptiveDraftWidthController` (`@budget(0, 0)` hot path!)
+    let ctrl = AdaptiveDraftWidthController.new(10.0)
+    assert spec_context_cost_bucket(2048u32) == 0u64
+    assert spec_context_cost_bucket(12000u32) == 1u64
+    assert spec_context_cost_bucket(48000u32) == 2u64
+    assert spec_context_cost_bucket(131072u32) == 3u64
+    // Initial verify pricing is `3%/row` before empirical measurement!
+    assert std.f64.abs(ctrl.ctx_row_cost[0] - 0.03) < 1.0e-9
+    let w0 = zero_alloc_adaptive_width_step(mut ctrl, 4096u32, 1u32)
+    assert w0 >= 1u32 && ctrl.ctx_measured[0]
+    // Rare deep position 10 shrinks smoothly toward reply-wide prior `all_acc / all_obs`!
+    let p_deep = ctrl.shrunk_position_accept_prob(10u64)
+    assert p_deep > 0.5 && p_deep < 0.8
+
+    // Cross-Cohort Monotonic Parking Ledger: 3 slow rounds at B=4 parks B=4..64, keeps B=1..3 unparked!
+    let _ = ctrl.observe_round(4096u32, 4u32, 4u32, 0u32, 15.0)
+    let _ = ctrl.observe_round(4096u32, 4u32, 4u32, 0u32, 15.0)
+    let _ = ctrl.observe_round(4096u32, 4u32, 4u32, 0u32, 15.0)
+    assert ctrl.cohort_parked[4] && ctrl.cohort_parked[8] && ctrl.cohort_parked[64]
+    assert !ctrl.cohort_parked[1] && !ctrl.cohort_parked[3]
+    // Switching B=4 -> B=1 -> B=4 NEVER re-burns calibration rounds (stays parked at B=4)!
+    assert ctrl.choose_width(4096u32, 1u32, 8u32) > 0u32
+    // 15 AR steps at B=4 return 0; 16th AR step triggers periodic short-draft retry (width 2)!
+    let s: u32 = 0u32
+    while s < 15u32 {
+        assert ctrl.choose_width(4096u32, 4u32, 8u32) == 0u32
+        s += 1u32
+    }
+    assert ctrl.choose_width(4096u32, 4u32, 8u32) == 2u32 && ctrl.periodic_retries == 1u64
+
+    // Proportional Multi-Slot Cost Accounting: slot with 2 rows out of 10 batch rows gets 20% of batch_step_ms!
+    let slot_ms = ctrl.observe_multi_slot_round(16384u32, 2u32, 1u32, 1u32, 20.0, 2u32, 10u32)
+    assert std.f64.abs(slot_ms - 4.0) < 1.0e-9
+
+    // 2. JSON-unescaped, line-number-stripped Context-Copy `SkeletonSam` + exponential escalation `7->15->63->255->511`
+    let raw_tool = "   10 | fn add(a: i32) {\\n   11 |     return a + 1\\n  12→}\\n42: let s = \\\"ok\\\"\\u003b"
+    let clean = sanitize_tool_output_for_copy(raw_tool)
+    assert clean == "fn add(a: i32) {\n    return a + 1\n}\nlet s = \"ok\";"
+
+    let sam = SkeletonSam.new(7u32)
+    assert sam.current_verbatim_cap() == 7u32
+    assert sam.record_copy_verification(7u32, 7u32) == 15u32
+    assert sam.record_copy_verification(15u32, 15u32) == 63u32
+    assert sam.record_copy_verification(63u32, 63u32) == 255u32
+    assert sam.record_copy_verification(255u32, 255u32) == 511u32
+    assert sam.record_copy_verification(511u32, 511u32) == 511u32
+    // Divergence resets cleanly back to rung 0 (`7`)!
+    assert sam.record_copy_verification(511u32, 10u32) == 7u32
+
+    // 3. Opt-in Entropy-Typical & Top-Margin Envelope Verifiers + Copy-Draft Exact Guard + Stop Guard
+    let et_pol = SpecVerifyPolicy { mode: .EntropyTypical { eps: 0.20, delta: 0.40 }, is_copy_draft: false }
+    // `H = 1.0`: `delta * exp(-1.0) ≈ 0.147 < 0.20`, so `p = 0.16 > 0.147` accepts, `p = 0.10` rejects!
+    assert verify_draft_token_acceptance(et_pol, 42i32, 99i32, 0.16, 0.50, 1.0)
+    assert !verify_draft_token_acceptance(et_pol, 42i32, 99i32, 0.10, 0.50, 1.0)
+    // Copy draft ALWAYS forces exact acceptance even under EntropyTypical (echo-loop prevention)!
+    let et_copy = SpecVerifyPolicy { mode: .EntropyTypical { eps: 0.20, delta: 0.40 }, is_copy_draft: true }
+    assert !verify_draft_token_acceptance(et_copy, 42i32, 99i32, 0.49, 0.50, 1.0)
+    assert verify_draft_token_acceptance(et_copy, 99i32, 99i32, 0.49, 0.50, 1.0)
+
+    // Top-Margin Envelope (`p >= (1 - alpha) * p_max`): `alpha = 0.15`, `p_max = 0.60` -> threshold `0.51`
+    let tm_pol = SpecVerifyPolicy { mode: .TopMarginEnvelope { alpha: 0.15 }, is_copy_draft: false }
+    assert verify_draft_token_acceptance(tm_pol, 42i32, 99i32, 0.52, 0.60, 0.5)
+    assert !verify_draft_token_acceptance(tm_pol, 42i32, 99i32, 0.48, 0.60, 0.5)
+    let tm_copy = SpecVerifyPolicy { mode: .TopMarginEnvelope { alpha: 0.15 }, is_copy_draft: true }
+    assert !verify_draft_token_acceptance(tm_copy, 42i32, 99i32, 0.59, 0.60, 0.5)
+
+    // Sampled-Stop Verification Guard truncates trailing speculative tokens after EOS/stop!
+    let sg = verify_spec_block_with_stop_guard([10i32, 20i32, 2i32, 30i32, 40i32], 2i32, [999i32])
+    assert sg.hit_stop && sg.stop_token_id == 2i32 && sg.valid_count == 3u32 && sg.truncated_trailing_tokens == 2u32
+    let sg_clean = verify_spec_block_with_stop_guard([10i32, 20i32, 30i32], 2i32, [999i32])
+    assert !sg_clean.hit_stop && sg_clean.valid_count == 3u32 && sg_clean.truncated_trailing_tokens == 0u32
 }

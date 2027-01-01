@@ -58,23 +58,104 @@ pub fn RestorePinLease.slot_idx(lease: RestorePinLease) -> u32 {
     lease.slot_idx
 }
 
-/// Dense Structure-of-Arrays (`@derive(std.SoA)`) metadata row for cached prefix entries (<= 64 bytes).
-@derive(Copy, Eq, Show, std.SoA)
+/// Dense Structure-of-Arrays (`@derive(std.SoA)`) metadata row for cached prefix entries.
+/// Tracks Leaf-First Prefix DAG topology (`parent_slot`, `child_count`, `rooted`), Workload-Keyed
+/// ARC partitioning (`workload_group_hash`, `arc_tier`), and 8-slot Queue-Lookahead Pinning!
+@derive(Eq, Show, std.SoA)
 pub struct PrefixMeta {
     pub entry_id: u64,
     pub cache_salt_hash: u64,
     pub media_content_hash: u64,
+    pub workload_group_hash: u64 = 0u64,
     pub byte_size: u64,
     pub last_touch_tick: u64,
     pub first_token: i32,
     pub token_len: u32,
     pub ref_count: u32,
     pub next_hash: u32,
+    pub parent_slot: u32 = 4294967295u32,
     pub replay_next_token: i32,
+    pub child_count: u16 = 0u16,
     pub tier: CacheTier,
     pub bucket_id: u8,
+    pub rooted: u8 = 1u8,
+    pub lookahead_pin_mask: u8 = 0u8,
+    pub arc_tier: u8 = 0u8,
     pub has_replay_anchor: bool,
     pub alive: bool,
+}
+
+/// Compile-time Blood `linear struct` reversible checkout handle for full-prefix RAM hits:
+/// Guarantees callers either `commit_donation` after admission succeeds OR `return_intact`
+/// if admission/cancel fails — 0 leaked leases and 0 multi-GB premature cache drops!
+pub linear struct DeferredDonationLease {
+    priv entry_id: u64,
+    priv slot_idx: u32,
+    priv byte_size: u64,
+}
+
+pub fn DeferredDonationLease.entry_id(lease: DeferredDonationLease) -> u64 {
+    lease.entry_id
+}
+
+pub fn DeferredDonationLease.slot_idx(lease: DeferredDonationLease) -> u32 {
+    lease.slot_idx
+}
+
+pub fn DeferredDonationLease.byte_size(lease: DeferredDonationLease) -> u64 {
+    lease.byte_size
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn hash_tagged_str_u64(tag: u64, s: str) -> u64 {
+    let raw: [u8] = s
+    let h: u64 = 14695981039346656037u64 ^ tag
+    let i: u64 = 0u64
+    while i < raw.len() {
+        h = (h ^ raw[i].to_u64()) * 1099511628211u64
+        i += 1u64
+    }
+    let m: u64 = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9u64
+    let fin: u64 = (m ^ (m >> 27)) * 0x94d049bb133111ebu64
+    let out = fin ^ (fin >> 31)
+    if out == 0u64 { 1u64 } else { out }
+}
+
+/// Compute deterministic `workload_group_hash` for Workload-Keyed ARC eviction partitioning:
+/// Explicit `X-Cache-Group` / `X-Session-Key` headers partition first; otherwise falls back to
+/// strict precedence `prompt_cache_key > user_id > system_hash`.
+@overflow(wrap)
+pub fn compute_workload_group_hash(
+    prompt_cache_key: str,
+    user_id: str,
+    system_hash: u64,
+    x_cache_group: str,
+    x_session_key: str,
+) -> u64 {
+    let grp = x_cache_group.trim()
+    let sess = x_session_key.trim()
+    if !grp.is_empty() && !sess.is_empty() {
+        let hg = hash_tagged_str_u64(0x47525031u64, grp)
+        let hs = hash_tagged_str_u64(0x53455331u64, sess)
+        let mix = (hg ^ (hs * 0x9e3779b97f4a7c15u64))
+        return if mix == 0u64 { 1u64 } else { mix }
+    }
+    if !grp.is_empty() {
+        return hash_tagged_str_u64(0x47525031u64, grp)
+    }
+    if !sess.is_empty() {
+        return hash_tagged_str_u64(0x53455331u64, sess)
+    }
+    let pck = prompt_cache_key.trim()
+    if !pck.is_empty() {
+        return hash_tagged_str_u64(0x50434B31u64, pck)
+    }
+    let uid = user_id.trim()
+    if !uid.is_empty() {
+        return hash_tagged_str_u64(0x55535231u64, uid)
+    }
+    system_hash
 }
 
 /// Compact secondary/tertiary (`4`-token and `1`-token) intrusive hash links kept in a separate
@@ -329,10 +410,13 @@ pub fn common_prefix_len(a: [i32], b: [i32]) -> u32 {
     i.to_u32()
 }
 
-priv fn insert_prefix_entry(
+priv fn insert_prefix_entry_dag(
     mut pool: PrefixCachePool,
     cache_salt_hash: u64,
     media_content_hash: u64,
+    workload_group_hash: u64,
+    parent_entry_id: u64,
+    explicit_rooted: bool,
     tokens: [i32],
     tier: CacheTier,
     byte_size: u64,
@@ -363,6 +447,23 @@ priv fn insert_prefix_entry(
     let prev_head1 = if link_hash1 { pool.hash1_heads[bucket1] } else { PREFIX_SLOT_NONE }
     let anchor_tok = if has_replay_anchor { replay_next_token } else { -1i32 }
 
+    // Resolve DAG parent slot & rooted status
+    let resolved_parent_slot: u32 = PREFIX_SLOT_NONE
+    let resolved_rooted: u8 = if explicit_rooted { 1u8 } else { 0u8 }
+    if parent_entry_id != 0u64 {
+        if find_slot_by_entry_id(pool, parent_entry_id) is .Some(pslot) {
+            resolved_parent_slot = pslot
+            let pu = pslot.to_u64()
+            pool.metas.child_count[pu] = pool.metas.child_count[pu] + 1u16
+            if pool.metas.rooted[pu] == 0u8 {
+                resolved_rooted = 0u8
+            }
+        } else {
+            // Missing parent -> unrooted orphan immediately demoted ahead of intact prefixes!
+            resolved_rooted = 0u8
+        }
+    }
+
     if pool.free_head != PREFIX_SLOT_NONE {
         let slot_idx = pool.free_head
         let s = slot_idx.to_u64()
@@ -372,6 +473,7 @@ priv fn insert_prefix_entry(
         pool.metas.entry_id[s] = id
         pool.metas.cache_salt_hash[s] = cache_salt_hash
         pool.metas.media_content_hash[s] = media_content_hash
+        pool.metas.workload_group_hash[s] = workload_group_hash
         pool.metas.first_token[s] = first_tok
         pool.metas.token_len[s] = tlen.to_u32()
         pool.metas.tier[s] = tier
@@ -379,7 +481,12 @@ priv fn insert_prefix_entry(
         pool.metas.last_touch_tick[s] = pool.tick
         pool.metas.ref_count[s] = 0u32
         pool.metas.next_hash[s] = prev_head
+        pool.metas.parent_slot[s] = resolved_parent_slot
+        pool.metas.child_count[s] = 0u16
         pool.metas.bucket_id[s] = bucket.to_u8()
+        pool.metas.rooted[s] = resolved_rooted
+        pool.metas.lookahead_pin_mask[s] = 0u8
+        pool.metas.arc_tier[s] = 0u8
         pool.metas.has_replay_anchor[s] = has_replay_anchor
         pool.metas.replay_next_token[s] = anchor_tok
         pool.metas.alive[s] = true
@@ -410,6 +517,7 @@ priv fn insert_prefix_entry(
         entry_id: id,
         cache_salt_hash: cache_salt_hash,
         media_content_hash: media_content_hash,
+        workload_group_hash: workload_group_hash,
         first_token: first_tok,
         token_len: tlen.to_u32(),
         tier: tier,
@@ -417,7 +525,12 @@ priv fn insert_prefix_entry(
         last_touch_tick: pool.tick,
         ref_count: 0,
         next_hash: prev_head,
+        parent_slot: resolved_parent_slot,
+        child_count: 0u16,
         bucket_id: bucket.to_u8(),
+        rooted: resolved_rooted,
+        lookahead_pin_mask: 0u8,
+        arc_tier: 0u8,
         has_replay_anchor: has_replay_anchor,
         replay_next_token: anchor_tok,
         alive: true,
@@ -440,6 +553,58 @@ priv fn insert_prefix_entry(
     if link_hash1 { pool.hash1_heads[bucket1] = slot_idx }
     prefix_push_lru_head(mut pool, slot_idx)
     id
+}
+
+priv fn insert_prefix_entry(
+    mut pool: PrefixCachePool,
+    cache_salt_hash: u64,
+    media_content_hash: u64,
+    tokens: [i32],
+    tier: CacheTier,
+    byte_size: u64,
+    has_replay_anchor: bool,
+    replay_next_token: i32,
+) -> u64 {
+    insert_prefix_entry_dag(
+        mut pool,
+        cache_salt_hash,
+        media_content_hash,
+        0u64,
+        0u64,
+        true,
+        tokens,
+        tier,
+        byte_size,
+        has_replay_anchor,
+        replay_next_token,
+    )
+}
+
+/// Park a prefix node into the DAG-tracked, workload-keyed ARC SoA prefix pool.
+pub fn PrefixCachePool.park_dag(
+    mut pool: PrefixCachePool,
+    cache_salt_hash: u64,
+    media_content_hash: u64,
+    workload_group_hash: u64,
+    parent_entry_id: u64,
+    rooted: bool,
+    tokens: [i32],
+    tier: CacheTier,
+    byte_size: u64,
+) -> u64 {
+    insert_prefix_entry_dag(
+        mut pool,
+        cache_salt_hash,
+        media_content_hash,
+        workload_group_hash,
+        parent_entry_id,
+        rooted,
+        tokens,
+        tier,
+        byte_size,
+        false,
+        -1i32,
+    )
 }
 
 /// Park a completed prompt/turn prefix into the O(1) bucketed SoA pool.
@@ -589,28 +754,99 @@ pub fn PrefixCachePool.release_restore_pin_linear(
     pool.unpin_slot_o1(slot_idx, entry_id)
 }
 
-/// Evict the oldest unpinned (`alive && ref_count == 0`) prefix entry in O(1) by walking
-/// `PrefixLruLinks` from `lru_tail` (touching only `8 B/row`!), returning `(entry_id, byte_size)`.
+/// Pin an entry (and its live DAG ancestors) in the 8-slot queue-lookahead bitmask (`queue_pos in 0..8`)
+/// so prefixes awaited by the next 8 queued requests are NEVER evicted (`0` allocs!).
 @inline
-pub fn PrefixCachePool.evict_oldest_unpinned_with_bytes(mut pool: PrefixCachePool) -> Option<(u64, u64)> {
-    let cur = pool.lru_tail
-    let victim_slot: u32 = PREFIX_SLOT_NONE
-    while cur != PREFIX_SLOT_NONE {
-        let s = cur.to_u64()
-        if pool.metas.alive[s] && pool.metas.ref_count[s] == 0u32 {
-            victim_slot = cur
+pub fn PrefixCachePool.set_lookahead_pin(
+    mut pool: PrefixCachePool,
+    entry_id: u64,
+    queue_pos: u8,
+) -> bool {
+    if queue_pos >= 8u8 {
+        return false
+    }
+    let .Some(slot) = find_slot_by_entry_id(pool, entry_id) else {
+        return false
+    }
+    let bit: u8 = 1u8 << queue_pos
+    let cur = slot
+    let depth: u32 = 0u32
+    while cur != PREFIX_SLOT_NONE && depth < 64u32 {
+        let cu = cur.to_u64()
+        if !pool.metas.alive[cu] {
             break
         }
-        cur = pool.lru_links.prev_lru[s]
+        pool.metas.lookahead_pin_mask[cu] = pool.metas.lookahead_pin_mask[cu] | bit
+        cur = pool.metas.parent_slot[cu]
+        depth += 1u32
     }
-    if victim_slot == PREFIX_SLOT_NONE {
-        return .None
-    }
+    true
+}
 
+/// Release queue-lookahead pin bit `queue_pos` (`0..8`) across all entries in a single columnar pass (`0` allocs!).
+@inline
+pub fn PrefixCachePool.clear_lookahead_slot(mut pool: PrefixCachePool, queue_pos: u8) {
+    if queue_pos >= 8u8 {
+        return
+    }
+    let keep_mask: u8 = 255u8 ^ (1u8 << queue_pos)
+    let n = pool.metas.len()
+    let i: u64 = 0u64
+    while i < n {
+        if pool.metas.alive[i] {
+            pool.metas.lookahead_pin_mask[i] = pool.metas.lookahead_pin_mask[i] & keep_mask
+        }
+        i += 1u64
+    }
+}
+
+/// Explicitly mark an entry (and its direct children) as unrooted orphans for demoted reclamation.
+@inline
+pub fn PrefixCachePool.mark_entry_unrooted(mut pool: PrefixCachePool, entry_id: u64) -> bool {
+    let .Some(slot) = find_slot_by_entry_id(pool, entry_id) else {
+        return false
+    }
+    pool.metas.rooted[slot.to_u64()] = 0u8
+    let n = pool.metas.len()
+    let i: u64 = 0u64
+    while i < n {
+        if pool.metas.alive[i] && pool.metas.parent_slot[i] == slot {
+            pool.metas.rooted[i] = 0u8
+        }
+        i += 1u64
+    }
+    true
+}
+
+@inline
+priv fn remove_prefix_slot_inner(mut pool: PrefixCachePool, victim_slot: u32, count_as_eviction: bool) -> (u64, u64) {
     let vs = victim_slot.to_u64()
     let victim_id = pool.metas.entry_id[vs]
     let victim_bytes = pool.metas.byte_size[vs]
     let bucket = pool.metas.bucket_id[vs].to_u64()
+    let pslot = pool.metas.parent_slot[vs]
+    let had_children = pool.metas.child_count[vs] > 0u16
+
+    // Decrement parent's `child_count` so parent becomes an evictable leaf once all children finish!
+    if pslot != PREFIX_SLOT_NONE {
+        let pu = pslot.to_u64()
+        if pu < pool.metas.len() && pool.metas.alive[pu] && pool.metas.child_count[pu] > 0u16 {
+            pool.metas.child_count[pu] = pool.metas.child_count[pu] - 1u16
+        }
+    }
+
+    // If a non-leaf was forced out (last resort), demote its direct children to unrooted orphans!
+    if had_children {
+        let n = pool.metas.len()
+        let ci: u64 = 0u64
+        while ci < n {
+            if pool.metas.alive[ci] && pool.metas.parent_slot[ci] == victim_slot {
+                pool.metas.rooted[ci] = 0u8
+                pool.metas.parent_slot[ci] = PREFIX_SLOT_NONE
+            }
+            ci += 1u64
+        }
+    }
 
     prefix_unlink_lru(mut pool, victim_slot)
 
@@ -679,10 +915,156 @@ pub fn PrefixCachePool.evict_oldest_unpinned_with_bytes(mut pool: PrefixCachePoo
     pool.metas.alive[vs] = false
     pool.metas.token_len[vs] = 0u32
     pool.metas.byte_size[vs] = 0u64
+    pool.metas.parent_slot[vs] = PREFIX_SLOT_NONE
+    pool.metas.child_count[vs] = 0u16
+    pool.metas.rooted[vs] = 1u8
+    pool.metas.lookahead_pin_mask[vs] = 0u8
+    pool.metas.arc_tier[vs] = 0u8
+    pool.metas.workload_group_hash[vs] = 0u64
     pool.metas.next_hash[vs] = pool.free_head
     pool.free_head = victim_slot
-    pool.evictions += 1
-    .Some((victim_id, victim_bytes))
+    if count_as_eviction {
+        pool.evictions += 1u64
+    }
+    (victim_id, victim_bytes)
+}
+
+/// Reversible checkout of a full-prefix RAM hit as a compile-time `linear struct DeferredDonationLease`.
+/// Pins the entry (`ref_count += 1`) until the caller either `commit_donation(move lease)` after
+/// admission succeeds OR `return_intact(move lease)` if admission or cancellation fails!
+@inline
+pub fn PrefixCachePool.checkout_deferred_donation(
+    mut pool: PrefixCachePool,
+    entry_id: u64,
+) -> DeferredDonationLease fails { NotFound } {
+    if find_slot_by_entry_id(pool, entry_id) is .Some(slot) {
+        let su = slot.to_u64()
+        pool.metas.ref_count[su] = pool.metas.ref_count[su] + 1u32
+        let sz = pool.metas.byte_size[su]
+        return DeferredDonationLease {
+            entry_id: entry_id,
+            slot_idx: slot,
+            byte_size: sz,
+        }
+    }
+    fail NotFound {}
+}
+
+/// Commit a checked-out `DeferredDonationLease` after request admission succeeds, transferring
+/// ownership of the cached prefix buffers out of the idle pool and returning donated bytes!
+@inline
+pub fn PrefixCachePool.commit_donation(
+    mut pool: PrefixCachePool,
+    move lease: DeferredDonationLease,
+) -> u64 {
+    let DeferredDonationLease { entry_id, slot_idx, byte_size } = move lease
+    let su = slot_idx.to_u64()
+    if su < pool.metas.len() && pool.metas.alive[su] && pool.metas.entry_id[su] == entry_id {
+        if pool.metas.ref_count[su] > 0u32 {
+            pool.metas.ref_count[su] = pool.metas.ref_count[su] - 1u32
+        }
+        if pool.metas.ref_count[su] == 0u32 {
+            let removed = remove_prefix_slot_inner(mut pool, slot_idx, false)
+            return removed.1
+        }
+        return byte_size
+    }
+    0u64
+}
+
+/// Return a checked-out `DeferredDonationLease` intact on admission failure or cancellation:
+/// releases the checkout pin in O(1) and refreshes LRU head so the multi-GB prefix stays warm!
+@inline
+pub fn PrefixCachePool.return_intact(
+    mut pool: PrefixCachePool,
+    move lease: DeferredDonationLease,
+) -> bool {
+    let DeferredDonationLease { entry_id, slot_idx, byte_size: _ } = move lease
+    let su = slot_idx.to_u64()
+    if su < pool.metas.len() && pool.metas.alive[su] && pool.metas.entry_id[su] == entry_id {
+        let rc = pool.metas.ref_count[su]
+        if rc > 0u32 {
+            pool.metas.ref_count[su] = rc - 1u32
+        }
+        pool.tick += 1u64
+        pool.metas.last_touch_tick[su] = pool.tick
+        if pool.lru_head != slot_idx {
+            prefix_unlink_lru(mut pool, slot_idx)
+            prefix_push_lru_head(mut pool, slot_idx)
+        }
+        return true
+    }
+    false
+}
+
+/// Single-pass Leaf-First DAG + Unrooted-Orphan + Workload-Keyed ARC + Queue-Lookahead-Safe eviction:
+/// Never evicts `ref_count > 0` or `lookahead_pin_mask != 0` entries; always reclaims unrooted orphan
+/// leaves first, then (when `workload_group_hash != 0`) same-workload T1/T2 leaves before foreign
+/// T1/T2 leaves, preserving intact shared parent prefixes (`child_count > 0`) (`0` heap allocs!).
+@inline
+pub fn PrefixCachePool.evict_for_workload_with_bytes(
+    mut pool: PrefixCachePool,
+    workload_group_hash: u64,
+) -> Option<(u64, u64)> {
+    let cur = pool.lru_tail
+    let best_slot: u32 = PREFIX_SLOT_NONE
+    let best_rank: u8 = 255u8
+    let use_workload_arc = workload_group_hash != 0u64
+
+    while cur != PREFIX_SLOT_NONE {
+        let s = cur.to_u64()
+        if pool.metas.alive[s]
+            && pool.metas.ref_count[s] == 0u32
+            && pool.metas.lookahead_pin_mask[s] == 0u8
+        {
+            let is_leaf = pool.metas.child_count[s] == 0u16
+            let is_orphan = pool.metas.rooted[s] == 0u8
+            let same_wg = use_workload_arc && pool.metas.workload_group_hash[s] == workload_group_hash
+            let is_t1 = pool.metas.arc_tier[s] == 0u8
+
+            let rank: u8 = if is_leaf && is_orphan && same_wg {
+                0u8
+            } else if is_leaf && is_orphan {
+                1u8
+            } else if !use_workload_arc && is_leaf {
+                2u8
+            } else if is_leaf && same_wg && is_t1 {
+                2u8
+            } else if is_leaf && same_wg {
+                3u8
+            } else if is_leaf && is_t1 {
+                4u8
+            } else if is_leaf {
+                5u8
+            } else if is_orphan {
+                6u8
+            } else {
+                7u8
+            }
+
+            if rank < best_rank {
+                best_rank = rank
+                best_slot = cur
+                if rank == 0u8 {
+                    break
+                }
+            }
+        }
+        cur = pool.lru_links.prev_lru[s]
+    }
+    if best_slot == PREFIX_SLOT_NONE {
+        return .None
+    }
+
+    let evicted = remove_prefix_slot_inner(mut pool, best_slot, true)
+    .Some(evicted)
+}
+
+/// Evict the oldest unpinned (`alive && ref_count == 0 && lookahead_pin_mask == 0`) prefix entry
+/// using Leaf-First DAG + Unrooted-Orphan + ARC priority, returning `(entry_id, byte_size)`.
+@inline
+pub fn PrefixCachePool.evict_oldest_unpinned_with_bytes(mut pool: PrefixCachePool) -> Option<(u64, u64)> {
+    pool.evict_for_workload_with_bytes(0u64)
 }
 
 /// Evict the oldest unpinned (`alive && ref_count == 0`) prefix entry in O(1) (`0` heap allocs!).
@@ -826,6 +1208,8 @@ pub fn PrefixCachePool.lookup(
         let bidx = best_idx.to_u64()
         pool.tick += 1
         pool.metas.last_touch_tick[bidx] = pool.tick
+        // ARC frequency promotion: promote hit prefix from T1 recency (0) -> T2 frequent (1)!
+        pool.metas.arc_tier[bidx] = 1u8
         if pool.lru_head != best_idx {
             prefix_unlink_lru(mut pool, best_idx)
             prefix_push_lru_head(mut pool, best_idx)
@@ -1050,7 +1434,7 @@ pub struct HybridCheckpointEntry {
     pub generation: u32,
 }
 
-/// O(1)-memory online-thinned hybrid checkpoint ladder (`trex 20ae9be55`) backed by 64 B SoA
+/// O(1)-memory online-thinned hybrid checkpoint ladder backed by 64 B SoA
 /// `HybridCheckpointRow.SoA`: `retire()` thins in-place so `len() <= 2 * max_checkpoints` with `0`
 /// heap allocations through 10M+ tokens!
 pub struct OnlineThinnedCheckpointLadder {
@@ -1251,4 +1635,228 @@ pub fn OnlineThinnedCheckpointLadder.nearest_at_or_before(
         state_hash: ladder.checkpoints.state_hash[lo],
         generation: ladder.checkpoints.generation[lo],
     })
+}
+
+// ============================================================================
+// UTF-8-Preserving BPE Token-Boundary Respelling (`respell_tokens_to_cached_prefix`)
+// ============================================================================
+
+/// Outcome of UTF-8-preserving BPE token-boundary respelling against a cached prefix.
+@derive(Eq, Show)
+pub struct RespellOutcome {
+    pub applied: bool,
+    pub adopted_cached_tokens: u32,
+    pub replaced_prompt_tokens: u32,
+    pub tokens: Vec<i32>,
+    pub shifted_media_starts: Vec<u32>,
+    pub shifted_media_lens: Vec<u32>,
+}
+
+@inline(always)
+priv fn is_utf8_char_boundary_bytes(raw: [u8], pos: u64) -> bool {
+    if pos == 0u64 || pos == raw.len() {
+        return true
+    }
+    if pos > raw.len() {
+        return false
+    }
+    (raw[pos] & 0xC0u8) != 0x80u8
+}
+
+@inline
+priv fn common_utf8_boundary_prefix_len(a: [u8], b: [u8]) -> u64 {
+    let lim = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0u64
+    while i < lim && a[i] == b[i] {
+        i += 1u64
+    }
+    // Walk back off any partial multi-byte UTF-8 continuation bytes so we NEVER split a codepoint!
+    while i > 0u64 && !is_utf8_char_boundary_bytes(a, i) {
+        i -= 1u64
+    }
+    i
+}
+
+@inline
+priv fn token_idx_inside_media_span(tok_idx: u32, starts: [u32], lens: [u32]) -> bool {
+    let m = if starts.len() < lens.len() { starts.len() } else { lens.len() }
+    let i: u64 = 0u64
+    while i < m {
+        let s = starts[i]
+        let e = s + lens[i]
+        if tok_idx >= s && tok_idx < e {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// UTF-8-preserving BPE token-boundary respelling:
+/// Given decoded token UTF-8 byte-end offsets for a prompt and a candidate cached prefix,
+/// adopts the cached entry's token IDs wherever UTF-8 byte spans match identically on clean
+/// codepoint boundaries:
+/// - **Never crosses special tokens** unless both sides match the identical special token ID on
+///   the exact same byte span.
+/// - **Never splits or mutates media token spans** and returns `shifted_media_starts` adjusted in
+///   exact lockstep with any token-count delta introduced by respelling!
+/// - **Disabled on deterministic/greedy (`T==0`) or seeded runs** (`deterministic_or_seeded == true`)
+///   so exact reproducibility is never perturbed.
+pub fn respell_tokens_to_cached_prefix(
+    prompt_tokens: [i32],
+    prompt_byte_ends: [u32],
+    prompt_special_mask: [u8],
+    prompt_utf8: [u8],
+    cached_tokens: [i32],
+    cached_byte_ends: [u32],
+    cached_special_mask: [u8],
+    cached_utf8: [u8],
+    media_span_starts: [u32],
+    media_span_lens: [u32],
+    deterministic_or_seeded: bool,
+) -> RespellOutcome {
+    let noop_starts = media_span_starts.to_vec()
+    let noop_lens = media_span_lens.to_vec()
+    if deterministic_or_seeded
+        || prompt_tokens.is_empty()
+        || cached_tokens.is_empty()
+        || prompt_tokens.len() != prompt_byte_ends.len()
+        || prompt_tokens.len() != prompt_special_mask.len()
+        || cached_tokens.len() != cached_byte_ends.len()
+        || cached_tokens.len() != cached_special_mask.len()
+    {
+        return RespellOutcome {
+            applied: false,
+            adopted_cached_tokens: 0u32,
+            replaced_prompt_tokens: 0u32,
+            tokens: prompt_tokens.to_vec(),
+            shifted_media_starts: noop_starts,
+            shifted_media_lens: noop_lens,
+        }
+    }
+
+    let common_bytes = common_utf8_boundary_prefix_len(prompt_utf8, cached_utf8)
+    if common_bytes == 0u64 {
+        return RespellOutcome {
+            applied: false,
+            adopted_cached_tokens: 0u32,
+            replaced_prompt_tokens: 0u32,
+            tokens: prompt_tokens.to_vec(),
+            shifted_media_starts: noop_starts,
+            shifted_media_lens: noop_lens,
+        }
+    }
+
+    let existing_tok_match = common_prefix_len(prompt_tokens, cached_tokens).to_u64()
+    let plen = prompt_tokens.len()
+    let clen = cached_tokens.len()
+
+    // Two-pointer synchronized walk over monotonic UTF-8 byte-end offsets up to `common_bytes`.
+    // Stops immediately before any special-token mismatch or media-span mismatch!
+    let pi: u64 = 0u64
+    let ci: u64 = 0u64
+    let best_pi: u64 = 0u64
+    let best_ci: u64 = 0u64
+    let prev_p_end: u32 = 0u32
+    let prev_c_end: u32 = 0u32
+
+    while pi < plen && ci < clen {
+        let p_end = prompt_byte_ends[pi]
+        let c_end = cached_byte_ends[ci]
+        if p_end.to_u64() > common_bytes || c_end.to_u64() > common_bytes {
+            break
+        }
+        if p_end < prev_p_end || c_end < prev_c_end {
+            break
+        }
+
+        let p_spec = prompt_special_mask[pi] != 0u8
+        let c_spec = cached_special_mask[ci] != 0u8
+        let p_media = token_idx_inside_media_span(pi.to_u32(), media_span_starts, media_span_lens)
+
+        // Never respell through a special token or media span unless both sides are byte- and ID-aligned!
+        if p_spec || c_spec || p_media {
+            if p_spec == c_spec
+                && prev_p_end == prev_c_end
+                && p_end == c_end
+                && prompt_tokens[pi] == cached_tokens[ci]
+            {
+                prev_p_end = p_end
+                prev_c_end = c_end
+                pi += 1u64
+                ci += 1u64
+                if is_utf8_char_boundary_bytes(prompt_utf8, p_end.to_u64()) {
+                    best_pi = pi
+                    best_ci = ci
+                }
+                continue
+            }
+            break
+        }
+
+        if p_end == c_end {
+            prev_p_end = p_end
+            prev_c_end = c_end
+            pi += 1u64
+            ci += 1u64
+            if is_utf8_char_boundary_bytes(prompt_utf8, p_end.to_u64()) {
+                best_pi = pi
+                best_ci = ci
+            }
+        } else if p_end < c_end {
+            prev_p_end = p_end
+            pi += 1u64
+        } else {
+            prev_c_end = c_end
+            ci += 1u64
+        }
+    }
+
+    // Only apply respelling if it strictly extends cached token reuse beyond raw token prefix matching!
+    if best_ci <= existing_tok_match || best_ci == 0u64 {
+        return RespellOutcome {
+            applied: false,
+            adopted_cached_tokens: 0u32,
+            replaced_prompt_tokens: 0u32,
+            tokens: prompt_tokens.to_vec(),
+            shifted_media_starts: noop_starts,
+            shifted_media_lens: noop_lens,
+        }
+    }
+
+    let out_toks: Vec<i32> = Vec.with_capacity(best_ci + (plen - best_pi))
+    let k: u64 = 0u64
+    while k < best_ci {
+        out_toks.push(cached_tokens[k])
+        k += 1u64
+    }
+    let r = best_pi
+    while r < plen {
+        out_toks.push(prompt_tokens[r])
+        r += 1u64
+    }
+
+    // Shift every media span starting at or after `best_pi` in exact lockstep with `(best_ci - best_pi)`!
+    let delta_i64 = best_ci.to_i64() - best_pi.to_i64()
+    let shifted_starts: Vec<u32> = Vec.with_capacity(media_span_starts.len())
+    let mi: u64 = 0u64
+    while mi < media_span_starts.len() {
+        let orig = media_span_starts[mi]
+        if orig.to_u64() >= best_pi {
+            let shifted = orig.to_i64() + delta_i64
+            shifted_starts.push(if shifted < 0i64 { 0u32 } else { shifted.to_u32() })
+        } else {
+            shifted_starts.push(orig)
+        }
+        mi += 1u64
+    }
+
+    RespellOutcome {
+        applied: true,
+        adopted_cached_tokens: best_ci.to_u32(),
+        replaced_prompt_tokens: best_pi.to_u32(),
+        tokens: out_toks,
+        shifted_media_starts: shifted_starts,
+        shifted_media_lens: noop_lens,
+    }
 }
