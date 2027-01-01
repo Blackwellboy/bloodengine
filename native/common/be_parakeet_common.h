@@ -34,6 +34,11 @@
 #else
 #define BE_HAS_HOST_NEON 0
 #endif
+#if defined(__aarch64__) && !defined(__CUDA_ARCH__) && !BE_HAS_HOST_NEON
+#define BE_HAS_HOST_NEON_ASM 1
+#else
+#define BE_HAS_HOST_NEON_ASM 0
+#endif
 
 struct BeWavAudio {
     uint32_t sample_rate = 16000;
@@ -483,6 +488,46 @@ struct BeParakeetTdtDecoder {
         float acc = vaddvq_f32(vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3)));
         for (; j < n; ++j) acc = fmaf(w[j], x[j], acc);
         return acc;
+#elif BE_HAS_HOST_NEON_ASM
+        float acc = 0.0f;
+        uint32_t j = 0;
+        if (n >= 16u) {
+            const uint32_t n16 = n & ~15u;
+            const float* wp = w;
+            const float* xp = x;
+            const float* wend = w + n16;
+            float* acc_p = &acc;
+            asm volatile(
+                "movi v0.4s, #0\n"
+                "movi v1.4s, #0\n"
+                "movi v2.4s, #0\n"
+                "movi v3.4s, #0\n"
+                "1:\n"
+                "ldp q4, q5, [%[wp]], #32\n"
+                "ldp q6, q7, [%[wp]], #32\n"
+                "ldp q16, q17, [%[xp]], #32\n"
+                "ldp q18, q19, [%[xp]], #32\n"
+                "fmla v0.4s, v4.4s, v16.4s\n"
+                "fmla v1.4s, v5.4s, v17.4s\n"
+                "fmla v2.4s, v6.4s, v18.4s\n"
+                "fmla v3.4s, v7.4s, v19.4s\n"
+                "cmp %[wp], %[wend]\n"
+                "b.lo 1b\n"
+                "fadd v0.4s, v0.4s, v1.4s\n"
+                "fadd v2.4s, v2.4s, v3.4s\n"
+                "fadd v0.4s, v0.4s, v2.4s\n"
+                "faddp v0.4s, v0.4s, v0.4s\n"
+                "faddp s0, v0.2s\n"
+                "str s0, [%[acc_p]]\n"
+                : [wp] "+r"(wp), [xp] "+r"(xp)
+                : [wend] "r"(wend), [acc_p] "r"(acc_p)
+                : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
+                  "v16", "v17", "v18", "v19", "cc", "memory"
+            );
+            j = n16;
+        }
+        for (; j < n; ++j) acc = fmaf(w[j], x[j], acc);
+        return acc;
 #else
         float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
         float s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
@@ -527,6 +572,65 @@ struct BeParakeetTdtDecoder {
             out[2] = fmaf(w2[j], x[j], out[2]);
             out[3] = fmaf(w3[j], x[j], out[3]);
         }
+#elif BE_HAS_HOST_NEON_ASM
+        out[0] = 0.0f; out[1] = 0.0f; out[2] = 0.0f; out[3] = 0.0f;
+        uint32_t j = 0;
+        if (n >= 8u) {
+            const uint32_t n8 = n & ~7u;
+            const float* wp0 = w0;
+            const float* wp1 = w1;
+            const float* wp2 = w2;
+            const float* wp3 = w3;
+            const float* xp = x;
+            const float* xend = x + n8;
+            float* outp = out;
+            asm volatile(
+                "movi v0.4s, #0\n"
+                "movi v1.4s, #0\n"
+                "movi v2.4s, #0\n"
+                "movi v3.4s, #0\n"
+                "movi v4.4s, #0\n"
+                "movi v5.4s, #0\n"
+                "movi v6.4s, #0\n"
+                "movi v7.4s, #0\n"
+                "1:\n"
+                "ldp q16, q17, [%[xp]], #32\n"
+                "ldp q18, q19, [%[wp0]], #32\n"
+                "ldp q20, q21, [%[wp1]], #32\n"
+                "fmla v0.4s, v18.4s, v16.4s\n"
+                "fmla v1.4s, v19.4s, v17.4s\n"
+                "ldp q22, q23, [%[wp2]], #32\n"
+                "fmla v2.4s, v20.4s, v16.4s\n"
+                "fmla v3.4s, v21.4s, v17.4s\n"
+                "ldp q24, q25, [%[wp3]], #32\n"
+                "fmla v4.4s, v22.4s, v16.4s\n"
+                "fmla v5.4s, v23.4s, v17.4s\n"
+                "fmla v6.4s, v24.4s, v16.4s\n"
+                "fmla v7.4s, v25.4s, v17.4s\n"
+                "cmp %[xp], %[xend]\n"
+                "b.lo 1b\n"
+                "fadd v0.4s, v0.4s, v1.4s\n"
+                "fadd v2.4s, v2.4s, v3.4s\n"
+                "fadd v4.4s, v4.4s, v5.4s\n"
+                "fadd v6.4s, v6.4s, v7.4s\n"
+                "faddp v0.4s, v0.4s, v2.4s\n"
+                "faddp v4.4s, v4.4s, v6.4s\n"
+                "faddp v0.4s, v0.4s, v4.4s\n"
+                "str q0, [%[outp]]\n"
+                : [wp0] "+r"(wp0), [wp1] "+r"(wp1), [wp2] "+r"(wp2), [wp3] "+r"(wp3), [xp] "+r"(xp)
+                : [xend] "r"(xend), [outp] "r"(outp)
+                : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
+                  "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25",
+                  "cc", "memory"
+            );
+            j = n8;
+        }
+        for (; j < n; ++j) {
+            out[0] = fmaf(w0[j], x[j], out[0]);
+            out[1] = fmaf(w1[j], x[j], out[1]);
+            out[2] = fmaf(w2[j], x[j], out[2]);
+            out[3] = fmaf(w3[j], x[j], out[3]);
+        }
 #else
         float a0 = 0.0f, b0 = 0.0f, c0 = 0.0f, d0 = 0.0f;
         float a1 = 0.0f, b1 = 0.0f, c1 = 0.0f, d1 = 0.0f;
@@ -555,7 +659,18 @@ struct BeParakeetTdtDecoder {
 
     void lstm_step(int l, const float* x, float* h, float* c, float* gates) const {
         const uint32_t H = pred_h, G = 4u * H;
-        for (uint32_t g = 0; g < G; ++g) {
+        uint32_t g = 0;
+        for (; g + 4u <= G; g += 4u) {
+            const size_t base = static_cast<size_t>(g) * H;
+            float dx[4], dh[4];
+            dot4_f32(&wx[l][base], &wx[l][base + H], &wx[l][base + 2u * H], &wx[l][base + 3u * H], x, H, dx);
+            dot4_f32(&wh[l][base], &wh[l][base + H], &wh[l][base + 2u * H], &wh[l][base + 3u * H], h, H, dh);
+            gates[g + 0u] = bias[l][g + 0u] + dx[0] + dh[0];
+            gates[g + 1u] = bias[l][g + 1u] + dx[1] + dh[1];
+            gates[g + 2u] = bias[l][g + 2u] + dx[2] + dh[2];
+            gates[g + 3u] = bias[l][g + 3u] + dx[3] + dh[3];
+        }
+        for (; g < G; ++g) {
             const float* wxr = &wx[l][static_cast<size_t>(g) * H];
             const float* whr = &wh[l][static_cast<size_t>(g) * H];
             gates[g] = bias[l][g] + dot_f32(wxr, x, H) + dot_f32(whr, h, H);
@@ -586,7 +701,19 @@ struct BeParakeetTdtDecoder {
             }
             lstm_step(0, inp.data(), h0.data(), c0.data(), gates.data());
             lstm_step(1, h0.data(), h1.data(), c1.data(), gates.data());
-            for (uint32_t o = 0; o < joint_h; ++o) {
+            uint32_t o = 0;
+            for (; o + 4u <= joint_h; o += 4u) {
+                const size_t base = static_cast<size_t>(o) * pred_h;
+                float d4[4];
+                dot4_f32(&pred_w[base], &pred_w[base + pred_h],
+                         &pred_w[base + 2u * pred_h], &pred_w[base + 3u * pred_h],
+                         h1.data(), pred_h, d4);
+                pred_proj[o + 0u] = pred_b[o + 0u] + d4[0];
+                pred_proj[o + 1u] = pred_b[o + 1u] + d4[1];
+                pred_proj[o + 2u] = pred_b[o + 2u] + d4[2];
+                pred_proj[o + 3u] = pred_b[o + 3u] + d4[3];
+            }
+            for (; o < joint_h; ++o) {
                 const float* wr = &pred_w[static_cast<size_t>(o) * pred_h];
                 pred_proj[o] = pred_b[o] + dot_f32(wr, h1.data(), pred_h);
             }

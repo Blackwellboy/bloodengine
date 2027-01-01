@@ -12,7 +12,10 @@
  * Licensed under the MIT License.
  */
 #include "../common/be_parakeet_common.h"
+#include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#include <cublasLt.h>
+#include <dlfcn.h>
 #include "be_quant_math.cuh"
 #include <chrono>
 
@@ -328,16 +331,224 @@ static __global__ __launch_bounds__(256, 4) void k_a_dwconv_bn_silu(
     BE_PDL_TAIL();
 }
 
+static __global__ __launch_bounds__(256, 4) void k_a_f32_to_bf16(
+    const float* __restrict__ src, __nv_bfloat16* __restrict__ dst, size_t n)
+{
+    BE_PDL_ENTRY();
+    const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    const bool vec4 = ((n & 3u) == 0u) &&
+                      ((reinterpret_cast<uintptr_t>(src) & 15ULL) == 0ULL) &&
+                      ((reinterpret_cast<uintptr_t>(dst) & 7ULL) == 0ULL);
+    if (vec4) {
+        const size_t n4 = n >> 2u;
+        uint2* dst2 = reinterpret_cast<uint2*>(dst);
+        for (size_t i = tid; i < n4; i += stride) {
+            const float4 v = audio_ld_f4_stream(src, i);
+            uint2 out2;
+            out2.x = bloodengine::cuda_math::pack_bf16x2_u32(v.x, v.y);
+            out2.y = bloodengine::cuda_math::pack_bf16x2_u32(v.z, v.w);
+            dst2[i] = out2;
+        }
+    } else {
+        for (size_t i = tid; i < n; i += stride) {
+            dst[i] = bloodengine::cuda_math::f32_to_bf16_rn_exact(src[i]);
+        }
+    }
+    BE_PDL_TAIL();
+}
+
+static __global__ __launch_bounds__(256, 4) void k_a_bf16_to_f32(
+    const __nv_bfloat16* __restrict__ src, float* __restrict__ dst, size_t n)
+{
+    BE_PDL_ENTRY();
+    const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    for (size_t i = tid; i < n; i += stride) {
+        dst[i] = bloodengine::cuda_math::bf16_to_f32_exact(src[i]);
+    }
+    BE_PDL_TAIL();
+}
+
+static __global__ __launch_bounds__(256, 4) void k_a_bias_silu_f32(
+    float* __restrict__ y, const float* __restrict__ b, uint32_t M, uint32_t N, uint32_t act)
+{
+    BE_PDL_ENTRY();
+    const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    const size_t tot = static_cast<size_t>(M) * N;
+    const bool vec4 = ((N & 3u) == 0u) &&
+                      ((reinterpret_cast<uintptr_t>(y) & 15ULL) == 0ULL) &&
+                      (!b || ((reinterpret_cast<uintptr_t>(b) & 15ULL) == 0ULL));
+    if (vec4) {
+        const uint32_t n4 = N >> 2u;
+        const size_t tot4 = static_cast<size_t>(M) * n4;
+        float4* y4 = reinterpret_cast<float4*>(y);
+        for (size_t i = tid; i < tot4; i += stride) {
+            float4 v = y4[i];
+            if (b) {
+                const uint32_t c4 = static_cast<uint32_t>(i % n4);
+                const float4 bv = audio_ld_f4_stream(b, c4);
+                v.x += bv.x; v.y += bv.y; v.z += bv.z; v.w += bv.w;
+            }
+            if (act == 1u) {
+                v.x = silu_d(v.x); v.y = silu_d(v.y); v.z = silu_d(v.z); v.w = silu_d(v.w);
+            }
+            y4[i] = v;
+        }
+    } else {
+        for (size_t i = tid; i < tot; i += stride) {
+            float v = y[i] + (b ? __ldg(&b[i % N]) : 0.0f);
+            if (act == 1u) v = silu_d(v);
+            y[i] = v;
+        }
+    }
+    BE_PDL_TAIL();
+}
+
+/* Dynamic cuBLASLt loader so be_audio_cli runs Blackwell BF16 Tensor-Core GEMMs without extra CMake link flags. */
+struct AudioCublasLt {
+    using fn_create_t    = cublasStatus_t (*)(cublasLtHandle_t*);
+    using fn_destroy_t   = cublasStatus_t (*)(cublasLtHandle_t);
+    using fn_md_create_t = cublasStatus_t (*)(cublasLtMatmulDesc_t*, cublasComputeType_t, cudaDataType_t);
+    using fn_md_dest_t   = cublasStatus_t (*)(cublasLtMatmulDesc_t);
+    using fn_md_set_t    = cublasStatus_t (*)(cublasLtMatmulDesc_t, cublasLtMatmulDescAttributes_t, const void*, size_t);
+    using fn_ml_create_t = cublasStatus_t (*)(cublasLtMatrixLayout_t*, cudaDataType_t, uint64_t, uint64_t, int64_t);
+    using fn_ml_dest_t   = cublasStatus_t (*)(cublasLtMatrixLayout_t);
+    using fn_pr_create_t = cublasStatus_t (*)(cublasLtMatmulPreference_t*);
+    using fn_pr_dest_t   = cublasStatus_t (*)(cublasLtMatmulPreference_t);
+    using fn_pr_set_t    = cublasStatus_t (*)(cublasLtMatmulPreference_t, cublasLtMatmulPreferenceAttributes_t, const void*, size_t);
+    using fn_heur_t      = cublasStatus_t (*)(cublasLtHandle_t, cublasLtMatmulDesc_t, cublasLtMatrixLayout_t,
+                                              cublasLtMatrixLayout_t, cublasLtMatrixLayout_t, cublasLtMatrixLayout_t,
+                                              cublasLtMatmulPreference_t, int, cublasLtMatmulHeuristicResult_t*, int*);
+    using fn_matmul_t    = cublasStatus_t (*)(cublasLtHandle_t, cublasLtMatmulDesc_t, const void*,
+                                              const void*, cublasLtMatrixLayout_t, const void*, cublasLtMatrixLayout_t,
+                                              const void*, const void*, cublasLtMatrixLayout_t, void*, cublasLtMatrixLayout_t,
+                                              const cublasLtMatmulAlgo_t*, void*, size_t, cudaStream_t);
+
+    void* dl = nullptr;
+    cublasLtHandle_t handle = nullptr;
+    void* ws = nullptr;
+    size_t ws_bytes = 32ULL << 20;
+    bool ok = false;
+
+    fn_create_t    p_create    = nullptr;
+    fn_destroy_t   p_destroy   = nullptr;
+    fn_md_create_t p_md_create = nullptr;
+    fn_md_dest_t   p_md_dest   = nullptr;
+    fn_md_set_t    p_md_set    = nullptr;
+    fn_ml_create_t p_ml_create = nullptr;
+    fn_ml_dest_t   p_ml_dest   = nullptr;
+    fn_pr_create_t p_pr_create = nullptr;
+    fn_pr_dest_t   p_pr_dest   = nullptr;
+    fn_pr_set_t    p_pr_set    = nullptr;
+    fn_heur_t      p_heur      = nullptr;
+    fn_matmul_t    p_matmul    = nullptr;
+
+    void init() {
+        if (const char* dis = std::getenv("BE_AUDIO_NO_CUBLASLT"); dis != nullptr && dis[0] != '\0' && dis[0] != '0') {
+            return;
+        }
+        static const char* kCandidates[] = {
+            "libcublasLt.so",
+            "libcublasLt.so.13",
+            "libcublasLt.so.12",
+            "/usr/local/cuda/lib64/libcublasLt.so",
+            "/usr/local/cuda/targets/sbsa-linux/lib/libcublasLt.so",
+        };
+        for (const char* name : kCandidates) {
+            dl = dlopen(name, RTLD_LAZY);
+            if (dl) break;
+        }
+        if (!dl) return;
+        p_create    = reinterpret_cast<fn_create_t>(dlsym(dl, "cublasLtCreate"));
+        p_destroy   = reinterpret_cast<fn_destroy_t>(dlsym(dl, "cublasLtDestroy"));
+        p_md_create = reinterpret_cast<fn_md_create_t>(dlsym(dl, "cublasLtMatmulDescCreate"));
+        p_md_dest   = reinterpret_cast<fn_md_dest_t>(dlsym(dl, "cublasLtMatmulDescDestroy"));
+        p_md_set    = reinterpret_cast<fn_md_set_t>(dlsym(dl, "cublasLtMatmulDescSetAttribute"));
+        p_ml_create = reinterpret_cast<fn_ml_create_t>(dlsym(dl, "cublasLtMatrixLayoutCreate"));
+        p_ml_dest   = reinterpret_cast<fn_ml_dest_t>(dlsym(dl, "cublasLtMatrixLayoutDestroy"));
+        p_pr_create = reinterpret_cast<fn_pr_create_t>(dlsym(dl, "cublasLtMatmulPreferenceCreate"));
+        p_pr_dest   = reinterpret_cast<fn_pr_dest_t>(dlsym(dl, "cublasLtMatmulPreferenceDestroy"));
+        p_pr_set    = reinterpret_cast<fn_pr_set_t>(dlsym(dl, "cublasLtMatmulPreferenceSetAttribute"));
+        p_heur      = reinterpret_cast<fn_heur_t>(dlsym(dl, "cublasLtMatmulAlgoGetHeuristic"));
+        p_matmul    = reinterpret_cast<fn_matmul_t>(dlsym(dl, "cublasLtMatmul"));
+        if (!p_create || !p_destroy || !p_md_create || !p_md_dest || !p_md_set ||
+            !p_ml_create || !p_ml_dest || !p_pr_create || !p_pr_dest || !p_pr_set ||
+            !p_heur || !p_matmul) {
+            return;
+        }
+        if (p_create(&handle) != CUBLAS_STATUS_SUCCESS) return;
+        if (cudaMalloc(&ws, ws_bytes) != cudaSuccess) {
+            ws = nullptr;
+            ws_bytes = 0;
+        }
+        ok = true;
+    }
+
+    ~AudioCublasLt() {
+        if (ws) cudaFree(ws);
+        if (handle && p_destroy) p_destroy(handle);
+        if (dl) dlclose(dl);
+    }
+
+    bool matmul_bf16_f32(
+        const __nv_bfloat16* w_nk, const __nv_bfloat16* x_mk, float* y_mn,
+        uint32_t M, uint32_t N, uint32_t K, float alpha, float beta, cudaStream_t stream) const
+    {
+        if (!ok || M == 0u || N == 0u || K == 0u) return false;
+        cublasLtMatmulDesc_t op = nullptr;
+        cublasLtMatrixLayout_t a_desc = nullptr, b_desc = nullptr, c_desc = nullptr;
+        cublasLtMatmulPreference_t pref = nullptr;
+        cublasOperation_t trans_a = CUBLAS_OP_T, trans_b = CUBLAS_OP_N;
+        if (p_md_create(&op, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) return false;
+        p_md_set(op, CUBLASLT_MATMUL_DESC_TRANSA, &trans_a, sizeof(trans_a));
+        p_md_set(op, CUBLASLT_MATMUL_DESC_TRANSB, &trans_b, sizeof(trans_b));
+        p_ml_create(&a_desc, CUDA_R_16BF, K, N, K);
+        p_ml_create(&b_desc, CUDA_R_16BF, K, M, K);
+        p_ml_create(&c_desc, CUDA_R_32F,  N, M, N);
+        p_pr_create(&pref);
+        p_pr_set(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes, sizeof(ws_bytes));
+        cublasLtMatmulHeuristicResult_t heur{};
+        int ret_cnt = 0;
+        cublasStatus_t st = p_heur(handle, op, a_desc, b_desc, c_desc, c_desc, pref, 1, &heur, &ret_cnt);
+        bool ran = false;
+        if (st == CUBLAS_STATUS_SUCCESS && ret_cnt > 0) {
+            st = p_matmul(handle, op, &alpha, w_nk, a_desc, x_mk, b_desc, &beta,
+                          y_mn, c_desc, y_mn, c_desc, &heur.algo, ws, ws_bytes, stream);
+            ran = (st == CUBLAS_STATUS_SUCCESS);
+        }
+        p_pr_dest(pref);
+        p_ml_dest(a_desc);
+        p_ml_dest(b_desc);
+        p_ml_dest(c_desc);
+        p_md_dest(op);
+        return ran;
+    }
+};
+
+struct AudioLinWeight {
+    const __nv_bfloat16* d_bf16 = nullptr;
+    const float*         d_f32  = nullptr;
+};
+
 } // namespace bloodengine::spark::audio
 
 struct CudaConfLayer {
-    float *nff1_w, *nff1_b, *ff1_w1, *ff1_w2;
-    float *natt_w, *natt_b, *q_w, *k_w, *v_w, *pos_w, *o_w, *bu, *bv;
-    float *nconv_w, *nconv_b, *pw1_w, *dw_w, *bn_sc, *bn_sh, *pw2_w;
-    float *nff2_w, *nff2_b, *ff2_w1, *ff2_w2;
+    float *nff1_w, *nff1_b;
+    bloodengine::spark::audio::AudioLinWeight ff1_w1, ff1_w2;
+    float *natt_w, *natt_b;
+    bloodengine::spark::audio::AudioLinWeight q_w, k_w, v_w, pos_w, o_w;
+    float *bu, *bv;
+    float *nconv_w, *nconv_b;
+    bloodengine::spark::audio::AudioLinWeight pw1_w, pw2_w;
+    float *dw_w, *bn_sc, *bn_sh;
+    float *nff2_w, *nff2_b;
+    bloodengine::spark::audio::AudioLinWeight ff2_w1, ff2_w2;
     float *nout_w, *nout_b;
 };
 
+#ifndef BE_AUDIO_NO_MAIN
 int main(int argc, char** argv) {
     using namespace bloodengine::spark::audio;
     std::string model_dir, wav_path;
@@ -355,6 +566,8 @@ int main(int argc, char** argv) {
     cudaGetDeviceProperties(&prop, 0);
     const bool audio_pdl_on = audio_pdl_enabled(prop);
     const cudaStream_t stream = nullptr;
+    AudioCublasLt lt;
+    lt.init();
 
     auto t_ld0 = std::chrono::steady_clock::now();
     BeAudioSafetensors st;
@@ -371,14 +584,41 @@ int main(int argc, char** argv) {
         wt_bytes += v.size() * 4;
         return d;
     };
+    auto up_lin = [&](const std::string& name) -> AudioLinWeight {
+        std::vector<float> v;
+        if (!st.read_f32(name, v)) { fprintf(stderr, "Missing tensor: %s\n", name.c_str()); exit(1); }
+        AudioLinWeight w{};
+        if (lt.ok) {
+            std::vector<__nv_bfloat16> bf(v.size());
+            for (size_t i = 0; i < v.size(); ++i) {
+                bf[i] = bloodengine::cuda_math::f32_to_bf16_rn_exact(v[i]);
+            }
+            __nv_bfloat16* d = nullptr;
+            cudaMalloc(&d, bf.size() * sizeof(__nv_bfloat16));
+            cudaMemcpy(d, bf.data(), bf.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice);
+            allocs.push_back(d);
+            wt_bytes += bf.size() * sizeof(__nv_bfloat16);
+            w.d_bf16 = d;
+        } else {
+            float* d = nullptr;
+            cudaMalloc(&d, v.size() * 4);
+            cudaMemcpy(d, v.data(), v.size() * 4, cudaMemcpyHostToDevice);
+            allocs.push_back(d);
+            wt_bytes += v.size() * 4;
+            w.d_f32 = d;
+        }
+        return w;
+    };
 
     float *c0_w = up_f32("encoder.pre_encode.conv.0.weight"), *c0_b = up_f32("encoder.pre_encode.conv.0.bias");
     float *c2_w = up_f32("encoder.pre_encode.conv.2.weight"), *c2_b = up_f32("encoder.pre_encode.conv.2.bias");
     float *c3_w = up_f32("encoder.pre_encode.conv.3.weight"), *c3_b = up_f32("encoder.pre_encode.conv.3.bias");
     float *c5_w = up_f32("encoder.pre_encode.conv.5.weight"), *c5_b = up_f32("encoder.pre_encode.conv.5.bias");
     float *c6_w = up_f32("encoder.pre_encode.conv.6.weight"), *c6_b = up_f32("encoder.pre_encode.conv.6.bias");
-    float *sub_w = up_f32("encoder.pre_encode.out.weight"),   *sub_b = up_f32("encoder.pre_encode.out.bias");
-    float *jenc_w = up_f32("joint.enc.weight"),               *jenc_b = up_f32("joint.enc.bias");
+    AudioLinWeight sub_w = up_lin("encoder.pre_encode.out.weight");
+    float *sub_b = up_f32("encoder.pre_encode.out.bias");
+    AudioLinWeight jenc_w = up_lin("joint.enc.weight");
+    float *jenc_b = up_f32("joint.enc.bias");
 
     const uint32_t L = 24, D = 1024, FF = 4096, H = 8, Hd = 128, K_conv = 9, JD = 640;
     std::vector<CudaConfLayer> layers(L);
@@ -386,15 +626,15 @@ int main(int argc, char** argv) {
         std::string lp = "encoder.layers." + std::to_string(i);
         auto& ly = layers[i];
         ly.nff1_w = up_f32(lp + ".norm_feed_forward1.weight"); ly.nff1_b = up_f32(lp + ".norm_feed_forward1.bias");
-        ly.ff1_w1 = up_f32(lp + ".feed_forward1.linear1.weight"); ly.ff1_w2 = up_f32(lp + ".feed_forward1.linear2.weight");
+        ly.ff1_w1 = up_lin(lp + ".feed_forward1.linear1.weight"); ly.ff1_w2 = up_lin(lp + ".feed_forward1.linear2.weight");
         ly.natt_w = up_f32(lp + ".norm_self_att.weight"); ly.natt_b = up_f32(lp + ".norm_self_att.bias");
-        ly.q_w = up_f32(lp + ".self_attn.linear_q.weight"); ly.k_w = up_f32(lp + ".self_attn.linear_k.weight");
-        ly.v_w = up_f32(lp + ".self_attn.linear_v.weight"); ly.pos_w = up_f32(lp + ".self_attn.linear_pos.weight");
-        ly.o_w = up_f32(lp + ".self_attn.linear_out.weight");
+        ly.q_w = up_lin(lp + ".self_attn.linear_q.weight"); ly.k_w = up_lin(lp + ".self_attn.linear_k.weight");
+        ly.v_w = up_lin(lp + ".self_attn.linear_v.weight"); ly.pos_w = up_lin(lp + ".self_attn.linear_pos.weight");
+        ly.o_w = up_lin(lp + ".self_attn.linear_out.weight");
         ly.bu = up_f32(lp + ".self_attn.pos_bias_u"); ly.bv = up_f32(lp + ".self_attn.pos_bias_v");
         ly.nconv_w = up_f32(lp + ".norm_conv.weight"); ly.nconv_b = up_f32(lp + ".norm_conv.bias");
-        ly.pw1_w = up_f32(lp + ".conv.pointwise_conv1.weight"); ly.dw_w = up_f32(lp + ".conv.depthwise_conv.weight");
-        ly.pw2_w = up_f32(lp + ".conv.pointwise_conv2.weight");
+        ly.pw1_w = up_lin(lp + ".conv.pointwise_conv1.weight"); ly.dw_w = up_f32(lp + ".conv.depthwise_conv.weight");
+        ly.pw2_w = up_lin(lp + ".conv.pointwise_conv2.weight");
 
         std::vector<float> bnw, bnb, bnm, bnv, sc(D), sh(D);
         st.read_f32(lp + ".conv.batch_norm.weight", bnw); st.read_f32(lp + ".conv.batch_norm.bias", bnb);
@@ -408,7 +648,7 @@ int main(int argc, char** argv) {
         cudaMalloc(&ly.bn_sh, D * 4); cudaMemcpy(ly.bn_sh, sh.data(), D * 4, cudaMemcpyHostToDevice); allocs.push_back(ly.bn_sh);
 
         ly.nff2_w = up_f32(lp + ".norm_feed_forward2.weight"); ly.nff2_b = up_f32(lp + ".norm_feed_forward2.bias");
-        ly.ff2_w1 = up_f32(lp + ".feed_forward2.linear1.weight"); ly.ff2_w2 = up_f32(lp + ".feed_forward2.linear2.weight");
+        ly.ff2_w1 = up_lin(lp + ".feed_forward2.linear1.weight"); ly.ff2_w2 = up_lin(lp + ".feed_forward2.linear2.weight");
         ly.nout_w = up_f32(lp + ".norm_out.weight"); ly.nout_b = up_f32(lp + ".norm_out.bias");
     }
     BeParakeetTdtDecoder tdt;
@@ -455,6 +695,26 @@ int main(int argc, char** argv) {
     float *d_att = d_alloc(static_cast<size_t>(T3) * D * 4);
     float *d_jenc = d_alloc(static_cast<size_t>(valid_sub) * JD * 4);
 
+    const size_t x_bf16_elems = std::max(static_cast<size_t>(T3) * FF, static_cast<size_t>(T_rel) * D);
+    __nv_bfloat16* d_x_bf16 = nullptr;
+    __nv_bfloat16* d_pos_bf16 = nullptr;
+    float* d_w_fallback = nullptr;
+    if (lt.ok) {
+        cudaMalloc(&d_x_bf16, x_bf16_elems * sizeof(__nv_bfloat16));
+        allocs.push_back(d_x_bf16);
+        cudaMalloc(&d_pos_bf16, static_cast<size_t>(T_rel) * D * sizeof(__nv_bfloat16));
+        allocs.push_back(d_pos_bf16);
+    }
+
+    auto to_bf16 = [&](const float* src, __nv_bfloat16* dst, size_t n) {
+        const size_t work = ((n & 3u) == 0u) ? (n >> 2u) : n;
+        be_launch_pdl(stream, dim3(static_cast<uint32_t>((work + 255ULL) / 256ULL)), dim3(256u), 0,
+                      audio_pdl_on, k_a_f32_to_bf16, src, dst, n);
+    };
+    if (lt.ok) {
+        to_bf16(d_pos, d_pos_bf16, static_cast<size_t>(T_rel) * D);
+    }
+
     auto run_c2d = [&](const float* inb, const float* wb, const float* bb, float* outb,
                        uint32_t ti, uint32_t wi, uint32_t ci, uint32_t to, uint32_t wo, uint32_t co, uint32_t dw, uint32_t rl) {
         dim3 blk(32u, 4u, 1u);
@@ -468,10 +728,46 @@ int main(int argc, char** argv) {
         be_launch_pdl(stream, grd, blk, 0, audio_pdl_on, k_a_pw2d_relu,
                       inb, wb, bb, outb, T, W, 256u, tr);
     };
-    auto run_lin = [&](const float* wb, const float* bb, const float* xb, float* yb,
-                       uint32_t M, uint32_t N, uint32_t K, uint32_t act, float rsc) {
+    auto run_lin_bf16_in = [&](const AudioLinWeight& w, const float* bb, const float* xb_f32,
+                               const __nv_bfloat16* xb_bf16, float* yb,
+                               uint32_t M, uint32_t N, uint32_t K, uint32_t act, float rsc) {
+        const bool can_lt = lt.ok && w.d_bf16 != nullptr && M >= 4u && ((K & 7u) == 0u) && ((N & 3u) == 0u) &&
+                            !(rsc > 0.0f && (bb != nullptr || act != 0u));
+        if (can_lt) {
+            const __nv_bfloat16* x_in = xb_bf16;
+            if (!x_in) {
+                to_bf16(xb_f32, d_x_bf16, static_cast<size_t>(M) * K);
+                x_in = d_x_bf16;
+            }
+            const float alpha = (rsc > 0.0f) ? rsc : 1.0f;
+            const float beta  = (rsc > 0.0f) ? 1.0f : 0.0f;
+            if (lt.matmul_bf16_f32(w.d_bf16, x_in, yb, M, N, K, alpha, beta, stream)) {
+                if (bb != nullptr || act != 0u) {
+                    const size_t tot = static_cast<size_t>(M) * N;
+                    const size_t work = ((N & 3u) == 0u) ? (tot >> 2u) : tot;
+                    be_launch_pdl(stream, dim3(static_cast<uint32_t>((work + 255ULL) / 256ULL)), dim3(256u), 0,
+                                  audio_pdl_on, k_a_bias_silu_f32, yb, bb, M, N, act);
+                }
+                return;
+            }
+        }
+        const float* wf = w.d_f32;
+        if (!wf && w.d_bf16 != nullptr) {
+            if (!d_w_fallback) {
+                cudaMalloc(&d_w_fallback, static_cast<size_t>(FF) * D * sizeof(float));
+                allocs.push_back(d_w_fallback);
+            }
+            const size_t wn = static_cast<size_t>(N) * K;
+            be_launch_pdl(stream, dim3(static_cast<uint32_t>((wn + 255ULL) / 256ULL)), dim3(256u), 0,
+                          audio_pdl_on, k_a_bf16_to_f32, w.d_bf16, d_w_fallback, wn);
+            wf = d_w_fallback;
+        }
         be_launch_pdl(stream, dim3((N + 3u) / 4u, (M + 7u) / 8u, 1u), dim3(128u), 0, audio_pdl_on,
-                      k_a_linear_f32, wb, bb, xb, yb, M, N, K, act, rsc);
+                      k_a_linear_f32, wf, bb, xb_f32, yb, M, N, K, act, rsc);
+    };
+    auto run_lin = [&](const AudioLinWeight& w, const float* bb, const float* xb, float* yb,
+                       uint32_t M, uint32_t N, uint32_t K, uint32_t act, float rsc) {
+        run_lin_bf16_in(w, bb, xb, nullptr, yb, M, N, K, act, rsc);
     };
     auto run_ln = [&](const float* xb, const float* wb, const float* bb, float* yb, uint32_t M) {
         be_launch_pdl(stream, dim3(M), dim3(256u), 0, audio_pdl_on,
@@ -492,10 +788,15 @@ int main(int argc, char** argv) {
         run_lin(ly.ff1_w2, nullptr, d_ff,   d_x,  valid_sub, D, FF, 0u, 0.5f);
 
         run_ln(d_x, ly.natt_w, ly.natt_b, d_norm, valid_sub);
-        run_lin(ly.q_w,   nullptr, d_norm, d_q, valid_sub, D, D, 0u, 0.0f);
-        run_lin(ly.k_w,   nullptr, d_norm, d_k, valid_sub, D, D, 0u, 0.0f);
-        run_lin(ly.v_w,   nullptr, d_norm, d_v, valid_sub, D, D, 0u, 0.0f);
-        run_lin(ly.pos_w, nullptr, d_pos,  d_r, T_rel,     D, D, 0u, 0.0f);
+        const __nv_bfloat16* norm_bf16 = nullptr;
+        if (lt.ok && valid_sub >= 4u) {
+            to_bf16(d_norm, d_x_bf16, static_cast<size_t>(valid_sub) * D);
+            norm_bf16 = d_x_bf16;
+        }
+        run_lin_bf16_in(ly.q_w,   nullptr, d_norm, norm_bf16,  d_q, valid_sub, D, D, 0u, 0.0f);
+        run_lin_bf16_in(ly.k_w,   nullptr, d_norm, norm_bf16,  d_k, valid_sub, D, D, 0u, 0.0f);
+        run_lin_bf16_in(ly.v_w,   nullptr, d_norm, norm_bf16,  d_v, valid_sub, D, D, 0u, 0.0f);
+        run_lin_bf16_in(ly.pos_w, nullptr, d_pos,  d_pos_bf16, d_r, T_rel,     D, D, 0u, 0.0f);
         be_launch_pdl(stream, dim3(H, valid_sub, 1u), dim3(32u), 0, audio_pdl_on, k_a_relpos_sdpa,
                       static_cast<const float*>(d_q), static_cast<const float*>(d_k),
                       static_cast<const float*>(d_v), static_cast<const float*>(d_r),
@@ -544,3 +845,4 @@ int main(int argc, char** argv) {
     for (void* p : allocs) cudaFree(p);
     return 0;
 }
+#endif /* BE_AUDIO_NO_MAIN */

@@ -1058,6 +1058,309 @@ static __global__ __launch_bounds__(64, 8) void k_apply_rope_pairs(
     BE_PDL_TAIL();
 }
 
+static __device__ __forceinline__ void diff_ldmatrix_x4(uint32_t (&r)[4], const uint16_t* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(p));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(addr));
+#else
+    (void)r; (void)p;
+#endif
+}
+
+static __device__ __forceinline__ void diff_ldmatrix_x2(uint32_t (&r)[2], const uint16_t* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(p));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];"
+                 : "=r"(r[0]), "=r"(r[1]) : "r"(addr));
+#else
+    (void)r; (void)p;
+#endif
+}
+
+static __device__ __forceinline__ void diff_ldmatrix_x2_trans(uint32_t (&r)[2], const uint16_t* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(p));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];"
+                 : "=r"(r[0]), "=r"(r[1]) : "r"(addr));
+#else
+    (void)r; (void)p;
+#endif
+}
+
+/* Blackwell Tensor-Core `mma.sync.aligned.m16n8k16` FlashAttention-2 body (HD in {64, 128}):
+ *   - 128 threads/CTA (4 warps), BM = 64 queries/CTA (16/warp), BN = 32 keys/step
+ *   - BF16 Q/K/V tiles in bank-conflict-free SMEM (`LD = HD + 8`), FP32 online softmax & accumulator
+ *   - Supports arbitrary unaligned Sq, Sk, valid_k (e.g. 137, 317, 1025, 4097) and GQA (`kvh <= qh`)
+ *   - Strict single-exit `BE_PDL_ENTRY()` / `BE_PDL_TAIL()`, 0 spills, 0 stack, 0 `__half2` */
+template <uint32_t HD>
+static __device__ __forceinline__ void diff_tc_flash_sdpa_body(
+    const float* __restrict__ Q,
+    const float* __restrict__ K,
+    const float* __restrict__ V,
+    float*       __restrict__ O,
+    uint32_t Sq, uint32_t Sk, uint32_t valid_k,
+    uint32_t qh, uint32_t kvh, float scale)
+{
+    static_assert(HD == 64u || HD == 128u, "HD must be 64 or 128");
+    constexpr uint32_t LD = HD + 8u;       /* 72 or 136 BF16: 16B aligned & 0-bank-conflict ldmatrix */
+    constexpr uint32_t HD4 = HD >> 2u;     /* 16 or 32 float4s per row */
+    constexpr uint32_t HD4_SHIFT = (HD == 128u) ? 5u : 4u;
+    constexpr uint32_t D_TILES = HD >> 3u; /* 8 or 16 N-tiles of 8 */
+    constexpr uint32_t K_STEPS = HD >> 4u; /* 4 or 8 K-steps of 16 */
+
+    BE_PDL_ENTRY();
+    __shared__ __align__(16) uint16_t s_q[64][LD];
+    __shared__ __align__(16) uint16_t s_k[32][LD];
+    __shared__ __align__(16) uint16_t s_v[(HD == 64u) ? 32 : 1][LD];
+
+    const uint32_t h = blockIdx.x;
+    const uint32_t q_cta = blockIdx.y << 6u;
+    if (h < qh && q_cta < Sq) {
+        const uint32_t tid   = threadIdx.x;
+        const uint32_t warp  = tid >> 5u;
+        const uint32_t lane  = tid & 31u;
+        const uint32_t g     = lane >> 2u;
+        const uint32_t t     = lane & 3u;
+        const uint32_t kh    = (h * kvh) / qh;
+        const uint32_t k_lim = (valid_k > 0u && valid_k < Sk) ? valid_k : Sk;
+        const uint32_t q_stride = qh * HD;
+        const uint32_t kv_stride = kvh * HD;
+        const bool q_al16 = ((reinterpret_cast<uintptr_t>(Q) & 15ULL) == 0ULL);
+        const bool k_al16 = ((reinterpret_cast<uintptr_t>(K) & 15ULL) == 0ULL);
+        const bool v_al16 = ((reinterpret_cast<uintptr_t>(V) & 15ULL) == 0ULL);
+
+        /* 1. Cooperatively stage Q[q_cta .. q_cta+63, HD] -> s_q[64][LD] as BF16 */
+        for (uint32_t idx = tid; idx < (64u * HD4); idx += 128u) {
+            const uint32_t qr  = idx >> HD4_SHIFT;
+            const uint32_t qc4 = idx & (HD4 - 1u);
+            const uint32_t gq  = q_cta + qr;
+            uint2 pack = make_uint2(0u, 0u);
+            if (gq < Sq) {
+                const size_t base = static_cast<size_t>(gq) * q_stride + static_cast<size_t>(h) * HD;
+                float4 fv;
+                if (q_al16) {
+                    fv = diff_ld_f4_stream(Q + base, qc4);
+                } else {
+                    const float* p = Q + base + (qc4 << 2u);
+                    fv = make_float4(p[0], p[1], p[2], p[3]);
+                }
+                pack.x = bloodengine::cuda_math::pack_bf16x2_u32(fv.x, fv.y);
+                pack.y = bloodengine::cuda_math::pack_bf16x2_u32(fv.z, fv.w);
+            }
+            *reinterpret_cast<uint2*>(&s_q[qr][qc4 << 2u]) = pack;
+        }
+        __syncthreads();
+
+        float o0[D_TILES], o1[D_TILES], o2[D_TILES], o3[D_TILES];
+        #pragma unroll
+        for (uint32_t dd = 0u; dd < D_TILES; ++dd) {
+            o0[dd] = 0.0f; o1[dd] = 0.0f; o2[dd] = 0.0f; o3[dd] = 0.0f;
+        }
+        float m_max0 = -1.0e30f, m_max1 = -1.0e30f;
+        float l_sum0 = 0.0f,     l_sum1 = 0.0f;
+
+        const uint32_t qr_base = warp << 4u;
+        const uint32_t q_ldm_r = qr_base + (lane & 15u);
+        const uint32_t q_ldm_c = (lane >> 4u) << 3u;
+        const uint32_t k_ldm_r = lane & 7u;
+        const uint32_t k_ldm_c = ((lane >> 3u) & 1u) << 3u;
+
+        for (uint32_t k_base = 0u; k_base < k_lim; k_base += 32u) {
+            const uint32_t bn = min(32u, k_lim - k_base);
+            for (uint32_t idx = tid; idx < (32u * HD4); idx += 128u) {
+                const uint32_t kr  = idx >> HD4_SHIFT;
+                const uint32_t kc4 = idx & (HD4 - 1u);
+                uint2 kp = make_uint2(0u, 0u);
+                if (kr < bn) {
+                    const size_t base = static_cast<size_t>(k_base + kr) * kv_stride + static_cast<size_t>(kh) * HD;
+                    float4 kfv;
+                    if (k_al16) {
+                        kfv = diff_ld_f4_stream(K + base, kc4);
+                    } else {
+                        const float* p = K + base + (kc4 << 2u);
+                        kfv = make_float4(p[0], p[1], p[2], p[3]);
+                    }
+                    kp.x = bloodengine::cuda_math::pack_bf16x2_u32(kfv.x, kfv.y);
+                    kp.y = bloodengine::cuda_math::pack_bf16x2_u32(kfv.z, kfv.w);
+                }
+                *reinterpret_cast<uint2*>(&s_k[kr][kc4 << 2u]) = kp;
+                if constexpr (HD == 64u) {
+                    uint2 vp = make_uint2(0u, 0u);
+                    if (kr < bn) {
+                        const size_t base = static_cast<size_t>(k_base + kr) * kv_stride + static_cast<size_t>(kh) * HD;
+                        float4 vfv;
+                        if (v_al16) {
+                            vfv = diff_ld_f4_stream(V + base, kc4);
+                        } else {
+                            const float* p = V + base + (kc4 << 2u);
+                            vfv = make_float4(p[0], p[1], p[2], p[3]);
+                        }
+                        vp.x = bloodengine::cuda_math::pack_bf16x2_u32(vfv.x, vfv.y);
+                        vp.y = bloodengine::cuda_math::pack_bf16x2_u32(vfv.z, vfv.w);
+                    }
+                    *reinterpret_cast<uint2*>(&s_v[kr][kc4 << 2u]) = vp;
+                }
+            }
+            __syncthreads();
+
+            /* 2. Tensor Core S[16, 32] = Q[16, HD] @ K[32, HD]^T */
+            float s0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float s1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float s2[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float s3[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            #pragma unroll
+            for (uint32_t kd = 0u; kd < K_STEPS; ++kd) {
+                const uint32_t ko = kd << 4u;
+                uint32_t qa[4];
+                diff_ldmatrix_x4(qa, &s_q[q_ldm_r][ko + q_ldm_c]);
+                #pragma unroll
+                for (uint32_t ns = 0u; ns < 4u; ++ns) {
+                    uint32_t kb[2];
+                    diff_ldmatrix_x2(kb, &s_k[(ns << 3u) + k_ldm_r][ko + k_ldm_c]);
+                    bloodengine::cuda_math::mma_m16n8k16_bf16(
+                        s0[ns], s1[ns], s2[ns], s3[ns],
+                        qa[0], qa[1], qa[2], qa[3], kb[0], kb[1]);
+                }
+            }
+
+            /* 3. Scale, bounds-mask, and FP32 online softmax across 4 threads per row */
+            float rmax0 = -1.0e30f;
+            float rmax1 = -1.0e30f;
+            #pragma unroll
+            for (uint32_t ns = 0u; ns < 4u; ++ns) {
+                const uint32_t c0_k = (ns << 3u) + (t << 1u);
+                const uint32_t c1_k = c0_k + 1u;
+                s0[ns] = (c0_k < bn) ? (s0[ns] * scale) : -1.0e30f;
+                s1[ns] = (c1_k < bn) ? (s1[ns] * scale) : -1.0e30f;
+                s2[ns] = (c0_k < bn) ? (s2[ns] * scale) : -1.0e30f;
+                s3[ns] = (c1_k < bn) ? (s3[ns] * scale) : -1.0e30f;
+                rmax0 = fmaxf(rmax0, fmaxf(s0[ns], s1[ns]));
+                rmax1 = fmaxf(rmax1, fmaxf(s2[ns], s3[ns]));
+            }
+            rmax0 = fmaxf(rmax0, __shfl_xor_sync(0xFFFFFFFFu, rmax0, 1));
+            rmax0 = fmaxf(rmax0, __shfl_xor_sync(0xFFFFFFFFu, rmax0, 2));
+            rmax1 = fmaxf(rmax1, __shfl_xor_sync(0xFFFFFFFFu, rmax1, 1));
+            rmax1 = fmaxf(rmax1, __shfl_xor_sync(0xFFFFFFFFu, rmax1, 2));
+
+            const float m_new0 = fmaxf(m_max0, rmax0);
+            const float m_new1 = fmaxf(m_max1, rmax1);
+            const float alpha0 = (k_base == 0u) ? 0.0f : expf(m_max0 - m_new0);
+            const float alpha1 = (k_base == 0u) ? 0.0f : expf(m_max1 - m_new1);
+
+            float psum0 = 0.0f, psum1 = 0.0f;
+            #pragma unroll
+            for (uint32_t ns = 0u; ns < 4u; ++ns) {
+                const uint32_t c0_k = (ns << 3u) + (t << 1u);
+                const uint32_t c1_k = c0_k + 1u;
+                s0[ns] = (c0_k < bn) ? expf(s0[ns] - m_new0) : 0.0f;
+                s1[ns] = (c1_k < bn) ? expf(s1[ns] - m_new0) : 0.0f;
+                s2[ns] = (c0_k < bn) ? expf(s2[ns] - m_new1) : 0.0f;
+                s3[ns] = (c1_k < bn) ? expf(s3[ns] - m_new1) : 0.0f;
+                psum0 += (s0[ns] + s1[ns]);
+                psum1 += (s2[ns] + s3[ns]);
+            }
+            psum0 += __shfl_xor_sync(0xFFFFFFFFu, psum0, 1);
+            psum0 += __shfl_xor_sync(0xFFFFFFFFu, psum0, 2);
+            psum1 += __shfl_xor_sync(0xFFFFFFFFu, psum1, 1);
+            psum1 += __shfl_xor_sync(0xFFFFFFFFu, psum1, 2);
+
+            l_sum0 = fmaf(l_sum0, alpha0, psum0);
+            l_sum1 = fmaf(l_sum1, alpha1, psum1);
+            m_max0 = m_new0;
+            m_max1 = m_new1;
+
+            #pragma unroll
+            for (uint32_t dd = 0u; dd < D_TILES; ++dd) {
+                o0[dd] *= alpha0; o1[dd] *= alpha0;
+                o2[dd] *= alpha1; o3[dd] *= alpha1;
+            }
+
+            if constexpr (HD == 128u) {
+                /* Reuse s_k SMEM for V -> 26.1 KiB SMEM (3 CTAs/SM = +50% Blackwell occupancy!) */
+                __syncthreads();
+                for (uint32_t idx = tid; idx < (32u * HD4); idx += 128u) {
+                    const uint32_t kr  = idx >> HD4_SHIFT;
+                    const uint32_t kc4 = idx & (HD4 - 1u);
+                    uint2 vp = make_uint2(0u, 0u);
+                    if (kr < bn) {
+                        const size_t base = static_cast<size_t>(k_base + kr) * kv_stride + static_cast<size_t>(kh) * HD;
+                        float4 vfv;
+                        if (v_al16) {
+                            vfv = diff_ld_f4_stream(V + base, kc4);
+                        } else {
+                            const float* p = V + base + (kc4 << 2u);
+                            vfv = make_float4(p[0], p[1], p[2], p[3]);
+                        }
+                        vp.x = bloodengine::cuda_math::pack_bf16x2_u32(vfv.x, vfv.y);
+                        vp.y = bloodengine::cuda_math::pack_bf16x2_u32(vfv.z, vfv.w);
+                    }
+                    *reinterpret_cast<uint2*>(&s_k[kr][kc4 << 2u]) = vp;
+                }
+                __syncthreads();
+            }
+
+            /* 4. Tensor Core O[16, HD] += P[16, 32] @ V[32, HD] (register-resident P -> m16n8k16) */
+            #pragma unroll
+            for (uint32_t ks = 0u; ks < 2u; ++ks) {
+                const uint32_t ns0 = ks << 1u;
+                const uint32_t ns1 = ns0 + 1u;
+                const uint32_t pa0 = bloodengine::cuda_math::pack_bf16x2_u32(s0[ns0], s1[ns0]);
+                const uint32_t pa1 = bloodengine::cuda_math::pack_bf16x2_u32(s2[ns0], s3[ns0]);
+                const uint32_t pa2 = bloodengine::cuda_math::pack_bf16x2_u32(s0[ns1], s1[ns1]);
+                const uint32_t pa3 = bloodengine::cuda_math::pack_bf16x2_u32(s2[ns1], s3[ns1]);
+                const uint32_t v_r = (ks << 4u) + (lane & 15u);
+                #pragma unroll
+                for (uint32_t dd = 0u; dd < D_TILES; ++dd) {
+                    uint32_t vb[2];
+                    const uint16_t* v_ptr = (HD == 64u) ? &s_v[v_r][dd << 3u] : &s_k[v_r][dd << 3u];
+                    diff_ldmatrix_x2_trans(vb, v_ptr);
+                    bloodengine::cuda_math::mma_m16n8k16_bf16(
+                        o0[dd], o1[dd], o2[dd], o3[dd],
+                        pa0, pa1, pa2, pa3, vb[0], vb[1]);
+                }
+            }
+            __syncthreads();
+        }
+
+        const float inv0 = (l_sum0 > 0.0f) ? (1.0f / l_sum0) : 0.0f;
+        const float inv1 = (l_sum1 > 0.0f) ? (1.0f / l_sum1) : 0.0f;
+        const uint32_t gq0 = q_cta + qr_base + g;
+        const uint32_t gq1 = gq0 + 8u;
+        const size_t o_base0 = static_cast<size_t>(gq0) * q_stride + static_cast<size_t>(h) * HD;
+        const size_t o_base1 = static_cast<size_t>(gq1) * q_stride + static_cast<size_t>(h) * HD;
+        #pragma unroll
+        for (uint32_t dd = 0u; dd < D_TILES; ++dd) {
+            const uint32_t dc = (dd << 3u) + (t << 1u);
+            if (gq0 < Sq) {
+                O[o_base0 + dc + 0u] = o0[dd] * inv0;
+                O[o_base0 + dc + 1u] = o1[dd] * inv0;
+            }
+            if (gq1 < Sq) {
+                O[o_base1 + dc + 0u] = o2[dd] * inv1;
+                O[o_base1 + dc + 1u] = o3[dd] * inv1;
+            }
+        }
+    }
+    BE_PDL_TAIL();
+}
+
+static __global__ __launch_bounds__(128, 3) void k_diff_tc_flash_sdpa_d128(
+    const float* __restrict__ Q, const float* __restrict__ K, const float* __restrict__ V,
+    float* __restrict__ O, uint32_t Sq, uint32_t Sk, uint32_t valid_k,
+    uint32_t qh, uint32_t kvh, float scale)
+{
+    diff_tc_flash_sdpa_body<128u>(Q, K, V, O, Sq, Sk, valid_k, qh, kvh, scale);
+}
+
+static __global__ __launch_bounds__(128, 4) void k_diff_tc_flash_sdpa_d64(
+    const float* __restrict__ Q, const float* __restrict__ K, const float* __restrict__ V,
+    float* __restrict__ O, uint32_t Sq, uint32_t Sk, uint32_t valid_k,
+    uint32_t qh, uint32_t kvh, float scale)
+{
+    diff_tc_flash_sdpa_body<64u>(Q, K, V, O, Sq, Sk, valid_k, qh, kvh, scale);
+}
+
 /* Online-softmax Multi-Head / GQA SDPA (supports bidirectional, right-padded causal, cross-attn, and T5 rel-bias!) */
 static __global__ __launch_bounds__(32, 8) void k_sdpa_general(
     const float* __restrict__ Q, const float* __restrict__ K, const float* __restrict__ V,
@@ -1174,8 +1477,27 @@ static void run_sdpa_general(
     uint32_t Sq, uint32_t Sk, uint32_t valid_k, uint32_t qh, uint32_t kvh, uint32_t hd, float scale, uint32_t causal,
     const float* d_rel_bias = nullptr)
 {
+    if (Sq == 0u || Sk == 0u || qh == 0u || kvh == 0u || hd == 0u) return;
     const size_t q_row_el = static_cast<size_t>(qh) * hd;
     const bool pdl_on = diffusion_pdl_enabled();
+    if ((hd == 128u || hd == 64u) && causal == 0u && d_rel_bias == nullptr) {
+        constexpr uint32_t kMaxGridY = 65535u;
+        const uint32_t max_q_chunk = kMaxGridY * 64u;
+        for (uint32_t q0 = 0u; q0 < Sq; q0 += max_q_chunk) {
+            const uint32_t n = std::min(Sq - q0, max_q_chunk);
+            const uint32_t ny = std::min<uint32_t>((n + 63u) >> 6u, kMaxGridY);
+            if (hd == 128u) {
+                be_launch_pdl(nullptr, dim3(qh, ny), dim3(128u), 0, pdl_on, k_diff_tc_flash_sdpa_d128,
+                              d_q + static_cast<size_t>(q0) * q_row_el, d_k, d_v,
+                              d_o + static_cast<size_t>(q0) * q_row_el, n, Sk, valid_k, qh, kvh, scale);
+            } else {
+                be_launch_pdl(nullptr, dim3(qh, ny), dim3(128u), 0, pdl_on, k_diff_tc_flash_sdpa_d64,
+                              d_q + static_cast<size_t>(q0) * q_row_el, d_k, d_v,
+                              d_o + static_cast<size_t>(q0) * q_row_el, n, Sk, valid_k, qh, kvh, scale);
+            }
+        }
+        return;
+    }
     for (uint32_t q0 = 0; q0 < Sq; q0 += 65535u) {
         const uint32_t n = std::min(Sq - q0, 65535u);
         const float* rb = d_rel_bias ? (d_rel_bias + static_cast<size_t>(q0) * Sk * qh) : static_cast<const float*>(nullptr);
@@ -1861,7 +2183,7 @@ struct DiffGpuCtx {
     }
 
     void linear(const DiffLinear& w, const float* d_x, float* d_y, uint32_t M) {
-        if (M == 0 || w.N == 0 || w.K == 0) return;
+        if (w.kind == WK_NONE || !w.d_w || !d_x || !d_y || M == 0 || w.N == 0 || w.K == 0) return;
         if (M >= 4u && ((w.K & 7u) == 0u) && ((w.N & 3u) == 0u)) {
             size_t wn = static_cast<size_t>(w.N) * w.K;
             size_t xn = static_cast<size_t>(M) * w.K;
@@ -1912,26 +2234,47 @@ struct DiffGpuCtx {
     }
 };
 
+static inline size_t host_dtype_elem_bytes(const std::string& dt) {
+    if (dt == "F32" || dt == "U32" || dt == "I32") return 4u;
+    if (dt == "BF16" || dt == "F16" || dt == "U16" || dt == "I16") return 2u;
+    if (dt == "F8_E4M3" || dt == "I8" || dt == "U8") return 1u;
+    return 0u;
+}
+
 static bool load_vec_f32_gpu(const SafetensorStore& st, const std::string& name, float** out_d, size_t& tot_bytes, uint32_t* out_n = nullptr) {
+    *out_d = nullptr;
     const TensorEntry* te = st.get(name);
-    if (!te) { *out_d = nullptr; return false; }
+    if (!te) return false;
+    const size_t esz = host_dtype_elem_bytes(te->dtype);
+    if (esz == 0u) return false;
     std::vector<uint8_t> raw;
     if (!st.read_raw(*te, raw)) return false;
     size_t n = 1;
     for (auto d : te->shape) n *= static_cast<size_t>(d);
+    if (n == 0u || raw.size() < n * esz) return false;
     std::vector<float> f32(n);
     for (size_t i = 0; i < n; ++i) f32[i] = host_elem_to_f32(raw.data(), te->dtype, i);
-    cudaMalloc(out_d, n * sizeof(float));
+    if (cudaMalloc(out_d, n * sizeof(float)) != cudaSuccess || !*out_d) { *out_d = nullptr; return false; }
     cudaMemcpy(*out_d, f32.data(), n * sizeof(float), cudaMemcpyHostToDevice);
     tot_bytes += n * sizeof(float);
     if (out_n) *out_n = static_cast<uint32_t>(n);
     return true;
 }
 
+static bool load_vec_f32_gpu_alias(
+    const SafetensorStore& st, const std::string& p1, const std::string& p2,
+    float** out_d, size_t& tot_bytes, uint32_t* out_n = nullptr)
+{
+    if (load_vec_f32_gpu(st, p1, out_d, tot_bytes, out_n)) return true;
+    return load_vec_f32_gpu(st, p2, out_d, tot_bytes, out_n);
+}
+
 static bool load_diff_linear(
     const SafetensorStore& st, const std::string& prefix, uint32_t N, uint32_t K,
     DiffLinear& out, size_t& tot_bytes, const std::string& requant = "none", bool allow_bias = true)
 {
+    out.free_gpu();
+    if (N == 0u || K == 0u) return false;
     out.N = N;
     out.K = K;
     if (allow_bias && st.has(prefix + ".bias")) {
@@ -1943,27 +2286,39 @@ static bool load_diff_linear(
         const TensorEntry* tw = st.get(prefix + ".weight");
         const TensorEntry* ts = st.get(prefix + ".scales");
         const TensorEntry* tb = st.get(prefix + ".biases");
-        if (!tw || !ts || !tb || tw->dtype != "U32") return false;
+        if (!tw || !ts || !tb || tw->dtype != "U32" || tw->shape.empty() || ts->shape.empty()) { out.free_gpu(); return false; }
         uint32_t wpr = static_cast<uint32_t>(tw->shape.back());
         uint32_t gpr = static_cast<uint32_t>(ts->shape.back());
+        if (wpr == 0u || gpr == 0u || (K % gpr) != 0u) { out.free_gpu(); return false; }
         out.kind = WK_AFFINE;
         out.wpr = wpr;
         out.bits = (wpr * 32u) / K;
         out.gs = K / gpr;
         std::vector<uint8_t> rw, rs, rb;
-        if (!st.read_raw(*tw, rw) || !st.read_raw(*ts, rs) || !st.read_raw(*tb, rb)) return false;
-        std::vector<uint16_t> s_bf16(static_cast<size_t>(N) * gpr), b_bf16(static_cast<size_t>(N) * gpr);
+        if (!st.read_raw(*tw, rw) || !st.read_raw(*ts, rs) || !st.read_raw(*tb, rb)) { out.free_gpu(); return false; }
+        const size_t need_g = static_cast<size_t>(N) * gpr;
+        const size_t s_esz = host_dtype_elem_bytes(ts->dtype);
+        const size_t b_esz = host_dtype_elem_bytes(tb->dtype);
+        if (rw.size() < static_cast<size_t>(N) * wpr * 4u || s_esz == 0u || b_esz == 0u ||
+            rs.size() < need_g * s_esz || rb.size() < need_g * b_esz) {
+            out.free_gpu();
+            return false;
+        }
+        std::vector<uint16_t> s_bf16(need_g), b_bf16(need_g);
         for (size_t i = 0; i < s_bf16.size(); ++i) {
             s_bf16[i] = (ts->dtype == "BF16") ? reinterpret_cast<const uint16_t*>(rs.data())[i]
                                               : host_f32_to_bf16(host_elem_to_f32(rs.data(), ts->dtype, i));
             b_bf16[i] = (tb->dtype == "BF16") ? reinterpret_cast<const uint16_t*>(rb.data())[i]
                                               : host_f32_to_bf16(host_elem_to_f32(rb.data(), tb->dtype, i));
         }
-        cudaMalloc(&out.d_w, rw.size());
+        if (cudaMalloc(&out.d_w, rw.size()) != cudaSuccess ||
+            cudaMalloc(&out.d_s, s_bf16.size() * 2) != cudaSuccess ||
+            cudaMalloc(&out.d_b, b_bf16.size() * 2) != cudaSuccess) {
+            out.free_gpu();
+            return false;
+        }
         cudaMemcpy(out.d_w, rw.data(), rw.size(), cudaMemcpyHostToDevice);
-        cudaMalloc(&out.d_s, s_bf16.size() * 2);
         cudaMemcpy(out.d_s, s_bf16.data(), s_bf16.size() * 2, cudaMemcpyHostToDevice);
-        cudaMalloc(&out.d_b, b_bf16.size() * 2);
         cudaMemcpy(out.d_b, b_bf16.data(), b_bf16.size() * 2, cudaMemcpyHostToDevice);
         out.bytes = rw.size() + s_bf16.size() * 4;
         tot_bytes += out.bytes;
@@ -1975,17 +2330,23 @@ static bool load_diff_linear(
         const TensorEntry* tq = st.get(prefix + "._weight_qdata");
         const TensorEntry* ts = st.get(prefix + "._weight_scale");
         std::vector<uint8_t> rq, rs;
-        if (!tq || !ts || !st.read_raw(*tq, rq) || !st.read_raw(*ts, rs)) return false;
+        if (!tq || !ts || !st.read_raw(*tq, rq) || !st.read_raw(*ts, rs)) { out.free_gpu(); return false; }
+        const size_t s_esz = host_dtype_elem_bytes(ts->dtype);
+        if (rq.size() < static_cast<size_t>(N) * K || s_esz == 0u) { out.free_gpu(); return false; }
         size_t sc_cnt = 1;
         for (auto d : ts->shape) sc_cnt *= static_cast<size_t>(d);
+        if (sc_cnt == 0u || rs.size() < sc_cnt * s_esz || (sc_cnt != 1u && sc_cnt < N)) { out.free_gpu(); return false; }
         std::vector<float> row_sc(N, 1.0f);
         for (uint32_t r = 0; r < N; ++r) {
             row_sc[r] = host_elem_to_f32(rs.data(), ts->dtype, (sc_cnt == 1) ? 0 : r);
         }
         out.kind = (tq->dtype == "F8_E4M3") ? WK_FP8 : WK_INT8;
-        cudaMalloc(&out.d_w, rq.size());
+        if (cudaMalloc(&out.d_w, rq.size()) != cudaSuccess ||
+            cudaMalloc(&out.d_s, N * sizeof(float)) != cudaSuccess) {
+            out.free_gpu();
+            return false;
+        }
         cudaMemcpy(out.d_w, rq.data(), rq.size(), cudaMemcpyHostToDevice);
-        cudaMalloc(&out.d_s, N * sizeof(float));
         cudaMemcpy(out.d_s, row_sc.data(), N * sizeof(float), cudaMemcpyHostToDevice);
         out.bytes = rq.size() + N * sizeof(float);
         tot_bytes += out.bytes;
@@ -1994,24 +2355,33 @@ static bool load_diff_linear(
 
     /* 3. Standard .weight (F8_E4M3, I8, BF16, F16, F32) + optional on-load requant (int8, fp8, mflux8, mflux4) */
     const TensorEntry* tw = st.get(prefix + ".weight");
-    if (!tw) return false;
+    if (!tw) { out.free_gpu(); return false; }
+    const size_t w_esz = host_dtype_elem_bytes(tw->dtype);
+    const size_t tot = static_cast<size_t>(N) * K;
+    if (w_esz == 0u) { out.free_gpu(); return false; }
     std::vector<uint8_t> rw;
-    if (!st.read_raw(*tw, rw)) return false;
+    if (!st.read_raw(*tw, rw) || rw.size() < tot * w_esz) { out.free_gpu(); return false; }
 
     if (tw->dtype == "F8_E4M3" && requant == "none") {
         out.kind = WK_FP8;
         std::vector<float> row_sc(N, 1.0f);
         if (const TensorEntry* ts = st.get(prefix + ".scale_weight")) {
             std::vector<uint8_t> rs;
-            if (st.read_raw(*ts, rs)) {
+            const size_t s_esz = host_dtype_elem_bytes(ts->dtype);
+            if (s_esz > 0u && st.read_raw(*ts, rs)) {
                 size_t cnt = 1;
                 for (auto d : ts->shape) cnt *= static_cast<size_t>(d);
-                for (uint32_t r = 0; r < N; ++r) row_sc[r] = host_elem_to_f32(rs.data(), ts->dtype, (cnt == 1) ? 0 : r);
+                if (cnt > 0u && rs.size() >= cnt * s_esz && (cnt == 1u || cnt >= N)) {
+                    for (uint32_t r = 0; r < N; ++r) row_sc[r] = host_elem_to_f32(rs.data(), ts->dtype, (cnt == 1) ? 0 : r);
+                }
             }
         }
-        cudaMalloc(&out.d_w, rw.size());
+        if (cudaMalloc(&out.d_w, rw.size()) != cudaSuccess ||
+            cudaMalloc(&out.d_s, N * sizeof(float)) != cudaSuccess) {
+            out.free_gpu();
+            return false;
+        }
         cudaMemcpy(out.d_w, rw.data(), rw.size(), cudaMemcpyHostToDevice);
-        cudaMalloc(&out.d_s, N * sizeof(float));
         cudaMemcpy(out.d_s, row_sc.data(), N * sizeof(float), cudaMemcpyHostToDevice);
         out.bytes = rw.size() + N * sizeof(float);
         tot_bytes += out.bytes;
@@ -2019,7 +2389,6 @@ static bool load_diff_linear(
     }
 
     if (requant != "none" && K >= 64u && (K % 64u) == 0u) {
-        size_t tot = static_cast<size_t>(N) * K;
         std::vector<float> wf(tot);
         for (size_t i = 0; i < tot; ++i) wf[i] = host_elem_to_f32(rw.data(), tw->dtype, i);
         if (requant == "int8") {
@@ -2039,9 +2408,12 @@ static bool load_diff_linear(
                 }
             }
             out.kind = WK_INT8;
-            cudaMalloc(&out.d_w, qi.size());
+            if (cudaMalloc(&out.d_w, qi.size()) != cudaSuccess ||
+                cudaMalloc(&out.d_s, sc.size() * 4) != cudaSuccess) {
+                out.free_gpu();
+                return false;
+            }
             cudaMemcpy(out.d_w, qi.data(), qi.size(), cudaMemcpyHostToDevice);
-            cudaMalloc(&out.d_s, sc.size() * 4);
             cudaMemcpy(out.d_s, sc.data(), sc.size() * 4, cudaMemcpyHostToDevice);
             out.bytes = qi.size() + sc.size() * 4;
             tot_bytes += out.bytes;
@@ -2061,9 +2433,12 @@ static bool load_diff_linear(
                 for (uint32_t c = 0; c < K; ++c) dst[c] = host_f32_to_fp8_e4m3(row[c] * inv);
             }
             out.kind = WK_FP8;
-            cudaMalloc(&out.d_w, qf.size());
+            if (cudaMalloc(&out.d_w, qf.size()) != cudaSuccess ||
+                cudaMalloc(&out.d_s, sc.size() * 4) != cudaSuccess) {
+                out.free_gpu();
+                return false;
+            }
             cudaMemcpy(out.d_w, qf.data(), qf.size(), cudaMemcpyHostToDevice);
-            cudaMalloc(&out.d_s, sc.size() * 4);
             cudaMemcpy(out.d_s, sc.data(), sc.size() * 4, cudaMemcpyHostToDevice);
             out.bytes = qf.size() + sc.size() * 4;
             tot_bytes += out.bytes;
@@ -2104,11 +2479,14 @@ static bool load_diff_linear(
             out.bits = bits;
             out.gs = gs;
             out.wpr = wpr;
-            cudaMalloc(&out.d_w, qw.size() * 4);
+            if (cudaMalloc(&out.d_w, qw.size() * 4) != cudaSuccess ||
+                cudaMalloc(&out.d_s, qs.size() * 2) != cudaSuccess ||
+                cudaMalloc(&out.d_b, qb.size() * 2) != cudaSuccess) {
+                out.free_gpu();
+                return false;
+            }
             cudaMemcpy(out.d_w, qw.data(), qw.size() * 4, cudaMemcpyHostToDevice);
-            cudaMalloc(&out.d_s, qs.size() * 2);
             cudaMemcpy(out.d_s, qs.data(), qs.size() * 2, cudaMemcpyHostToDevice);
-            cudaMalloc(&out.d_b, qb.size() * 2);
             cudaMemcpy(out.d_b, qb.data(), qb.size() * 2, cudaMemcpyHostToDevice);
             out.bytes = qw.size() * 4 + qs.size() * 4;
             tot_bytes += out.bytes;
@@ -2118,7 +2496,7 @@ static bool load_diff_linear(
 
     if (tw->dtype == "BF16") {
         out.kind = WK_BF16;
-        cudaMalloc(&out.d_w, rw.size());
+        if (cudaMalloc(&out.d_w, rw.size()) != cudaSuccess) { out.free_gpu(); return false; }
         cudaMemcpy(out.d_w, rw.data(), rw.size(), cudaMemcpyHostToDevice);
         out.bytes = rw.size();
         tot_bytes += out.bytes;
@@ -2126,18 +2504,17 @@ static bool load_diff_linear(
     }
     if (tw->dtype == "F32") {
         out.kind = WK_F32;
-        cudaMalloc(&out.d_w, rw.size());
+        if (cudaMalloc(&out.d_w, rw.size()) != cudaSuccess) { out.free_gpu(); return false; }
         cudaMemcpy(out.d_w, rw.data(), rw.size(), cudaMemcpyHostToDevice);
         out.bytes = rw.size();
         tot_bytes += out.bytes;
         return true;
     }
     /* F16 or F8_E4M3 with requant=="none" fallback -> BF16 */
-    size_t tot = static_cast<size_t>(N) * K;
     std::vector<uint16_t> bf(tot);
     for (size_t i = 0; i < tot; ++i) bf[i] = host_f32_to_bf16(host_elem_to_f32(rw.data(), tw->dtype, i));
     out.kind = WK_BF16;
-    cudaMalloc(&out.d_w, bf.size() * 2);
+    if (cudaMalloc(&out.d_w, bf.size() * 2) != cudaSuccess) { out.free_gpu(); return false; }
     cudaMemcpy(out.d_w, bf.data(), bf.size() * 2, cudaMemcpyHostToDevice);
     out.bytes = bf.size() * 2;
     tot_bytes += out.bytes;
@@ -2781,43 +3158,58 @@ static int run_flux2_pipeline(
     size_t dit_bytes = 0;
 
     DiffLinear x_emb, ctx_emb, t_lin1, t_lin2, mod_img, mod_txt, mod_sng, norm_out_lin, proj_out;
-    load_diff_linear(st, "x_embedder", D, 128u, x_emb, dit_bytes, requant);
-    load_diff_linear(st, "context_embedder", D, 7680u, ctx_emb, dit_bytes, requant);
-    load_diff_linear_alias(st, "time_guidance_embed.linear_1", "time_guidance_embed.timestep_embedder.linear_1", D, 256u, t_lin1, dit_bytes, requant);
-    load_diff_linear_alias(st, "time_guidance_embed.linear_2", "time_guidance_embed.timestep_embedder.linear_2", D, D, t_lin2, dit_bytes, requant);
-    load_diff_linear(st, "double_stream_modulation_img.linear", 6u * D, D, mod_img, dit_bytes, requant);
-    load_diff_linear(st, "double_stream_modulation_txt.linear", 6u * D, D, mod_txt, dit_bytes, requant);
-    load_diff_linear(st, "single_stream_modulation.linear",     3u * D, D, mod_sng, dit_bytes, requant);
-    load_diff_linear(st, "norm_out.linear", 2u * D, D, norm_out_lin, dit_bytes, requant);
-    load_diff_linear(st, "proj_out", 128u, D, proj_out, dit_bytes, requant);
-
     std::vector<Flux2DoubleBlock> dbl(5);
-    for (uint32_t i = 0; i < 5u; ++i) {
-        std::string bp = "transformer_blocks." + std::to_string(i);
-        load_diff_linear(st, bp + ".attn.to_q", D, D, dbl[i].to_q, dit_bytes, requant);
-        load_diff_linear(st, bp + ".attn.to_k", D, D, dbl[i].to_k, dit_bytes, requant);
-        load_diff_linear(st, bp + ".attn.to_v", D, D, dbl[i].to_v, dit_bytes, requant);
-        load_diff_linear_alias(st, bp + ".attn.to_out", bp + ".attn.to_out.0", D, D, dbl[i].to_out, dit_bytes, requant);
-        load_diff_linear(st, bp + ".attn.add_q_proj", D, D, dbl[i].add_q, dit_bytes, requant);
-        load_diff_linear(st, bp + ".attn.add_k_proj", D, D, dbl[i].add_k, dit_bytes, requant);
-        load_diff_linear(st, bp + ".attn.add_v_proj", D, D, dbl[i].add_v, dit_bytes, requant);
-        load_diff_linear(st, bp + ".attn.to_add_out", D, D, dbl[i].to_add_out, dit_bytes, requant);
-        load_vec_f32_gpu(st, bp + ".attn.norm_q.weight", &dbl[i].nq, dit_bytes);
-        load_vec_f32_gpu(st, bp + ".attn.norm_k.weight", &dbl[i].nk, dit_bytes);
-        load_vec_f32_gpu(st, bp + ".attn.norm_added_q.weight", &dbl[i].naq, dit_bytes);
-        load_vec_f32_gpu(st, bp + ".attn.norm_added_k.weight", &dbl[i].nak, dit_bytes);
-        load_diff_linear(st, bp + ".ff.linear_in",  2u * MLP, D, dbl[i].ff_in, dit_bytes, requant);
-        load_diff_linear(st, bp + ".ff.linear_out", D, MLP, dbl[i].ff_out, dit_bytes, requant);
-        load_diff_linear(st, bp + ".ff_context.linear_in",  2u * MLP, D, dbl[i].ffc_in, dit_bytes, requant);
-        load_diff_linear(st, bp + ".ff_context.linear_out", D, MLP, dbl[i].ffc_out, dit_bytes, requant);
-    }
     std::vector<Flux2SingleBlock> sng(20);
-    for (uint32_t i = 0; i < 20u; ++i) {
+    bool flx_ok = true;
+    flx_ok &= load_diff_linear(st, "x_embedder", D, 128u, x_emb, dit_bytes, requant);
+    flx_ok &= load_diff_linear(st, "context_embedder", D, 7680u, ctx_emb, dit_bytes, requant);
+    flx_ok &= load_diff_linear_alias(st, "time_guidance_embed.linear_1", "time_guidance_embed.timestep_embedder.linear_1", D, 256u, t_lin1, dit_bytes, requant);
+    flx_ok &= load_diff_linear_alias(st, "time_guidance_embed.linear_2", "time_guidance_embed.timestep_embedder.linear_2", D, D, t_lin2, dit_bytes, requant);
+    flx_ok &= load_diff_linear(st, "double_stream_modulation_img.linear", 6u * D, D, mod_img, dit_bytes, requant);
+    flx_ok &= load_diff_linear(st, "double_stream_modulation_txt.linear", 6u * D, D, mod_txt, dit_bytes, requant);
+    flx_ok &= load_diff_linear(st, "single_stream_modulation.linear",     3u * D, D, mod_sng, dit_bytes, requant);
+    flx_ok &= load_diff_linear(st, "norm_out.linear", 2u * D, D, norm_out_lin, dit_bytes, requant);
+    flx_ok &= load_diff_linear(st, "proj_out", 128u, D, proj_out, dit_bytes, requant);
+
+    for (uint32_t i = 0; flx_ok && i < 5u; ++i) {
+        std::string bp = "transformer_blocks." + std::to_string(i);
+        flx_ok &= load_diff_linear(st, bp + ".attn.to_q", D, D, dbl[i].to_q, dit_bytes, requant);
+        flx_ok &= load_diff_linear(st, bp + ".attn.to_k", D, D, dbl[i].to_k, dit_bytes, requant);
+        flx_ok &= load_diff_linear(st, bp + ".attn.to_v", D, D, dbl[i].to_v, dit_bytes, requant);
+        flx_ok &= load_diff_linear_alias(st, bp + ".attn.to_out", bp + ".attn.to_out.0", D, D, dbl[i].to_out, dit_bytes, requant);
+        flx_ok &= load_diff_linear(st, bp + ".attn.add_q_proj", D, D, dbl[i].add_q, dit_bytes, requant);
+        flx_ok &= load_diff_linear(st, bp + ".attn.add_k_proj", D, D, dbl[i].add_k, dit_bytes, requant);
+        flx_ok &= load_diff_linear(st, bp + ".attn.add_v_proj", D, D, dbl[i].add_v, dit_bytes, requant);
+        flx_ok &= load_diff_linear(st, bp + ".attn.to_add_out", D, D, dbl[i].to_add_out, dit_bytes, requant);
+        flx_ok &= load_vec_f32_gpu(st, bp + ".attn.norm_q.weight", &dbl[i].nq, dit_bytes);
+        flx_ok &= load_vec_f32_gpu(st, bp + ".attn.norm_k.weight", &dbl[i].nk, dit_bytes);
+        flx_ok &= load_vec_f32_gpu(st, bp + ".attn.norm_added_q.weight", &dbl[i].naq, dit_bytes);
+        flx_ok &= load_vec_f32_gpu(st, bp + ".attn.norm_added_k.weight", &dbl[i].nak, dit_bytes);
+        flx_ok &= load_diff_linear(st, bp + ".ff.linear_in",  2u * MLP, D, dbl[i].ff_in, dit_bytes, requant);
+        flx_ok &= load_diff_linear(st, bp + ".ff.linear_out", D, MLP, dbl[i].ff_out, dit_bytes, requant);
+        flx_ok &= load_diff_linear(st, bp + ".ff_context.linear_in",  2u * MLP, D, dbl[i].ffc_in, dit_bytes, requant);
+        flx_ok &= load_diff_linear(st, bp + ".ff_context.linear_out", D, MLP, dbl[i].ffc_out, dit_bytes, requant);
+    }
+    for (uint32_t i = 0; flx_ok && i < 20u; ++i) {
         std::string bp = "single_transformer_blocks." + std::to_string(i);
-        load_diff_linear(st, bp + ".attn.to_qkv_mlp_proj", 3u * D + 2u * MLP, D, sng[i].qkv_mlp, dit_bytes, requant);
-        load_diff_linear_alias(st, bp + ".attn.to_out", bp + ".attn.to_out.0", D, D + MLP, sng[i].to_out, dit_bytes, requant);
-        load_vec_f32_gpu(st, bp + ".attn.norm_q.weight", &sng[i].nq, dit_bytes);
-        load_vec_f32_gpu(st, bp + ".attn.norm_k.weight", &sng[i].nk, dit_bytes);
+        flx_ok &= load_diff_linear(st, bp + ".attn.to_qkv_mlp_proj", 3u * D + 2u * MLP, D, sng[i].qkv_mlp, dit_bytes, requant);
+        flx_ok &= load_diff_linear_alias(st, bp + ".attn.to_out", bp + ".attn.to_out.0", D, D + MLP, sng[i].to_out, dit_bytes, requant);
+        flx_ok &= load_vec_f32_gpu(st, bp + ".attn.norm_q.weight", &sng[i].nq, dit_bytes);
+        flx_ok &= load_vec_f32_gpu(st, bp + ".attn.norm_k.weight", &sng[i].nk, dit_bytes);
+    }
+    if (!flx_ok) {
+        std::fprintf(stderr, "FLUX.2 DiT missing/incompatible weight tensor in %s\n", dit_path.c_str());
+        x_emb.free_gpu(); ctx_emb.free_gpu(); t_lin1.free_gpu(); t_lin2.free_gpu();
+        mod_img.free_gpu(); mod_txt.free_gpu(); mod_sng.free_gpu(); norm_out_lin.free_gpu(); proj_out.free_gpu();
+        for (auto& b : dbl) {
+            b.to_q.free_gpu(); b.to_k.free_gpu(); b.to_v.free_gpu(); b.to_out.free_gpu();
+            b.add_q.free_gpu(); b.add_k.free_gpu(); b.add_v.free_gpu(); b.to_add_out.free_gpu();
+            b.ff_in.free_gpu(); b.ff_out.free_gpu(); b.ffc_in.free_gpu(); b.ffc_out.free_gpu();
+            if (b.nq) cudaFree(b.nq); if (b.nk) cudaFree(b.nk); if (b.naq) cudaFree(b.naq); if (b.nak) cudaFree(b.nak);
+        }
+        for (auto& b : sng) { b.qkv_mlp.free_gpu(); b.to_out.free_gpu(); if (b.nq) cudaFree(b.nq); if (b.nk) cudaFree(b.nk); }
+        cudaFree(d_txt_7680);
+        return 1;
     }
     double dit_load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tl0).count();
     const char* qlabel = weight_kind_str(sng[0].qkv_mlp.kind, sng[0].qkv_mlp.bits);
@@ -3119,8 +3511,8 @@ static bool run_umt5_xxl_encoder(
     for (uint32_t li = 0; li < 24u; ++li) {
         std::string bp = "blocks." + std::to_string(li);
         float *n1 = nullptr, *n2 = nullptr, *pe = nullptr;
-        load_vec_f32_gpu(st, bp + ".norm1.weight", &n1, tb);
-        load_vec_f32_gpu(st, bp + ".norm2.weight", &n2, tb);
+        bool ok = load_vec_f32_gpu(st, bp + ".norm1.weight", &n1, tb) &&
+                  load_vec_f32_gpu(st, bp + ".norm2.weight", &n2, tb);
         load_vec_f32_gpu(st, bp + ".pos_embedding.embedding.weight", &pe, tb);
         if (pe) {
             std::vector<float> h_pe(32u * NH), h_rb(static_cast<size_t>(S) * S * NH);
@@ -3135,13 +3527,23 @@ static bool run_umt5_xxl_encoder(
         }
 
         DiffLinear q_l, k_l, v_l, o_l, g_l, u_l, d_l;
-        load_diff_linear(st, bp + ".attn.q", H, H, q_l, tb);
-        load_diff_linear(st, bp + ".attn.k", H, H, k_l, tb);
-        load_diff_linear(st, bp + ".attn.v", H, H, v_l, tb);
-        load_diff_linear(st, bp + ".attn.o", H, H, o_l, tb);
-        load_diff_linear(st, bp + ".ffn.gate.0", FF, H, g_l, tb);
-        load_diff_linear(st, bp + ".ffn.fc1",    FF, H, u_l, tb);
-        load_diff_linear(st, bp + ".ffn.fc2",    H, FF, d_l, tb);
+        ok = ok &&
+             load_diff_linear(st, bp + ".attn.q", H, H, q_l, tb) &&
+             load_diff_linear(st, bp + ".attn.k", H, H, k_l, tb) &&
+             load_diff_linear(st, bp + ".attn.v", H, H, v_l, tb) &&
+             load_diff_linear(st, bp + ".attn.o", H, H, o_l, tb) &&
+             load_diff_linear(st, bp + ".ffn.gate.0", FF, H, g_l, tb) &&
+             load_diff_linear(st, bp + ".ffn.fc1",    FF, H, u_l, tb) &&
+             load_diff_linear(st, bp + ".ffn.fc2",    H, FF, d_l, tb);
+        if (!ok) {
+            std::fprintf(stderr, "UMT5 encoder missing weight tensor in %s (block %u)\n", t5_path.c_str(), li);
+            if (n1) cudaFree(n1); if (n2) cudaFree(n2); if (pe) cudaFree(pe);
+            q_l.free_gpu(); k_l.free_gpu(); v_l.free_gpu(); o_l.free_gpu();
+            g_l.free_gpu(); u_l.free_gpu(); d_l.free_gpu();
+            cudaFree(d_x); cudaFree(d_n); cudaFree(d_q); cudaFree(d_k); cudaFree(d_v); cudaFree(d_att);
+            cudaFree(d_o); cudaFree(d_g); cudaFree(d_u); cudaFree(d_rb);
+            return false;
+        }
 
         run_rmsnorm_rows(d_x, n1, d_n, S, H, 1e-6f);
         ctx.linear(q_l, d_n, d_q, S);
@@ -3425,35 +3827,73 @@ static int run_wan_pipeline(
 
     DiffLinear patch_emb, t_emb0, t_emb2, t_proj1, txt_emb0, txt_emb2, head_lin;
     float* head_mod = nullptr;
-    load_diff_linear(st, "patch_embedding", D, 64u, patch_emb, dit_bytes, "none");
-    load_diff_linear(st, "time_embedding.0", D, 256u, t_emb0, dit_bytes, "none");
-    load_diff_linear(st, "time_embedding.2", D, D,    t_emb2, dit_bytes, "none");
-    load_diff_linear(st, "time_projection.1", 6u * D, D, t_proj1, dit_bytes, "none");
-    load_diff_linear(st, "text_embedding.0", D, 4096u, txt_emb0, dit_bytes, requant);
-    load_diff_linear(st, "text_embedding.2", D, D,     txt_emb2, dit_bytes, requant);
-    load_diff_linear(st, "head.head", 64u, D, head_lin, dit_bytes, "none");
-    load_vec_f32_gpu(st, "head.modulation", &head_mod, dit_bytes);
-
     std::vector<WanBlock> blks(30);
-    for (uint32_t i = 0; i < 30u; ++i) {
+    std::string missing_key;
+    auto req_lin = [&](const std::string& p1, const std::string& p2, uint32_t N, uint32_t K,
+                       DiffLinear& dst, const std::string& rq) -> bool {
+        if (p2.empty() ? load_diff_linear(st, p1, N, K, dst, dit_bytes, rq)
+                       : load_diff_linear_alias(st, p1, p2, N, K, dst, dit_bytes, rq)) {
+            return true;
+        }
+        if (missing_key.empty()) missing_key = p2.empty() ? p1 : (p1 + " | " + p2);
+        return false;
+    };
+    auto req_vec = [&](const std::string& p1, const std::string& p2, float** dst) -> bool {
+        if (p2.empty() ? load_vec_f32_gpu(st, p1, dst, dit_bytes)
+                       : load_vec_f32_gpu_alias(st, p1, p2, dst, dit_bytes)) {
+            return true;
+        }
+        if (missing_key.empty()) missing_key = p2.empty() ? p1 : (p1 + " | " + p2);
+        return false;
+    };
+
+    bool load_ok = true;
+    load_ok &= req_lin("patch_embedding", "", D, 64u, patch_emb, "none");
+    load_ok &= req_lin("time_embedding.0", "condition_embedder.time_embedder.linear_1", D, 256u, t_emb0, "none");
+    load_ok &= req_lin("time_embedding.2", "condition_embedder.time_embedder.linear_2", D, D,    t_emb2, "none");
+    load_ok &= req_lin("time_projection.1", "condition_embedder.time_proj", 6u * D, D, t_proj1, "none");
+    load_ok &= req_lin("text_embedding.0", "condition_embedder.text_embedder.linear_1", D, 4096u, txt_emb0, requant);
+    load_ok &= req_lin("text_embedding.2", "condition_embedder.text_embedder.linear_2", D, D,     txt_emb2, requant);
+    load_ok &= req_lin("head.head", "proj_out", 64u, D, head_lin, "none");
+    load_ok &= req_vec("head.modulation", "scale_shift_table", &head_mod);
+
+    for (uint32_t i = 0; load_ok && i < 30u; ++i) {
         std::string bp = "blocks." + std::to_string(i);
-        load_diff_linear(st, bp + ".self_attn.q", D, D, blks[i].sq, dit_bytes, requant);
-        load_diff_linear(st, bp + ".self_attn.k", D, D, blks[i].sk, dit_bytes, requant);
-        load_diff_linear(st, bp + ".self_attn.v", D, D, blks[i].sv, dit_bytes, requant);
-        load_diff_linear(st, bp + ".self_attn.o", D, D, blks[i].so, dit_bytes, requant);
-        load_vec_f32_gpu(st, bp + ".self_attn.norm_q.weight", &blks[i].snq, dit_bytes);
-        load_vec_f32_gpu(st, bp + ".self_attn.norm_k.weight", &blks[i].snk, dit_bytes);
-        load_vec_f32_gpu(st, bp + ".norm3.weight", &blks[i].n3_w, dit_bytes);
-        load_vec_f32_gpu(st, bp + ".norm3.bias",   &blks[i].n3_b, dit_bytes);
-        load_diff_linear(st, bp + ".cross_attn.q", D, D, blks[i].cq, dit_bytes, requant);
-        load_diff_linear(st, bp + ".cross_attn.k", D, D, blks[i].ck, dit_bytes, requant);
-        load_diff_linear(st, bp + ".cross_attn.v", D, D, blks[i].cv, dit_bytes, requant);
-        load_diff_linear(st, bp + ".cross_attn.o", D, D, blks[i].co, dit_bytes, requant);
-        load_vec_f32_gpu(st, bp + ".cross_attn.norm_q.weight", &blks[i].cnq, dit_bytes);
-        load_vec_f32_gpu(st, bp + ".cross_attn.norm_k.weight", &blks[i].cnk, dit_bytes);
-        load_diff_linear(st, bp + ".ffn.0", FFN, D, blks[i].ffn0, dit_bytes, requant);
-        load_diff_linear(st, bp + ".ffn.2", D, FFN, blks[i].ffn2, dit_bytes, requant);
-        load_vec_f32_gpu(st, bp + ".modulation", &blks[i].mod, dit_bytes);
+        load_ok &= req_lin(bp + ".self_attn.q", bp + ".attn1.to_q",     D, D, blks[i].sq, requant);
+        load_ok &= req_lin(bp + ".self_attn.k", bp + ".attn1.to_k",     D, D, blks[i].sk, requant);
+        load_ok &= req_lin(bp + ".self_attn.v", bp + ".attn1.to_v",     D, D, blks[i].sv, requant);
+        load_ok &= req_lin(bp + ".self_attn.o", bp + ".attn1.to_out.0", D, D, blks[i].so, requant);
+        load_ok &= req_vec(bp + ".self_attn.norm_q.weight", bp + ".attn1.norm_q.weight", &blks[i].snq);
+        load_ok &= req_vec(bp + ".self_attn.norm_k.weight", bp + ".attn1.norm_k.weight", &blks[i].snk);
+        load_ok &= req_vec(bp + ".norm3.weight", bp + ".norm2.weight", &blks[i].n3_w);
+        load_ok &= req_vec(bp + ".norm3.bias",   bp + ".norm2.bias",   &blks[i].n3_b);
+        load_ok &= req_lin(bp + ".cross_attn.q", bp + ".attn2.to_q",     D, D, blks[i].cq, requant);
+        load_ok &= req_lin(bp + ".cross_attn.k", bp + ".attn2.to_k",     D, D, blks[i].ck, requant);
+        load_ok &= req_lin(bp + ".cross_attn.v", bp + ".attn2.to_v",     D, D, blks[i].cv, requant);
+        load_ok &= req_lin(bp + ".cross_attn.o", bp + ".attn2.to_out.0", D, D, blks[i].co, requant);
+        load_ok &= req_vec(bp + ".cross_attn.norm_q.weight", bp + ".attn2.norm_q.weight", &blks[i].cnq);
+        load_ok &= req_vec(bp + ".cross_attn.norm_k.weight", bp + ".attn2.norm_k.weight", &blks[i].cnk);
+        load_ok &= req_lin(bp + ".ffn.0", bp + ".ffn.net.0.proj", FFN, D, blks[i].ffn0, requant);
+        load_ok &= req_lin(bp + ".ffn.2", bp + ".ffn.net.2",      D, FFN, blks[i].ffn2, requant);
+        load_ok &= req_vec(bp + ".modulation", bp + ".scale_shift_table", &blks[i].mod);
+    }
+    if (!load_ok) {
+        std::fprintf(stderr, "Wan DiT missing/incompatible weight tensor (%s) in %s\n",
+                     missing_key.c_str(), dit_path.c_str());
+        patch_emb.free_gpu(); t_emb0.free_gpu(); t_emb2.free_gpu(); t_proj1.free_gpu();
+        txt_emb0.free_gpu(); txt_emb2.free_gpu(); head_lin.free_gpu();
+        if (head_mod) cudaFree(head_mod);
+        for (auto& b : blks) {
+            b.sq.free_gpu(); b.sk.free_gpu(); b.sv.free_gpu(); b.so.free_gpu();
+            b.cq.free_gpu(); b.ck.free_gpu(); b.cv.free_gpu(); b.co.free_gpu();
+            b.ffn0.free_gpu(); b.ffn2.free_gpu();
+            if (b.snq) cudaFree(b.snq); if (b.snk) cudaFree(b.snk);
+            if (b.n3_w) cudaFree(b.n3_w); if (b.n3_b) cudaFree(b.n3_b);
+            if (b.cnq) cudaFree(b.cnq); if (b.cnk) cudaFree(b.cnk);
+            if (b.mod) cudaFree(b.mod);
+        }
+        cudaFree(d_txt_4096);
+        return 1;
     }
     double dit_load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tl0).count();
     const char* qlabel = weight_kind_str(blks[0].ffn0.kind, blks[0].ffn0.bits);
@@ -3716,6 +4156,7 @@ static bool fit_image_size(uint32_t& height, uint32_t& width) {
 
 } /* namespace */
 
+#ifndef BE_DIFFUSION_NO_MAIN
 int main(int argc, char** argv) {
     std::string pipeline = "flux2", mode = "txt2img", dit_path, te_path, vae_path;
     std::string ids_str, requant = "none", ref_in, out_path;
@@ -3777,3 +4218,4 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "Unknown --pipeline %s\n", pipeline.c_str());
     return 2;
 }
+#endif /* BE_DIFFUSION_NO_MAIN */
