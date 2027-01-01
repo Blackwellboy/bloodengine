@@ -4057,24 +4057,33 @@ struct SparkFp8PrefillEngine {
     bool smem_configured = false;
     bool alloc_ok = true;
 
+    /* A tuning call may fail without harm, but its error stays pending, and the next launch helper that checks
+     * cudaGetLastError() after its first kernel would take it for its own and skip the kernels that follow. */
+    static bool optional_call(cudaError_t rc, const char* what) {
+        if (rc == cudaSuccess) return true;
+        fprintf(stderr, "[fp8_pf] %s not available: %s\n", what, cudaGetErrorString(rc));
+        (void)cudaGetLastError();
+        return false;
+    }
+
     void init_once() {
         if (lt) return;
         if (cublasLtCreate(&lt) != CUBLAS_STATUS_SUCCESS) { alloc_ok = false; return; }
         if (!smem_configured) {
-            cudaFuncSetAttribute(k_mega_fp8_swiglu_to_row_fp8, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
-            cudaFuncSetAttribute(k_mega_rmsnorm_quant_fp8, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
+            optional_call(cudaFuncSetAttribute(k_mega_fp8_swiglu_to_row_fp8, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536), "64 KiB swiglu shared memory");
+            optional_call(cudaFuncSetAttribute(k_mega_rmsnorm_quant_fp8, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536), "64 KiB norm shared memory");
             smem_configured = true;
         }
         cudaStreamCreateWithFlags(&deq_stream, cudaStreamNonBlocking);
         for (int i = 0; i < 2; ++i) {
             cudaEventCreateWithFlags(&ev_deq_done[i], cudaEventDisableTiming);
             cudaEventCreateWithFlags(&ev_w_done[i],   cudaEventDisableTiming);
-            cudaEventRecord(ev_deq_done[i], 0);
-            cudaEventRecord(ev_w_done[i],   0);
+            optional_call(cudaEventRecord(ev_deq_done[i], 0), "event");
+            optional_call(cudaEventRecord(ev_w_done[i],   0), "event");
         }
         for (int i = 0; i < 3; ++i) {
             cudaEventCreateWithFlags(&ev_sw_done[i], cudaEventDisableTiming);
-            cudaEventRecord(ev_sw_done[i], 0);
+            optional_call(cudaEventRecord(ev_sw_done[i], 0), "event");
         }
         if (cudaMalloc(&d_ws, ws_bytes) != cudaSuccess) alloc_ok = false;
     }
@@ -4127,17 +4136,17 @@ struct SparkFp8PrefillEngine {
         l2_persisting_set = true;
         if (std::getenv("BE_NO_L2_PERSIST")) return;
         int l2_bytes = 0;
-        if (cudaDeviceGetAttribute(&l2_bytes, cudaDevAttrL2CacheSize, 0) == cudaSuccess && l2_bytes >= (16 << 20)) {
+        if (optional_call(cudaDeviceGetAttribute(&l2_bytes, cudaDevAttrL2CacheSize, 0), "L2 size") && l2_bytes >= (16 << 20)) {
             /* Pin shared FP8 activation slab d_x_fp8 (<= l2 - 4 MiB) in L2 across q/k/v/agate & gate/up! */
             const size_t persist_b = std::min<size_t>(cap_x, static_cast<size_t>(l2_bytes) - (4ULL << 20));
-            if (cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, persist_b) == cudaSuccess) {
+            if (optional_call(cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, persist_b), "persisting L2")) {
                 cudaStreamAttrValue attr{};
                 attr.accessPolicyWindow.base_ptr  = d_x_fp8;
                 attr.accessPolicyWindow.num_bytes = persist_b;
                 attr.accessPolicyWindow.hitRatio  = 1.0f;
                 attr.accessPolicyWindow.hitProp   = cudaAccessPropertyPersisting;
                 attr.accessPolicyWindow.missProp  = cudaAccessPropertyStreaming;
-                cudaStreamSetAttribute(main_stream, cudaStreamAttributeAccessPolicyWindow, &attr);
+                optional_call(cudaStreamSetAttribute(main_stream, cudaStreamAttributeAccessPolicyWindow, &attr), "persisting L2 window");
             }
         }
     }
