@@ -116,6 +116,215 @@ priv fn w21e_recv_nb(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> bool needs { std
     got
 }
 
+/// Two long streams and one short plain request against an engine that keeps `places` chats, the third chat
+/// arriving while the others run. Starting a chat when every place is taken ends the oldest one, as the engine does.
+@derive(Copy)
+priv struct PlacesRun {
+    started_when_full: u32,
+    most_at_once: u32,
+    good_replies: u32,
+    health_while_full: bool,
+}
+
+priv fn run_three_chats(places: u32) -> PlacesRun needs { std.sys.Net } fails { std.sys.IoError } {
+    let out = PlacesRun { started_when_full: 0u32, most_at_once: 0u32, good_replies: 0u32, health_while_full: false }
+    let tok_json: [u8] = "{\"model\":{\"type\":\"BPE\",\"unk_token\":\"<unk>\",\"ignore_merges\":false,\"vocab\":{\"<unk>\":0,\"hi\":1,\"A\":2,\"B\":3},\"merges\":[]},\"added_tokens\":[{\"id\":99,\"content\":\"<|im_end|>\",\"special\":true}],\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false},\"decoder\":{\"type\":\"ByteLevel\"}}"
+    let .Ok(tok) = parse_tokenizer_json(tok_json) else { assert false; return out }
+    let st = HttpServerState.new(HttpServerConfig {
+        host: "127.0.0.1",
+        port: 0u16,
+        model_id: "places",
+        model_arch: "qwen3",
+        prefix_cache_mode: "off",
+        max_batch_slots: 16u32,
+        engine_batch_slots: places,
+    })
+    st.attach_tokenizer(move tok)
+    st.attach_live_engine(2106u64)
+
+    let srv = ConcurrentBatchServerLoop.bind(st.config)?
+    let port = srv.bound_port
+    let client_fds = Vec.new_linear<std.os.Fd>()
+    let client_rx: Vec<std.bytes.Bytes> = []
+    // Clients 0 and 1 stream, 2 wants a plain JSON reply, 3 asks for the health page.
+    let n: u32 = 0u32
+    while n < 4u32 {
+        let c = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch {
+            e => {
+                client_fds.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+                srv.close()
+                fail e
+            }
+        }
+        let _ = try std.sys.Net.set_nonblocking(c, true)
+        let stream = if n < 2u32 { "true" } else { "false" }
+        let body = "{\"model\":\"places\",\"prompt\":\"hi\",\"enable_thinking\":false,\"temperature\":0,\"stream\":${stream},\"max_tokens\":5}"
+        let wire = if n == 3u32 {
+            "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+        } else {
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n${body}"
+        }
+        let _ = try std.sys.Net.send(c, std.bytes.of_str(wire))
+        std.Vec.push_linear(mut client_fds, move c)
+        client_rx.push(std.bytes.Bytes.with_capacity(4096u64))
+        n += 1u32
+    }
+
+    let held: Vec<u64> = []
+    let spins: u32 = 0u32
+    while spins < 600u32 && out.good_replies < 3u32 {
+        let _ = srv.poll_and_step(mut st, |cmd| match cmd {
+            .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2106u64 },
+            .Prefill { session_id, .. } => {
+                let known = false
+                for p in held { if p == session_id { known = true } }
+                if !known {
+                    if held.len() >= places.to_u64() {
+                        out.started_when_full += 1u32
+                        let keep: Vec<u64> = []
+                        let k: u64 = 1u64
+                        while k < held.len() { keep.push(held[k]); k += 1u64 }
+                        held = keep
+                    }
+                    held.push(session_id)
+                }
+                .Prefill { res: LivePrefillResult { ok: true, first_token: 2i32, stats: LiveStepTelemetry.zero() } }
+            },
+            .Decode { session_id, .. } => {
+                let known = false
+                for p in held { if p == session_id { known = true } }
+                .Decode { res: LiveDecodeResult { ok: known, tokens: if known { [3i32] } else { [] }, stats: LiveStepTelemetry.zero() } }
+            },
+            .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+            .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+            .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+            .ResetSession { session_id, .. } => {
+                let keep: Vec<u64> = []
+                for p in held { if p != session_id { keep.push(p) } }
+                held = keep
+                .Reset { code: 0i32 }
+            },
+            .PhysFootprint => .Footprint { bytes: 0u64 },
+            .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+        }, |_| .Unavailable)
+        if srv.active_batch_slots() > out.most_at_once { out.most_at_once = srv.active_batch_slots() }
+        out.good_replies = 0u32
+        let ci: u64 = 0u64
+        while ci < client_fds.len() {
+            let _ = w21e_recv_nb(client_fds.view_linear()[ci], mut client_rx[ci])
+            let txt = std.text.from_utf8_lossy(client_rx[ci].view_of())
+            if ci == 3u64 {
+                if txt.contains("200 OK") && srv.active_batch_slots() >= places { out.health_while_full = true }
+            } else {
+                let said = ""
+                for piece in txt.split("\"content\":\"") {
+                    if !piece.starts_with("HTTP") {
+                        let end = piece.find("\"") ?? 0u64
+                        said.push(piece[0u64..end])
+                    }
+                }
+                let whole = ci == 2u64 || txt.contains("data: [DONE]")
+                if said == "ABBBB" && whole { out.good_replies += 1u32 }
+            }
+            ci += 1u64
+        }
+        spins += 1u32
+    }
+    client_fds.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+    srv.close()
+    out
+}
+
+test "chats beyond the engine's places wait their turn instead of ending a running reply" {
+    provide { std.sys.Net.Live } {
+        let places: u32 = 1u32
+        while places <= 2u32 {
+            let r = run_three_chats(places)?
+            assert r.started_when_full == 0u32
+            assert r.most_at_once == places
+            assert r.good_replies == 3u32
+            assert r.health_while_full
+            places += 1u32
+        }
+    }
+}
+
+test "waiting chats get a free place in the order they arrived" {
+    provide { std.sys.Net.Live } {
+        let tok_json: [u8] = "{\"model\":{\"type\":\"BPE\",\"unk_token\":\"<unk>\",\"ignore_merges\":false,\"vocab\":{\"<unk>\":0,\"hi\":1,\"A\":2,\"B\":3},\"merges\":[]},\"added_tokens\":[{\"id\":99,\"content\":\"<|im_end|>\",\"special\":true}],\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false},\"decoder\":{\"type\":\"ByteLevel\"}}"
+        let .Ok(tok) = parse_tokenizer_json(tok_json) else { assert false; return }
+        let st = HttpServerState.new(HttpServerConfig {
+            host: "127.0.0.1",
+            port: 0u16,
+            model_id: "places",
+            model_arch: "qwen3",
+            prefix_cache_mode: "off",
+            max_batch_slots: 16u32,
+            engine_batch_slots: 1u32,
+        })
+        st.attach_tokenizer(move tok)
+        st.attach_live_engine(2106u64)
+        let srv = ConcurrentBatchServerLoop.bind(st.config)?
+        let client_fds = Vec.new_linear<std.os.Fd>()
+        let client_rx: Vec<std.bytes.Bytes> = []
+        let finished: Vec<u64> = []
+        let options_while_full = false
+        let spins: u32 = 0u32
+        // A new stream every second step, so four wait while the first writes; client 5 sends OPTIONS.
+        while spins < 900u32 && finished.len() < 5u64 {
+            if client_fds.len() < 6u64 && spins % 2u32 == 0u32 {
+                let c = std.sys.Net.connect(std.sys.SocketAddr.localhost(srv.bound_port), .None) catch {
+                    e => {
+                        client_fds.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+                        srv.close()
+                        fail e
+                    }
+                }
+                let _ = try std.sys.Net.set_nonblocking(c, true)
+                let body = "{\"model\":\"places\",\"prompt\":\"hi\",\"enable_thinking\":false,\"temperature\":0,\"stream\":true,\"max_tokens\":40}"
+                let wire = if client_fds.len() == 5u64 {
+                    "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+                } else {
+                    "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n${body}"
+                }
+                let _ = try std.sys.Net.send(c, std.bytes.of_str(wire))
+                std.Vec.push_linear(mut client_fds, move c)
+                client_rx.push(std.bytes.Bytes.with_capacity(8192u64))
+            }
+            let _ = srv.poll_and_step(mut st, |cmd| match cmd {
+                .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2106u64 },
+                .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 2i32, stats: LiveStepTelemetry.zero() } },
+                .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: [3i32], stats: LiveStepTelemetry.zero() } },
+                .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+                .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+                .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+                .ResetSession { .. } => .Reset { code: 0i32 },
+                .PhysFootprint => .Footprint { bytes: 0u64 },
+                .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+            }, |_| .Unavailable)
+            assert srv.active_batch_slots() <= 1u32
+            let ci: u64 = 0u64
+            while ci < client_fds.len() {
+                let _ = w21e_recv_nb(client_fds.view_linear()[ci], mut client_rx[ci])
+                let txt = std.text.from_utf8_lossy(client_rx[ci].view_of())
+                if ci == 5u64 {
+                    if txt.starts_with("HTTP/1.1 20") && srv.active_batch_slots() == 1u32 { options_while_full = true }
+                } else if txt.contains("data: [DONE]") {
+                    let seen = false
+                    for f in finished { if f == ci { seen = true } }
+                    if !seen { finished.push(ci) }
+                }
+                ci += 1u64
+            }
+            spins += 1u32
+        }
+        client_fds.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+        srv.close()
+        assert finished == [0u64, 1u64, 2u64, 3u64, 4u64]
+        assert options_while_full
+    }
+}
+
 test "wave21e-live-bug3: concurrent BatchScheduler prefix-cache auto skips LoadPrefixSsd while another slot is active" {
     let tok_json: [u8] = "{\"model\":{\"type\":\"BPE\",\"unk_token\":\"<unk>\",\"ignore_merges\":false,\"vocab\":{\"<unk>\":0,\"hi\":1,\"A\":2,\"B\":3,\"C\":4,\"D\":5},\"merges\":[]},\"added_tokens\":[{\"id\":99,\"content\":\"<|im_end|>\",\"special\":true}],\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false},\"decoder\":{\"type\":\"ByteLevel\"}}"
     let .Ok(tok) = parse_tokenizer_json(tok_json) else { assert false; return }

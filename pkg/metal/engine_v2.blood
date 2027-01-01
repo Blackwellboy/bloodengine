@@ -399,6 +399,7 @@ pub extern service MetalV2Sys {
         @ptr mut out_tokens: [i32],
         mut out_stats: BeSessionStepOutV2,
     ) -> i32 = "be_metal_v2_decode_batch_v2"
+    fn v2_batch_slots(handle: u64) -> u32 = "be_metal_v2_batch_slots"
 }
 
 /// Acquire a REAL macOS `NSProcessInfo` (`NSActivityUserInitiated | NSActivityLatencyCritical`)
@@ -696,6 +697,11 @@ pub fn MetalEngineV2Handle.eval_logits(
     }
     let clamped = if out_vocab_len > vocab_cap { vocab_cap } else { out_vocab_len }
     .Some((clamped, stats))
+}
+
+/// How many chats the loaded engine keeps apart at once, `0` when the library doesn't say.
+pub fn MetalEngineV2Handle.batch_slots(h: MetalEngineV2Handle) -> u32 needs { MetalV2Sys } {
+    if h.raw == 0u64 { 0u32 } else { MetalV2Sys.v2_batch_slots(h.raw) }
 }
 
 /// Run a single-crossing multi-slot batched decode step across the optional C ABI v2 extension

@@ -5153,7 +5153,7 @@ static bool forward_causal_internal(
     const uint32_t H = e->info.hidden_size;
     const uint32_t HD = e->info.head_dim;
     const uint32_t max_seq = e->opts.max_seq_len;
-    if (M == 0u || M > e->max_m || slot >= e->opts.max_batch_size) return false;
+    if (M == 0u || M > e->max_m || slot >= be_engine_max_batch_slots(e)) return false;
     if (!d_start_pos && (start_pos >= max_seq || M > max_seq - start_pos)) return false;
     if (e->strata_offload_active && e->strata_pool && e->strata_prefill_dirty && M == 1u) {
         const auto wres = e->strata_pool->warm_from_prefill(
@@ -8714,6 +8714,11 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
         }
     }
 
+    if (be_engine_max_batch_slots(e) < e->opts.max_batch_size && e->frontier_kind != 0u) {
+        fprintf(stderr, "Spark: %s has one slot. Requested %u. Finish or cancel each reply before starting the next.\n",
+                e->info.arch_name, e->opts.max_batch_size);
+    }
+
     // The 8-bit and 4-bit caches scale groups of 32 values, so they cannot hold the rest of any other head width.
     if (!e->is_bert && e->frontier_kind == 0u && (e->info.head_dim & 31u) && e->opts.kv_mode != BE_KV_BF16) {
         fprintf(stderr, "Spark: BF16 cache for heads of %u values, the smaller caches need a multiple of 32\n", e->info.head_dim);
@@ -9538,6 +9543,12 @@ extern "C" void be_engine_free(be_engine_t *e) {
     delete e;
 }
 
+extern "C" uint32_t be_engine_max_batch_slots(const be_engine_t *e) {
+    if (!e) return 0u;
+    if (e->frontier_kind != 0u) return 1u;  // These models keep all reply state in one shared runtime.
+    return std::min<uint32_t>(std::max<uint32_t>(e->opts.max_batch_size, 1u), be_engine::kMaxSparkBatchSlots);
+}
+
 extern "C" int32_t be_engine_reset_state(be_engine_t *e) {
     if (!e) return BE_ERR_INVALID_ARG;
     for (auto& L : e->layers) {
@@ -9576,7 +9587,7 @@ extern "C" int32_t be_engine_reset_state(be_engine_t *e) {
 }
 
 extern "C" int32_t be_engine_reset_slot_state(be_engine_t *e, uint32_t slot_idx) {
-    if (!e || slot_idx >= e->opts.max_batch_size || slot_idx >= be_engine::kMaxSparkBatchSlots) {
+    if (!e || slot_idx >= be_engine_max_batch_slots(e)) {
         return BE_ERR_INVALID_ARG;
     }
     if (e->opts.max_batch_size <= 1u || e->frontier_kind != 0u) {
@@ -9614,11 +9625,6 @@ extern "C" void be_engine_set_cancel_callback(be_engine_t *e, be_cancel_cb_t cb,
     if (!e) return;
     e->cancel_cb  = cb;
     e->cancel_ctx = ctx;
-}
-
-extern "C" uint32_t be_engine_max_batch_slots(const be_engine_t *e) {
-    if (!e) return 0u;
-    return std::min<uint32_t>(std::max<uint32_t>(e->opts.max_batch_size, 1u), be_engine::kMaxSparkBatchSlots);
 }
 
 extern "C" uint64_t be_engine_slot_kv_bytes_for_tokens(const be_engine_t *e, uint32_t seq_len) {
@@ -9919,7 +9925,7 @@ static bool copy_prefix_range_slot_enqueue(
     be_engine* e, uint32_t slot, uint32_t row_start, uint32_t row_count,
     uint8_t* host, bool restore, cudaStream_t copy_stream)
 {
-    if (!e || slot >= std::max<uint32_t>(e->opts.max_batch_size, 1u)) return false;
+    if (!e || slot >= be_engine_max_batch_slots(e)) return false;
     if (row_count == 0u) return true;
     if (!host || row_start >= e->opts.max_seq_len || row_count > e->opts.max_seq_len - row_start) return false;
 
@@ -10879,7 +10885,7 @@ static bool spark_restore_pool_chain_slot(
     uint64_t* out_ssd_read_bytes)
 {
     if (!e || !e->has_ssd_cache || !prompt_ids || target_n == 0u || target_n > saved_n ||
-        saved_n > e->opts.max_seq_len || slot >= std::max<uint32_t>(e->opts.max_batch_size, 1u)) {
+        saved_n > e->opts.max_seq_len || slot >= be_engine_max_batch_slots(e)) {
         return false;
     }
     const bool has_rec = spark_has_recurrent_or_frontier_state(e);
@@ -11136,7 +11142,7 @@ static int32_t spark_save_delta_pool_slot(
     if (out_ssd_write_bytes) *out_ssd_write_bytes = 0ULL;
     if (out_save_ms) *out_save_ms = 0.0;
     if (!e || !token_ids || seq == 0u || seq > e->opts.max_seq_len ||
-        slot >= std::max<uint32_t>(e->opts.max_batch_size, 1u)) {
+        slot >= be_engine_max_batch_slots(e)) {
         return BE_ERR_INVALID_ARG;
     }
     if (!e->prefix_model) return BE_ERR_UNAVAILABLE;
@@ -13947,7 +13953,7 @@ extern "C" int32_t be_engine_forward_logits_slot(
 {
     if (out_vocab_len) *out_vocab_len = 0u;
     if (!e || e->is_bert || !token_ids || seq_len == 0u || !out_logits_f32 || vocab_cap == 0u || !out_vocab_len ||
-        slot_idx >= std::max<uint32_t>(e->opts.max_batch_size, 1u) ||
+        slot_idx >= be_engine_max_batch_slots(e) ||
         slot_idx >= be_engine::kMaxSparkBatchSlots ||
         start_pos >= e->opts.max_seq_len || seq_len > e->opts.max_seq_len - start_pos) {
         return BE_ERR_INVALID_ARG;
@@ -14145,7 +14151,7 @@ extern "C" int32_t be_engine_match_and_restore_prefix_slot(
     if (out_ssd_read_bytes)  *out_ssd_read_bytes  = 0ULL;
     if (out_load_ms)         *out_load_ms         = 0.0;
     if (!e || e->is_bert || !out_restored_tokens ||
-        slot_idx >= std::max<uint32_t>(e->opts.max_batch_size, 1u) ||
+        slot_idx >= be_engine_max_batch_slots(e) ||
         slot_idx >= be_engine::kMaxSparkBatchSlots) {
         return BE_ERR_INVALID_ARG;
     }
@@ -14329,7 +14335,7 @@ extern "C" int32_t be_engine_save_prefix_verified_slot(
     double *out_save_ms)
 {
     if (!e || e->is_bert || !token_ids || seq_len == 0u || seq_len > e->opts.max_seq_len ||
-        slot_idx >= std::max<uint32_t>(e->opts.max_batch_size, 1u) ||
+        slot_idx >= be_engine_max_batch_slots(e) ||
         slot_idx >= be_engine::kMaxSparkBatchSlots) {
         return BE_ERR_INVALID_ARG;
     }
@@ -14363,7 +14369,7 @@ extern "C" int32_t be_engine_prefill_sampled_slot(
     if (out_prefill_ms)      *out_prefill_ms      = 0.0;
     if (out_ssd_write_bytes) *out_ssd_write_bytes = 0ULL;
     if (!e || e->is_bert || !token_ids || seq_len == 0u || !out_first_token ||
-        slot_idx >= std::max<uint32_t>(e->opts.max_batch_size, 1u) ||
+        slot_idx >= be_engine_max_batch_slots(e) ||
         slot_idx >= be_engine::kMaxSparkBatchSlots ||
         start_pos >= e->opts.max_seq_len || seq_len > e->opts.max_seq_len - start_pos) {
         return BE_ERR_INVALID_ARG;
@@ -14607,7 +14613,7 @@ extern "C" int32_t be_engine_decode_sampled_slot(
     if (out_drafted)  *out_drafted  = 0u;
     if (out_accepted) *out_accepted = 0u;
     if (!e || e->is_bert || !out_tokens || !out_count || max_burst == 0u ||
-        slot_idx >= std::max<uint32_t>(e->opts.max_batch_size, 1u) ||
+        slot_idx >= be_engine_max_batch_slots(e) ||
         slot_idx >= be_engine::kMaxSparkBatchSlots ||
         cur_token < 0 || static_cast<uint32_t>(cur_token) >= e->info.vocab_size ||
         pos >= e->opts.max_seq_len) {
@@ -14649,7 +14655,7 @@ extern "C" int32_t be_engine_step_multi_slot_async(
 {
     if (!e || e->is_bert || !reqs || num_reqs == 0u ||
         num_reqs > be_engine::kMaxSparkBatchSlots ||
-        num_reqs > std::max<uint32_t>(e->opts.max_batch_size, 1u) ||
+        num_reqs > be_engine_max_batch_slots(e) ||
         !out_tokens_pinned) {
         return BE_ERR_INVALID_ARG;
     }
@@ -14661,7 +14667,7 @@ extern "C" int32_t be_engine_step_multi_slot_async(
     for (uint32_t b = 0u; b < num_reqs; ++b) {
         const auto& r = reqs[b];
         if (!r.tokens || r.token_count == 0u ||
-            r.slot_idx >= std::max<uint32_t>(e->opts.max_batch_size, 1u) ||
+            r.slot_idx >= be_engine_max_batch_slots(e) ||
             r.slot_idx >= be_engine::kMaxSparkBatchSlots ||
             r.start_pos >= e->opts.max_seq_len ||
             r.token_count > e->opts.max_seq_len - r.start_pos) {

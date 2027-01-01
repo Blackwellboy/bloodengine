@@ -2862,6 +2862,11 @@ priv fn run_serve_command(args: Vec<str>) -> u8 needs {
                 let nap = bloodengine.metal.acquire_live_app_nap_lease("bloodengine serve live")
                 let fp = bloodengine.metal.query_phys_footprint_bytes()
                 state.attach_live_engine(handle.raw)
+                // The engine may keep fewer chats apart than the server can connect; the rest wait their turn.
+                let engine_places = handle.batch_slots()
+                if engine_places > 0u32 {
+                    state.config.engine_batch_slots = engine_places
+                }
                 state.last_phys_footprint_bytes = fp
                 let banner_res = try write_line("BloodEngine 5-Door HTTP/1.1+SSE Server (LIVE ${label}) listening on http://${cfg.host}:${port} (${format_run_config_summary(cfg)} tokenizer=${state.has_tokenizer()} ${media_banner} app_nap=${nap.activity_token} phys_footprint=${fp})")
                 if banner_res is .Err(io_err) {
