@@ -3083,6 +3083,9 @@ priv fn run_serve_command(args: Vec<str>) -> u8 needs {
         _ => false,
     }
     let has_real_model = !cfg.model.is_empty() && cfg.model != "bloodengine-default"
+    if want_live_engine && has_real_model && !state.has_tokenizer() {
+        write_line("Warning: no tokenizer could be read in ${cfg.model}. Answers to text will be meaningless, only requests with token ids work.")?
+    }
     if want_live_engine && has_real_model {
         if bloodengine.metal.load_engine_v2_lib(cfg.metal_dylib) {
             let rt_cfg = build_metal_runtime_config(cfg)
