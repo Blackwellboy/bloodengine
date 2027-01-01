@@ -15,18 +15,25 @@
  *      `k_pk_touch_slabs`, `k_pk_stream_bw_2m`):
  *      - Allocates candidate 2 MiB slabs via `cudaMalloc` only (never host-registered memory).
  *      - Materializes physical pages and flushes L2 (64 MiB read buffer) before timing.
- *      - Measures warp-averaged `clock64()` latency while reading two 2 MiB slabs
- *        `(p_i, p_j)` concurrently using stride `511` 16-byte vectors (defeats HW
- *        stride prefetchers and avoids L2 set aliasing) across disjoint 1 MiB halves.
+ *      - Launches concurrent multi-CTA streaming waves (half CTAs on `p_i`, half CTAs on `p_j`
+ *        interleaved in lockstep) with 4x-unrolled non-volatile
+ *        `ld.global.nc.L1::no_allocate.v4.u32` (0 spills, 0 stack frame) across disjoint
+ *        1 MiB halves in a stratified randomized pair order (guaranteed L2-cold, immune to
+ *        SM DVFS ramp via `%globaltimer` ns measurement).
  *      - Streaming bandwidth benchmark kernel uses non-volatile
  *        `ld.global.nc.L1::no_allocate.v4.u32` (0 spills, 0 stack frame).
- *   B. Rank-1 SVD + Marchenko-Pastur Noise Gate + 2-Component EM (`BePageKindClassifier`):
- *      - Double-centers the M x N latency matrix and extracts leading singular triplet
- *        `(u, sigma_1, v)` via deterministic FP64 power iteration.
+ *   B. Robust Top-2 SVD + Marchenko-Pastur Noise Gate + Trimmed 2-Component EM
+ *      (`BePageKindClassifier`):
+ *      - Applies 2-pass median polish and MAD winsorization (`|x - med| > 4.5 * MAD` on
+ *        entries and upper-tail row/col RMS norms) before double-centered SVD so extreme
+ *        4 KiB-fragmented outlier slabs or preemption spikes cannot hijack singular vectors.
+ *      - Extracts top-2 singular triplets `(u_1, sigma_1, v_1)` and `(u_2, sigma_2, v_2)`
+ *        via deterministic FP64 power iteration with explicit Gram-Schmidt deflation.
  *      - Applies the Marchenko-Pastur upper-edge random-matrix test: falls back cleanly
  *        as uniform-channel on non-dual-rank hardware (HBM3e, GDDR7, single-rank).
- *      - Runs deterministic homoscedastic 2-component 1D Gaussian EM with TwoHumps
- *        separation and valley exclusion (`KIND_A`, `KIND_B`, `AMBIGUOUS`).
+ *      - Runs deterministic homoscedastic 2-component 1D Gaussian EM initialized at the
+ *        20th/80th percentiles on trimmed inliers ("TwoHumps") and selects whichever valid
+ *        singular mode yields higher robust Ashman's D separation.
  *      - Linux Kernel 7.0 / Driver 580 robustness rule: accepts classification whenever
  *        `max(count(KIND_A), count(KIND_B)) >= required_weight_slabs` regardless of
  *        elevated ambiguous slab ratios (> 2%).
@@ -96,9 +103,10 @@ enum class BePageKind : uint8_t {
 struct BePageKindConfig {
     bool     enabled                 = false;   /* Opt-in via BE_PAGE_KINDS=1 */
     uint32_t num_anchors             = 32u;     /* Anchor slabs M for pairwise matrix */
-    uint32_t probe_batch_targets     = 64u;     /* Nominal target window (sub-batched <= 32 for 0 CL collisions) */
-    uint32_t probe_passes            = 2u;      /* Independent L2-cold passes averaged per pair */
+    uint32_t probe_batch_targets     = 64u;     /* Nominal target window */
+    uint32_t probe_passes            = 3u;      /* Independent shuffled L2-cold passes (median if >= 3) */
     double   mp_safety               = 1.25;    /* Marchenko-Pastur upper-edge safety factor */
+    double   mad_clip_factor         = 4.5;     /* MAD winsorization gate for outliers before SVD/EM */
     double   posterior_threshold     = 0.90;    /* Min EM posterior to assign KIND_A / KIND_B */
     double   valley_margin           = 0.20;    /* Midpoint exclusion band fraction of (mu1 - mu0) */
     double   two_humps_min_sep       = 2.0;     /* Minimum Ashman's D / TwoHumps separation */
@@ -167,8 +175,21 @@ struct BePageKindStats {
     size_t     total_probed_slabs = 0;
     size_t     retained_slabs     = 0;
     double     sigma_1            = 0.0;
+    double     sigma_2            = 0.0;
     double     sigma_noise        = 0.0;
+    double     sigma_noise_2      = 0.0;
+    double     mp_ratio_1         = 0.0;
+    double     mp_ratio_2         = 0.0;
     double     two_humps_sep      = 0.0;
+    double     sep_1              = 0.0;
+    double     sep_2              = 0.0;
+    double     v_p10              = 0.0;
+    double     v_p50              = 0.0;
+    double     v_p90              = 0.0;
+    uint32_t   selected_mode      = 0u;
+    size_t     clipped_entries    = 0u;
+    size_t     clipped_rows       = 0u;
+    size_t     clipped_cols       = 0u;
     double     kind_a_gbps        = 0.0;
     double     kind_b_gbps        = 0.0;
     BePageKind chosen_kind        = BePageKind::AMBIGUOUS;
@@ -343,6 +364,43 @@ inline double median_of_vector(std::vector<double> vals) {
     const size_t n = vals.size();
     if ((n & 1u) != 0u) return vals[n / 2u];
     return 0.5 * (vals[n / 2u - 1u] + vals[n / 2u]);
+}
+
+inline double quantile_sorted(const std::vector<double>& sorted, double q) {
+    if (sorted.empty()) return 0.0;
+    if (sorted.size() == 1u) return sorted[0];
+    if (q <= 0.0) return sorted.front();
+    if (q >= 1.0) return sorted.back();
+    const double pos = q * static_cast<double>(sorted.size() - 1u);
+    const size_t lo  = static_cast<size_t>(pos);
+    const size_t hi  = std::min(sorted.size() - 1u, lo + 1u);
+    const double t   = pos - static_cast<double>(lo);
+    return sorted[lo] * (1.0 - t) + sorted[hi] * t;
+}
+
+inline void median_and_mad(const std::vector<double>& vals, double* out_med, double* out_mad) {
+    if (vals.empty()) {
+        if (out_med) *out_med = 0.0;
+        if (out_mad) *out_mad = 0.0;
+        return;
+    }
+    std::vector<double> s = vals;
+    std::sort(s.begin(), s.end());
+    const size_t n = s.size();
+    const double med = ((n & 1u) != 0u) ? s[n / 2u] : 0.5 * (s[n / 2u - 1u] + s[n / 2u]);
+    std::vector<double> dev(n);
+    for (size_t i = 0; i < n; ++i) dev[i] = std::fabs(vals[i] - med);
+    std::sort(dev.begin(), dev.end());
+    const double mad = ((n & 1u) != 0u) ? dev[n / 2u] : 0.5 * (dev[n / 2u - 1u] + dev[n / 2u]);
+    if (out_med) *out_med = med;
+    if (out_mad) *out_mad = mad;
+}
+
+inline uint64_t splitmix64_step(uint64_t* state) {
+    uint64_t z = (*state += 0x9E3779B97F4A7C15ull);
+    z = (z ^ (z >> 30u)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27u)) * 0x94D049BB133111EBull;
+    return z ^ (z >> 31u);
 }
 
 inline size_t align_up_size(size_t value, size_t align) {
@@ -529,43 +587,427 @@ inline BeMemHeadroom be_gb10_probe_mem_headroom(
 }
 
 /* ============================================================================
- * Component B: Rank-1 SVD + Marchenko-Pastur Noise Gate + 2-Component EM
+ * Component B: Robust Top-2 SVD + Marchenko-Pastur Noise Gate + Trimmed 2-Component EM
  * ============================================================================ */
 
 struct BePageKindClassification {
     bool                    dual_rank_detected = false;
     bool                    mp_passed          = false;
+    bool                    mp_passed_1        = false;
+    bool                    mp_passed_2        = false;
     bool                    two_humps_passed   = false;
     bool                    budget_satisfied   = false;
+    uint32_t                selected_mode      = 0u;     /* 0 = none, 1 = mode 1, 2 = mode 2 */
     double                  sigma_1            = 0.0;
+    double                  sigma_2            = 0.0;
+    double                  selected_sigma     = 0.0;
     double                  sigma_noise        = 0.0;
+    double                  sigma_noise_2      = 0.0;
     double                  mp_edge            = 0.0;
+    double                  mp_edge_2          = 0.0;
     double                  mp_ratio           = 0.0;
+    double                  mp_ratio_1         = 0.0;
+    double                  mp_ratio_2         = 0.0;
     double                  two_humps_sep      = 0.0;
+    double                  sep_1              = 0.0;
+    double                  sep_2              = 0.0;
+    double                  v_p10              = 0.0;
+    double                  v_p50              = 0.0;
+    double                  v_p90              = 0.0;
     double                  mu_a               = 0.0;
     double                  mu_b               = 0.0;
     double                  var_shared         = 0.0;
     double                  pi_a               = 0.5;
     double                  pi_b               = 0.5;
+    double                  entry_clip_cap     = 0.0;
+    size_t                  clipped_entries    = 0u;
+    size_t                  clipped_rows       = 0u;
+    size_t                  clipped_cols       = 0u;
     size_t                  kind_a_count       = 0;
     size_t                  kind_b_count       = 0;
     size_t                  ambig_count        = 0;
     BePageKind              dominant_kind      = BePageKind::AMBIGUOUS;
-    std::vector<double>     anchor_u;          /* Length M: left singular vector */
-    std::vector<double>     anchor_row_mean;   /* Length M: baseline row means for projection */
+    std::vector<double>     anchor_u;          /* Length M: selected mode left singular vector */
+    std::vector<double>     anchor_row_mean;   /* Length M: robust row baseline for projection */
     double                  grand_mean         = 0.0;
-    std::vector<double>     target_scores;     /* Length N: sqrt(N) * right singular vector */
+    std::vector<double>     target_scores;     /* Length N: sqrt(N) * selected right singular vector */
     std::vector<BePageKind> labels;            /* Length N: per-target page kind */
 };
 
 class BePageKindClassifier {
+private:
+    struct ModeEval1D {
+        bool                    em_ok            = false;
+        bool                    two_humps_passed = false;
+        bool                    budget_satisfied = false;
+        double                  two_humps_sep    = 0.0;
+        double                  mu_a             = 0.0;
+        double                  mu_b             = 0.0;
+        double                  var_shared       = 0.0;
+        double                  pi_a             = 0.5;
+        double                  pi_b             = 0.5;
+        double                  v_p10            = 0.0;
+        double                  v_p50            = 0.0;
+        double                  v_p90            = 0.0;
+        size_t                  kind_a_count     = 0u;
+        size_t                  kind_b_count     = 0u;
+        size_t                  ambig_count      = 0u;
+        BePageKind              dominant_kind    = BePageKind::AMBIGUOUS;
+        std::vector<double>     scores;
+        std::vector<BePageKind> labels;
+    };
+
+    static bool extract_svd_triplet(
+        const std::vector<double>& C,
+        size_t                     M,
+        size_t                     N,
+        uint32_t                   max_iters,
+        const std::vector<double>* orth_u,
+        const std::vector<double>* orth_v,
+        std::vector<double>*       out_u,
+        double*                    out_sigma,
+        std::vector<double>*       out_v)
+    {
+        out_u->assign(M, 0.0);
+        out_v->assign(N, 0.0);
+        *out_sigma = 0.0;
+
+        /* Pick max-norm row of C (after optional orthogonalization against orth_v) */
+        size_t best_row = 0u;
+        double best_row_norm_sq = -1.0;
+        std::vector<double> v(N, 0.0);
+
+        for (size_t i = 0; i < M; ++i) {
+            const double* row = C.data() + i * N;
+            double sq = 0.0;
+            if (orth_v && orth_v->size() == N) {
+                double dot = 0.0;
+                for (size_t j = 0; j < N; ++j) dot += row[j] * (*orth_v)[j];
+                for (size_t j = 0; j < N; ++j) {
+                    const double d = row[j] - dot * (*orth_v)[j];
+                    sq += d * d;
+                }
+            } else {
+                for (size_t j = 0; j < N; ++j) sq += row[j] * row[j];
+            }
+            if (sq > best_row_norm_sq) {
+                best_row_norm_sq = sq;
+                best_row = i;
+            }
+        }
+
+        if (best_row_norm_sq <= 1e-30) {
+            return false;
+        }
+
+        {
+            const double* row = C.data() + best_row * N;
+            double dot = 0.0;
+            if (orth_v && orth_v->size() == N) {
+                for (size_t j = 0; j < N; ++j) dot += row[j] * (*orth_v)[j];
+            }
+            double nrm_sq = 0.0;
+            for (size_t j = 0; j < N; ++j) {
+                const double val = (orth_v && orth_v->size() == N)
+                                       ? (row[j] - dot * (*orth_v)[j])
+                                       : row[j];
+                v[j] = val;
+                nrm_sq += val * val;
+            }
+            if (nrm_sq <= 1e-30) return false;
+            const double inv_nrm = 1.0 / std::sqrt(nrm_sq);
+            for (size_t j = 0; j < N; ++j) v[j] *= inv_nrm;
+        }
+
+        std::vector<double> u(M, 0.0);
+        std::vector<double> v_next(N, 0.0);
+        double sigma = 0.0;
+
+        for (uint32_t iter = 0; iter < max_iters; ++iter) {
+            /* u = C * v */
+            for (size_t i = 0; i < M; ++i) {
+                const double* row = C.data() + i * N;
+                double dot = 0.0;
+                for (size_t j = 0; j < N; ++j) dot += row[j] * v[j];
+                u[i] = dot;
+            }
+            if (orth_u && orth_u->size() == M) {
+                double proj = 0.0;
+                for (size_t i = 0; i < M; ++i) proj += u[i] * (*orth_u)[i];
+                for (size_t i = 0; i < M; ++i) u[i] -= proj * (*orth_u)[i];
+            }
+            double u_norm_sq = 0.0;
+            for (size_t i = 0; i < M; ++i) u_norm_sq += u[i] * u[i];
+            if (u_norm_sq <= 1e-30) {
+                sigma = 0.0;
+                break;
+            }
+            const double inv_u = 1.0 / std::sqrt(u_norm_sq);
+            for (size_t i = 0; i < M; ++i) u[i] *= inv_u;
+
+            /* v_next = C^T * u */
+            std::fill(v_next.begin(), v_next.end(), 0.0);
+            for (size_t i = 0; i < M; ++i) {
+                const double ui = u[i];
+                const double* row = C.data() + i * N;
+                for (size_t j = 0; j < N; ++j) v_next[j] += row[j] * ui;
+            }
+            if (orth_v && orth_v->size() == N) {
+                double proj = 0.0;
+                for (size_t j = 0; j < N; ++j) proj += v_next[j] * (*orth_v)[j];
+                for (size_t j = 0; j < N; ++j) v_next[j] -= proj * (*orth_v)[j];
+            }
+            double v_norm_sq = 0.0;
+            for (size_t j = 0; j < N; ++j) v_norm_sq += v_next[j] * v_next[j];
+            if (v_norm_sq <= 1e-30) {
+                sigma = 0.0;
+                break;
+            }
+            sigma = std::sqrt(v_norm_sq);
+            const double inv_v = 1.0 / sigma;
+            double align = 0.0;
+            for (size_t j = 0; j < N; ++j) {
+                v_next[j] *= inv_v;
+                align += v[j] * v_next[j];
+            }
+            v.swap(v_next);
+            if (std::fabs(align) > 1.0 - 1e-12) {
+                break;
+            }
+        }
+
+        if (sigma <= 1e-30) return false;
+
+        /* Canonical sign convention: largest-magnitude entry of v is positive */
+        size_t max_abs_j = 0u;
+        double max_abs_v = -1.0;
+        for (size_t j = 0; j < N; ++j) {
+            const double av = std::fabs(v[j]);
+            if (av > max_abs_v) {
+                max_abs_v = av;
+                max_abs_j = j;
+            }
+        }
+        if (v[max_abs_j] < 0.0) {
+            for (size_t i = 0; i < M; ++i) u[i] = -u[i];
+            for (size_t j = 0; j < N; ++j) v[j] = -v[j];
+        }
+
+        *out_u     = std::move(u);
+        *out_v     = std::move(v);
+        *out_sigma = sigma;
+        return true;
+    }
+
+    static ModeEval1D evaluate_mode_1d(
+        const std::vector<double>& v,
+        size_t                     required_weight_slabs,
+        const BePageKindConfig&    cfg)
+    {
+        ModeEval1D ev{};
+        const size_t N = v.size();
+        ev.labels.assign(N, BePageKind::AMBIGUOUS);
+        ev.ambig_count = N;
+        if (N < 4u) return ev;
+
+        const double scale_n = std::sqrt(static_cast<double>(N));
+        ev.scores.resize(N);
+        for (size_t j = 0; j < N; ++j) ev.scores[j] = v[j] * scale_n;
+
+        std::vector<double> sorted_all = ev.scores;
+        std::sort(sorted_all.begin(), sorted_all.end());
+        ev.v_p10 = detail::quantile_sorted(sorted_all, 0.10);
+        ev.v_p50 = detail::quantile_sorted(sorted_all, 0.50);
+        ev.v_p90 = detail::quantile_sorted(sorted_all, 0.90);
+
+        /* Identify trimmed inliers via MAD gate so heavy-tailed outlier slabs cannot collapse EM */
+        double med_x = 0.0;
+        double mad_x = 0.0;
+        detail::median_and_mad(ev.scores, &med_x, &mad_x);
+        const double mad_k   = (cfg.mad_clip_factor > 0.0) ? cfg.mad_clip_factor : 4.5;
+        const double sigma_x = 1.482602218505602 * mad_x;
+        const double gate_x  = mad_k * sigma_x;
+
+        std::vector<uint8_t> is_inlier(N, 1u);
+        std::vector<double>  inliers;
+        inliers.reserve(N);
+        for (size_t j = 0; j < N; ++j) {
+            const bool keep = (gate_x <= 1e-12) || (std::fabs(ev.scores[j] - med_x) <= gate_x);
+            is_inlier[j] = keep ? 1u : 0u;
+            if (keep) inliers.push_back(ev.scores[j]);
+        }
+        if (inliers.size() < 4u) {
+            inliers = ev.scores;
+            std::fill(is_inlier.begin(), is_inlier.end(), 1u);
+        }
+
+        const size_t n_in = inliers.size();
+        std::vector<double> sorted_in = inliers;
+        std::sort(sorted_in.begin(), sorted_in.end());
+
+        /* Initialize 1D EM at 20th/80th percentiles of trimmed distribution (never min/max) */
+        double mu0 = detail::quantile_sorted(sorted_in, 0.20);
+        double mu1 = detail::quantile_sorted(sorted_in, 0.80);
+        if (mu1 - mu0 <= 1e-9) {
+            return ev;
+        }
+
+        double mean_in = 0.0;
+        for (double x : inliers) mean_in += x;
+        mean_in /= static_cast<double>(n_in);
+
+        double var_in = 0.0;
+        for (double x : inliers) {
+            const double d = x - mean_in;
+            var_in += d * d;
+        }
+        var_in /= static_cast<double>(n_in);
+
+        const double var_floor = std::max(1.0e-4 * var_in, 1.0e-9);
+        double var_c = std::max(0.25 * var_in, var_floor);
+        double pi0   = 0.5;
+        double pi1   = 0.5;
+        std::vector<double> r1_in(n_in, 0.5);
+
+        const double min_cluster_n = std::max(1.0, 0.05 * static_cast<double>(n_in));
+        const uint32_t max_em = (cfg.em_max_iters > 0u) ? cfg.em_max_iters : 100u;
+        bool em_ok = true;
+
+        for (uint32_t it = 0; it < max_em; ++it) {
+            const double log_p0 = std::log(std::max(pi0, 1.0e-12));
+            const double log_p1 = std::log(std::max(pi1, 1.0e-12));
+            const double inv_2v = 0.5 / var_c;
+
+            double n0 = 0.0;
+            double n1 = 0.0;
+            for (size_t k = 0; k < n_in; ++k) {
+                const double xk  = inliers[k];
+                const double d0  = xk - mu0;
+                const double d1  = xk - mu1;
+                const double ll0 = log_p0 - d0 * d0 * inv_2v;
+                const double ll1 = log_p1 - d1 * d1 * inv_2v;
+                const double m   = (ll0 > ll1) ? ll0 : ll1;
+                const double w0  = std::exp(ll0 - m);
+                const double w1  = std::exp(ll1 - m);
+                const double p   = w1 / (w0 + w1);
+                r1_in[k] = p;
+                n0 += (1.0 - p);
+                n1 += p;
+            }
+
+            if (n0 < min_cluster_n || n1 < min_cluster_n) {
+                em_ok = false;
+                break;
+            }
+
+            const double pi0_n = n0 / static_cast<double>(n_in);
+            const double pi1_n = n1 / static_cast<double>(n_in);
+            double sum0 = 0.0;
+            double sum1 = 0.0;
+            for (size_t k = 0; k < n_in; ++k) {
+                const double xk = inliers[k];
+                sum0 += (1.0 - r1_in[k]) * xk;
+                sum1 += r1_in[k] * xk;
+            }
+            const double mu0_n = sum0 / n0;
+            const double mu1_n = sum1 / n1;
+
+            double ss = 0.0;
+            for (size_t k = 0; k < n_in; ++k) {
+                const double xk = inliers[k];
+                const double d0 = xk - mu0_n;
+                const double d1 = xk - mu1_n;
+                ss += (1.0 - r1_in[k]) * d0 * d0 + r1_in[k] * d1 * d1;
+            }
+            const double var_n = std::max(ss / static_cast<double>(n_in), var_floor);
+
+            const double delta = std::fabs(mu0_n - mu0) + std::fabs(mu1_n - mu1) +
+                                 std::fabs(var_n - var_c);
+            mu0   = mu0_n;
+            mu1   = mu1_n;
+            var_c = var_n;
+            pi0   = pi0_n;
+            pi1   = pi1_n;
+
+            if (mu0 > mu1) {
+                std::swap(mu0, mu1);
+                std::swap(pi0, pi1);
+                for (size_t k = 0; k < n_in; ++k) r1_in[k] = 1.0 - r1_in[k];
+            }
+            if (delta < 1.0e-10) break;
+        }
+
+        if (!em_ok || var_c <= 0.0) {
+            return ev;
+        }
+
+        /* Robust trimmed Ashman's D: |mu1 - mu0| / sqrt(var_c) */
+        ev.em_ok            = true;
+        ev.mu_a             = mu0;
+        ev.mu_b             = mu1;
+        ev.var_shared       = var_c;
+        ev.pi_a             = pi0;
+        ev.pi_b             = pi1;
+        ev.two_humps_sep    = std::fabs(mu1 - mu0) / std::sqrt(var_c);
+        ev.two_humps_passed = (ev.two_humps_sep >= cfg.two_humps_min_sep);
+
+        const double mid       = 0.5 * (mu0 + mu1);
+        const double half_band = cfg.valley_margin * std::fabs(mu1 - mu0);
+        const double log_p0    = std::log(std::max(pi0, 1.0e-12));
+        const double log_p1    = std::log(std::max(pi1, 1.0e-12));
+        const double inv_2v    = 0.5 / var_c;
+
+        size_t count_a = 0;
+        size_t count_b = 0;
+        size_t count_u = 0;
+        for (size_t j = 0; j < N; ++j) {
+            const double xj = ev.scores[j];
+            if (!is_inlier[j] || std::fabs(xj - mid) < half_band) {
+                ev.labels[j] = BePageKind::AMBIGUOUS;
+                ++count_u;
+                continue;
+            }
+            const double d0  = xj - mu0;
+            const double d1  = xj - mu1;
+            const double ll0 = log_p0 - d0 * d0 * inv_2v;
+            const double ll1 = log_p1 - d1 * d1 * inv_2v;
+            const double m   = (ll0 > ll1) ? ll0 : ll1;
+            const double w0  = std::exp(ll0 - m);
+            const double w1  = std::exp(ll1 - m);
+            const double p1  = w1 / (w0 + w1);
+            const double p0  = 1.0 - p1;
+            if (p0 >= cfg.posterior_threshold) {
+                ev.labels[j] = BePageKind::KIND_A;
+                ++count_a;
+            } else if (p1 >= cfg.posterior_threshold) {
+                ev.labels[j] = BePageKind::KIND_B;
+                ++count_b;
+            } else {
+                ev.labels[j] = BePageKind::AMBIGUOUS;
+                ++count_u;
+            }
+        }
+
+        ev.kind_a_count = count_a;
+        ev.kind_b_count = count_b;
+        ev.ambig_count  = count_u;
+        const size_t max_kind = std::max(count_a, count_b);
+        ev.budget_satisfied   = (max_kind >= required_weight_slabs) && (max_kind > 0u);
+        ev.dominant_kind      = (count_a >= count_b) ? BePageKind::KIND_A : BePageKind::KIND_B;
+        return ev;
+    }
+
 public:
     /*
      * Classify an M x N row-major pairwise latency matrix `lat_mxn`.
-     *   - Double-centers `L` to eliminate per-anchor / per-target additive offsets.
-     *   - Extracts leading singular triplet `(u, sigma_1, v)` via deterministic FP64 power iter.
-     *   - Tests `sigma_1 > mp_safety * sigma_noise * (sqrt(M) + sqrt(N))` (Marchenko-Pastur).
-     *   - Fits homoscedastic 2-component 1D Gaussian EM ("TwoHumps") with valley margin.
+     *   - Performs 2-pass median polish to remove additive per-anchor / per-target offsets
+     *     without contamination from extreme outlier slabs.
+     *   - Winsorizes extreme outlier entries and upper-tail row/col RMS norms via MAD gate
+     *     (`|x - med| > 4.5 * MAD`) prior to double-centered SVD.
+     *   - Extracts top-2 singular triplets `(u_1, sigma_1, v_1)` and `(u_2, sigma_2, v_2)`
+     *     via deterministic FP64 power iteration with Gram-Schmidt deflation.
+     *   - Tests Marchenko-Pastur upper edge and trimmed 20th/80th-percentile EM ("TwoHumps")
+     *     on both singular modes and picks the valid mode with higher Ashman's D separation.
      *   - Applies Kernel 7.0 / Driver 580 rule: accepts whenever
      *     `max(count(KIND_A), count(KIND_B)) >= required_weight_slabs`.
      */
@@ -583,312 +1025,288 @@ public:
             return out;
         }
 
-        /* 1. Validate finiteness & compute row/col/grand means */
-        std::vector<double> row_mean(M, 0.0);
-        std::vector<double> col_mean(N, 0.0);
-        double grand = 0.0;
+        /* 1. Validate finiteness & copy raw matrix */
+        std::vector<double> R(M * N, 0.0);
+        for (size_t idx = 0; idx < M * N; ++idx) {
+            if (!std::isfinite(lat_mxn[idx])) {
+                out.ambig_count = N;
+                return out;
+            }
+            R[idx] = lat_mxn[idx];
+        }
+
+        /* 2. 2-pass Tukey median polish to remove row/col additive offsets robustly */
+        std::vector<double> row_off(M, 0.0);
+        std::vector<double> col_off(N, 0.0);
+        std::vector<double> scratch_row(N, 0.0);
+        std::vector<double> scratch_col(M, 0.0);
+
+        for (int polish = 0; polish < 2; ++polish) {
+            for (size_t i = 0; i < M; ++i) {
+                const double* src = R.data() + i * N;
+                for (size_t j = 0; j < N; ++j) scratch_row[j] = src[j];
+                const double rm = detail::median_of_vector(scratch_row);
+                row_off[i] += rm;
+                double* dst = R.data() + i * N;
+                for (size_t j = 0; j < N; ++j) dst[j] -= rm;
+            }
+            for (size_t j = 0; j < N; ++j) {
+                for (size_t i = 0; i < M; ++i) scratch_col[i] = R[i * N + j];
+                const double cm = detail::median_of_vector(scratch_col);
+                col_off[j] += cm;
+                for (size_t i = 0; i < M; ++i) R[i * N + j] -= cm;
+            }
+        }
+
+        /* 3. MAD Winsorization on residual entries and upper-tail row/col RMS norms */
+        const double mad_k = (cfg.mad_clip_factor > 0.0) ? cfg.mad_clip_factor : 4.5;
+        double med_r = 0.0;
+        double mad_r = 0.0;
+        detail::median_and_mad(R, &med_r, &mad_r);
+
+        if (mad_r > 1e-12) {
+            const double entry_cap = mad_k * mad_r;
+            out.entry_clip_cap = entry_cap;
+            const double lo_cap = med_r - entry_cap;
+            const double hi_cap = med_r + entry_cap;
+            for (size_t idx = 0; idx < M * N; ++idx) {
+                if (R[idx] > hi_cap) {
+                    R[idx] = hi_cap;
+                    ++out.clipped_entries;
+                } else if (R[idx] < lo_cap) {
+                    R[idx] = lo_cap;
+                    ++out.clipped_entries;
+                }
+            }
+        }
+
+        /* Upper-tail column RMS winsorization (prevents 4 KiB-fragmented target slabs hijacking SVD) */
+        {
+            std::vector<double> col_rms(N, 0.0);
+            const double inv_m = 1.0 / static_cast<double>(M);
+            for (size_t j = 0; j < N; ++j) {
+                double sq = 0.0;
+                for (size_t i = 0; i < M; ++i) {
+                    const double val = R[i * N + j];
+                    sq += val * val;
+                }
+                col_rms[j] = std::sqrt(sq * inv_m);
+            }
+            double med_c = 0.0;
+            double mad_c = 0.0;
+            detail::median_and_mad(col_rms, &med_c, &mad_c);
+            const double scale_c = std::max(mad_c, 0.15 * med_c);
+            if (scale_c > 1e-12) {
+                const double hi_c = med_c + mad_k * scale_c;
+                for (size_t j = 0; j < N; ++j) {
+                    if (col_rms[j] > hi_c) {
+                        const double f = hi_c / col_rms[j];
+                        for (size_t i = 0; i < M; ++i) R[i * N + j] *= f;
+                        ++out.clipped_cols;
+                    }
+                }
+            }
+        }
+
+        /* Upper-tail row RMS winsorization (prevents 4 KiB-fragmented anchor slabs hijacking SVD) */
+        {
+            std::vector<double> row_rms(M, 0.0);
+            const double inv_n = 1.0 / static_cast<double>(N);
+            for (size_t i = 0; i < M; ++i) {
+                const double* row = R.data() + i * N;
+                double sq = 0.0;
+                for (size_t j = 0; j < N; ++j) sq += row[j] * row[j];
+                row_rms[i] = std::sqrt(sq * inv_n);
+            }
+            double med_row = 0.0;
+            double mad_row = 0.0;
+            detail::median_and_mad(row_rms, &med_row, &mad_row);
+            const double scale_r = std::max(mad_row, 0.15 * med_row);
+            if (scale_r > 1e-12) {
+                const double hi_r = med_row + mad_k * scale_r;
+                for (size_t i = 0; i < M; ++i) {
+                    if (row_rms[i] > hi_r) {
+                        const double f = hi_r / row_rms[i];
+                        double* row = R.data() + i * N;
+                        for (size_t j = 0; j < N; ++j) row[j] *= f;
+                        ++out.clipped_rows;
+                    }
+                }
+            }
+        }
+
+        /* 4. Exact double-centering of winsorized residual matrix C = H_M * R * H_N */
+        std::vector<double> w_row_mean(M, 0.0);
+        std::vector<double> w_col_mean(N, 0.0);
+        double w_grand = 0.0;
         for (size_t i = 0; i < M; ++i) {
-            const double* row = lat_mxn + i * N;
+            const double* row = R.data() + i * N;
             double rs = 0.0;
             for (size_t j = 0; j < N; ++j) {
-                const double val = row[j];
-                if (!std::isfinite(val)) {
-                    out.ambig_count = N;
-                    return out;
-                }
-                rs += val;
-                col_mean[j] += val;
+                rs += row[j];
+                w_col_mean[j] += row[j];
             }
-            row_mean[i] = rs / static_cast<double>(N);
-            grand += rs;
+            w_row_mean[i] = rs / static_cast<double>(N);
+            w_grand += rs;
         }
         const double inv_m = 1.0 / static_cast<double>(M);
-        for (size_t j = 0; j < N; ++j) col_mean[j] *= inv_m;
-        grand /= static_cast<double>(M * N);
+        for (size_t j = 0; j < N; ++j) w_col_mean[j] *= inv_m;
+        w_grand /= static_cast<double>(M * N);
 
-        out.anchor_row_mean = row_mean;
-        out.grand_mean      = grand;
+        out.anchor_row_mean.resize(M);
+        for (size_t i = 0; i < M; ++i) {
+            out.anchor_row_mean[i] = row_off[i] + w_row_mean[i];
+        }
+        out.grand_mean = w_grand;
 
-        /* 2. Double-center matrix C = H_M * L * H_N and compute ||C||_F^2 */
         std::vector<double> C(M * N, 0.0);
         double frob_sq = 0.0;
-        size_t best_row = 0;
-        double best_row_norm_sq = -1.0;
-
         for (size_t i = 0; i < M; ++i) {
-            const double* src = lat_mxn + i * N;
+            const double* src = R.data() + i * N;
             double*       dst = C.data() + i * N;
-            const double  rm  = row_mean[i];
-            double row_sq = 0.0;
+            const double  rm  = w_row_mean[i];
             for (size_t j = 0; j < N; ++j) {
-                const double c = src[j] - rm - col_mean[j] + grand;
+                const double c = src[j] - rm - w_col_mean[j] + w_grand;
                 dst[j] = c;
-                row_sq += c * c;
-            }
-            frob_sq += row_sq;
-            if (row_sq > best_row_norm_sq) {
-                best_row_norm_sq = row_sq;
-                best_row = i;
+                frob_sq += c * c;
             }
         }
 
-        if (frob_sq <= 1e-30 || best_row_norm_sq <= 1e-30) {
+        if (frob_sq <= 1e-30) {
             out.ambig_count = N;
             return out;
         }
 
-        /* 3. Deterministic FP64 power iteration initialized from max-norm row of C */
-        std::vector<double> v(N, 0.0);
-        std::vector<double> u(M, 0.0);
-        std::vector<double> v_next(N, 0.0);
-
-        {
-            const double inv_nrm = 1.0 / std::sqrt(best_row_norm_sq);
-            const double* rptr = C.data() + best_row * N;
-            for (size_t j = 0; j < N; ++j) v[j] = rptr[j] * inv_nrm;
-        }
-
-        double sigma_1 = 0.0;
+        /* 5. Extract top-2 singular triplets via deflated FP64 power iteration */
         const uint32_t max_svd = (cfg.svd_max_iters > 0u) ? cfg.svd_max_iters : 200u;
-        for (uint32_t iter = 0; iter < max_svd; ++iter) {
-            /* u = C * v */
-            double u_norm_sq = 0.0;
-            for (size_t i = 0; i < M; ++i) {
-                const double* row = C.data() + i * N;
-                double dot = 0.0;
-                for (size_t j = 0; j < N; ++j) dot += row[j] * v[j];
-                u[i] = dot;
-                u_norm_sq += dot * dot;
-            }
-            if (u_norm_sq <= 1e-30) {
-                sigma_1 = 0.0;
-                break;
-            }
-            const double inv_u = 1.0 / std::sqrt(u_norm_sq);
-            for (size_t i = 0; i < M; ++i) u[i] *= inv_u;
+        std::vector<double> u1, v1, u2, v2;
+        double sigma_1 = 0.0;
+        double sigma_2 = 0.0;
 
-            /* v_next = C^T * u */
-            std::fill(v_next.begin(), v_next.end(), 0.0);
-            for (size_t i = 0; i < M; ++i) {
-                const double ui = u[i];
-                const double* row = C.data() + i * N;
-                for (size_t j = 0; j < N; ++j) v_next[j] += row[j] * ui;
-            }
-            double v_norm_sq = 0.0;
-            for (size_t j = 0; j < N; ++j) v_norm_sq += v_next[j] * v_next[j];
-            if (v_norm_sq <= 1e-30) {
-                sigma_1 = 0.0;
-                break;
-            }
-            sigma_1 = std::sqrt(v_norm_sq);
-            const double inv_v = 1.0 / sigma_1;
-            double align = 0.0;
-            for (size_t j = 0; j < N; ++j) {
-                v_next[j] *= inv_v;
-                align += v[j] * v_next[j];
-            }
-            v.swap(v_next);
-            if (std::fabs(align) > 1.0 - 1e-12) {
-                break;
-            }
-        }
-
-        if (sigma_1 <= 1e-30) {
+        const bool ok1 = extract_svd_triplet(
+            C, M, N, max_svd, nullptr, nullptr, &u1, &sigma_1, &v1);
+        if (!ok1 || sigma_1 <= 1e-30) {
             out.ambig_count = N;
             return out;
         }
 
-        /* Canonical sign convention: largest-magnitude entry of v is positive */
-        size_t max_abs_j = 0;
-        double max_abs_v = -1.0;
-        for (size_t j = 0; j < N; ++j) {
-            const double av = std::fabs(v[j]);
-            if (av > max_abs_v) {
-                max_abs_v = av;
-                max_abs_j = j;
+        std::vector<double> C2(M * N, 0.0);
+        for (size_t i = 0; i < M; ++i) {
+            const double s_ui = sigma_1 * u1[i];
+            const double* src = C.data() + i * N;
+            double*       dst = C2.data() + i * N;
+            for (size_t j = 0; j < N; ++j) {
+                dst[j] = src[j] - s_ui * v1[j];
             }
         }
-        if (v[max_abs_j] < 0.0) {
-            for (size_t i = 0; i < M; ++i) u[i] = -u[i];
-            for (size_t j = 0; j < N; ++j) v[j] = -v[j];
-        }
+        const bool ok2 = extract_svd_triplet(
+            C2, M, N, max_svd, &u1, &v1, &u2, &sigma_2, &v2);
 
-        out.sigma_1  = sigma_1;
-        out.anchor_u = u;
+        out.sigma_1 = sigma_1;
+        out.sigma_2 = ok2 ? sigma_2 : 0.0;
 
-        /* 4. Marchenko-Pastur random-matrix upper-edge test */
-        const double res_sq = std::max(0.0, frob_sq - sigma_1 * sigma_1);
-        const double dof = static_cast<double>(
+        /* 6. Marchenko-Pastur random-matrix upper-edge tests for Mode 1 and Mode 2 */
+        const double mp_sqrt_sum = std::sqrt(static_cast<double>(M)) +
+                                   std::sqrt(static_cast<double>(N));
+
+        const double res_sq_1 = std::max(0.0, frob_sq - sigma_1 * sigma_1);
+        const double dof_1 = static_cast<double>(
             (M > 2u && N > 2u) ? ((M - 2u) * (N - 2u)) : 1u);
-        const double sigma_noise = std::sqrt(res_sq / dof);
-        const double mp_edge = sigma_noise * (std::sqrt(static_cast<double>(M)) +
-                                              std::sqrt(static_cast<double>(N)));
-        out.sigma_noise = sigma_noise;
-        out.mp_edge     = mp_edge;
+        const double sigma_noise_1 = std::sqrt(res_sq_1 / dof_1);
+        const double mp_edge_1     = sigma_noise_1 * mp_sqrt_sum;
 
-        if (mp_edge <= 1e-15 * sigma_1) {
-            out.mp_ratio  = 1.0e6;
-            out.mp_passed = true;
+        out.sigma_noise = sigma_noise_1;
+        out.mp_edge     = mp_edge_1;
+        if (mp_edge_1 <= 1e-15 * sigma_1) {
+            out.mp_ratio_1  = 1.0e6;
+            out.mp_passed_1 = true;
         } else {
-            out.mp_ratio  = sigma_1 / mp_edge;
-            out.mp_passed = (sigma_1 > cfg.mp_safety * mp_edge);
+            out.mp_ratio_1  = sigma_1 / mp_edge_1;
+            out.mp_passed_1 = (sigma_1 > cfg.mp_safety * mp_edge_1);
         }
 
-        const double scale_n = std::sqrt(static_cast<double>(N));
-        out.target_scores.resize(N);
-        for (size_t j = 0; j < N; ++j) out.target_scores[j] = v[j] * scale_n;
-
-        if (!out.mp_passed) {
-            out.ambig_count = N;
-            return out;
-        }
-
-        /* 5. Deterministic homoscedastic 2-component 1D Gaussian EM ("TwoHumps") */
-        std::vector<double> sorted_x = out.target_scores;
-        std::sort(sorted_x.begin(), sorted_x.end());
-
-        double mu0 = sorted_x[N / 4u];
-        double mu1 = sorted_x[(3u * N) / 4u];
-        if (mu1 - mu0 <= 1e-9) {
-            out.ambig_count = N;
-            return out;
-        }
-
-        double mean_x = 0.0;
-        for (size_t j = 0; j < N; ++j) mean_x += out.target_scores[j];
-        mean_x /= static_cast<double>(N);
-
-        double var_tot = 0.0;
-        for (size_t j = 0; j < N; ++j) {
-            const double d = out.target_scores[j] - mean_x;
-            var_tot += d * d;
-        }
-        var_tot /= static_cast<double>(N);
-
-        const double var_floor = std::max(1.0e-4 * var_tot, 1.0e-9);
-        double var_c = std::max(0.25 * var_tot, var_floor);
-        double pi0   = 0.5;
-        double pi1   = 0.5;
-        std::vector<double> r1(N, 0.5);
-
-        const uint32_t max_em = (cfg.em_max_iters > 0u) ? cfg.em_max_iters : 100u;
-        bool em_ok = true;
-        for (uint32_t it = 0; it < max_em; ++it) {
-            const double log_p0 = std::log(std::max(pi0, 1.0e-12));
-            const double log_p1 = std::log(std::max(pi1, 1.0e-12));
-            const double inv_2v = 0.5 / var_c;
-
-            double n0 = 0.0;
-            double n1 = 0.0;
-            for (size_t j = 0; j < N; ++j) {
-                const double xj  = out.target_scores[j];
-                const double d0  = xj - mu0;
-                const double d1  = xj - mu1;
-                const double ll0 = log_p0 - d0 * d0 * inv_2v;
-                const double ll1 = log_p1 - d1 * d1 * inv_2v;
-                const double m   = (ll0 > ll1) ? ll0 : ll1;
-                const double w0  = std::exp(ll0 - m);
-                const double w1  = std::exp(ll1 - m);
-                const double p   = w1 / (w0 + w1);
-                r1[j] = p;
-                n0 += (1.0 - p);
-                n1 += p;
-            }
-
-            if (n0 < 1.0 || n1 < 1.0) {
-                em_ok = false;
-                break;
-            }
-
-            const double pi0_n = n0 / static_cast<double>(N);
-            const double pi1_n = n1 / static_cast<double>(N);
-            double sum0 = 0.0;
-            double sum1 = 0.0;
-            for (size_t j = 0; j < N; ++j) {
-                const double xj = out.target_scores[j];
-                sum0 += (1.0 - r1[j]) * xj;
-                sum1 += r1[j] * xj;
-            }
-            double mu0_n = sum0 / n0;
-            double mu1_n = sum1 / n1;
-
-            double ss = 0.0;
-            for (size_t j = 0; j < N; ++j) {
-                const double xj = out.target_scores[j];
-                const double d0 = xj - mu0_n;
-                const double d1 = xj - mu1_n;
-                ss += (1.0 - r1[j]) * d0 * d0 + r1[j] * d1 * d1;
-            }
-            const double var_n = std::max(ss / static_cast<double>(N), var_floor);
-
-            const double delta = std::fabs(mu0_n - mu0) + std::fabs(mu1_n - mu1) +
-                                 std::fabs(var_n - var_c);
-            mu0   = mu0_n;
-            mu1   = mu1_n;
-            var_c = var_n;
-            pi0   = pi0_n;
-            pi1   = pi1_n;
-
-            if (mu0 > mu1) {
-                std::swap(mu0, mu1);
-                std::swap(pi0, pi1);
-                for (size_t j = 0; j < N; ++j) r1[j] = 1.0 - r1[j];
-            }
-            if (delta < 1.0e-10) break;
-        }
-
-        if (!em_ok || var_c <= 0.0) {
-            out.ambig_count = N;
-            return out;
-        }
-
-        /* Exact Ashman's D for equal-variance 2-Gaussian mixture: |mu1 - mu0| / sqrt(var_c) */
-        out.mu_a             = mu0;
-        out.mu_b             = mu1;
-        out.var_shared       = var_c;
-        out.pi_a             = pi0;
-        out.pi_b             = pi1;
-        out.two_humps_sep    = std::fabs(mu1 - mu0) / std::sqrt(var_c);
-        out.two_humps_passed = (out.two_humps_sep >= cfg.two_humps_min_sep);
-
-        const double mid       = 0.5 * (mu0 + mu1);
-        const double half_band = cfg.valley_margin * std::fabs(mu1 - mu0);
-
-        size_t count_a = 0;
-        size_t count_b = 0;
-        size_t count_u = 0;
-        for (size_t j = 0; j < N; ++j) {
-            const double xj = out.target_scores[j];
-            const double p1 = r1[j];
-            const double p0 = 1.0 - p1;
-            if (std::fabs(xj - mid) < half_band) {
-                out.labels[j] = BePageKind::AMBIGUOUS;
-                ++count_u;
-            } else if (p0 >= cfg.posterior_threshold) {
-                out.labels[j] = BePageKind::KIND_A;
-                ++count_a;
-            } else if (p1 >= cfg.posterior_threshold) {
-                out.labels[j] = BePageKind::KIND_B;
-                ++count_b;
+        if (ok2 && sigma_2 > 1e-30) {
+            const double res_sq_2 = std::max(0.0, frob_sq - sigma_1 * sigma_1 - sigma_2 * sigma_2);
+            const double dof_2 = static_cast<double>(
+                (M > 3u && N > 3u) ? ((M - 3u) * (N - 3u)) : 1u);
+            const double sigma_noise_2 = std::sqrt(res_sq_2 / dof_2);
+            const double mp_edge_2     = sigma_noise_2 * mp_sqrt_sum;
+            out.sigma_noise_2 = sigma_noise_2;
+            out.mp_edge_2     = mp_edge_2;
+            if (mp_edge_2 <= 1e-15 * sigma_2) {
+                out.mp_ratio_2  = 1.0e6;
+                out.mp_passed_2 = true;
             } else {
-                out.labels[j] = BePageKind::AMBIGUOUS;
-                ++count_u;
+                out.mp_ratio_2  = sigma_2 / mp_edge_2;
+                out.mp_passed_2 = (sigma_2 > cfg.mp_safety * mp_edge_2);
             }
         }
 
-        out.kind_a_count = count_a;
-        out.kind_b_count = count_b;
-        out.ambig_count  = count_u;
+        /* 7. Evaluate trimmed 1D Gaussian EM on both Mode 1 and Mode 2 */
+        const ModeEval1D ev1 = evaluate_mode_1d(v1, required_weight_slabs, cfg);
+        const ModeEval1D ev2 = (ok2 && sigma_2 > 1e-30)
+                                   ? evaluate_mode_1d(v2, required_weight_slabs, cfg)
+                                   : ModeEval1D{};
 
-        /*
-         * Kernel 7.0 / Driver 580 Robustness Rule:
-         * Accept classification whenever max(count(KIND_A), count(KIND_B)) >= required_weight_slabs
-         * rather than aborting merely because > 2% of probed slabs were ambiguous.
-         */
-        const size_t max_kind = std::max(count_a, count_b);
-        out.budget_satisfied   = (max_kind >= required_weight_slabs) && (max_kind > 0u);
-        out.dominant_kind      = (count_a >= count_b) ? BePageKind::KIND_A : BePageKind::KIND_B;
-        out.dual_rank_detected = out.mp_passed && out.two_humps_passed && out.budget_satisfied;
+        out.sep_1 = ev1.two_humps_sep;
+        out.sep_2 = ev2.two_humps_sep;
+
+        const bool valid_1 = out.mp_passed_1 && ev1.em_ok && ev1.two_humps_passed && ev1.budget_satisfied;
+        const bool valid_2 = out.mp_passed_2 && ev2.em_ok && ev2.two_humps_passed && ev2.budget_satisfied;
+
+        uint32_t chosen_mode = 0u;
+        if (valid_1 && valid_2) {
+            chosen_mode = (ev2.two_humps_sep > ev1.two_humps_sep) ? 2u : 1u;
+        } else if (valid_1) {
+            chosen_mode = 1u;
+        } else if (valid_2) {
+            chosen_mode = 2u;
+        }
+
+        /* Diagnostic display mode when neither mode passes all gates */
+        uint32_t report_mode = chosen_mode;
+        if (report_mode == 0u) {
+            if (out.mp_passed_2 && (!out.mp_passed_1 || ev2.two_humps_sep > ev1.two_humps_sep)) {
+                report_mode = 2u;
+            } else {
+                report_mode = 1u;
+            }
+        }
+
+        const ModeEval1D& ev_rep = (report_mode == 2u) ? ev2 : ev1;
+        out.selected_mode      = chosen_mode;
+        out.selected_sigma     = (report_mode == 2u) ? sigma_2 : sigma_1;
+        out.anchor_u           = (report_mode == 2u) ? u2 : u1;
+        out.mp_ratio           = (report_mode == 2u) ? out.mp_ratio_2 : out.mp_ratio_1;
+        out.mp_passed          = (report_mode == 2u) ? out.mp_passed_2 : out.mp_passed_1;
+        out.v_p10              = ev_rep.v_p10;
+        out.v_p50              = ev_rep.v_p50;
+        out.v_p90              = ev_rep.v_p90;
+        out.two_humps_sep      = ev_rep.two_humps_sep;
+        out.two_humps_passed   = ev_rep.two_humps_passed;
+        out.budget_satisfied   = ev_rep.budget_satisfied;
+        out.mu_a               = ev_rep.mu_a;
+        out.mu_b               = ev_rep.mu_b;
+        out.var_shared         = ev_rep.var_shared;
+        out.pi_a               = ev_rep.pi_a;
+        out.pi_b               = ev_rep.pi_b;
+        out.target_scores      = ev_rep.scores;
+
+        if (chosen_mode != 0u) {
+            out.kind_a_count       = ev_rep.kind_a_count;
+            out.kind_b_count       = ev_rep.kind_b_count;
+            out.ambig_count        = ev_rep.ambig_count;
+            out.dominant_kind      = ev_rep.dominant_kind;
+            out.labels             = ev_rep.labels;
+            out.dual_rank_detected = true;
+        } else {
+            out.kind_a_count       = 0u;
+            out.kind_b_count       = 0u;
+            out.ambig_count        = N;
+            out.dominant_kind      = BePageKind::AMBIGUOUS;
+            out.labels.assign(N, BePageKind::AMBIGUOUS);
+            out.dual_rank_detected = false;
+        }
         return out;
     }
 
@@ -902,24 +1320,36 @@ public:
     {
         if (!model.dual_rank_detected || !col_latencies_m ||
             model.anchor_u.size() != M || model.anchor_row_mean.size() != M ||
-            model.sigma_1 <= 1e-30 || model.var_shared <= 0.0 || model.labels.empty()) {
+            model.selected_sigma <= 1e-30 || model.var_shared <= 0.0 || model.labels.empty()) {
             return BePageKind::AMBIGUOUS;
         }
-        double col_mean = 0.0;
+
+        std::vector<double> r(M, 0.0);
         for (size_t i = 0; i < M; ++i) {
             if (!std::isfinite(col_latencies_m[i])) return BePageKind::AMBIGUOUS;
-            col_mean += col_latencies_m[i];
+            r[i] = col_latencies_m[i] - model.anchor_row_mean[i];
+        }
+
+        /* Robust column centering + entrywise clip matching training winsorization */
+        const double col_med = detail::median_of_vector(r);
+        double col_mean = 0.0;
+        for (size_t i = 0; i < M; ++i) {
+            double c = r[i] - col_med;
+            if (model.entry_clip_cap > 0.0) {
+                if (c > model.entry_clip_cap) c = model.entry_clip_cap;
+                else if (c < -model.entry_clip_cap) c = -model.entry_clip_cap;
+            }
+            r[i] = c;
+            col_mean += c;
         }
         col_mean /= static_cast<double>(M);
 
         double proj = 0.0;
         for (size_t i = 0; i < M; ++i) {
-            const double centered = col_latencies_m[i] - model.anchor_row_mean[i] -
-                                    col_mean + model.grand_mean;
-            proj += centered * model.anchor_u[i];
+            proj += (r[i] - col_mean) * model.anchor_u[i];
         }
         const double scale_n = std::sqrt(static_cast<double>(model.labels.size()));
-        const double score   = (proj / model.sigma_1) * scale_n;
+        const double score   = (proj / model.selected_sigma) * scale_n;
         if (out_score) *out_score = score;
 
         const double mid       = 0.5 * (model.mu_a + model.mu_b);
@@ -963,6 +1393,39 @@ static __device__ __forceinline__ uint4 pk_load_u4_l1_noalloc(
     return out;
 #else
     return __ldg(base + idx);
+#endif
+}
+
+/* Cross-SM synchronized 64-bit nanosecond clock (immune to SM core clock DVFS drift). */
+static __device__ __forceinline__ uint64_t pk_read_globaltimer()
+{
+#if defined(__CUDA_ARCH__)
+    uint64_t t = 0;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t) :: "memory");
+    return t;
+#else
+    return 0ull;
+#endif
+}
+
+static __device__ __forceinline__ uint64_t pk_read_globaltimer_dep(uint32_t dep)
+{
+#if defined(__CUDA_ARCH__)
+    uint64_t t = 0;
+    asm volatile(
+        "{\n\t"
+        "  .reg .u32 tmp;\n\t"
+        "  .reg .pred p;\n\t"
+        "  or.b32 tmp, %1, 1;\n\t"
+        "  setp.ne.u32 p, tmp, 0;\n\t"
+        "  @p mov.u64 %0, %%globaltimer;\n\t"
+        "}\n\t"
+        : "+l"(t)
+        : "r"(dep)
+        : "memory");
+    return t;
+#else
+    return static_cast<uint64_t>(dep & 0u);
 #endif
 }
 
@@ -1044,121 +1507,85 @@ static __global__ __launch_bounds__(256, 4) void k_pk_flush_l2(
 }
 
 /*
- * Cold Pairwise Interaction Probe (`k_pk_pair_probe_2m`).
+ * Cold Concurrent Dual-Slab Streaming Probe (`k_pk_pair_probe_2m`).
  *
- * Launch geometry: grid = 1 CTA, block = 128 threads (4 warps).
- * Running a single CTA serially over `(i, j)` guarantees zero cross-CTA DRAM queuing noise
- * while each pair simultaneously saturates the LPDDR5X controller with 128 cold cache-line
- * reads (64 to `p_i` + 64 to `p_j` per wave, 2 data-dependent waves = 32 KiB per pair).
- *
- * Collision-free cold addressing:
- *   - `p_i` reads from one 1 MiB half (65,536 uint4s) using slot `j & 31` (`stride = 8` uint4s)
- *     and vector stride `kProbeStrideVecs = 511` (8,176 B) across `k in [0..127]`.
- *   - `p_j` reads from the opposite 1 MiB half using slot `i & 31` and stride `511`.
- *   - For `num_anchors <= 32` and `num_targets <= 32` per batch, every cache line read across
- *     all pairs (including `p_i == p_j`) is 100% unique (0 L1/L2 reuse).
- *   - `half_flip` (0 or 1) swaps lower/upper 1 MiB halves between cold passes.
+ * Launch geometry: grid = even `num_ctas` (single-wave <= SM count, e.g. 32 CTAs on GB10),
+ * block = 256 threads (8 warps).
+ *   - Even CTAs (`blockIdx.x & 1 == 0`) stream 1 MiB from `p_i + base_a` while odd CTAs
+ *     (`blockIdx.x & 1 == 1`) simultaneously stream 1 MiB from `p_j + base_b` in lockstep.
+ *   - 4x-unrolled non-volatile `ld.global.nc.L1::no_allocate.v4.u32` (64 B/thread in flight,
+ *     16 KiB/CTA, 512 KiB across 32 CTAs) saturates the LPDDR5X controller identically to
+ *     decode GEMV so same-rank vs cross-rank channel/turnaround conflict yields high SNR.
+ *   - Each CTA measures its exact wall-clock streaming span via `%globaltimer` (ns, immune
+ *     to SM DVFS ramp) and accumulates into `out_ns_accum` (0 spills, 0 stack frame).
  */
-static __global__ __launch_bounds__(128, 4) void k_pk_pair_probe_2m(
-    const uint4* const* __restrict__ anchors,
-    const uint4* const* __restrict__ targets,
-    float* __restrict__ out_cycles,
-    uint32_t* __restrict__ sink,
-    uint32_t num_anchors,
-    uint32_t num_targets,
-    uint32_t out_stride,
-    uint32_t half_flip)
+static __global__ __launch_bounds__(256, 2) void k_pk_pair_probe_2m(
+    const uint4* __restrict__ p_i,
+    const uint4* __restrict__ p_j,
+    uint32_t base_a,
+    uint32_t base_b,
+    uint32_t vecs_per_side,
+    unsigned long long* __restrict__ out_ns_accum,
+    uint32_t* __restrict__ sink)
 {
-    __shared__ uint64_t s_warp_cycles[4];
-    const uint32_t tid     = threadIdx.x;
-    const uint32_t wid     = tid >> 5u;      /* 0..3 */
-    const uint32_t lane    = tid & 31u;      /* 0..31 */
-    const uint32_t is_b    = lane >> 4u;     /* 0: anchor p_i, 1: target p_j */
-    const uint32_t lane16  = lane & 15u;     /* 0..15 */
-    const uint32_t k0      = wid * 16u + lane16;          /* 0..63 */
-    const uint32_t k1      = 64u + wid * 16u + lane16;    /* 64..127 */
-    const uint32_t k0_off  = k0 * kProbeStrideVecs;
-    const uint32_t k1_off  = k1 * kProbeStrideVecs;
-    const uint32_t base_a  = (half_flip & 1u) ? kVecsPerHalfSlab : 0u;
-    const uint32_t base_b  = (half_flip & 1u) ? 0u : kVecsPerHalfSlab;
+    __shared__ uint64_t s_t0;
+    __shared__ uint32_t s_warp[8];
 
-    uint32_t total_sink = 0u;
+    const uint32_t is_b      = blockIdx.x & 1u;
+    const uint32_t half_bid  = blockIdx.x >> 1u;
+    const uint32_t half_grid = gridDim.x >> 1u;
+    if (half_grid == 0u || half_bid >= half_grid) return;
 
-    for (uint32_t i = 0u; i < num_anchors; ++i) {
-        const uint4* __restrict__ p_i = anchors[i];
-        const uint32_t slot_i_off = (i & 31u) * kProbeSlotStrideVecs;
+    const uint4* __restrict__ ptr = (is_b == 0u) ? (p_i + base_a) : (p_j + base_b);
+    const uint32_t chunk = vecs_per_side / half_grid;
+    const uint32_t start = half_bid * chunk;
+    const uint32_t end   = (half_bid + 1u == half_grid) ? vecs_per_side : (start + chunk);
 
-        for (uint32_t j = 0u; j < num_targets; ++j) {
-            const uint4* __restrict__ p_j = targets[j];
-            const uint32_t slot_j_off = (j & 31u) * kProbeSlotStrideVecs;
+    __syncthreads();
+    if (threadIdx.x == 0u) {
+        s_t0 = pk_read_globaltimer();
+    }
+    __syncthreads();
 
-            const uint4* __restrict__ ptr = (is_b == 0u) ? p_i : p_j;
-            const uint32_t half_base      = (is_b == 0u) ? base_a : base_b;
-            const uint32_t slot_off       = (is_b == 0u) ? slot_j_off : slot_i_off;
-
-            __syncthreads();
-
-            uint64_t t0 = 0;
-#if defined(__CUDA_ARCH__)
-            asm volatile("mov.u64 %0, %%clock64;" : "=l"(t0) :: "memory");
-#else
-            t0 = static_cast<uint64_t>(clock64());
-#endif
-
-            /* Wave 0: 64 cold cache lines from p_i + 64 cold cache lines from p_j */
-            const uint32_t idx0 = half_base + ((slot_off + k0_off) & kHalfSlabMask);
-            const uint4 v0 = pk_load_u4_l1_noalloc(ptr, idx0);
-            uint32_t acc = v0.x ^ v0.y ^ v0.z ^ v0.w;
-
-            /*
-             * Wave 1: raw bit-0 XOR data dependency stays within the exact same 128 B
-             * cache line (((idx ^ dep) >> 3) == (idx >> 3)) while preventing wave-1
-             * issue before wave-0 DRAM data returns.
-             */
-            const uint32_t dep  = acc & 1u;
-            const uint32_t idx1 = half_base + (((slot_off + k1_off) & kHalfSlabMask) ^ dep);
-            const uint4 v1 = pk_load_u4_l1_noalloc(ptr, idx1);
-            acc ^= v1.x ^ v1.y ^ v1.z ^ v1.w;
-
-            /* Warp-wide ballot forces every lane's DRAM loads to retire before reading clock64. */
-            const uint32_t ready = __ballot_sync(0xffffffffu, (acc ^ 0xA5A5A5A5u) != 0u);
-            uint64_t t1 = 0;
-#if defined(__CUDA_ARCH__)
-            asm volatile(
-                "{\n\t"
-                "  .reg .u32 tmp;\n\t"
-                "  .reg .pred p;\n\t"
-                "  or.b32 tmp, %1, 1;\n\t"
-                "  setp.ne.u32 p, tmp, 0;\n\t"
-                "  @p mov.u64 %0, %%clock64;\n\t"
-                "}\n\t"
-                : "+l"(t1)
-                : "r"(ready)
-                : "memory");
-#else
-            t1 = static_cast<uint64_t>(clock64()) + static_cast<uint64_t>(ready & 0u);
-#endif
-
-            total_sink ^= acc;
-            if (lane == 0u) {
-                s_warp_cycles[wid] = (t1 >= t0) ? (t1 - t0) : 0ull;
-            }
-            __syncthreads();
-
-            if (tid == 0u) {
-                const uint64_t sum_cyc = s_warp_cycles[0] + s_warp_cycles[1] +
-                                         s_warp_cycles[2] + s_warp_cycles[3];
-                out_cycles[i * out_stride + j] = 0.25f * static_cast<float>(sum_cyc);
-            }
-        }
+    uint32_t acc0 = 0u;
+    uint32_t acc1 = 0u;
+    uint32_t acc2 = 0u;
+    uint32_t acc3 = 0u;
+    uint32_t idx  = start + threadIdx.x;
+    for (; idx + 768u < end; idx += 1024u) {
+        const uint4 v0 = pk_load_u4_l1_noalloc(ptr, idx);
+        const uint4 v1 = pk_load_u4_l1_noalloc(ptr, idx + 256u);
+        const uint4 v2 = pk_load_u4_l1_noalloc(ptr, idx + 512u);
+        const uint4 v3 = pk_load_u4_l1_noalloc(ptr, idx + 768u);
+        acc0 ^= v0.x ^ v0.y ^ v0.z ^ v0.w;
+        acc1 ^= v1.x ^ v1.y ^ v1.z ^ v1.w;
+        acc2 ^= v2.x ^ v2.y ^ v2.z ^ v2.w;
+        acc3 ^= v3.x ^ v3.y ^ v3.z ^ v3.w;
+    }
+    for (; idx < end; idx += 256u) {
+        const uint4 v = pk_load_u4_l1_noalloc(ptr, idx);
+        acc0 ^= v.x ^ v.y ^ v.z ^ v.w;
     }
 
+    uint32_t acc = acc0 ^ acc1 ^ acc2 ^ acc3;
     #pragma unroll
     for (int m = 16; m > 0; m >>= 1) {
-        total_sink ^= __shfl_xor_sync(0xffffffffu, total_sink, m);
+        acc ^= __shfl_xor_sync(0xffffffffu, acc, m);
     }
-    if (lane == 0u) {
-        sink[wid] = total_sink;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t wid  = threadIdx.x >> 5u;
+    if (lane == 0u) s_warp[wid] = acc;
+    __syncthreads();
+
+    if (threadIdx.x == 0u) {
+        const uint32_t b_acc = s_warp[0] ^ s_warp[1] ^ s_warp[2] ^ s_warp[3] ^
+                               s_warp[4] ^ s_warp[5] ^ s_warp[6] ^ s_warp[7];
+        const uint64_t t1 = pk_read_globaltimer_dep(b_acc);
+        const uint64_t dt = (t1 >= s_t0) ? (t1 - s_t0) : 0ull;
+        if (out_ns_accum) {
+            atomicAdd(out_ns_accum, static_cast<unsigned long long>(dt));
+        }
+        sink[blockIdx.x & 63u] = b_acc;
     }
 }
 
@@ -1541,7 +1968,24 @@ public:
         const uint32_t M = std::min<uint32_t>(
             std::max<uint32_t>(4u, cfg.num_anchors),
             std::min<uint32_t>(32u, N / 2u));
-        const uint32_t batch_cap = 32u;
+
+        /* Pick single-wave even CTA count so p_i and p_j saturate LPDDR5X simultaneously */
+        int cur_dev  = 0;
+        int sm_count = 32;
+        if (cudaGetDevice(&cur_dev) == cudaSuccess) {
+            int attr = 0;
+            if (cudaDeviceGetAttribute(&attr, cudaDevAttrMultiProcessorCount, cur_dev) == cudaSuccess &&
+                attr >= 2) {
+                sm_count = attr;
+            }
+        } else {
+            (void)cudaGetLastError();
+        }
+        uint32_t probe_ctas = 2u;
+        if (sm_count >= 32)      probe_ctas = 32u;
+        else if (sm_count >= 16) probe_ctas = 16u;
+        else if (sm_count >= 8)  probe_ctas = 8u;
+        else                     probe_ctas = std::max<uint32_t>(2u, static_cast<uint32_t>(sm_count) & ~1u);
 
         detail::ScopedCudaPtr d_flush;
         size_t flush_bytes = kL2FlushBytes;
@@ -1556,11 +2000,10 @@ public:
         }
         const uint32_t flush_vecs = static_cast<uint32_t>(flush_bytes / sizeof(uint4));
 
-        detail::ScopedCudaPtr d_all_slabs, d_anchors, d_targets, d_cycles, d_sink;
+        const size_t total_pairs = static_cast<size_t>(M) * static_cast<size_t>(N);
+        detail::ScopedCudaPtr d_all_slabs, d_ns, d_sink;
         if (cudaMalloc(&d_all_slabs.ptr, static_cast<size_t>(N) * sizeof(uint4*)) != cudaSuccess ||
-            cudaMalloc(&d_anchors.ptr,   static_cast<size_t>(M) * sizeof(uint4*)) != cudaSuccess ||
-            cudaMalloc(&d_targets.ptr,   static_cast<size_t>(batch_cap) * sizeof(uint4*)) != cudaSuccess ||
-            cudaMalloc(&d_cycles.ptr,    static_cast<size_t>(M) * batch_cap * sizeof(float)) != cudaSuccess ||
+            cudaMalloc(&d_ns.ptr,        total_pairs * sizeof(unsigned long long)) != cudaSuccess ||
             cudaMalloc(&d_sink.ptr,      64u * sizeof(uint32_t)) != cudaSuccess) {
             const cudaError_t err = cudaGetLastError();
             free_slab_list(candidates);
@@ -1573,11 +2016,6 @@ public:
         cudaError_t err = cudaMemcpyAsync(
             d_all_slabs.ptr, h_all.data(), static_cast<size_t>(N) * sizeof(uint4*),
             cudaMemcpyHostToDevice, stream);
-        if (err == cudaSuccess) {
-            err = cudaMemcpyAsync(
-                d_anchors.ptr, h_all.data(), static_cast<size_t>(M) * sizeof(uint4*),
-                cudaMemcpyHostToDevice, stream);
-        }
         if (err != cudaSuccess) {
             free_slab_list(candidates);
             return err;
@@ -1596,85 +2034,135 @@ public:
             return err;
         }
 
-        /* 4. Run cold pairwise interaction probe across M anchors x N targets */
+        /* 4. Brief warmup to stabilize LPDDR5X controller state before cold timed passes */
+        {
+            const uint32_t warm_pairs = std::min<uint32_t>(16u, N);
+            for (uint32_t w = 0u; w < warm_pairs; ++w) {
+                k_pk_pair_probe_2m<<<probe_ctas, 256u, 0, stream>>>(
+                    h_all[w % M],
+                    h_all[(w * 3u + 1u) % N],
+                    0u,
+                    kVecsPerHalfSlab,
+                    kVecsPerHalfSlab,
+                    nullptr,
+                    static_cast<uint32_t*>(d_sink.ptr));
+            }
+            err = cudaStreamSynchronize(stream);
+            if (err != cudaSuccess) {
+                free_slab_list(candidates);
+                return err;
+            }
+        }
+
+        /* 5. Stratified randomized L2-cold passes across M anchors x N targets */
         const uint32_t num_passes = std::max<uint32_t>(1u, cfg.probe_passes);
-        std::vector<double>   L(static_cast<size_t>(M) * N, 0.0);
-        std::vector<uint32_t> col_passes(N, 0u);
-        std::vector<float>    h_batch(static_cast<size_t>(M) * batch_cap, 0.0f);
+        std::vector<std::vector<double>> pass_mats;
+        pass_mats.reserve(num_passes);
+        std::vector<unsigned long long> h_ns(total_pairs, 0ull);
+        std::vector<uint32_t> perm_i(M, 0u);
+        std::vector<uint32_t> perm_j(N, 0u);
+        const double inv_ctas = 1.0 / static_cast<double>(probe_ctas);
 
         for (uint32_t pass = 0u; pass < num_passes; ++pass) {
-            bool aborted_pass = false;
-            for (uint32_t t_base = 0u; t_base < N; t_base += batch_cap) {
-                const uint32_t batch_n = std::min<uint32_t>(batch_cap, N - t_base);
-                err = cudaMemcpyAsync(
-                    d_targets.ptr,
-                    h_all.data() + t_base,
-                    static_cast<size_t>(batch_n) * sizeof(uint4*),
-                    cudaMemcpyHostToDevice,
-                    stream);
-                if (err != cudaSuccess) {
-                    free_slab_list(candidates);
-                    return err;
-                }
+            err = cudaMemsetAsync(
+                d_ns.ptr, 0, total_pairs * sizeof(unsigned long long), stream);
+            if (err != cudaSuccess) {
+                free_slab_list(candidates);
+                return err;
+            }
 
-                if (d_flush.ptr && flush_vecs > 0u) {
+            if (d_flush.ptr && flush_vecs > 0u) {
+                k_pk_flush_l2<<<192u, 256u, 0, stream>>>(
+                    static_cast<const uint4*>(d_flush.ptr),
+                    flush_vecs,
+                    static_cast<uint32_t*>(d_sink.ptr));
+            }
+
+            /* Deterministic Fisher-Yates shuffle eliminates thermal/batch-step correlation */
+            uint64_t rng_state = 0xB100D121ull ^ (static_cast<uint64_t>(pass) * 0x9E3779B97F4A7C15ull);
+            for (uint32_t i = 0u; i < M; ++i) perm_i[i] = i;
+            for (uint32_t j = 0u; j < N; ++j) perm_j[j] = j;
+            for (uint32_t i = M; i > 1u; --i) {
+                const uint32_t k = static_cast<uint32_t>(detail::splitmix64_step(&rng_state) % i);
+                std::swap(perm_i[i - 1u], perm_i[k]);
+            }
+            for (uint32_t j = N; j > 1u; --j) {
+                const uint32_t k = static_cast<uint32_t>(detail::splitmix64_step(&rng_state) % j);
+                std::swap(perm_j[j - 1u], perm_j[k]);
+            }
+
+            const uint32_t base_a = ((pass & 1u) != 0u) ? kVecsPerHalfSlab : 0u;
+            const uint32_t base_b = ((pass & 1u) != 0u) ? 0u : kVecsPerHalfSlab;
+            auto* d_ns_ptr = static_cast<unsigned long long*>(d_ns.ptr);
+
+            /*
+             * Stratified round-robin: each anchor i repeats only every M pairs (= M * 2 MiB;
+             * 64 MiB for M=32 > 2.6x GB10 24 MiB L2) and each target j repeats only every >= M-1
+             * pairs, guaranteeing strictly L2-cold reads across the entire M x N matrix.
+             */
+            for (uint32_t r = 0u; r < N; ++r) {
+                if (M < 16u && r > 0u && d_flush.ptr && flush_vecs > 0u) {
                     k_pk_flush_l2<<<192u, 256u, 0, stream>>>(
                         static_cast<const uint4*>(d_flush.ptr),
                         flush_vecs,
                         static_cast<uint32_t*>(d_sink.ptr));
                 }
-
-                k_pk_pair_probe_2m<<<1u, 128u, 0, stream>>>(
-                    static_cast<const uint4* const*>(d_anchors.ptr),
-                    static_cast<const uint4* const*>(d_targets.ptr),
-                    static_cast<float*>(d_cycles.ptr),
-                    static_cast<uint32_t*>(d_sink.ptr),
-                    M,
-                    batch_n,
-                    batch_n,
-                    pass & 1u);
-
-                err = cudaMemcpyAsync(
-                    h_batch.data(),
-                    d_cycles.ptr,
-                    static_cast<size_t>(M) * batch_n * sizeof(float),
-                    cudaMemcpyDeviceToHost,
-                    stream);
-                if (err == cudaSuccess) err = cudaStreamSynchronize(stream);
-                if (err != cudaSuccess) {
-                    free_slab_list(candidates);
-                    return err;
-                }
-
-                for (uint32_t i = 0u; i < M; ++i) {
-                    for (uint32_t j = 0u; j < batch_n; ++j) {
-                        L[static_cast<size_t>(i) * N + (t_base + j)] +=
-                            static_cast<double>(h_batch[static_cast<size_t>(i) * batch_n + j]);
-                    }
-                }
-                for (uint32_t j = 0u; j < batch_n; ++j) {
-                    col_passes[t_base + j] += 1u;
-                }
-
-                if (pass > 0u && cliff.wall_elapsed_ms() > cfg.max_probe_ms) {
-                    st.cliff_stopped = true;
-                    aborted_pass = true;
-                    break;
+                for (uint32_t k = 0u; k < M; ++k) {
+                    const uint32_t i = perm_i[k];
+                    const uint32_t j = perm_j[(k + r) % N];
+                    k_pk_pair_probe_2m<<<probe_ctas, 256u, 0, stream>>>(
+                        h_all[i],
+                        h_all[j],
+                        base_a,
+                        base_b,
+                        kVecsPerHalfSlab,
+                        d_ns_ptr + (static_cast<size_t>(i) * N + j),
+                        static_cast<uint32_t*>(d_sink.ptr));
                 }
             }
-            if (aborted_pass) break;
-        }
 
-        for (uint32_t j = 0u; j < N; ++j) {
-            if (col_passes[j] > 1u) {
-                const double inv_p = 1.0 / static_cast<double>(col_passes[j]);
-                for (uint32_t i = 0u; i < M; ++i) {
-                    L[static_cast<size_t>(i) * N + j] *= inv_p;
-                }
+            err = cudaMemcpyAsync(
+                h_ns.data(),
+                d_ns.ptr,
+                total_pairs * sizeof(unsigned long long),
+                cudaMemcpyDeviceToHost,
+                stream);
+            if (err == cudaSuccess) err = cudaStreamSynchronize(stream);
+            if (err != cudaSuccess) {
+                free_slab_list(candidates);
+                return err;
+            }
+
+            std::vector<double> mat(total_pairs, 0.0);
+            for (size_t idx = 0u; idx < total_pairs; ++idx) {
+                mat[idx] = static_cast<double>(h_ns[idx]) * inv_ctas;
+            }
+            pass_mats.push_back(std::move(mat));
+
+            if (pass + 1u < num_passes && cliff.wall_elapsed_ms() > cfg.max_probe_ms) {
+                st.cliff_stopped = true;
+                break;
             }
         }
 
-        /* 5. Classify via Rank-1 SVD + Marchenko-Pastur + TwoHumps EM */
+        /* Combine passes: direct (1), mean (2), or elementwise median (>= 3) */
+        std::vector<double> L(total_pairs, 0.0);
+        const size_t done_passes = pass_mats.size();
+        if (done_passes == 1u) {
+            L = std::move(pass_mats[0]);
+        } else if (done_passes == 2u) {
+            for (size_t idx = 0u; idx < total_pairs; ++idx) {
+                L[idx] = 0.5 * (pass_mats[0][idx] + pass_mats[1][idx]);
+            }
+        } else if (done_passes >= 3u) {
+            std::vector<double> tmp(done_passes, 0.0);
+            for (size_t idx = 0u; idx < total_pairs; ++idx) {
+                for (size_t p = 0u; p < done_passes; ++p) tmp[p] = pass_mats[p][idx];
+                L[idx] = detail::median_of_vector(tmp);
+            }
+        }
+
+        /* 6. Classify via Robust Top-2 SVD + Marchenko-Pastur + Trimmed TwoHumps EM */
         const BePageKindClassification cls =
             BePageKindClassifier::classify(L.data(), M, N, required_weight_slabs, cfg);
 
@@ -1682,9 +2170,22 @@ public:
         st.kind_b_slabs       = cls.kind_b_count;
         st.ambig_slabs        = cls.ambig_count;
         st.mp_ratio           = cls.mp_ratio;
+        st.mp_ratio_1         = cls.mp_ratio_1;
+        st.mp_ratio_2         = cls.mp_ratio_2;
         st.sigma_1            = cls.sigma_1;
+        st.sigma_2            = cls.sigma_2;
         st.sigma_noise        = cls.sigma_noise;
+        st.sigma_noise_2      = cls.sigma_noise_2;
         st.two_humps_sep      = cls.two_humps_sep;
+        st.sep_1              = cls.sep_1;
+        st.sep_2              = cls.sep_2;
+        st.v_p10              = cls.v_p10;
+        st.v_p50              = cls.v_p50;
+        st.v_p90              = cls.v_p90;
+        st.selected_mode      = cls.selected_mode;
+        st.clipped_entries    = cls.clipped_entries;
+        st.clipped_rows       = cls.clipped_rows;
+        st.clipped_cols       = cls.clipped_cols;
         st.dual_rank_detected = cls.dual_rank_detected;
 
         std::vector<void*> slabs_a;

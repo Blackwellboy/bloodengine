@@ -6712,15 +6712,22 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                         cudaStreamSynchronize(e->stream);
                         e->cert_head_ready = true;
                     }
-                } else if (ch_force && head.kind == MAT_JANG_AFFINE &&
-                           (head.bits == 4u || head.bits == 6u || head.bits == 8u) && head.gs >= 32u) {
-                    if (e->cert_head.build_affine(
-                            reinterpret_cast<const uint32_t*>(head.d_w),
-                            reinterpret_cast<const __nv_bfloat16*>(head.d_s),
-                            reinterpret_cast<const __nv_bfloat16*>(head.d_b),
-                            head.N, head.K, head.bits, head.gs, head.wpr, e->stream) == cudaSuccess) {
-                        cudaStreamSynchronize(e->stream);
-                        e->cert_head_ready = true;
+                } else if (head.kind == MAT_JANG_AFFINE &&
+                           head.d_s != nullptr && head.d_b != nullptr &&
+                           (head.bits == 4u || head.bits == 6u || head.bits == 8u) &&
+                           head.gs >= 32u && (head.gs & (head.gs - 1u)) == 0u) {
+                    const uint64_t avail_b = bloodengine::spark::ling33_rt::l33_host_avail_bytes();
+                    const bool auto_aff = (head.bits == 8u || (e->frontier_kind == 3u && head.bits == 6u)) &&
+                                          (avail_b == 0ULL || avail_b >= (4ULL << 30));
+                    if (ch_force || auto_aff) {
+                        if (e->cert_head.build_affine(
+                                reinterpret_cast<const uint32_t*>(head.d_w),
+                                reinterpret_cast<const __nv_bfloat16*>(head.d_s),
+                                reinterpret_cast<const __nv_bfloat16*>(head.d_b),
+                                head.N, head.K, head.bits, head.gs, head.wpr, e->stream) == cudaSuccess) {
+                            cudaStreamSynchronize(e->stream);
+                            e->cert_head_ready = true;
+                        }
                     }
                 }
             }
@@ -7303,7 +7310,7 @@ static int32_t save_prefix(be_engine* e, const char* path, uint32_t seq_len, dou
     if (posix_memalign(&buf, 4096, tot_aligned) != 0) return BE_ERR_ALLOC_FAILED;
     memset(buf, 0, tot_aligned);
     SsdKvHeader* hdr = static_cast<SsdKvHeader*>(buf);
-    hdr->magic = 0x42454B34u; /* BEK4 (128-bit content + token-prefix verification) */
+    hdr->magic = 0x42454B33u; /* BEK3 (128-bit content + token-prefix verification) */
     hdr->kv_mode = e->opts.kv_mode;
     hdr->num_layers = e->info.num_layers;
     hdr->seq_len = seq_len;
@@ -7318,7 +7325,8 @@ static int32_t save_prefix(be_engine* e, const char* path, uint32_t seq_len, dou
     }
     uint8_t* payload = static_cast<uint8_t*>(buf) + sizeof(*hdr);
     if (!copy_prefix(e, seq_len, payload, false)) { free(buf); return BE_ERR_IO_FAILED; }
-    be_ssd_sum_128(payload, pay, &hdr->checksum, &hdr->checksum2);
+    hdr->checksum  = be_ssd_fnv1a_64(payload, pay);
+    hdr->checksum2 = be_ssd_mix_64(payload, pay);
     int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_DIRECT, 0644);
     if (fd < 0) fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) { free(buf); return BE_ERR_IO_FAILED; }
@@ -7359,7 +7367,7 @@ static int32_t load_prefix(be_engine* e, const char* path, uint32_t* out_seq_len
     if (prompt && seq_len < prompt_len) {
         be_ssd_hash_tokens_128(prompt, seq_len, e->prefix_model, &exp_tok_lo, &exp_tok_hi);
     }
-    if (hdr->magic != 0x42454B34u || hdr->model != e->prefix_model ||
+    if (hdr->magic != 0x42454B33u || hdr->model != e->prefix_model ||
         hdr->kv_mode != e->opts.kv_mode || hdr->num_layers != e->info.num_layers ||
         !pay || hdr->payload_bytes != pay || sz != 4096 + be_ssd_align_up(pay) ||
         (prompt && ((!hdr->tokens && !hdr->tokens_hi) || seq_len >= prompt_len ||
@@ -7367,9 +7375,8 @@ static int32_t load_prefix(be_engine* e, const char* path, uint32_t* out_seq_len
         free(buf); return BE_ERR_ABI_MISMATCH;
     }
     uint8_t* payload = static_cast<uint8_t*>(buf) + sizeof(*hdr);
-    uint64_t sum_lo = 0, sum_hi = 0;
-    be_ssd_sum_128(payload, pay, &sum_lo, &sum_hi);
-    if (hdr->checksum != sum_lo || hdr->checksum2 != sum_hi ||
+    if (hdr->checksum != be_ssd_fnv1a_64(payload, pay) ||
+        hdr->checksum2 != be_ssd_mix_64(payload, pay) ||
         !copy_prefix(e, seq_len, payload, true)) {
         free(buf); return BE_ERR_IO_FAILED;
     }
@@ -8014,10 +8021,7 @@ extern "C" int32_t be_engine_generate(
                     for (int32_t dt : draft) verify_in.push_back(dt);
                     e->ling33_rt->save_recurrent_state(e, W);
                     if (!put_tokens(e, verify_in.data(), W)) return BE_ERR_DISPATCH_FAILED;
-                    if (!e->ling33_rt->forward_rows(e, e->d_tok_in, verify_in.data(), W, pos, nullptr, false)) return BE_ERR_COMM_FAILED;
-                    k_eng_rmsnorm_rows<<<W, 256, 0, e->stream>>>(
-                        e->d_x, e->d_final_norm, e->d_norm, W, e->info.hidden_size, e->rms_eps, 0u);
-                    run_lm_head_argmax(e, e->d_norm, W);
+                    if (!e->ling33_rt->forward_rows(e, e->d_tok_in, verify_in.data(), W, pos, nullptr, false, /*all_rows_argmax=*/true)) return BE_ERR_COMM_FAILED;
                     int32_t preds[17]{};
                     if (!get_tokens(e, preds, W)) return BE_ERR_DISPATCH_FAILED;
                     ++dec_steps;

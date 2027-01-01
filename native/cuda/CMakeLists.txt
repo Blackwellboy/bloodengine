@@ -86,6 +86,7 @@ if(BE_BUILD_SPARK)
     add_library(bloodengine_cuda_spark SHARED
         spark/spark_backend.cu
         spark/spark_engine.cu
+        spark/spark_engine_abi_v2.cpp
         spark/spark_io_uring.c
         spark/spark_roce.cpp
         spark/spark_roce_kernels.cu

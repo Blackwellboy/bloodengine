@@ -1626,15 +1626,16 @@ struct Ling33Runtime {
     bloodengine::spark::moe3d::Moe3DScratch dsp_moe_sc{};
     size_t dsp_cap_rg = 0u, dsp_cap_ru = 0u, dsp_cap_act = 0u, dsp_cap_ar = 0u, dsp_cap_ut = 0u, dsp_cap_ids = 0u;
 
-    /* Dynamic-Slot CUDA Graphs (Backbone AR M=1 & Verify M=2..16 + DSpark Propose K=1..5, TP=1..4 safe!) */
+    /* Dynamic-Slot CUDA Graphs (Backbone AR M=1 & Verify M=2..16 + DSpark Propose K=1..8 + Commit M=1..16, TP=1..4 safe!) */
     static constexpr uint32_t kL33MaxGraphM = 16u;
-    static constexpr uint32_t kDspMaxGraphK = 5u;
+    static constexpr uint32_t kDspMaxGraphK = 8u;
     static constexpr uint32_t kStepSnapMax  = 15u;
-    int32_t* d_graph_pos     = nullptr; /* [1] */
-    int32_t* d_dsp_pos_dev   = nullptr; /* [1] */
-    int32_t* d_dsp_kvlen_dev = nullptr; /* [1] */
-    int32_t* h_l33_pin       = nullptr; /* [32] pinned staging: [0]=bb_pos, [1..4]=dsp scalars, [8..23]=dsp out */
-    float*   h_dsp_conf_pin  = nullptr; /* [16] pinned confidence readback */
+    int32_t* d_graph_pos      = nullptr; /* [1] */
+    int32_t* d_dsp_pos_dev    = nullptr; /* [1] */
+    int32_t* d_dsp_kvlen_dev  = nullptr; /* [1] */
+    int32_t* d_dsp_commit_pos = nullptr; /* [1] */
+    int32_t* h_l33_pin        = nullptr; /* [32] pinned staging: [0]=bb_pos, [1..3]=dsp scalars, [4]=dsp_commit_pos, [8..23]=dsp out */
+    float*   h_dsp_conf_pin   = nullptr; /* [16] pinned confidence readback */
 
     /* Rule-0 Adaptive SpecDec Controller (seeds from dsp_block_size=5; scales freely up to K=15!) */
     struct AdaptiveCtrl {
@@ -1702,12 +1703,13 @@ struct Ling33Runtime {
     uint32_t step_snap_M        = 0u;
     int32_t  step_snap_ids[17]{};
 
-    cudaGraph_t     bb_graphs[kL33MaxGraphM + 1u][2]{};
-    cudaGraphExec_t bb_execs[kL33MaxGraphM + 1u][2]{};
-    uint64_t        bb_graph_launches[kL33MaxGraphM + 1u][2]{};
-    const int32_t*  bb_graph_ids_ptr[kL33MaxGraphM + 1u][2]{};
-    uint32_t        bb_graph_hits[kL33MaxGraphM + 1u][2]{};
-    bool            bb_graph_ready[kL33MaxGraphM + 1u][2]{};
+    /* Keyed by [M][lg][snap]: lg in {0=none, 1=last_row_argmax, 2=all_rows_argmax}, snap in {0,1} */
+    cudaGraph_t     bb_graphs[kL33MaxGraphM + 1u][3][2]{};
+    cudaGraphExec_t bb_execs[kL33MaxGraphM + 1u][3][2]{};
+    uint64_t        bb_graph_launches[kL33MaxGraphM + 1u][3][2]{};
+    const int32_t*  bb_graph_ids_ptr[kL33MaxGraphM + 1u][3][2]{};
+    uint32_t        bb_graph_hits[kL33MaxGraphM + 1u][3][2]{};
+    bool            bb_graph_ready[kL33MaxGraphM + 1u][3][2]{};
 
     cudaGraph_t     dsp_graphs[kDspMaxGraphK + 1u]{};
     cudaGraphExec_t dsp_execs[kDspMaxGraphK + 1u]{};
@@ -1715,16 +1717,36 @@ struct Ling33Runtime {
     bool            dsp_graph_warm[kDspMaxGraphK + 1u]{};
     bool            dsp_graph_ready[kDspMaxGraphK + 1u]{};
 
+    cudaGraph_t     dsp_commit_graphs[kL33MaxGraphM + 1u]{};
+    cudaGraphExec_t dsp_commit_execs[kL33MaxGraphM + 1u]{};
+    uint64_t        dsp_commit_launches[kL33MaxGraphM + 1u]{};
+    const float*    dsp_commit_tap0_ptr[kL33MaxGraphM + 1u]{};
+    bool            dsp_commit_warm[kL33MaxGraphM + 1u]{};
+    bool            dsp_commit_ready[kL33MaxGraphM + 1u]{};
+
     void destroy_bb_graphs() {
         for (uint32_t m = 0u; m <= kL33MaxGraphM; ++m) {
-            for (int lg = 0; lg < 2; ++lg) {
-                if (bb_execs[m][lg])  { cudaGraphExecDestroy(bb_execs[m][lg]); bb_execs[m][lg] = nullptr; }
-                if (bb_graphs[m][lg]) { cudaGraphDestroy(bb_graphs[m][lg]);    bb_graphs[m][lg] = nullptr; }
-                bb_graph_launches[m][lg] = 0u;
-                bb_graph_ids_ptr[m][lg]  = nullptr;
-                bb_graph_hits[m][lg]     = 0u;
-                bb_graph_ready[m][lg]    = false;
+            for (int lg = 0; lg < 3; ++lg) {
+                for (int sn = 0; sn < 2; ++sn) {
+                    if (bb_execs[m][lg][sn])  { cudaGraphExecDestroy(bb_execs[m][lg][sn]); bb_execs[m][lg][sn] = nullptr; }
+                    if (bb_graphs[m][lg][sn]) { cudaGraphDestroy(bb_graphs[m][lg][sn]);    bb_graphs[m][lg][sn] = nullptr; }
+                    bb_graph_launches[m][lg][sn] = 0u;
+                    bb_graph_ids_ptr[m][lg][sn]  = nullptr;
+                    bb_graph_hits[m][lg][sn]     = 0u;
+                    bb_graph_ready[m][lg][sn]    = false;
+                }
             }
+        }
+    }
+
+    void destroy_dsp_commit_graphs() {
+        for (uint32_t m = 0u; m <= kL33MaxGraphM; ++m) {
+            if (dsp_commit_execs[m])  { cudaGraphExecDestroy(dsp_commit_execs[m]); dsp_commit_execs[m] = nullptr; }
+            if (dsp_commit_graphs[m]) { cudaGraphDestroy(dsp_commit_graphs[m]);    dsp_commit_graphs[m] = nullptr; }
+            dsp_commit_launches[m] = 0u;
+            dsp_commit_tap0_ptr[m] = nullptr;
+            dsp_commit_warm[m]     = false;
+            dsp_commit_ready[m]    = false;
         }
     }
 
@@ -1898,6 +1920,7 @@ struct Ling33Runtime {
         if (!dspark_loaded || M == 0u) return true;
         if (M <= tap_cap_rows && d_tap[0] && d_tap[1] && d_tap[2]) return true;
         destroy_bb_graphs();
+        destroy_dsp_commit_graphs();
         for (int t = 0; t < 3; ++t) {
             if (d_tap[t]) { cudaFree(d_tap[t]); d_tap[t] = nullptr; }
         }
@@ -1966,6 +1989,7 @@ struct Ling33Runtime {
 
     void free_dspark_gpu() {
         destroy_dsp_graphs();
+        destroy_dsp_commit_graphs();
         dsp_target_proj.free_gpu();
         dsp_target_proj_i4.free_gpu();
         dsp_lm_head_i4.free_gpu();
@@ -2019,7 +2043,7 @@ struct Ling33Runtime {
         l33_cuda_free_null(d_dsp_gate); l33_cuda_free_null(d_dsp_up); l33_cuda_free_null(d_dsp_act);
         l33_cuda_free_null(d_dsp_base_logits); l33_cuda_free_null(d_dsp_confs);
         l33_cuda_free_null(d_dsp_ids); l33_cuda_free_null(d_dsp_prev_tok); l33_cuda_free_null(d_dsp_out_ids);
-        l33_cuda_free_null(d_dsp_pos_dev); l33_cuda_free_null(d_dsp_kvlen_dev);
+        l33_cuda_free_null(d_dsp_pos_dev); l33_cuda_free_null(d_dsp_kvlen_dev); l33_cuda_free_null(d_dsp_commit_pos);
         if (h_dsp_conf_pin) { cudaFreeHost(h_dsp_conf_pin); h_dsp_conf_pin = nullptr; }
         frontier_free_moe3d_scratch(dsp_moe_sc);
         dsp_cap_rg = dsp_cap_ru = dsp_cap_act = dsp_cap_ar = dsp_cap_ut = dsp_cap_ids = 0u;
@@ -2660,6 +2684,7 @@ struct Ling33Runtime {
             l33_cuda_malloc(d_dsp_out_ids,     static_cast<size_t>(dsp_block_size)) &&
             l33_cuda_malloc(d_dsp_pos_dev,     1ULL) &&
             l33_cuda_malloc(d_dsp_kvlen_dev,   1ULL) &&
+            l33_cuda_malloc(d_dsp_commit_pos,  1ULL) &&
             l33_cuda_malloc(d_dsp_mk_part_val, 194ULL) &&
             l33_cuda_malloc(d_dsp_mk_part_id,  192ULL) &&
             (cudaHostAlloc(&h_dsp_conf_pin, 16ULL * sizeof(float), cudaHostAllocDefault) == cudaSuccess);
@@ -3294,7 +3319,8 @@ struct Ling33Runtime {
 
     bool forward_rows_body(be_engine* e, const int32_t* d_ids, uint32_t M,
                            uint32_t start_pos, const int32_t* d_start_pos,
-                           bool compute_logits, bool graph_mode, bool record_step_snap = false)
+                           bool compute_logits, bool graph_mode, bool record_step_snap = false,
+                           bool all_rows_argmax = false)
     {
         using namespace bloodengine::spark::ling33;
         using namespace bloodengine::spark::ling33_rt;
@@ -3935,8 +3961,14 @@ struct Ling33Runtime {
         if (dspark_loaded) last_tap_M = M;
         l33_invalidate_fp8_x(e);
 
-        /* 3. Final RMSNorm + LM Head Argmax on last row when requested */
-        if (compute_logits) {
+        /* 3. Final RMSNorm + LM Head Argmax (all M verify rows OR last row when requested) */
+        if (all_rows_argmax) {
+            e->prof_mark(be_engine::PB_NORM_HC);
+            k_eng_rmsnorm_rows<<<M, 256, 0, e->stream>>>(e->d_x, e->d_final_norm, e->d_norm, M, H, rms_eps, 0u);
+            e->cur_launches++;
+            e->prof_mark(be_engine::PB_LM_HEAD);
+            run_lm_head_argmax(e, e->d_norm, M);
+        } else if (compute_logits) {
             e->prof_mark(be_engine::PB_NORM_HC);
             const float* last_x = e->d_x + static_cast<size_t>(M - 1u) * H;
             k_eng_rmsnorm_rows<<<1, 256, 0, e->stream>>>(last_x, e->d_final_norm, e->d_norm, 1u, H, rms_eps, 0u);
@@ -3949,7 +3981,8 @@ struct Ling33Runtime {
     }
 
     bool forward_rows(be_engine* e, const int32_t* d_ids, const int32_t* h_ids, uint32_t M,
-                      uint32_t start_pos, const int32_t* d_start_pos, bool compute_logits)
+                      uint32_t start_pos, const int32_t* d_start_pos, bool compute_logits,
+                      bool all_rows_argmax = false)
     {
         using namespace bloodengine::spark::ling33_rt;
         if (!e || !loaded || !d_ids || M == 0u) return false;
@@ -3957,7 +3990,7 @@ struct Ling33Runtime {
         /* Zero-Replay Fast Path: if spark_engine.cu just called restore_recurrent_state() + replay(acc+1)
          * on a prefix of the verify block we ALREADY snapshotted per-step, apply step (acc) in 1.1ms
          * instead of re-running all 72 layers (105ms)! Bitwise 0-ULP identical to full replay! */
-        if (!compute_logits && d_start_pos == nullptr && step_snap_restored && step_snap_valid &&
+        if (!compute_logits && !all_rows_argmax && d_start_pos == nullptr && step_snap_restored && step_snap_valid &&
             d_step_snap != nullptr && h_ids != nullptr &&
             start_pos == step_snap_pos && M >= 1u && M < step_snap_M) {
             bool ids_match = true;
@@ -3974,7 +4007,7 @@ struct Ling33Runtime {
             }
         }
 
-        const bool rec_snap = (!compute_logits && d_start_pos == nullptr && M >= 2u &&
+        const bool rec_snap = (step_snap_armed && !compute_logits && d_start_pos == nullptr && M >= 2u &&
                                M <= step_snap_cap + 1u && d_step_snap != nullptr);
         auto finish_snap = [&](bool ok) {
             if (ok && rec_snap && step_snap_armed && h_ids != nullptr) {
@@ -3999,75 +4032,156 @@ struct Ling33Runtime {
                                    (d_graph_pos != nullptr) && (h_l33_pin != nullptr);
 
         if (graph_allowed) {
-            const int lg = compute_logits ? 1 : 0;
-            const uint32_t min_hits = ((M == 1u && lg == 1) || (M >= 2u && lg == 0)) ? 1u : 5u;
-            if (bb_graph_ready[M][lg] && bb_graph_ids_ptr[M][lg] != d_ids) {
-                cudaGraphExecDestroy(bb_execs[M][lg]); bb_execs[M][lg] = nullptr;
-                cudaGraphDestroy(bb_graphs[M][lg]);    bb_graphs[M][lg] = nullptr;
-                bb_graph_ready[M][lg]   = false;
-                bb_graph_hits[M][lg]    = 0u;
-                bb_graph_ids_ptr[M][lg] = nullptr;
+            const int lg   = all_rows_argmax ? 2 : (compute_logits ? 1 : 0);
+            const int snap = rec_snap ? 1 : 0;
+            constexpr uint32_t min_hits = 1u;
+            if (bb_graph_ready[M][lg][snap] && bb_graph_ids_ptr[M][lg][snap] != d_ids) {
+                cudaGraphExecDestroy(bb_execs[M][lg][snap]); bb_execs[M][lg][snap] = nullptr;
+                cudaGraphDestroy(bb_graphs[M][lg][snap]);    bb_graphs[M][lg][snap] = nullptr;
+                bb_graph_ready[M][lg][snap]   = false;
+                bb_graph_hits[M][lg][snap]    = 0u;
+                bb_graph_ids_ptr[M][lg][snap] = nullptr;
             }
-            if (!bb_graph_ready[M][lg] && bb_graph_hits[M][lg] < min_hits) {
+            if (!bb_graph_ready[M][lg][snap] && bb_graph_hits[M][lg][snap] < min_hits) {
                 if (!prealloc_bb_graph_scratch(e)) {
-                    return finish_snap(forward_rows_body(e, d_ids, M, start_pos, nullptr, compute_logits, false, rec_snap));
+                    return finish_snap(forward_rows_body(e, d_ids, M, start_pos, nullptr, compute_logits, false, rec_snap, all_rows_argmax));
                 }
                 h_l33_pin[0] = static_cast<int32_t>(start_pos);
                 cudaMemcpyAsync(d_graph_pos, h_l33_pin, sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
-                const bool ok = forward_rows_body(e, d_ids, M, 0u, d_graph_pos, compute_logits, true, rec_snap);
-                if (ok) ++bb_graph_hits[M][lg];
+                const bool ok = forward_rows_body(e, d_ids, M, 0u, d_graph_pos, compute_logits, true, rec_snap, all_rows_argmax);
+                if (ok) ++bb_graph_hits[M][lg][snap];
                 return finish_snap(ok);
             }
-            if (!bb_graph_ready[M][lg]) {
+            if (!bb_graph_ready[M][lg][snap]) {
                 if (!prealloc_bb_graph_scratch(e)) {
-                    return finish_snap(forward_rows_body(e, d_ids, M, start_pos, nullptr, compute_logits, false, rec_snap));
+                    return finish_snap(forward_rows_body(e, d_ids, M, start_pos, nullptr, compute_logits, false, rec_snap, all_rows_argmax));
                 }
                 h_l33_pin[0] = static_cast<int32_t>(start_pos);
                 cudaMemcpyAsync(d_graph_pos, h_l33_pin, sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
                 cudaStreamSynchronize(e->stream);
                 const uint64_t l0 = e->cur_launches;
                 if (cudaStreamBeginCapture(e->stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
-                    const bool cap_ok = forward_rows_body(e, d_ids, M, 0u, d_graph_pos, compute_logits, true, rec_snap);
+                    const bool cap_ok = forward_rows_body(e, d_ids, M, 0u, d_graph_pos, compute_logits, true, rec_snap, all_rows_argmax);
                     cudaGraph_t g = nullptr;
                     if (cudaStreamEndCapture(e->stream, &g) == cudaSuccess && g != nullptr) {
-                        if (cap_ok && cudaGraphInstantiate(&bb_execs[M][lg], g, nullptr, nullptr, 0) == cudaSuccess) {
-                            bb_graphs[M][lg]         = g;
-                            bb_graph_launches[M][lg] = e->cur_launches - l0;
-                            bb_graph_ids_ptr[M][lg]  = d_ids;
-                            bb_graph_ready[M][lg]    = true;
+                        if (cap_ok && cudaGraphInstantiate(&bb_execs[M][lg][snap], g, nullptr, nullptr, 0) == cudaSuccess) {
+                            bb_graphs[M][lg][snap]         = g;
+                            bb_graph_launches[M][lg][snap] = e->cur_launches - l0;
+                            bb_graph_ids_ptr[M][lg][snap]  = d_ids;
+                            bb_graph_ready[M][lg][snap]    = true;
                         } else {
                             cudaGraphDestroy(g);
                         }
                     }
                 }
                 e->cur_launches = l0;
-                if (bb_graph_ready[M][lg]) {
-                    cudaGraphLaunch(bb_execs[M][lg], e->stream);
-                    e->cur_launches += bb_graph_launches[M][lg];
+                if (bb_graph_ready[M][lg][snap]) {
+                    cudaGraphLaunch(bb_execs[M][lg][snap], e->stream);
+                    e->cur_launches += bb_graph_launches[M][lg][snap];
                     if (dspark_loaded) last_tap_M = M;
                     l33_invalidate_fp8_x(e);
                     return finish_snap(true);
                 }
-                return finish_snap(forward_rows_body(e, d_ids, M, 0u, d_graph_pos, compute_logits, true, rec_snap));
+                return finish_snap(forward_rows_body(e, d_ids, M, 0u, d_graph_pos, compute_logits, true, rec_snap, all_rows_argmax));
             }
             h_l33_pin[0] = static_cast<int32_t>(start_pos);
             cudaMemcpyAsync(d_graph_pos, h_l33_pin, sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
-            cudaGraphLaunch(bb_execs[M][lg], e->stream);
-            e->cur_launches += bb_graph_launches[M][lg];
+            cudaGraphLaunch(bb_execs[M][lg][snap], e->stream);
+            e->cur_launches += bb_graph_launches[M][lg][snap];
             if (dspark_loaded) last_tap_M = M;
             l33_invalidate_fp8_x(e);
             return finish_snap(true);
         }
 
-        return finish_snap(forward_rows_body(e, d_ids, M, start_pos, d_start_pos, compute_logits, false, rec_snap));
+        return finish_snap(forward_rows_body(e, d_ids, M, start_pos, d_start_pos, compute_logits, false, rec_snap, all_rows_argmax));
     }
 
     /* ========================================================================
-     * Public Interface: dspark_commit_taps()
+     * Public Interface: dspark_commit_taps() (with Dynamic-Pos CUDA Graphs!)
      * ======================================================================== */
 
-    void dspark_commit_taps(be_engine* e, uint32_t start_pos, uint32_t M) {
+    bool dspark_commit_taps_chunk(be_engine* e, uint32_t row_off, uint32_t cur_pos,
+                                  const int32_t* d_pos_p, uint32_t n)
+    {
         using namespace bloodengine::spark::ling33;
+        using namespace bloodengine::spark::ling33_rt;
+
+        const uint32_t cat_dim = 3u * H;
+        const uint32_t cat_loc = dsp_target_proj_sharded ? (cat_dim / tp_ws) : cat_dim;
+        const uint32_t cat_c0  = dsp_target_proj_sharded ? (tp_rank * cat_loc) : 0u;
+
+        /* 1. Concat [h55, h63, h71] -> d_dsp_cat [n, 12288] */
+        k_l33_dspark_concat3<<<dim3((H + 255u) / 256u, n), 256, 0, e->stream>>>(
+            d_tap[0] + static_cast<size_t>(row_off) * H,
+            d_tap[1] + static_cast<size_t>(row_off) * H,
+            d_tap[2] + static_cast<size_t>(row_off) * H,
+            d_dsp_cat, n, H);
+        e->cur_launches++;
+
+        /* 2. Project target_proj -> RMSNorm(target_norm) -> d_dsp_ctx [n, 4096] */
+        const float* tp_in = d_dsp_cat;
+        if (dsp_target_proj_sharded) {
+            k_l33rt_slice_cols_f32<<<dim3((cat_loc + 255u) / 256u, n), 256, 0, e->stream>>>(
+                d_dsp_cat, d_dsp_cat_slice, n, cat_dim, cat_c0, cat_loc);
+            e->cur_launches++;
+            tp_in = d_dsp_cat_slice;
+        }
+        l33_invalidate_fp8_x(e);
+        if (n <= 16u && e->d_xq8 != nullptr && cat_loc <= e->xq8_max_k && dsp_target_proj_i4.valid()) {
+            bloodengine::spark::dp4a::launch_dp4a_quant_f32_to_q8_g64(
+                tp_in, nullptr, e->d_xq8, e->d_xsc, e->d_xsum, n, cat_loc, 1e-6f, 0u, 0u, 0u, e->stream, true);
+            l33_run_i4_q8(dsp_target_proj_i4, e->d_xq8, e->d_xsc, d_dsp_ctx, n, e->stream);
+            e->cur_launches += 2u;
+        } else {
+            run_linear(e, dsp_target_proj, tp_in, d_dsp_ctx, n, true);
+        }
+        if (dsp_target_proj_sharded) {
+            if (!frontier_allreduce_f32(e, d_dsp_ctx, static_cast<size_t>(n) * H, "dsp_tproj_ar")) return false;
+        }
+        k_eng_rmsnorm_rows<<<n, 256, 0, e->stream>>>(d_dsp_ctx, d_dsp_target_norm, d_dsp_ctx, n, H, dsp_rms_eps, 0u);
+        e->cur_launches++;
+        l33_invalidate_fp8_x(e);
+
+        /* 3. Append projected target KV into all 3 DSpark SWA-2048 circular rings */
+        const bool can_i4_kva = (n <= 16u && e->d_xq8 != nullptr && H <= e->xq8_max_k &&
+                                 !dsp_layers.empty() && dsp_layers[0].kv_a_i4.valid());
+        if (can_i4_kva) {
+            bloodengine::spark::dp4a::launch_dp4a_quant_f32_to_q8_g64(
+                d_dsp_ctx, nullptr, e->d_xq8, e->d_xsc, e->d_xsum, n, H, 1e-6f, 0u, 0u, 0u, e->stream, true);
+            e->cur_launches++;
+        }
+        for (uint32_t li = 0u; li < dsp_num_layers; ++li) {
+            DsparkLayer& dl = dsp_layers[li];
+            if (can_i4_kva && dl.kv_a_i4.valid()) {
+                l33_run_i4_q8(dl.kv_a_i4, e->d_xq8, e->d_xsc, d_dsp_kv_a, n, e->stream);
+                e->cur_launches++;
+            } else {
+                run_linear(e, dl.kv_a_proj, d_dsp_ctx, d_dsp_kv_a, n, true);
+            }
+            k_eng_rmsnorm_strided<<<n, 256, 0, e->stream>>>(
+                d_dsp_kv_a, dl.d_kv_a_norm, d_dsp_c_kv, n, kMlaKvLora, kMlaKvLora + kMlaQkRope, dsp_rms_eps);
+            k_l33_rope_interleaved<<<dim3(1u, n), 128, 0, e->stream>>>(
+                d_dsp_kv_a, nullptr, n, 1u, kMlaKvLora + kMlaQkRope, kMlaKvLora, kMlaQkRope, cur_pos, d_pos_p, dsp_rope_theta);
+            if (use_bf16_kv) {
+                k_l33_mla_kv_write_bf16<<<dim3(1u, n), 256, 0, e->stream>>>(
+                    d_dsp_c_kv, d_dsp_kv_a + kMlaKvLora,
+                    dl.d_c_kv_bf16, dl.d_k_pe_bf16,
+                    n, cur_pos, dsp_swa_window, d_pos_p,
+                    kMlaKvLora, kMlaKvLora + kMlaQkRope, kMlaKvLora, kMlaQkRope);
+            } else {
+                k_l33_mla_kv_write_fp8<<<dim3(18u, n), 32, 0, e->stream>>>(
+                    d_dsp_c_kv, d_dsp_kv_a + kMlaKvLora,
+                    dl.d_c_kv_fp8, dl.d_c_kv_scale,
+                    nullptr, nullptr, dl.d_k_pe_bf16,
+                    n, cur_pos, dsp_swa_window, d_pos_p,
+                    kMlaKvLora, kMlaKvLora + kMlaQkRope);
+            }
+            e->cur_launches += 3u;
+        }
+        return true;
+    }
+
+    void dspark_commit_taps(be_engine* e, uint32_t start_pos, uint32_t M) {
         using namespace bloodengine::spark::ling33_rt;
 
         if (!e || !dspark_loaded || M == 0u || !d_tap[0] || !d_tap[1] || !d_tap[2]) return;
@@ -4083,83 +4197,62 @@ struct Ling33Runtime {
         }
 
         const uint32_t max_chunk = std::min<uint32_t>(kDspCommitChunk, std::max<uint32_t>(e->max_m, 16u));
-        const uint32_t cat_dim = 3u * H;
-        const uint32_t cat_loc = dsp_target_proj_sharded ? (cat_dim / tp_ws) : cat_dim;
-        const uint32_t cat_c0  = dsp_target_proj_sharded ? (tp_rank * cat_loc) : 0u;
+        const char* ng_env = std::getenv("BE_L33_NO_GRAPH");
+        const bool graph_allowed = (e->opts.use_cuda_graph != 0) && !e->prof_enabled &&
+                                   !(ng_env && ng_env[0] == '1') &&
+                                   (tap_off == 0u) && (M >= 1u && M <= kL33MaxGraphM) && (M <= max_chunk) &&
+                                   (d_dsp_commit_pos != nullptr) && (h_l33_pin != nullptr);
+
+        if (graph_allowed) {
+            if (dsp_commit_ready[M] && dsp_commit_tap0_ptr[M] != d_tap[0]) {
+                cudaGraphExecDestroy(dsp_commit_execs[M]); dsp_commit_execs[M] = nullptr;
+                cudaGraphDestroy(dsp_commit_graphs[M]);    dsp_commit_graphs[M] = nullptr;
+                dsp_commit_launches[M] = 0u;
+                dsp_commit_tap0_ptr[M] = nullptr;
+                dsp_commit_warm[M]     = false;
+                dsp_commit_ready[M]    = false;
+            }
+            h_l33_pin[4] = static_cast<int32_t>(start_pos);
+            cudaMemcpyAsync(d_dsp_commit_pos, &h_l33_pin[4], sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
+            if (!dsp_commit_warm[M]) {
+                if (!dspark_commit_taps_chunk(e, 0u, 0u, d_dsp_commit_pos, M)) return;
+                dsp_commit_warm[M] = true;
+            } else if (!dsp_commit_ready[M]) {
+                cudaStreamSynchronize(e->stream);
+                const uint64_t l0 = e->cur_launches;
+                if (cudaStreamBeginCapture(e->stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                    const bool cap_ok = dspark_commit_taps_chunk(e, 0u, 0u, d_dsp_commit_pos, M);
+                    cudaGraph_t g = nullptr;
+                    if (cudaStreamEndCapture(e->stream, &g) == cudaSuccess && g != nullptr) {
+                        if (cap_ok && cudaGraphInstantiate(&dsp_commit_execs[M], g, nullptr, nullptr, 0) == cudaSuccess) {
+                            dsp_commit_graphs[M]   = g;
+                            dsp_commit_launches[M] = e->cur_launches - l0;
+                            dsp_commit_tap0_ptr[M] = d_tap[0];
+                            dsp_commit_ready[M]    = true;
+                        } else {
+                            cudaGraphDestroy(g);
+                        }
+                    }
+                }
+                e->cur_launches = l0;
+                if (dsp_commit_ready[M]) {
+                    cudaGraphLaunch(dsp_commit_execs[M], e->stream);
+                    e->cur_launches += dsp_commit_launches[M];
+                } else if (!dspark_commit_taps_chunk(e, 0u, 0u, d_dsp_commit_pos, M)) {
+                    return;
+                }
+            } else {
+                cudaGraphLaunch(dsp_commit_execs[M], e->stream);
+                e->cur_launches += dsp_commit_launches[M];
+            }
+            dsp_kv_len = start_pos + M;
+            l33_invalidate_fp8_x(e);
+            return;
+        }
 
         for (uint32_t off = 0u; off < M; off += max_chunk) {
             const uint32_t n = std::min(max_chunk, M - off);
-            const uint32_t row_off = tap_off + off;
-            const uint32_t cur_pos = start_pos + off;
-
-            /* 1. Concat [h55, h63, h71] -> d_dsp_cat [n, 12288] */
-            k_l33_dspark_concat3<<<dim3((H + 255u) / 256u, n), 256, 0, e->stream>>>(
-                d_tap[0] + static_cast<size_t>(row_off) * H,
-                d_tap[1] + static_cast<size_t>(row_off) * H,
-                d_tap[2] + static_cast<size_t>(row_off) * H,
-                d_dsp_cat, n, H);
-            e->cur_launches++;
-
-            /* 2. Project target_proj -> RMSNorm(target_norm) -> d_dsp_ctx [n, 4096] */
-            const float* tp_in = d_dsp_cat;
-            if (dsp_target_proj_sharded) {
-                k_l33rt_slice_cols_f32<<<dim3((cat_loc + 255u) / 256u, n), 256, 0, e->stream>>>(
-                    d_dsp_cat, d_dsp_cat_slice, n, cat_dim, cat_c0, cat_loc);
-                e->cur_launches++;
-                tp_in = d_dsp_cat_slice;
-            }
-            l33_invalidate_fp8_x(e);
-            if (n <= 16u && e->d_xq8 != nullptr && cat_loc <= e->xq8_max_k && dsp_target_proj_i4.valid()) {
-                bloodengine::spark::dp4a::launch_dp4a_quant_f32_to_q8_g64(
-                    tp_in, nullptr, e->d_xq8, e->d_xsc, e->d_xsum, n, cat_loc, 1e-6f, 0u, 0u, 0u, e->stream, true);
-                l33_run_i4_q8(dsp_target_proj_i4, e->d_xq8, e->d_xsc, d_dsp_ctx, n, e->stream);
-                e->cur_launches += 2u;
-            } else {
-                run_linear(e, dsp_target_proj, tp_in, d_dsp_ctx, n, true);
-            }
-            if (dsp_target_proj_sharded) {
-                if (!frontier_allreduce_f32(e, d_dsp_ctx, static_cast<size_t>(n) * H, "dsp_tproj_ar")) return;
-            }
-            k_eng_rmsnorm_rows<<<n, 256, 0, e->stream>>>(d_dsp_ctx, d_dsp_target_norm, d_dsp_ctx, n, H, dsp_rms_eps, 0u);
-            e->cur_launches++;
-            l33_invalidate_fp8_x(e);
-
-            /* 3. Append projected target KV into all 3 DSpark SWA-2048 circular rings */
-            const bool can_i4_kva = (n <= 16u && e->d_xq8 != nullptr && H <= e->xq8_max_k &&
-                                     !dsp_layers.empty() && dsp_layers[0].kv_a_i4.valid());
-            if (can_i4_kva) {
-                bloodengine::spark::dp4a::launch_dp4a_quant_f32_to_q8_g64(
-                    d_dsp_ctx, nullptr, e->d_xq8, e->d_xsc, e->d_xsum, n, H, 1e-6f, 0u, 0u, 0u, e->stream, true);
-                e->cur_launches++;
-            }
-            for (uint32_t li = 0u; li < dsp_num_layers; ++li) {
-                DsparkLayer& dl = dsp_layers[li];
-                if (can_i4_kva && dl.kv_a_i4.valid()) {
-                    l33_run_i4_q8(dl.kv_a_i4, e->d_xq8, e->d_xsc, d_dsp_kv_a, n, e->stream);
-                    e->cur_launches++;
-                } else {
-                    run_linear(e, dl.kv_a_proj, d_dsp_ctx, d_dsp_kv_a, n, true);
-                }
-                k_eng_rmsnorm_strided<<<n, 256, 0, e->stream>>>(
-                    d_dsp_kv_a, dl.d_kv_a_norm, d_dsp_c_kv, n, kMlaKvLora, kMlaKvLora + kMlaQkRope, dsp_rms_eps);
-                k_l33_rope_interleaved<<<dim3(1u, n), 128, 0, e->stream>>>(
-                    d_dsp_kv_a, nullptr, n, 1u, kMlaKvLora + kMlaQkRope, kMlaKvLora, kMlaQkRope, cur_pos, nullptr, dsp_rope_theta);
-                if (use_bf16_kv) {
-                    k_l33_mla_kv_write_bf16<<<dim3(1u, n), 256, 0, e->stream>>>(
-                        d_dsp_c_kv, d_dsp_kv_a + kMlaKvLora,
-                        dl.d_c_kv_bf16, dl.d_k_pe_bf16,
-                        n, cur_pos, dsp_swa_window, nullptr,
-                        kMlaKvLora, kMlaKvLora + kMlaQkRope, kMlaKvLora, kMlaQkRope);
-                } else {
-                    k_l33_mla_kv_write_fp8<<<dim3(18u, n), 32, 0, e->stream>>>(
-                        d_dsp_c_kv, d_dsp_kv_a + kMlaKvLora,
-                        dl.d_c_kv_fp8, dl.d_c_kv_scale,
-                        nullptr, nullptr, dl.d_k_pe_bf16,
-                        n, cur_pos, dsp_swa_window, nullptr,
-                        kMlaKvLora, kMlaKvLora + kMlaQkRope);
-                }
-                e->cur_launches += 3u;
-            }
+            if (!dspark_commit_taps_chunk(e, tap_off + off, start_pos + off, nullptr, n)) return;
         }
         dsp_kv_len = start_pos + M;
         l33_invalidate_fp8_x(e);

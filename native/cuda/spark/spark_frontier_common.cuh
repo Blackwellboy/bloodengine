@@ -567,6 +567,15 @@ static bool load_moe3d_nvfp4_experts(
 }
 #endif
 
+/* Graph-safe cached PDL enable gate (ON by default on sm_121a; disable via BE_NO_PDL=1). */
+static inline bool frontier_pdl_enabled() {
+    static const bool enabled = []() {
+        const char* env = std::getenv("BE_NO_PDL");
+        return !(env && env[0] != '\0' && env[0] != '0');
+    }();
+    return enabled;
+}
+
 /* Unified 3D MoE Forward for M=1..16 (Law-7 Zero-Spill) AND M>=17 (Expert-Grouped FP8 TC Prefill!) */
 static void run_moe3d_forward(
     be_engine* e,
@@ -606,7 +615,7 @@ static void run_moe3d_forward(
         bloodengine::spark::moe3d::launch_moe3d_forward_m1_16(
             gate, up, down, d_x_in, e->d_moe_grp_logits, d_router_bias, d_y_out, sc,
             M, E_global, top_k, route_kind, n_group, topk_group, route_scale,
-            act_kind, clamp_limit, ep_start, ep_end, /*pre_routed=*/false, /*enable_pdl=*/false, e->stream);
+            act_kind, clamp_limit, ep_start, ep_end, /*pre_routed=*/false, /*enable_pdl=*/frontier_pdl_enabled(), e->stream);
         e->cur_launches += (M >= 2u) ? 7u : 5u;
         return;
     }
@@ -628,7 +637,7 @@ static void run_moe3d_forward(
                 gate, up, down, d_x_in, e->d_moe_grp_logits, d_router_bias, d_y_out, sc,
                 M, E_global, top_k, route_kind, n_group, topk_group, route_scale,
                 act_kind, clamp_limit, ep_start, eff_ep_end,
-                /*pre_routed=*/false, /*enable_pdl=*/false, e->stream, &pf_launches) == cudaSuccess)
+                /*pre_routed=*/false, /*enable_pdl=*/frontier_pdl_enabled(), e->stream, &pf_launches) == cudaSuccess)
         {
             e->cur_launches += pf_launches;
             return;
@@ -721,7 +730,7 @@ static void run_moe3d_forward(
                 e->d_moe_grp_x + static_cast<size_t>(m0) * K_in,
                 nullptr, nullptr, e->d_o, sc,
                 mc, E_global, 1u, route_kind, n_group, topk_group, 1.0f,
-                act_kind, clamp_limit, ep_start, eff_ep_end, /*pre_routed=*/true, /*enable_pdl=*/false, e->stream);
+                act_kind, clamp_limit, ep_start, eff_ep_end, /*pre_routed=*/true, /*enable_pdl=*/frontier_pdl_enabled(), e->stream);
             k_eng_scatter_add_weighted_f32<<<dim3(hb, mc), 256, 0, e->stream>>>(
                 e->d_o, e->d_moe_grp_toks + off + m0, e->d_moe_grp_ewts + off + m0, d_y_out, mc, H_out);
             e->cur_launches += 5u;

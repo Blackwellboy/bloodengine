@@ -728,15 +728,18 @@ void k_glm54_mla_q_absorb_f32(
 /* Absorbed V unembed (Weight-Shared across BM in {1, 8, 16} rows!):
  *   o_heads[m, h, dv] = sum_{r=0..511} o_lat[m, h, r] * w_uv[h, dv, r]
  *   - 4 warps/CTA, 1 warp per output dv in [0..255] (512 elems = 2 passes x 8 BF16/lane loaded ONCE!)
+ *   - For BM > 1, stages each warp's 1 KiB weight row into 4 KiB SMEM (`s_w[4][64]`) and loops in
+ *     4-row tiles (`<= 80 regs`, 6-8 CTAs/SM = 50-67% occupancy vs 255-reg/16% cliff!)
  *   - Grid: dim3(64, H_loc, (M + BM - 1) / BM), Block: 128 -> strict Law-7 0-ULP, 0 spills! */
 template <int BM>
-__global__ __launch_bounds__(128, (BM <= 8 ? 4 : 2))
+__global__ __launch_bounds__(128, (BM == 1 ? 8 : 6))
 void k_glm54_mla_o_unembed_bm_f32(
     const float*         __restrict__ o_lat,   /* [M, H_loc, 512] FP32 */
     const __nv_bfloat16* __restrict__ w_uv,    /* [H_loc, 256, 512] BF16 */
     float*               __restrict__ o_heads, /* [M, H_loc, 256] FP32 */
     uint32_t M, uint32_t H_loc)
 {
+    static_assert(BM == 1 || (BM % 4) == 0, "BM must be 1 or a multiple of 4");
     BE_PDL_ENTRY();
     const uint32_t wid  = threadIdx.x >> 5u;
     const uint32_t lane = threadIdx.x & 31u;
@@ -746,33 +749,92 @@ void k_glm54_mla_o_unembed_bm_f32(
 
     if (m0 < M && h < H_loc && dv < kVHeadDim) {
         const __nv_bfloat16* wr = w_uv + (static_cast<size_t>(h) * kVHeadDim + dv) * kKvLoraRank;
-        float acc[BM];
-        #pragma unroll
-        for (int mb = 0; mb < BM; ++mb) acc[mb] = 0.0f;
-
-        #pragma unroll
-        for (uint32_t pass = 0u; pass < 2u; ++pass) {
-            const uint32_t idx8 = lane + pass * 32u;
-            const uint4 wv = load_u4_l1_noalloc(reinterpret_cast<const uint4*>(wr), idx8);
-            const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.x));
-            const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.y));
-            const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.z));
-            const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.w));
-            #pragma unroll
-            for (int mb = 0; mb < BM; ++mb) {
-                const uint32_t gm = (m0 + static_cast<uint32_t>(mb) < M) ? (m0 + static_cast<uint32_t>(mb)) : (M - 1u);
-                const float* xr = o_lat + (static_cast<size_t>(gm) * H_loc + h) * kKvLoraRank;
+        if constexpr (BM == 1) {
+            const float* xr = o_lat + (static_cast<size_t>(m0) * H_loc + h) * kKvLoraRank;
+            float acc = 0.0f;
+            #pragma unroll 1
+            for (uint32_t pass = 0u; pass < 2u; ++pass) {
+                const uint32_t idx8 = lane + pass * 32u;
+                const uint4 wv = load_u4_l1_noalloc(reinterpret_cast<const uint4*>(wr), idx8);
+                const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.x));
+                const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.y));
+                const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.z));
+                const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.w));
                 const float4 x0 = *reinterpret_cast<const float4*>(xr + idx8 * 8u + 0u);
                 const float4 x1 = *reinterpret_cast<const float4*>(xr + idx8 * 8u + 4u);
-                acc[mb] = fmaf(f0.x, x0.x, fmaf(f0.y, x0.y, fmaf(f1.x, x0.z, fmaf(f1.y, x0.w, acc[mb]))));
-                acc[mb] = fmaf(f2.x, x1.x, fmaf(f2.y, x1.y, fmaf(f3.x, x1.z, fmaf(f3.y, x1.w, acc[mb]))));
+                acc = fmaf(f0.x, x0.x, fmaf(f0.y, x0.y, fmaf(f1.x, x0.z, fmaf(f1.y, x0.w, acc))));
+                acc = fmaf(f2.x, x1.x, fmaf(f2.y, x1.y, fmaf(f3.x, x1.z, fmaf(f3.y, x1.w, acc))));
             }
-        }
-        #pragma unroll
-        for (int mb = 0; mb < BM; ++mb) {
-            const float s = warp_reduce_sum(acc[mb]);
-            if (lane == 0u && m0 + static_cast<uint32_t>(mb) < M) {
-                o_heads[(static_cast<size_t>(m0 + static_cast<uint32_t>(mb)) * H_loc + h) * kVHeadDim + dv] = s;
+            const float s = warp_reduce_sum(acc);
+            if (lane == 0u) {
+                o_heads[(static_cast<size_t>(m0) * H_loc + h) * kVHeadDim + dv] = s;
+            }
+        } else {
+            __shared__ __align__(16) uint4 s_w[4][64];
+            s_w[wid][lane]       = load_u4_l1_noalloc(reinterpret_cast<const uint4*>(wr), lane);
+            s_w[wid][lane + 32u] = load_u4_l1_noalloc(reinterpret_cast<const uint4*>(wr), lane + 32u);
+
+            const size_t row_stride = static_cast<size_t>(H_loc) * kKvLoraRank;
+            const float* xr_h = o_lat + static_cast<size_t>(h) * kKvLoraRank;
+
+            #pragma unroll 1
+            for (uint32_t m_sub = 0u; m_sub < static_cast<uint32_t>(BM); m_sub += 4u) {
+                const uint32_t mb_base = m0 + m_sub;
+                if (mb_base >= M) break;
+                const uint32_t gm0 = mb_base;
+                const uint32_t gm1 = (mb_base + 1u < M) ? (mb_base + 1u) : (M - 1u);
+                const uint32_t gm2 = (mb_base + 2u < M) ? (mb_base + 2u) : (M - 1u);
+                const uint32_t gm3 = (mb_base + 3u < M) ? (mb_base + 3u) : (M - 1u);
+                const float* xr0 = xr_h + static_cast<size_t>(gm0) * row_stride;
+                const float* xr1 = xr_h + static_cast<size_t>(gm1) * row_stride;
+                const float* xr2 = xr_h + static_cast<size_t>(gm2) * row_stride;
+                const float* xr3 = xr_h + static_cast<size_t>(gm3) * row_stride;
+
+                float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+                #pragma unroll 1
+                for (uint32_t pass = 0u; pass < 2u; ++pass) {
+                    const uint32_t idx8 = lane + pass * 32u;
+                    const uint4 wv = s_w[wid][idx8];
+                    const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.x));
+                    const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.y));
+                    const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.z));
+                    const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.w));
+                    const uint32_t x_off = idx8 * 8u;
+                    {
+                        const float4 x0 = *reinterpret_cast<const float4*>(xr0 + x_off + 0u);
+                        const float4 x1 = *reinterpret_cast<const float4*>(xr0 + x_off + 4u);
+                        acc0 = fmaf(f0.x, x0.x, fmaf(f0.y, x0.y, fmaf(f1.x, x0.z, fmaf(f1.y, x0.w, acc0))));
+                        acc0 = fmaf(f2.x, x1.x, fmaf(f2.y, x1.y, fmaf(f3.x, x1.z, fmaf(f3.y, x1.w, acc0))));
+                    }
+                    {
+                        const float4 x0 = *reinterpret_cast<const float4*>(xr1 + x_off + 0u);
+                        const float4 x1 = *reinterpret_cast<const float4*>(xr1 + x_off + 4u);
+                        acc1 = fmaf(f0.x, x0.x, fmaf(f0.y, x0.y, fmaf(f1.x, x0.z, fmaf(f1.y, x0.w, acc1))));
+                        acc1 = fmaf(f2.x, x1.x, fmaf(f2.y, x1.y, fmaf(f3.x, x1.z, fmaf(f3.y, x1.w, acc1))));
+                    }
+                    {
+                        const float4 x0 = *reinterpret_cast<const float4*>(xr2 + x_off + 0u);
+                        const float4 x1 = *reinterpret_cast<const float4*>(xr2 + x_off + 4u);
+                        acc2 = fmaf(f0.x, x0.x, fmaf(f0.y, x0.y, fmaf(f1.x, x0.z, fmaf(f1.y, x0.w, acc2))));
+                        acc2 = fmaf(f2.x, x1.x, fmaf(f2.y, x1.y, fmaf(f3.x, x1.z, fmaf(f3.y, x1.w, acc2))));
+                    }
+                    {
+                        const float4 x0 = *reinterpret_cast<const float4*>(xr3 + x_off + 0u);
+                        const float4 x1 = *reinterpret_cast<const float4*>(xr3 + x_off + 4u);
+                        acc3 = fmaf(f0.x, x0.x, fmaf(f0.y, x0.y, fmaf(f1.x, x0.z, fmaf(f1.y, x0.w, acc3))));
+                        acc3 = fmaf(f2.x, x1.x, fmaf(f2.y, x1.y, fmaf(f3.x, x1.z, fmaf(f3.y, x1.w, acc3))));
+                    }
+                }
+                const float s0 = warp_reduce_sum(acc0);
+                const float s1 = warp_reduce_sum(acc1);
+                const float s2 = warp_reduce_sum(acc2);
+                const float s3 = warp_reduce_sum(acc3);
+                if (lane == 0u) {
+                    o_heads[(static_cast<size_t>(mb_base + 0u) * H_loc + h) * kVHeadDim + dv] = s0;
+                    if (mb_base + 1u < M) o_heads[(static_cast<size_t>(mb_base + 1u) * H_loc + h) * kVHeadDim + dv] = s1;
+                    if (mb_base + 2u < M) o_heads[(static_cast<size_t>(mb_base + 2u) * H_loc + h) * kVHeadDim + dv] = s2;
+                    if (mb_base + 3u < M) o_heads[(static_cast<size_t>(mb_base + 3u) * H_loc + h) * kVHeadDim + dv] = s3;
+                }
             }
         }
     }
@@ -2358,7 +2420,7 @@ void k_glm54_repack_fp8_blk128_to_mxfp8(
  *   - Requirements: (K & 127u) == 0u (covers ALL GLM-5.4 TP=1/2/3/4 shapes including K=640!).
  *   - Identical FP32 accumulation across BM=1, 8, 16 -> guaranteed 0-ULP Law-7 SpecDec parity! */
 template <int BM, bool ACCUM>
-__global__ __launch_bounds__(256, (BM == 1 ? 4 : (BM <= 8 ? 3 : 2)))
+__global__ __launch_bounds__(256, (BM == 1 ? 4 : 3))
 void k_glm54_bf12_linear_bm(
     const uint32_t* __restrict__ w12,
     const float*    __restrict__ bias,
@@ -2410,20 +2472,27 @@ void k_glm54_bf12_linear_bm(
                     const uint32_t w0 = s_w[warp][lane * 3u + 0u];
                     const uint32_t w1 = s_w[warp][lane * 3u + 1u];
                     const uint32_t w2 = s_w[warp][lane * 3u + 2u];
-                    const float f0 = unpack_bf12_to_f32(w0);
-                    const float f1 = unpack_bf12_to_f32(w0 >> 12u);
-                    const float f2 = unpack_bf12_to_f32((w0 >> 24u) | ((w1 & 0xFu) << 8u));
-                    const float f3 = unpack_bf12_to_f32(w1 >> 4u);
-                    const float f4 = unpack_bf12_to_f32(w1 >> 16u);
-                    const float f5 = unpack_bf12_to_f32((w1 >> 28u) | ((w2 & 0xFFu) << 4u));
-                    const float f6 = unpack_bf12_to_f32(w2 >> 8u);
-                    const float f7 = unpack_bf12_to_f32(w2 >> 20u);
-                    #pragma unroll
-                    for (int mb = 0; mb < BM; ++mb) {
-                        const float4 x0 = *reinterpret_cast<const float4*>(&s_x[mb][xoff]);
-                        const float4 x1 = *reinterpret_cast<const float4*>(&s_x[mb][xoff + 4u]);
-                        acc[mb] = fmaf(f0, x0.x, fmaf(f1, x0.y, fmaf(f2, x0.z, fmaf(f3, x0.w, acc[mb]))));
-                        acc[mb] = fmaf(f4, x1.x, fmaf(f5, x1.y, fmaf(f6, x1.z, fmaf(f7, x1.w, acc[mb]))));
+                    {
+                        const float f0 = unpack_bf12_to_f32(w0);
+                        const float f1 = unpack_bf12_to_f32(w0 >> 12u);
+                        const float f2 = unpack_bf12_to_f32((w0 >> 24u) | ((w1 & 0xFu) << 8u));
+                        const float f3 = unpack_bf12_to_f32(w1 >> 4u);
+                        #pragma unroll
+                        for (int mb = 0; mb < BM; ++mb) {
+                            const float4 x0 = *reinterpret_cast<const float4*>(&s_x[mb][xoff]);
+                            acc[mb] = fmaf(f0, x0.x, fmaf(f1, x0.y, fmaf(f2, x0.z, fmaf(f3, x0.w, acc[mb]))));
+                        }
+                    }
+                    {
+                        const float f4 = unpack_bf12_to_f32(w1 >> 16u);
+                        const float f5 = unpack_bf12_to_f32((w1 >> 28u) | ((w2 & 0xFFu) << 4u));
+                        const float f6 = unpack_bf12_to_f32(w2 >> 8u);
+                        const float f7 = unpack_bf12_to_f32(w2 >> 20u);
+                        #pragma unroll
+                        for (int mb = 0; mb < BM; ++mb) {
+                            const float4 x1 = *reinterpret_cast<const float4*>(&s_x[mb][xoff + 4u]);
+                            acc[mb] = fmaf(f4, x1.x, fmaf(f5, x1.y, fmaf(f6, x1.z, fmaf(f7, x1.w, acc[mb]))));
+                        }
                     }
                 }
             }
@@ -2569,7 +2638,7 @@ void k_glm54_bf12_fused_gu_swiglu_bm(
  *   - 8 warps/CTA = 8 output rows/CTA; bank-free s_x[BM][288]; 1 uint4 = 8 BF16/lane!
  *   - Requirements: (K & 7u) == 0u, 16-byte aligned w. Strict Law-7 0-ULP, 0 spills! */
 template <int BM, bool ACCUM>
-__global__ __launch_bounds__(256, (BM == 1 ? 4 : (BM <= 8 ? 3 : 2)))
+__global__ __launch_bounds__(256, (BM == 1 ? 4 : 3))
 void k_glm54_bf16_linear_bm(
     const __nv_bfloat16* __restrict__ w,
     const float*         __restrict__ bias,
@@ -2610,16 +2679,23 @@ void k_glm54_bf16_linear_bm(
                 const uint32_t rem_g = rem_k >> 3u;
                 if (lane < rem_g) {
                     const uint4 wv = load_u4_l1_noalloc(reinterpret_cast<const uint4*>(wr + k0), lane);
-                    const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.x));
-                    const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.y));
-                    const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.z));
-                    const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.w));
-                    #pragma unroll
-                    for (int mb = 0; mb < BM; ++mb) {
-                        const float4 x0 = *reinterpret_cast<const float4*>(&s_x[mb][xoff]);
-                        const float4 x1 = *reinterpret_cast<const float4*>(&s_x[mb][xoff + 4u]);
-                        acc[mb] = fmaf(f0.x, x0.x, fmaf(f0.y, x0.y, fmaf(f1.x, x0.z, fmaf(f1.y, x0.w, acc[mb]))));
-                        acc[mb] = fmaf(f2.x, x1.x, fmaf(f2.y, x1.y, fmaf(f3.x, x1.z, fmaf(f3.y, x1.w, acc[mb]))));
+                    {
+                        const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.x));
+                        const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.y));
+                        #pragma unroll
+                        for (int mb = 0; mb < BM; ++mb) {
+                            const float4 x0 = *reinterpret_cast<const float4*>(&s_x[mb][xoff]);
+                            acc[mb] = fmaf(f0.x, x0.x, fmaf(f0.y, x0.y, fmaf(f1.x, x0.z, fmaf(f1.y, x0.w, acc[mb]))));
+                        }
+                    }
+                    {
+                        const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.z));
+                        const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.w));
+                        #pragma unroll
+                        for (int mb = 0; mb < BM; ++mb) {
+                            const float4 x1 = *reinterpret_cast<const float4*>(&s_x[mb][xoff + 4u]);
+                            acc[mb] = fmaf(f2.x, x1.x, fmaf(f2.y, x1.y, fmaf(f3.x, x1.z, fmaf(f3.y, x1.w, acc[mb]))));
+                        }
                     }
                 }
             }
@@ -2727,7 +2803,7 @@ void k_glm54_bf16_fused_gu_swiglu_bm(
 
 /* Fused 1-Launch DFlash2 Q+K+V Projection (MAT_BF16, reads attn_in ONCE into bank-free s_x, 0 spills!). */
 template <int BM>
-__global__ __launch_bounds__(256, (BM == 1 ? 4 : (BM <= 8 ? 3 : 2)))
+__global__ __launch_bounds__(256, (BM == 1 ? 4 : 3))
 void k_glm54_bf16_qkv_bm(
     const __nv_bfloat16* __restrict__ wq,
     const __nv_bfloat16* __restrict__ wk,
@@ -2786,16 +2862,23 @@ void k_glm54_bf16_qkv_bm(
                 const uint32_t rem_g = rem_k >> 3u;
                 if (lane < rem_g) {
                     const uint4 w4 = load_u4_l1_noalloc(reinterpret_cast<const uint4*>(wr + k0), lane);
-                    const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w4.x));
-                    const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w4.y));
-                    const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w4.z));
-                    const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w4.w));
-                    #pragma unroll
-                    for (int mb = 0; mb < BM; ++mb) {
-                        const float4 x0 = *reinterpret_cast<const float4*>(&s_x[mb][xoff]);
-                        const float4 x1 = *reinterpret_cast<const float4*>(&s_x[mb][xoff + 4u]);
-                        acc[mb] = fmaf(f0.x, x0.x, fmaf(f0.y, x0.y, fmaf(f1.x, x0.z, fmaf(f1.y, x0.w, acc[mb]))));
-                        acc[mb] = fmaf(f2.x, x1.x, fmaf(f2.y, x1.y, fmaf(f3.x, x1.z, fmaf(f3.y, x1.w, acc[mb]))));
+                    {
+                        const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w4.x));
+                        const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w4.y));
+                        #pragma unroll
+                        for (int mb = 0; mb < BM; ++mb) {
+                            const float4 x0 = *reinterpret_cast<const float4*>(&s_x[mb][xoff]);
+                            acc[mb] = fmaf(f0.x, x0.x, fmaf(f0.y, x0.y, fmaf(f1.x, x0.z, fmaf(f1.y, x0.w, acc[mb]))));
+                        }
+                    }
+                    {
+                        const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w4.z));
+                        const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w4.w));
+                        #pragma unroll
+                        for (int mb = 0; mb < BM; ++mb) {
+                            const float4 x1 = *reinterpret_cast<const float4*>(&s_x[mb][xoff + 4u]);
+                            acc[mb] = fmaf(f2.x, x1.x, fmaf(f2.y, x1.y, fmaf(f3.x, x1.z, fmaf(f3.y, x1.w, acc[mb]))));
+                        }
                     }
                 }
             }

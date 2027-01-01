@@ -1,0 +1,493 @@
+namespace bloodengine.cuda.spark
+
+// ============================================================================
+// Canonical C ABI v2 Unit Tests & `@budget(0, 0)` Proofs for CUDA Spark
+// ============================================================================
+
+test "spark c abi v2 repr(C) struct sizes match exact C _Static_assert bytes" {
+    assert std.mem.size_of<BeSparkBatchRaggedDescV2>() == 64u64
+    assert std.mem.size_of<BeSparkStepPlanV2>() == 64u64
+    assert std.mem.size_of<BeSparkStepResultV2>() == 64u64
+    assert std.mem.size_of<BeSparkExpertDmaDescV2>() == 32u64
+    assert std.mem.size_of<BeSparkRuntimeConfigV2>() == 128u64
+    assert std.mem.size_of<BeSparkSessionStepOutV2>() == 64u64
+
+    assert std.mem.align_of<BeSparkBatchRaggedDescV2>() == 8u64
+    assert std.mem.align_of<BeSparkStepPlanV2>() == 8u64
+    assert std.mem.align_of<BeSparkStepResultV2>() == 8u64
+    assert std.mem.align_of<BeSparkExpertDmaDescV2>() == 8u64
+    assert std.mem.align_of<BeSparkRuntimeConfigV2>() == 8u64
+    assert std.mem.align_of<BeSparkSessionStepOutV2>() == 8u64
+
+    let desc = BeSparkBatchRaggedDescV2.zero()
+    assert desc.abi_version == BLOODENGINE_ABI_V2 && desc.active_slots == 0u32
+
+    let plan = BeSparkStepPlanV2.zero()
+    assert plan.argmax_token_id == -1i32 && plan.status_code == 0i32
+
+    let res = BeSparkStepResultV2.zero()
+    assert res.status_code == 0i32 && res.emitted_count == 0u32
+
+    let dma = BeSparkExpertDmaDescV2.zero()
+    assert dma.codec_kind == BE_CODEC_AFFINE && dma.byte_size == 0u64
+
+    let cfg = BeSparkRuntimeConfigV2.defaults()
+    assert cfg.abi_version == BLOODENGINE_ABI_V2
+    assert cfg.kv_mode == BE_KV_MODE_FP8
+    assert cfg.ram_cache_mb == 0u32
+    assert (cfg.flags & BE_CFG_FLAG_DIRECT_IO) != 0u32
+    assert (cfg.flags & BE_CFG_FLAG_PURE_SSD_ZERO_RAM) != 0u32
+    assert (cfg.flags & BE_CFG_FLAG_METAL_AOT) == 0u32
+
+    let step_out = BeSparkSessionStepOutV2.zero()
+    assert step_out.emitted_count == 0u32 && step_out.total_tokens_in_ctx == 0u64
+}
+
+priv fn try_submit_expect_ring_full(mut ring: SparkOverlapRing) -> bool fails { SparkEngineV2Error } {
+    let extra = ring.submit_batch(137u32) catch {
+        SparkEngineV2Error.RingFull => { return true },
+        e => { fail e },
+    }
+    let _ = await_spark_batch(move extra, mut ring)
+    false
+}
+
+test "spark 3-slot linear overlap ring enforces exhaustion, slot release, and monotonic sequence" {
+    let ring = SparkOverlapRing.new()
+    assert ring.busy_mask == 0u8 && ring.in_flight_count() == 0u32
+
+    let t0 = ring.submit_batch(137u32)?
+    let t1 = ring.submit_batch(317u32) catch {
+        e => {
+            let _ = await_spark_batch(move t0, mut ring)
+            fail e
+        },
+    }
+    let t2 = ring.submit_batch(1025u32) catch {
+        e => {
+            let _ = await_spark_batch(move t0, mut ring)
+            let _ = await_spark_batch(move t1, mut ring)
+            fail e
+        },
+    }
+    assert ring.busy_mask == 7u8 && ring.in_flight_count() == 3u32
+
+    // 4th submission while all 3 slots are occupied must fail closed with RingFull
+    let full = try_submit_expect_ring_full(mut ring) catch {
+        e => {
+            let _ = await_spark_batch(move t0, mut ring)
+            let _ = await_spark_batch(move t1, mut ring)
+            let _ = await_spark_batch(move t2, mut ring)
+            fail e
+        },
+    }
+    assert full
+
+    // Release middle slot first (out-of-order completion), verify reuse of freed slot 1
+    let r1 = await_spark_batch(move t1, mut ring)
+    assert r1.0 == 1u32 && r1.1 == 2u64 && r1.2 == 317u32
+    assert ring.in_flight_count() == 2u32
+
+    let t3 = ring.submit_batch(4097u32) catch {
+        e => {
+            let _ = await_spark_batch(move t0, mut ring)
+            let _ = await_spark_batch(move t2, mut ring)
+            fail e
+        },
+    }
+    assert t3.slot_id == 1u32 && t3.step_seq == 4u64 && ring.in_flight_count() == 3u32
+
+    let r0 = await_spark_batch(move t0, mut ring)
+    let r2 = await_spark_batch(move t2, mut ring)
+    let r3 = await_spark_batch(move t3, mut ring)
+    assert r0.0 == 0u32 && r0.1 == 1u64 && r0.2 == 137u32
+    assert r2.0 == 2u32 && r2.1 == 3u64 && r2.2 == 1025u32
+    assert r3.0 == 1u32 && r3.1 == 4u64 && r3.2 == 4097u32
+    assert ring.busy_mask == 0u8 && ring.total_submitted == 4u64 && ring.total_awaited == 4u64
+}
+
+priv fn try_submit_expect_dma_busy(
+    mut staging: SparkExpertDmaStaging,
+    desc: BeSparkExpertDmaDescV2,
+) -> bool fails { SparkEngineV2Error } {
+    let dup = staging.submit_dma(desc) catch {
+        SparkEngineV2Error.DmaSlotBusy { .. } => { return true },
+        e => { fail e },
+    }
+    let _ = cancel_expert_dma(move dup, mut staging)
+    false
+}
+
+test "spark dual linear expert dma consumers handle commit, specdec-rollback cancel, and slot guards" {
+    let staging = SparkExpertDmaStaging.new()
+    assert staging.in_flight_count() == 0u32
+
+    let d_commit = BeSparkExpertDmaDescV2 {
+        ssd_offset: 4096u64,
+        byte_size: 262144u64,
+        layer_id: 17u32,
+        expert_id: 137u32,
+        staging_slot: 3u32,
+        ticket_epoch_lo: 11u16,
+        codec_kind: BE_CODEC_NVFP4,
+        shard_fd_idx: 2u8,
+    }
+    let d_cancel = BeSparkExpertDmaDescV2 {
+        ssd_offset: 524288u64,
+        byte_size: 131072u64,
+        layer_id: 18u32,
+        expert_id: 317u32,
+        staging_slot: 63u32,
+        ticket_epoch_lo: 10u16,
+        codec_kind: BE_CODEC_JANGH,
+        shard_fd_idx: 4u8,
+    }
+
+    let tk_commit = staging.submit_dma(d_commit)?
+    let tk_cancel = staging.submit_dma(d_cancel) catch {
+        e => {
+            let _ = cancel_expert_dma(move tk_commit, mut staging)
+            fail e
+        },
+    }
+    assert staging.in_flight_count() == 2u32
+
+    // Duplicate submission into occupied staging slot 3 must fail closed with DmaSlotBusy
+    let busy = try_submit_expect_dma_busy(mut staging, d_commit) catch {
+        e => {
+            let _ = cancel_expert_dma(move tk_commit, mut staging)
+            let _ = cancel_expert_dma(move tk_cancel, mut staging)
+            fail e
+        },
+    }
+    assert busy
+
+    // Consumer 1: commit accepted expert transfer to GPU residency
+    let rc_ok = commit_expert_dma(move tk_commit, mut staging)
+    assert rc_ok.committed && rc_ok.ticket_id == 1u64 && rc_ok.layer_id == 17u32 && rc_ok.expert_id == 137u32
+    assert rc_ok.staging_slot == 3u32 && rc_ok.byte_size == 262144u64 && rc_ok.codec_kind == BE_CODEC_NVFP4
+
+    // Consumer 2: cancel stale SpecDec lookahead transfer without committing weights
+    let rc_drop = cancel_expert_dma(move tk_cancel, mut staging)
+    assert !rc_drop.committed && rc_drop.ticket_id == 2u64 && rc_drop.layer_id == 18u32 && rc_drop.expert_id == 317u32
+    assert rc_drop.staging_slot == 63u32 && rc_drop.byte_size == 131072u64 && rc_drop.codec_kind == BE_CODEC_JANGH
+
+    assert staging.in_flight_count() == 0u32 && staging.busy_mask == 0u64
+    assert staging.committed_count == 1u64 && staging.committed_bytes == 262144u64
+    assert staging.cancelled_count == 1u64 && staging.cancelled_bytes == 131072u64
+
+    // Reject unaligned O_DIRECT offset, zero byte_size, out-of-range staging_slot, and invalid codec
+    let bad_align = BeSparkExpertDmaDescV2 {
+        ssd_offset: 137u64,
+        byte_size: 4096u64,
+        layer_id: 0u32,
+        expert_id: 0u32,
+        staging_slot: 0u32,
+        ticket_epoch_lo: 1u16,
+        codec_kind: BE_CODEC_FP8,
+        shard_fd_idx: 0u8,
+    }
+    assert (try validate_spark_expert_dma_desc_v2(bad_align)) is .Err(.InvalidDmaOffsetAlign)
+
+    let bad_slot = BeSparkExpertDmaDescV2 {
+        ssd_offset: 512u64,
+        byte_size: 4096u64,
+        layer_id: 0u32,
+        expert_id: 0u32,
+        staging_slot: 64u32,
+        ticket_epoch_lo: 1u16,
+        codec_kind: BE_CODEC_FP8,
+        shard_fd_idx: 0u8,
+    }
+    assert (try validate_spark_expert_dma_desc_v2(bad_slot)) is .Err(.InvalidDmaStagingSlot { slot: 64u32 })
+
+    let bad_codec = BeSparkExpertDmaDescV2 {
+        ssd_offset: 512u64,
+        byte_size: 4096u64,
+        layer_id: 0u32,
+        expert_id: 0u32,
+        staging_slot: 0u32,
+        ticket_epoch_lo: 1u16,
+        codec_kind: 15u8,
+        shard_fd_idx: 0u8,
+    }
+    assert (try validate_spark_expert_dma_desc_v2(bad_codec)) is .Err(.InvalidCodecKind { codec: 15u8 })
+
+    // All 15 universal quant codecs (0..=14) must validate cleanly
+    let cid: u8 = 0u8
+    while cid <= BE_CODEC_BONSAI {
+        let ok_desc = BeSparkExpertDmaDescV2 {
+            ssd_offset: (cid.to_u64() + 1u64) * 512u64,
+            byte_size: 4096u64,
+            layer_id: 1u32,
+            expert_id: cid.to_u32(),
+            staging_slot: cid.to_u32(),
+            ticket_epoch_lo: 1u16,
+            codec_kind: cid,
+            shard_fd_idx: 0u8,
+        }
+        validate_spark_expert_dma_desc_v2(ok_desc)?
+        cid += 1u8
+    }
+}
+
+test "build_spark_runtime_config_v2 configures fp8 kv, strata zero-ram uma, 4k ssd prefix, engram, and rule-0 uncapped specdec" {
+    // Canonical GB10 Spark defaults
+    let def_cfg = build_spark_runtime_config_v2(SparkRuntimeConfigParams.defaults())
+    assert def_cfg.abi_version == BLOODENGINE_ABI_V2
+    assert def_cfg.max_context == 32768u32
+    assert def_cfg.max_batch == 1u32
+    assert def_cfg.kv_mode == BE_KV_MODE_FP8
+    assert def_cfg.expert_offload_mode == BE_EXPERT_OFFLOAD_AUTO
+    assert def_cfg.prefix_cache_mode == BE_PREFIX_CACHE_SSD
+    assert def_cfg.ram_cache_mb == 0u32
+    assert def_cfg.ssd_cache_mb == 4096u32
+    assert def_cfg.engram_mode == BE_ENGRAM_MODE_AUTO
+    assert def_cfg.spec_mode == BE_SPEC_MODE_AUTO
+    assert def_cfg.draft_k == 0u32
+    assert (def_cfg.flags & BE_CFG_FLAG_DIRECT_IO) != 0u32
+    assert (def_cfg.flags & BE_CFG_FLAG_EXPERT_LOOKAHEAD) != 0u32
+    assert (def_cfg.flags & BE_CFG_FLAG_PURE_SSD_ZERO_RAM) != 0u32
+    assert (def_cfg.flags & BE_CFG_FLAG_METAL_AOT) == 0u32
+    assert (def_cfg.flags & BE_CFG_FLAG_EMULATE_NO_NAX) == 0u32
+    assert def_cfg.reserved0 == 0u32 && def_cfg.reserved1 == 0u32
+
+    // Explicit Strata SSD + Engram SSD + Rule-0 uncapped high draft_k seed (e.g. 48) + B=64
+    let custom = build_spark_runtime_config_v2(SparkRuntimeConfigParams {
+        max_context: 131072u32,
+        max_batch: 64u32,
+        kv_mode: BE_KV_MODE_TQ4,
+        expert_offload_mode: BE_EXPERT_OFFLOAD_RAM,
+        expert_offload_pct: 80u32,
+        ram_bytes: 0u64,
+        prefix_cache_mode: BE_PREFIX_CACHE_SSD,
+        ram_cache_mb: 2048u32,
+        ssd_cache_mb: 16384u32,
+        engram_mode: BE_ENGRAM_MODE_SSD,
+        ple_mode: BE_PLE_MODE_SSD,
+        spec_mode: BE_SPEC_MODE_DFLASH2,
+        draft_k_seed: 48u32,
+        direct_io: true,
+        expert_lookahead: true,
+        vision_on: true,
+        spec_parity: true,
+        pure_ssd_zero_ram: true,
+    })
+    assert custom.max_context == 131072u32 && custom.max_batch == 64u32
+    assert custom.kv_mode == BE_KV_MODE_TQ4
+    // RAM offload with ram_bytes=0 on GB10 UMA safely promotes to Strata SSD offload with 0 RAM duplication
+    assert custom.expert_offload_mode == BE_EXPERT_OFFLOAD_SSD
+    assert custom.expert_offload_pct == 80u32
+    assert custom.ram_cache_mb == 0u32 && custom.ssd_cache_mb == 16384u32
+    assert custom.engram_mode == BE_ENGRAM_MODE_SSD && custom.ple_mode == BE_PLE_MODE_SSD
+    // Rule-0 Adaptive SpecDec: draft_k_seed=48 is preserved UNCAPPED!
+    assert custom.spec_mode == BE_SPEC_MODE_DFLASH2 && custom.draft_k == 48u32
+    assert (custom.flags & BE_CFG_FLAG_VISION_ON) != 0u32
+    assert (custom.flags & BE_CFG_FLAG_SPEC_PARITY) != 0u32
+    assert (custom.flags & BE_CFG_FLAG_PURE_SSD_ZERO_RAM) != 0u32
+
+    // SpecDec off zeroes draft_k; prefix cache off zeroes ssd/ram cache
+    let off_cfg = build_spark_runtime_config_v2(SparkRuntimeConfigParams {
+        prefix_cache_mode: BE_PREFIX_CACHE_OFF,
+        ssd_cache_mb: 8192u32,
+        spec_mode: BE_SPEC_MODE_OFF,
+        draft_k_seed: 16u32,
+        expert_offload_mode: BE_EXPERT_OFFLOAD_OFF,
+        expert_lookahead: true,
+    })
+    assert off_cfg.draft_k == 0u32
+    assert off_cfg.ssd_cache_mb == 0u32 && off_cfg.ram_cache_mb == 0u32
+    assert (off_cfg.flags & BE_CFG_FLAG_EXPERT_LOOKAHEAD) == 0u32
+}
+
+test "odd-shape ragged batches (137, 317, 1025, 4097 tokens) validate and plan cleanly" {
+    let odd_tokens: [u32; 4] = [137u32, 317u32, 1025u32, 4097u32]
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let tok = odd_tokens[i]
+        let slot = (i % 3u64).to_u32()
+        let desc = BeSparkBatchRaggedDescV2 {
+            abi_version: BLOODENGINE_ABI_V2,
+            active_slots: 9u32,
+            prefill_slots: 3u32,
+            decode_slots: 6u32,
+            total_prefill_tokens: tok,
+            greedy_t0_slots: 4u32,
+            vl_prefill_slots: 1u32,
+            flags: BE_STEP_FLAG_OVERLAP_RING | BE_STEP_FLAG_ENABLE_NAX | BE_STEP_FLAG_RETURN_LOGPROBS,
+            request_ids_ptr: 0x10000u64,
+            kv_page_starts_ptr: 0x20000u64,
+            kv_page_counts_ptr: 0x30000u64,
+            rng_states_ptr: 0x40000u64,
+        }
+        validate_spark_batch_desc_v2(desc, 64u32)?
+        let plan = plan_spark_step_v2(desc, i + 1u64, slot, 64u32, 1073741824u64, 4096u64)?
+        assert plan.step_seq == i + 1u64
+        assert plan.ring_slot == slot
+        assert plan.emitted_tokens == 6u32
+        assert plan.kv_bytes_resident == 1073741824u64
+        // 4096-byte multiple scratch gets GB10 +512 B LPDDR5X stride padding
+        assert plan.scratch_bytes_used == (tok.to_u64() + 6u64) * 4096u64 + 512u64
+        // Metal-only NAX bit is stripped; RETURN_LOGPROBS and OVERLAP_RING preserved
+        assert (plan.flags & BE_STEP_FLAG_ENABLE_NAX) == 0u32
+        assert (plan.flags & BE_STEP_FLAG_OVERLAP_RING) != 0u32
+        assert (plan.flags & BE_STEP_FLAG_RETURN_LOGPROBS) != 0u32
+        // Mixed prefill+decode does not enable M=1..8 pure-decode CUDA Graph capture
+        assert (plan.flags & BE_STEP_FLAG_CAPTURE_GRAPH) == 0u32
+        i += 1u64
+    }
+
+    // Pure decode B=8 activates CUDA Graph capture on GB10
+    let dec8 = BeSparkBatchRaggedDescV2 {
+        abi_version: BLOODENGINE_ABI_V2,
+        active_slots: 8u32,
+        prefill_slots: 0u32,
+        decode_slots: 8u32,
+        total_prefill_tokens: 0u32,
+        greedy_t0_slots: 8u32,
+        vl_prefill_slots: 0u32,
+        flags: BE_STEP_FLAG_OVERLAP_RING,
+        request_ids_ptr: 0x1000u64,
+        kv_page_starts_ptr: 0x2000u64,
+        kv_page_counts_ptr: 0x3000u64,
+        rng_states_ptr: 0x4000u64,
+    }
+    let dec_plan = plan_spark_step_v2(dec8, 99u64, 2u32, 64u32, 536870912u64, 2048u64)?
+    assert (dec_plan.flags & BE_STEP_FLAG_CAPTURE_GRAPH) != 0u32
+    assert dec_plan.emitted_tokens == 8u32
+
+    // Invalid ragged descriptors fail closed
+    let bad_ver = BeSparkBatchRaggedDescV2.zero()
+    let bad_ver_desc = BeSparkBatchRaggedDescV2 {
+        abi_version: 1u32,
+        active_slots: 1u32,
+        prefill_slots: 0u32,
+        decode_slots: 1u32,
+        total_prefill_tokens: 0u32,
+        greedy_t0_slots: 0u32,
+        vl_prefill_slots: 0u32,
+        flags: 0u32,
+        request_ids_ptr: 0u64,
+        kv_page_starts_ptr: 0u64,
+        kv_page_counts_ptr: 0u64,
+        rng_states_ptr: 0u64,
+    }
+    assert (try validate_spark_batch_desc_v2(bad_ver, 64u32)) is .Err(.EmptyBatch)
+    assert (try validate_spark_batch_desc_v2(bad_ver_desc, 64u32)) is .Err(.InvalidAbiVersion { got: 1u32 })
+
+    let bad_part = BeSparkBatchRaggedDescV2 {
+        abi_version: BLOODENGINE_ABI_V2,
+        active_slots: 5u32,
+        prefill_slots: 2u32,
+        decode_slots: 2u32,
+        total_prefill_tokens: 137u32,
+        greedy_t0_slots: 0u32,
+        vl_prefill_slots: 0u32,
+        flags: 0u32,
+        request_ids_ptr: 0u64,
+        kv_page_starts_ptr: 0u64,
+        kv_page_counts_ptr: 0u64,
+        rng_states_ptr: 0u64,
+    }
+    assert (try validate_spark_batch_desc_v2(bad_part, 64u32)) is .Err(.InvalidSlotPartition)
+
+    // Overflow-attack slot partition (0xFFFFFFFF + 2 wraps to 1 in u32) must fail closed without trapping
+    let wrap_part = BeSparkBatchRaggedDescV2 {
+        abi_version: BLOODENGINE_ABI_V2,
+        active_slots: 1u32,
+        prefill_slots: std.u32.MAX,
+        decode_slots: 2u32,
+        total_prefill_tokens: 137u32,
+        greedy_t0_slots: 0u32,
+        vl_prefill_slots: 0u32,
+        flags: 0u32,
+        request_ids_ptr: 0u64,
+        kv_page_starts_ptr: 0u64,
+        kv_page_counts_ptr: 0u64,
+        rng_states_ptr: 0u64,
+    }
+    assert (try validate_spark_batch_desc_v2(wrap_part, 64u32)) is .Err(.InvalidSlotPartition)
+
+    let bad_ring = try plan_spark_step_v2(dec8, 1u64, 3u32, 64u32, 0u64, 1024u64)
+    assert bad_ring is .Err(.InvalidRingSlot { slot: 3u32 })
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_spark_v2_hot_path() -> u64 fails { SparkEngineV2Error } {
+    let cfg = build_spark_runtime_config_v2(SparkRuntimeConfigParams {
+        max_context: 65536u32,
+        max_batch: 16u32,
+        kv_mode: BE_KV_MODE_AUTO,
+        expert_offload_mode: BE_EXPERT_OFFLOAD_SSD,
+        ram_bytes: 0u64,
+        prefix_cache_mode: BE_PREFIX_CACHE_SSD,
+        ssd_cache_mb: 8192u32,
+        engram_mode: BE_ENGRAM_MODE_SSD,
+        spec_mode: BE_SPEC_MODE_DFLASH2,
+        draft_k_seed: 24u32,
+    })
+    assert cfg.kv_mode == BE_KV_MODE_FP8 && cfg.draft_k == 24u32 && cfg.ram_cache_mb == 0u32
+
+    let ring = SparkOverlapRing.new()
+    let staging = SparkExpertDmaStaging.new()
+    let acc: u64 = 0u64
+
+    // 4 odd-shape ragged batches + 3-slot linear overlap ring + dual linear DMA commit/cancel
+    let odd_lens: [u32; 4] = [137u32, 317u32, 1025u32, 4097u32]
+    let step: u64 = 0u64
+    while step < 12u64 {
+        let ptok = odd_lens[step % 4u64]
+        let desc = BeSparkBatchRaggedDescV2 {
+            abi_version: BLOODENGINE_ABI_V2,
+            active_slots: 5u32,
+            prefill_slots: 1u32,
+            decode_slots: 4u32,
+            total_prefill_tokens: ptok,
+            greedy_t0_slots: 4u32,
+            vl_prefill_slots: 0u32,
+            flags: BE_STEP_FLAG_OVERLAP_RING,
+            request_ids_ptr: 0x1000u64,
+            kv_page_starts_ptr: 0x2000u64,
+            kv_page_counts_ptr: 0x3000u64,
+            rng_states_ptr: 0x4000u64,
+        }
+        validate_spark_batch_desc_v2(desc, cfg.max_batch)?
+        let ticket = ring.submit_desc(desc, cfg.max_batch)?
+        let slot_id = ticket.slot_id
+        let seq = ticket.step_seq
+        let plan = plan_spark_step_v2(desc, seq, slot_id, cfg.max_batch, 268435456u64, 1024u64) catch {
+            e => {
+                let _ = await_spark_batch(move ticket, mut ring)
+                fail e
+            },
+        }
+        let done = await_spark_batch(move ticket, mut ring)
+
+        let dma_desc = BeSparkExpertDmaDescV2 {
+            ssd_offset: (step + 1u64) * 4096u64,
+            byte_size: 65536u64,
+            layer_id: step.to_u32(),
+            expert_id: (step * 7u64).to_u32(),
+            staging_slot: (step % 64u64).to_u32(),
+            ticket_epoch_lo: step.to_u16(),
+            codec_kind: BE_CODEC_NVFP4,
+            shard_fd_idx: 0u8,
+        }
+        let dma_tk = staging.submit_dma(dma_desc)?
+        let rcpt = if (step % 3u64) == 0u64 {
+            cancel_expert_dma(move dma_tk, mut staging)
+        } else {
+            commit_expert_dma(move dma_tk, mut staging)
+        }
+        acc += done.1 + done.2.to_u64() + plan.scratch_bytes_used + rcpt.byte_size
+        step += 1u64
+    }
+    assert ring.busy_mask == 0u8 && ring.total_awaited == 12u64
+    assert staging.busy_mask == 0u64 && staging.committed_count == 8u64 && staging.cancelled_count == 4u64
+    acc
+}
+
+test "spark c abi v2 hot path (config builder, batch validation, step planner, overlap ring, dual dma) proves zero allocs" {
+    let checksum = zero_alloc_spark_v2_hot_path()?
+    assert checksum > 0u64
+}
