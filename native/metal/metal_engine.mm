@@ -20403,6 +20403,7 @@ kernel void be_m5_qmm_nax_64x64(
                         inv_i8(b_act); inv_i8(moe_y_out);
                     } else if (M >= 2u && !ly.is_g4_parallel_moe && num_experts <= 512u && top_k <= 32u &&
                                b_moe_ids_bat && b_moe_sdn && nax_eng.p_moe_rt_bat && nax_eng.p_moe_sort_plan &&
+                               (moe_k & 31u) == 0u && (ly.moe_inter & 31u) == 0u && /* the h8x8 kernels read K in steps of 32 */
                                ((moe_gu_gt != 0u && moe_dn_gt != 0u && b_moe_act_f32 != nil &&
                                  gf_eng.get_m3_moe_gu_gguf(moe_gu_gt) != nil && gf_eng.get_m3_moe_dn_gguf(moe_dn_gt) != nil &&
                                  gf_eng.p_moe_gguf_unsort_comb != nil) ||
