@@ -1303,6 +1303,7 @@ static void host_fwht128_inplace(double* v) {
 struct GgufPairedRows {
     uint32_t heads;
     bool bias;
+    uint32_t rotated; // Leading rows of each head that hold pairs. 0 means all of them.
 };
 
 /* Load matrix with optional tensor parallel sharding:
@@ -1364,14 +1365,16 @@ static bool read_matrix(
     // The GGUF converter stores rotary pairs next to each other within every Q or K
     // head: row 0, half, 1, half + 1 and so on. Put whole encoded rows back in order.
     const uint32_t paired_dim = pairs.heads ? full_N / pairs.heads : 0u;
-    const bool paired = paired_dim && paired_dim % 2u == 0u && base_r % paired_dim == 0u && n_loc % paired_dim == 0u;
+    const uint32_t paired_rows = pairs.rotated ? pairs.rotated : paired_dim;
+    const bool paired = paired_dim && paired_rows % 2u == 0u && paired_rows <= paired_dim && base_r % paired_dim == 0u && n_loc % paired_dim == 0u;
     auto unpair_rows = [&](std::vector<uint8_t>& rows) {
         if (!paired || rows.empty()) return;
         const std::vector<uint8_t> file(rows);
         const size_t width = rows.size() / n_loc;
         for (uint32_t r = 0; r < n_loc; ++r) {
             const uint32_t lane = r % paired_dim;
-            const uint32_t to = r - lane + lane / 2u + (lane % 2u) * (paired_dim / 2u);
+            if (lane >= paired_rows) continue;
+            const uint32_t to = r - lane + lane / 2u + (lane % 2u) * (paired_rows / 2u);
             memcpy(rows.data() + to * width, file.data() + r * width, width);
         }
     };
@@ -2282,6 +2285,7 @@ struct CausalLayer {
     float rope_theta = 10000.0f;
     float rope_scale = 1.0f;
     float rope_mscale = 1.0f;
+    bool interleaved_rope = false; /* rotary pairs are adjacent channels, not half a head apart */
     float* d_rope_inv_freq = nullptr;
     uint32_t window = 0;
 
@@ -4641,7 +4645,7 @@ static bool forward_causal_internal(
             bool attn_out_is_bf16 = false;
             bool attn_out_is_fp8  = false;
 #ifdef BE_HAS_CUBLASLT
-            if (M >= 17u && !L.qk_norm_full_row && !d_start_pos &&
+            if (M >= 17u && !L.qk_norm_full_row && !L.interleaved_rope && !d_start_pos &&
                 (e->opts.kv_mode == BE_KV_FP8_DEFAULT || e->opts.kv_mode == BE_KV_BF16) &&
                 HD == 128u && ((gqa_pf % 16u) == 0u || (gqa_pf % 8u) == 0u) &&
                 e->fp8_pf.matrix_fp8_eligible(L.q_proj) && e->fp8_pf.matrix_fp8_eligible(L.k_proj) &&
@@ -4819,7 +4823,7 @@ static bool forward_causal_internal(
                 }
                 e->cur_launches += 2u;
                 ran_tc_flash = true;
-            } else if (M >= 17u && !L.qk_norm_full_row && !d_start_pos &&
+            } else if (M >= 17u && !L.qk_norm_full_row && !L.interleaved_rope && !d_start_pos &&
                 (e->opts.kv_mode == BE_KV_FP8_DEFAULT || e->opts.kv_mode == BE_KV_BF16) &&
                 (HD == 64u || HD == 128u || HD == 256u)) {
                 __nv_bfloat16* d_q_bf16 = e->fp8_pf.ensure_q_bf16(static_cast<size_t>(M) * e->q_heads_loc * HD);
@@ -4871,7 +4875,7 @@ static bool forward_causal_internal(
             if (!ran_tc_flash) {
                 bool ran_mega_prep = false;
 #ifdef BE_HAS_CUBLASLT
-                if (!L.qk_norm_full_row && HD <= 256u && (HD & 31u) == 0u) {
+                if (!L.qk_norm_full_row && !L.interleaved_rope && HD <= 256u && (HD & 31u) == 0u) {
                     using namespace bloodengine::spark::prefill;
                     const float* qn_ptr = L.d_q_norm ? L.d_q_norm : (e->has_qk_norm ? e->d_unit_norm : nullptr);
                     const float* kn_ptr = L.d_k_norm ? L.d_k_norm : (e->has_qk_norm ? e->d_unit_norm : nullptr);
@@ -4927,10 +4931,10 @@ static bool forward_causal_internal(
                     if (apply_rope) {
                         k_eng_rope_rows<<<dim3(e->q_heads_loc, M), 128, 0, e->stream>>>(
                             e->d_q, L.d_rope_inv_freq, M, e->q_heads_loc, HD, rdim, start_pos, d_start_pos,
-                            L.rope_theta, L.rope_scale, L.rope_mscale, 0u);
+                            L.rope_theta, L.rope_scale, L.rope_mscale, L.interleaved_rope ? 1u : 0u);
                         k_eng_rope_rows<<<dim3(e->kv_heads_loc, M), 128, 0, e->stream>>>(
                             e->d_k, L.d_rope_inv_freq, M, e->kv_heads_loc, HD, rdim, start_pos, d_start_pos,
-                            L.rope_theta, L.rope_scale, L.rope_mscale, 0u);
+                            L.rope_theta, L.rope_scale, L.rope_mscale, L.interleaved_rope ? 1u : 0u);
                         e->cur_launches += 2u;
                     }
                 }
@@ -6819,6 +6823,11 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                     e->rope_dim = static_cast<uint32_t>(llround(rp->get_f64("partial_rotary_factor", 1.0) * e->info.head_dim));
                 }
             }
+            if (mt == "glm4") {
+                e->has_sandwich_norm = true;
+                if (!e->rope_dim) e->rope_dim = e->info.head_dim / 2u;
+                config_hash ^= 128u; // Older snapshots used different norms and rotary pairs.
+            }
             const uint32_t eff_rdim = e->rope_dim ? e->rope_dim : e->info.head_dim;
             const uint32_t half_r = eff_rdim >> 1u;
             float base_rope_scale = 1.0f;
@@ -7073,6 +7082,13 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                     fprintf(stderr, "Spark: missing required layer norm %s\n", want.c_str());
                     throw TensorLoadError{want};
                 }
+                if (mt == "glm4") {
+                    // post_attention_layernorm is the MLP input norm in this layout.
+                    std::swap(L.d_pre_ff_norm, L.d_post_attn_norm);
+                    const std::string attn_out = lp + ".post_self_attn_layernorm.weight", mlp_out = lp + ".post_mlp_layernorm.weight";
+                    if (!load_vec_f32(ts, attn_out, &L.d_post_attn_norm, nullptr, &tot_bytes, 0, 0, e->info.hidden_size)) throw TensorLoadError{attn_out};
+                    if (!load_vec_f32(ts, mlp_out, &L.d_post_ff_norm, nullptr, &tot_bytes, 0, 0, e->info.hidden_size)) throw TensorLoadError{mlp_out};
+                }
 
                 uint32_t H = e->info.hidden_size, HD = e->info.head_dim;
                 if (L.kind == LAYER_SHORTCONV) {
@@ -7162,8 +7178,22 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                                 q_out_full *= 2u;
                             }
                         }
-                        load_shard(ap + ".q_proj", q_out_full,  H, Rows, L.q_proj);
-                        load_shard(ap + ".k_proj", kv_out_full, H, KvHeads, L.k_proj);
+                        GgufPairedRows q_pairs = {}, k_pairs = {};
+                        if (mt == "glm4") {
+                            // GLM-4-0414 rotates adjacent channels. Reorder plain Q and K rows so the
+                            // fused kernels can pair halves. Packed rows stay in place and use the slower path.
+                            auto plain = [&](const char* name) {
+                                const TensorEntry* t = ts.get(ap + name);
+                                return t && (t->dtype == "BF16" || t->dtype == "F16" || t->dtype == "F32");
+                            };
+                            L.interleaved_rope = !plain(".q_proj.weight") || !plain(".k_proj.weight");
+                            if (!L.interleaved_rope) {
+                                q_pairs = {e->info.num_q_heads, true, e->rope_dim};
+                                k_pairs = {e->info.num_kv_heads, true, e->rope_dim};
+                            }
+                        }
+                        load_shard(ap + ".q_proj", q_out_full,  H, Rows, L.q_proj, true, 0u, q_pairs);
+                        load_shard(ap + ".k_proj", kv_out_full, H, KvHeads, L.k_proj, true, 0u, k_pairs);
                         load_shard(ap + ".v_proj", kv_out_full, H, KvHeads, L.v_proj);
                     }
                     if (e->has_attn_gate && has_any_matrix(ts, ap + ".gate_proj")) {
@@ -9785,9 +9815,9 @@ extern "C" int32_t be_engine_bench_batch(
                 if (L.rope_theta > 0.0f || L.d_rope_inv_freq) {
                     uint32_t rdim = e->rope_dim ? e->rope_dim : HD;
                     k_eng_rope_rows<<<dim3(e->q_heads_loc, 1), 128, 0, e->stream>>>(
-                        e->d_q + static_cast<size_t>(b) * e->q_heads_loc * HD, L.d_rope_inv_freq, 1u, e->q_heads_loc, HD, rdim, p, nullptr, L.rope_theta, L.rope_scale, L.rope_mscale, 0u);
+                        e->d_q + static_cast<size_t>(b) * e->q_heads_loc * HD, L.d_rope_inv_freq, 1u, e->q_heads_loc, HD, rdim, p, nullptr, L.rope_theta, L.rope_scale, L.rope_mscale, L.interleaved_rope ? 1u : 0u);
                     k_eng_rope_rows<<<dim3(e->kv_heads_loc, 1), 128, 0, e->stream>>>(
-                        e->d_k + static_cast<size_t>(b) * e->kv_heads_loc * HD, L.d_rope_inv_freq, 1u, e->kv_heads_loc, HD, rdim, p, nullptr, L.rope_theta, L.rope_scale, L.rope_mscale, 0u);
+                        e->d_k + static_cast<size_t>(b) * e->kv_heads_loc * HD, L.d_rope_inv_freq, 1u, e->kv_heads_loc, HD, rdim, p, nullptr, L.rope_theta, L.rope_scale, L.rope_mscale, L.interleaved_rope ? 1u : 0u);
                 }
                 k_eng_kv_append_fp8<<<dim3(e->kv_heads_loc * gph, 1), 32, 0, e->stream>>>(
                     e->d_k + static_cast<size_t>(b) * e->kv_heads_loc * HD,
