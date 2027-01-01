@@ -9530,6 +9530,13 @@ extern "C" int32_t be_engine_generate(
                     if (cudaStreamBeginCapture(e->stream, cudaStreamCaptureModeGlobal) == cudaSuccess) {
                         (void)forward_causal_internal(e, e->d_tok_in, 1u, 0u, e->d_pos_dev, 0u, true); // Single rank only.
                         k_eng_step_pos<<<1, 1, 0, e->stream>>>(e->d_pos_dev);
+                        // A later reply without speculation reuses this graph and uploads only its first token.
+                        if (cudaMemcpyAsync(e->d_tok_in, e->d_argmax, 4, cudaMemcpyDeviceToDevice, e->stream) != cudaSuccess) {
+                            cudaGraph_t bad_g = nullptr;
+                            cudaStreamEndCapture(e->stream, &bad_g);
+                            if (bad_g) cudaGraphDestroy(bad_g);
+                            return BE_ERR_DISPATCH_FAILED;
+                        }
                         if (cudaStreamEndCapture(e->stream, &e->decode_graph) == cudaSuccess &&
                             cudaGraphInstantiate(&e->decode_exec, e->decode_graph, nullptr, nullptr, 0) == cudaSuccess) {
                             e->graph_node_launches = (e->cur_launches - l0) + 1u;
