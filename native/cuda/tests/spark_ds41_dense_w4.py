@@ -197,3 +197,8 @@ with TemporaryDirectory() as tmp:
     subprocess.run(["c++", "-std=c++20", "-O2", "-pthread", "-Wno-unknown-pragmas", "-Wno-format-security", "-Wno-format-extra-args",
                     str(cpp), "-o", tmp + "/t"], check=True)
     subprocess.run([tmp + "/t"], check=True)
+
+# Prefix-cache identity must salt effective d_dense_w4 allocation so W4 and native MXFP8 snapshots never collide.
+eng_src = (Path(__file__).resolve().parents[1] / "spark" / "spark_engine.cu").read_text()
+assert "e->ds41_rt->d_dense_w4 != nullptr" in eng_src and "0x5734445334315734ULL" in eng_src, \
+    "spark_engine.cu must salt prefix_model with effective ds41_rt->d_dense_w4 state"

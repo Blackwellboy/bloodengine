@@ -9351,6 +9351,13 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
         e->opts.tp_world_size, e->opts.tp_rank, e->kv_heads_loc, e->info.head_dim,
         e->info.num_layers, e->num_loops, e->frontier_kind };
     uint64_t model = be_ssd_fnv1a_64(identity, sizeof(identity));
+#if defined(__CUDACC__)
+    /* Salt effective DS4.1 4-bit dense copy state (post OOM/TP fallback) so W4 and native MXFP8
+     * prefix snapshots never cross-restore, while preserving existing non-W4 prefix keys unchanged. */
+    if (e->frontier_kind == 4u && e->ds41_rt != nullptr && e->ds41_rt->d_dense_w4 != nullptr) {
+        model ^= 0x5734445334315734ULL; /* "W4DS41W4" */
+    }
+#endif
     for (const auto& entry : ts.dio.fds) {
         const auto& file = entry.second;
         struct stat st{};
