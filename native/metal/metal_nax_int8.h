@@ -7652,8 +7652,8 @@ inline void nax_unpack32_to_int8(
 
         if (p.bits == 4u) {
             uint4 u4 = ((device const uint4 *)wr)[gk0 >> 5u];
-            #define NX_U4_LO(U) ((((U) & 0xFu) | ((((U) >> 4u) & 0xFu) << 8u) | ((((U) >> 8u) & 0xFu) << 16u) | ((((U) >> 12u) & 0xFu) << 24u) + 0x78787878u) ^ 0x80808080u)
-            #define NX_U4_HI(U) (((((U) >> 16u) & 0xFu) | ((((U) >> 20u) & 0xFu) << 8u) | ((((U) >> 24u) & 0xFu) << 16u) | ((((U) >> 28u) & 0xFu) << 24u) + 0x78787878u) ^ 0x80808080u)
+            #define NX_U4_LO(U) (((((U) & 0xFu) | ((((U) >> 4u) & 0xFu) << 8u) | ((((U) >> 8u) & 0xFu) << 16u) | ((((U) >> 12u) & 0xFu) << 24u)) + 0x78787878u) ^ 0x80808080u)
+            #define NX_U4_HI(U) ((((((U) >> 16u) & 0xFu) | ((((U) >> 20u) & 0xFu) << 8u) | ((((U) >> 24u) & 0xFu) << 16u) | ((((U) >> 28u) & 0xFu) << 24u)) + 0x78787878u) ^ 0x80808080u)
             *(threadgroup uint4 *)(dst +  0) = uint4(NX_U4_LO(u4.x), NX_U4_HI(u4.x), NX_U4_LO(u4.y), NX_U4_HI(u4.y));
             *(threadgroup uint4 *)(dst + 16) = uint4(NX_U4_LO(u4.z), NX_U4_HI(u4.z), NX_U4_LO(u4.w), NX_U4_HI(u4.w));
             #undef NX_U4_LO
@@ -7666,7 +7666,7 @@ inline void nax_unpack32_to_int8(
             return;
         } else if (p.bits == 6u) {
             uint o = (gk0 >> 4u) * 3u;
-            #define NX_U6_P(V) ((((V) & 0x3Fu) | (((V) << 2u) & 0x3F00u) | (((V) << 4u) & 0x3F0000u) | (((V) << 6u) & 0x3F000000u) + 0x60606060u) ^ 0x80808080u)
+            #define NX_U6_P(V) (((((V) & 0x3Fu) | (((V) << 2u) & 0x3F00u) | (((V) << 4u) & 0x3F0000u) | (((V) << 6u) & 0x3F000000u)) + 0x60606060u) ^ 0x80808080u)
             uint w0 = wr[o], w1 = wr[o + 1u], w2 = wr[o + 2u];
             *(threadgroup uint4 *)(dst + 0) = uint4(
                 NX_U6_P(w0 & 0xFFFFFFu), NX_U6_P((w0 >> 24u) | ((w1 & 0xFFFFu) << 8u)),
