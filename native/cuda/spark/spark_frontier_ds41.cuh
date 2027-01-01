@@ -4909,7 +4909,8 @@ struct Ds41Runtime {
         const BeMatrix& head = e->tie_embeddings ? e->embed_tokens : e->lm_head;
         const bool sharded_b16 = e->lm_head_sharded_b16 && (e->roce != nullptr) && (tp_ws > 1u);
 
-        if (proxy2_head.ready() && !e->exact_prefill_parity && W >= 1u && W <= 16u &&
+        /* Heads 1 and 2 only find the best token. A caller that reads the logits needs head 3. */
+        if (proxy2_head.ready() && !e->need_all_logits && !e->exact_prefill_parity && W >= 1u && W <= 16u &&
             e->output_mult > 0.0f && head.d_bias == nullptr && head.d_signs == nullptr) {
             const uint32_t scan_n = (W == 1u) ? 1u : ((W + 7u) >> 3u);
             if (sharded_b16) {
@@ -4923,7 +4924,7 @@ struct Ds41Runtime {
             return;
         }
 
-        if (!e->cert_head_ready && W >= 1u && W <= 16u && e->output_mult > 0.0f &&
+        if (!e->cert_head_ready && !e->need_all_logits && W >= 1u && W <= 16u && e->output_mult > 0.0f &&
             head.kind == MAT_JANG_AFFINE && head.bits == 6u && head.gs == 64u &&
             head.d_bias == nullptr && head.d_signs == nullptr &&
             (head.K & 1023u) == 0u && ((head.wpr & 3u) == 0u) &&
@@ -10382,7 +10383,8 @@ struct Ds41Runtime {
         bool ran_graph = false;
         graph_replayed = false;
         if (want_graph) {
-            const uint32_t lg_key = !compute_logits ? 0u : ((proxy2_head.ready() || e->cert_head_ready) ? 2u : 1u);
+            const uint32_t lg_key = !compute_logits ? 0u
+                : (e->need_all_logits ? 3u : ((proxy2_head.ready() || e->cert_head_ready) ? 2u : 1u));
             const Ds41GraphKey gkey{M, lg_key, num_segs, index_graph_key(M, meta)};
             auto it = graphs.find(gkey);
             if (it != graphs.end() && it->second.num_segs == num_segs) {
