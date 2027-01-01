@@ -381,7 +381,7 @@ pub fn apply_no_think_assistant_prefill(prompt: str, syntax: ReasoningSyntax) ->
     let prefill = render_no_think_assistant_prefill(syntax)
     // Some forms (Qwen4) already end in an empty thinking block of their own, without the newlines.
     if prefill.is_empty() || prompt.ends_with(prefill) || prompt.ends_with("<think></think>")
-        || prompt.ends_with("<think:opensource></think:opensource>")
+        || prompt.ends_with("<think:opensource></think:opensource>") || prompt.ends_with("<｜Assistant｜></think>")
     {
         return prompt.clone()
     }
@@ -4246,6 +4246,8 @@ priv struct XmlInvokeDelims {
     invoke_close: str,
     param_open: str,
     param_close: str,
+    /// A `string="true"` value is the text between its tags, line ends included.
+    literal_strings: bool = false,
 }
 
 /// Shared XML `<invoke>` + `<parameter>` multi-call parser powering MiniMax, MiniMax-M3, ATEM,
@@ -4357,7 +4359,12 @@ priv fn parse_namespaced_invoke_xml(
                 .Some(sv) => if sv == "true" { .String } else { .Any },
                 .None => .Any,
             }
-            let pval = strip_single_framing_newlines(inner[(pgt + 1u64)..pc])
+            let between = inner[(pgt + 1u64)..pc]
+            let pval = if delims.literal_strings && explicit_ty == .String {
+                between.clone()
+            } else {
+                strip_single_framing_newlines(between)
+            }
             pairs.push((pkey, pval, explicit_ty))
             pcur = pc + param_close.len()
         }
@@ -6132,14 +6139,16 @@ priv fn dispatch_completed_block(
             emit_parsed_batch(mut parser, res.0, res.1, mut out_calls)
         }
         .DsmlV41Xml => {
-            // Strict all-or-nothing canonical envelope!
+            // Strict all-or-nothing canonical envelope! The model itself writes a space after each `｜DSML｜`.
+            let spaced = body_str.contains("<｜DSML｜ invoke")
             let res = parse_namespaced_invoke_xml(
                 body_str,
                 XmlInvokeDelims {
-                    invoke_open: "<｜DSML｜invoke",
-                    invoke_close: "</｜DSML｜invoke>",
-                    param_open: "<｜DSML｜parameter",
-                    param_close: "</｜DSML｜parameter>",
+                    invoke_open: if spaced { "<｜DSML｜ invoke" } else { "<｜DSML｜invoke" },
+                    invoke_close: if spaced { "</｜DSML｜ invoke>" } else { "</｜DSML｜invoke>" },
+                    param_open: if spaced { "<｜DSML｜ parameter" } else { "<｜DSML｜parameter" },
+                    param_close: if spaced { "</｜DSML｜ parameter>" } else { "</｜DSML｜parameter>" },
+                    literal_strings: spaced,
                 },
                 true,
                 parser.tool_schemas,

@@ -2792,7 +2792,8 @@ test "wave12a3: native tokenizer.json loader parses ByteLevel string/array merge
 test "wave12a3: RenderMemoCache O(new_turn) templates, strict folding, tool property order, deepseek history trim, utility off & 5-schema effort parser" {
     // 1. Auto-detect all major template families
     assert detect_chat_template_family("qwen3_5", "Qwen/Qwen3.5-35B") == .ChatMlQwen
-    assert detect_chat_template_family("deepseek_v4", "deepseek-ai/DeepSeek-V4.1") == .DeepSeekV4
+    assert detect_chat_template_family("deepseek_v4", "deepseek-ai/DeepSeek-V4") == .DeepSeekV4
+    assert detect_chat_template_family("deepseek_v4", "deepseek-ai/DeepSeek-V4.1") == .DeepSeekV41
     assert detect_chat_template_family("gemma4", "google/gemma-4-27b") == .Gemma34
     assert detect_chat_template_family("mistral4", "mistralai/Mistral-4") == .MistralStrict
     assert detect_chat_template_family("gpt_oss", "openai/gpt-oss-120b") == .Harmony
@@ -7494,6 +7495,10 @@ test "wave18c-p5: .MuseGlimmer exact Jinja template, 6 new chat templates (GLM-4
     assert detect_chat_template_family("hy_v4_flash", "local") == .Hy41
     assert detect_chat_template_family("hunyuan_v1_dense", "tencent/Hunyuan-7B-Instruct") == .HunYuan
     assert detect_chat_template_family("bailing_moe", "inclusionAI/Ling-3.3") == .Ling33
+    assert detect_chat_template_family("bailing_moe_v3_vl", "local") == .Ling33
+    assert detect_chat_template_family("bailing_moe", "inclusionAI/Ling-3.2") == .Ling33
+    assert detect_chat_template_family("bailing_moe", "inclusionAI/Ling-flash-2.0") == .Bailing
+    assert detect_chat_template_family_with_template("bailing_moe_v3", "local", "<role>HUMAN</role><think>") == .Bailing
     assert detect_chat_template_family("mimo", "XiaomiMiMo/MiMo-7B-RL") == .MiMo
     assert detect_chat_template_family("minicpm", "openbmb/MiniCPM4-8B") == .MiniCpm
     // Verify `inkling` never collides with `Ling33`!
@@ -7510,7 +7515,9 @@ test "wave18c-p5: .MuseGlimmer exact Jinja template, 6 new chat templates (GLM-4
     assert hy_p.starts_with("<｜hy_begin▁of▁sentence｜><｜hy_System｜><tools>\n") && hy_p.contains("<｜hy_User｜>Solve 2+2<｜hy_Assistant｜><think:opensource>")
 
     let ling_p = memo.render_incremental(.Ling33, muse_msgs, sample_tool, ChatRenderOptions { enable_thinking: true }).prompt
-    assert ling_p.starts_with("<role>SYSTEM</role><tools>\n") && ling_p.contains("<role>HUMAN</role>Solve 2+2<|role_end|><role>ASSISTANT</role><think>\n")
+    assert ling_p.starts_with("<role>SYSTEM</role># Tools\n\n") && ling_p.ends_with("detailed thinking on<|role_end|><role>HUMAN</role>Solve 2+2<|role_end|><role>ASSISTANT</role>\n<think>")
+    let old_ling_p = memo.render_incremental(.Bailing, muse_msgs, sample_tool, ChatRenderOptions { enable_thinking: true }).prompt
+    assert old_ling_p.starts_with("<role>SYSTEM</role><tools>\n") && old_ling_p.contains("<role>HUMAN</role>Solve 2+2<|role_end|><role>ASSISTANT</role><think>\n")
 
     let mimo_p = memo.render_incremental(.MiMo, muse_msgs, [], ChatRenderOptions { enable_thinking: true }).prompt
     assert mimo_p.contains("<|im_start|>user\nSolve 2+2<|im_end|>\n<|im_start|>assistant\n<think>\n")
@@ -8366,12 +8373,12 @@ test "wave19b_mac_issue65_audit: real EvalLogits HTTP 200 (chat/completions stre
 }
 
 test "wave20c: mistral5 nemochonk mistral_large4 tekken v15 and deepseek_v41 chat reasoning tool edge cases" {
-    // 1. Chat template family detection (Mistral-5 / NemoChonk / Mistral-Large-4 -> Mistral5; Mistral-4 -> MistralStrict; DeepSeek-V4.1 -> DeepSeekV4)
+    // 1. Chat template family detection (Mistral-5 / NemoChonk / Mistral-Large-4 -> Mistral5; Mistral-4 -> MistralStrict; DeepSeek-V4.1 -> DeepSeekV41)
     assert detect_chat_template_family("nemochonk", "mistralai/NemoChonk-Nano-95B-A7B-Preview") == .Mistral5
     assert detect_chat_template_family("mistral5", "Mistral-5-Flash-422B") == .Mistral5
     assert detect_chat_template_family("mistral_large4", "mistralai/Mistral-Large-4-1T-A52B") == .Mistral5
     assert detect_chat_template_family("mistral4", "mistralai/Mistral-4") == .MistralStrict
-    assert detect_chat_template_family("deepseek_v41", "deepseek-ai/DeepSeek-V4.1-1214") == .DeepSeekV4
+    assert detect_chat_template_family("deepseek_v41", "deepseek-ai/DeepSeek-V4.1-1214") == .DeepSeekV41
 
     // 2. Reasoning syntax detection & capability stamps
     assert auto_detect_reasoning_syntax_opt("nemochonk", "Mistral-5-Nano-95B") == .Some(.Mistral4)

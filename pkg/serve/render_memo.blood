@@ -7,6 +7,8 @@ pub enum ChatTemplateFamily {
     Qwen4,
     Llama3,
     DeepSeekV4,
+    /// DeepSeek-V4.1: effort from 1 to 100, `</think>` before an answer without thinking, results in the user turn.
+    DeepSeekV41,
     DeepSeekV3Chat,
     DeepSeekV2Chat,
     Gemma34,
@@ -27,7 +29,10 @@ pub enum ChatTemplateFamily {
     HunYuan,
     /// Hy4 / Hy4.1: `<｜hy_start:opensource｜>role<｜hy_middle:opensource｜>..<｜hy_end:opensource｜>`.
     Hy41,
+    /// Ling 3.2 and 3.3: `detailed thinking on|off` in the system turn, calls with `<arg_key>` and `<arg_value>`.
     Ling33,
+    /// Older Ling and Ring models, and those whose template isn't theirs.
+    Bailing,
     MiMo,
     MiniCpm,
     Nemotron3,
@@ -56,6 +61,9 @@ pub fn detect_chat_template_family(arch: str, model_id: str) -> ChatTemplateFami
             || m.contains("deepseek-v3") || m.contains("deepseek_v3")
         if is_v3 && !has_reason_marker {
             return .DeepSeekV3Chat
+        }
+        for id in [a, m] {
+            if id.contains("v4.1") || id.contains("v41") || id.contains("v4_1") { return .DeepSeekV41 }
         }
         return .DeepSeekV4
     }
@@ -106,7 +114,12 @@ pub fn detect_chat_template_family(arch: str, model_id: str) -> ChatTemplateFami
     if a.contains("bailing") || a.contains("ling3") || a.contains("ling_") || a == "ling"
         || m.contains("bailing") || m.contains("ling-3") || m.contains("ling3") || m.contains("ring-")
     {
-        return .Ling33
+        for id in [a, m] {
+            for mark in ["3.3", "3_3", "ling33", "3.2", "3_2", "ling32", "bailing_moe_v3"] {
+                if id.contains(mark) { return .Ling33 }
+            }
+        }
+        return .Bailing
     }
     if a.contains("mimo") || m.contains("mimo") { return .MiMo }
     if a.contains("minicpmo") || a.contains("minicpm_o") || a.contains("minicpm-o")
@@ -139,6 +152,7 @@ pub fn detect_chat_template_family_with_template(
         }
         if chat_template.contains("<｜User｜>") && chat_template.contains("<｜Assistant｜>") {
             if chat_template.contains("Reasoning Effort") {
+                if chat_template.contains("range 1-100") { return .DeepSeekV41 }
                 return .DeepSeekV4
             }
             return .DeepSeekV3Chat
@@ -151,7 +165,10 @@ pub fn detect_chat_template_family_with_template(
         }
         if chat_template.contains("<｜hy_start") { return .Hy41 }
         if chat_template.contains("<｜hy_User｜>") { return .HunYuan }
-        if chat_template.contains("<role>HUMAN</role>") { return .Ling33 }
+        if chat_template.contains("<role>HUMAN</role>") {
+            if chat_template.contains("detailed thinking on") && chat_template.contains("<arg_key>") { return .Ling33 }
+            return .Bailing
+        }
         if chat_template.contains("<|channel|>") && chat_template.contains("<|message|>") { return .Harmony }
         if chat_template.contains("<|turn>") { return .Gemma34 }
         if chat_template.contains("<start_of_turn>") { return .Gemma3 }
@@ -432,7 +449,8 @@ pub fn fold_strict_alternation_messages(
         })
     }
     if family == .Qwen4 || family == .MiMo || family == .Stego { return order_tool_results_by_call(out) }
-    if family == .Hy41 { return join_tool_results(order_tool_results_by_call(out)) }
+    if family == .Hy41 || family == .Ling33 { return join_tool_results(family, order_tool_results_by_call(out)) }
+    if family == .DeepSeekV41 { return join_user_turns(order_tool_results_by_call(out)) }
     if family == .Gemma34 || family == .Gemma3 { return join_gemma_tool_results(family, out) }
     out
 }
@@ -509,9 +527,38 @@ priv fn join_gemma_tool_results(family: ChatTemplateFamily, messages: [ChatMessa
     out
 }
 
-/// Hy4.1 has one `tool` turn for all results of an assistant turn. The tags between two results go in here,
+/// DeepSeek-V4.1 has no tool turn: results and user texts in a row are one user turn with a blank line between
+/// them. A turn with results only keeps the role `tool`, because it doesn't start a new question.
+priv fn join_user_turns(messages: [ChatMessage]) -> Vec<ChatMessage> {
+    let out: Vec<ChatMessage> = Vec.with_capacity(messages.len())
+    for msg in messages {
+        let one = msg.clone()
+        if msg.role == "tool" {
+            one.content = "<tool_result>${render_message_body(msg, .DeepSeekV41)}</tool_result>"
+            one.parts = []
+        }
+        let last = out.len()
+        if (msg.role != "tool" && msg.role != "user") || last == 0u64
+            || (out[last - 1u64].role != "tool" && out[last - 1u64].role != "user")
+        {
+            out.push(one)
+            continue
+        }
+        last -= 1u64
+        let text = render_message_body(out[last], .DeepSeekV41)
+        text.push("\n\n")
+        text.push(render_message_body(one, .DeepSeekV41))
+        out[last].content = text
+        out[last].parts = []
+        out[last].media_count += msg.media_count
+        if msg.role == "user" { out[last].role = "user" }
+    }
+    out
+}
+
+/// Hy4.1 and Ling have one turn for all results of an assistant turn. The tags between two results go in here,
 /// the outer ones with the turn.
-priv fn join_tool_results(messages: [ChatMessage]) -> Vec<ChatMessage> {
+priv fn join_tool_results(family: ChatTemplateFamily, messages: [ChatMessage]) -> Vec<ChatMessage> {
     let out: Vec<ChatMessage> = Vec.with_capacity(messages.len())
     for msg in messages {
         if msg.role != "tool" || out.is_empty() || out[out.len() - 1u64].role != "tool" {
@@ -519,7 +566,11 @@ priv fn join_tool_results(messages: [ChatMessage]) -> Vec<ChatMessage> {
             continue
         }
         let last = out.len() - 1u64
-        let between = "</tool_response:opensource><tool_response:opensource>"
+        let between = if family == .Ling33 {
+            "\n</tool_response>\n<tool_response>\n"
+        } else {
+            "</tool_response:opensource><tool_response:opensource>"
+        }
         if out[last].parts.is_empty() && msg.parts.is_empty() {
             out[last].content.push(between)
             out[last].content.push(msg.content)
@@ -942,10 +993,13 @@ priv fn serialize_bare_tools_preserving_order(tools: [ToolDefSpec]) -> str {
     out
 }
 
-/// Qwen4, Stego, and Hy4.1 list one tool per line, not as one JSON array; Liquid `.Lfm23` unwraps bare function dicts.
+/// Qwen4, Stego, Hy4.1, Ling and DeepSeek-V4.1 list one tool per line, not as one JSON array. Hy4.1 and DeepSeek-V4.1
+/// list the bare function; Liquid `.Lfm23` has an array of bare functions.
 priv fn serialize_tools_for_family(family: ChatTemplateFamily, tools: [ToolDefSpec]) -> str {
     if family == .Lfm23 { return serialize_bare_tools_preserving_order(tools) }
-    if family != .Qwen4 && family != .Hy41 && family != .Stego { return serialize_tools_preserving_order(tools) }
+    if family != .Qwen4 && family != .Stego && family != .Hy41 && family != .Ling33 && family != .DeepSeekV41 {
+        return serialize_tools_preserving_order(tools)
+    }
     let out = ""
     let i: u64 = 0u64
     while i < tools.len() {
@@ -965,7 +1019,7 @@ priv fn serialize_tools_for_family(family: ChatTemplateFamily, tools: [ToolDefSp
             one.push(eff_raw)
             one.push("}}")
         }
-        if family == .Hy41 && one.starts_with("{\"type\":\"function\",\"function\":") {
+        if (family == .Hy41 || family == .DeepSeekV41) && one.starts_with("{\"type\":\"function\",\"function\":") {
             one = one[30u64..one.len() - 1u64].clone()
         }
         out.push(python_spaced_json(one))
@@ -980,16 +1034,22 @@ priv fn render_message_body(msg: ChatMessage, family: ChatTemplateFamily) -> str
         return msg.content.clone()
     }
     let out = ""
+    let first = true
     for pt in msg.parts {
+        if family == .DeepSeekV41 && !first { out.push("\n\n") }
+        first = false
         match pt {
             .Text { text } => {
-                if !out.is_empty() && family != .Qwen4 && family != .Hy41 { out.push("\n") }
+                if !out.is_empty() && family != .Qwen4 && family != .Hy41 && family != .Ling33 && family != .DeepSeekV41 {
+                    out.push("\n")
+                }
                 out.push(text)
             },
             .Image { url: _, detail: _ } => {
                 match family {
                     .Gemma34 | .Gemma3 => { out.push("<start_of_image>") },
-                    .ChatMlQwen | .Qwen4 => { out.push("<|vision_start|><|image_pad|><|vision_end|>") },
+                    .ChatMlQwen | .Qwen4 | .Ling33 => { out.push("<|vision_start|><|image_pad|><|vision_end|>") },
+                    .DeepSeekV41 => { out.push("<｜deepseek_image｜>") },
                     .Hy41 => { out.push("<｜hy_image▁start:opensource｜><｜hy_image▁pad:opensource｜><｜hy_image▁end:opensource｜>") },
                     .Mistral5 => { out.push("[IMG]") },
                     _ => { out.push("<image>") },
@@ -1008,6 +1068,7 @@ priv fn render_message_body(msg: ChatMessage, family: ChatTemplateFamily) -> str
                     .Gemma3 => { out.push("<start_of_video>") },
                     .ChatMlQwen | .Qwen4 => { out.push("<|vision_start|><|video_pad|><|vision_end|>") },
                     .Hy41 => { out.push("<｜hy_video▁start:opensource｜><｜hy_video▁pad:opensource｜><｜hy_video▁end:opensource｜>") },
+                    .Ling33 => { out.push("<|video_start|><|video_pad|><|video_end|>") },
                     .MiniCpmO => { out.push("(<video>./</video>)") },
                     _ => { out.push("<video>") },
                 }
@@ -1061,6 +1122,10 @@ priv fn count_parts_media(parts: [ChatContentPart]) -> u32 {
     cnt
 }
 
+priv fn turn_media(msg: ChatMessage) -> u32 {
+    if msg.media_count > 0u32 { msg.media_count } else { count_parts_media(msg.parts) }
+}
+
 priv fn mistral5_reasoning_effort_str(opts: ChatRenderOptions) -> str {
     if !opts.enable_thinking || opts.utility_task {
         return "low"
@@ -1096,10 +1161,20 @@ priv fn hy41_thinks(opts: ChatRenderOptions) -> bool {
     opts.enable_thinking && !opts.utility_task && opts.reasoning_effort != .None
 }
 
-/// Takes the system text at the start of a Hy4.1 chat out of `turns`: it shares one turn with the tools and the
-/// effort, so it's part of the preamble.
+/// DeepSeek-V4.1 counts effort from 1 to 100. `.XHigh` also stands for the request's "max".
+priv fn deepseek41_effort(effort: ReasoningEffort) -> u32 {
+    match effort {
+        .Low => 50u32,
+        .None | .Medium | .High => 75u32,
+        .XHigh => 100u32,
+    }
+}
+
+/// Takes the system text at the start of a chat out of `turns` where it shares one turn with the tools and the
+/// effort (Hy4.1, Ling, DeepSeek-V4.1), so it's part of the preamble.
 priv fn take_lead_system(family: ChatTemplateFamily, mut turns: Vec<ChatMessage>) -> str {
-    if family != .Hy41 || turns.is_empty() || turns[0].role != "system" { return "" }
+    if family != .Hy41 && family != .Ling33 && family != .DeepSeekV41 { return "" }
+    if turns.is_empty() || turns[0].role != "system" { return "" }
     let rest: Vec<ChatMessage> = Vec.with_capacity(turns.len())
     let i: u64 = 1u64
     while i < turns.len() {
@@ -1110,6 +1185,9 @@ priv fn take_lead_system(family: ChatTemplateFamily, mut turns: Vec<ChatMessage>
     turns = rest
     text
 }
+
+/// The model's own words, up to the list of tools.
+const DEEPSEEK41_TOOLS_HEAD: str = "\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$$PARAMETER_NAME\" string=\"true|false\">$$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n"
 
 priv fn append_tool_choice_directive_if_any(mut out: str, directive: str) {
     if !directive.is_empty() {
@@ -1149,6 +1227,24 @@ priv fn render_preamble(
             }
             append_tool_choice_directive_if_any(mut out, dir)
             out.push("\n")
+        },
+        .DeepSeekV41 => {
+            out.push("<｜begin▁of▁sentence｜>")
+            let thinks = opts.enable_thinking && !opts.utility_task && opts.reasoning_effort != .None
+            if thinks || !lead_system.is_empty() || !tools_json.is_empty() || !dir.is_empty() {
+                out.push("<｜System｜>")
+            }
+            if thinks {
+                out.push("Reasoning Effort: ${deepseek41_effort(opts.reasoning_effort)}")
+                out.push(" (range 1-100, the higher the value, the more thorough the reasoning)\n\n")
+            }
+            out.push(lead_system)
+            if !tools_json.is_empty() {
+                out.push(DEEPSEEK41_TOOLS_HEAD)
+                out.push(tools_json)
+                out.push("\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n")
+            }
+            append_tool_choice_directive_if_any(mut out, dir)
         },
         .DeepSeekV3Chat => {
             out.push("<｜begin▁of▁sentence｜>")
@@ -1392,6 +1488,28 @@ priv fn render_preamble(
             }
         },
         .Ling33 => {
+            let says_it = lead_system.contains("detailed thinking on") || lead_system.contains("detailed thinking off")
+            out.push("<role>SYSTEM</role>")
+            out.push(lead_system)
+            if !lead_system.is_empty() && !lead_system.ends_with("\n") && (!tools_json.is_empty() || !dir.is_empty() || !says_it) {
+                out.push("\n")
+            }
+            if !tools_json.is_empty() {
+                out.push("# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n")
+                out.push(tools_json)
+                out.push("</tools>\n\nIf none of the functions can be used, point it out. If the given question lacks the parameters required by the function, also point it out.\nIf you need to use a function, for each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}\n<arg_key>{arg-key-1}</arg_key>\n<arg_value>{arg-value-1}</arg_value>\n<arg_key>{arg-key-2}</arg_key>\n<arg_value>{arg-value-2}</arg_value>\n...\n</tool_call>\n")
+            }
+            if !dir.is_empty() {
+                out.push(dir)
+                out.push("\n")
+            }
+            if !says_it {
+                let thinks = opts.enable_thinking && !opts.utility_task && opts.reasoning_effort != .None
+                out.push(if thinks { "detailed thinking on" } else { "detailed thinking off" })
+            }
+            out.push("<|role_end|>")
+        },
+        .Bailing => {
             if !tools_json.is_empty() || !dir.is_empty() {
                 out.push("<role>SYSTEM</role>")
                 if !tools_json.is_empty() {
@@ -1559,6 +1677,21 @@ priv fn append_dsml_invoke(mut out: str, tc: ParsedToolCall) {
         out.push("</｜DSML｜parameter>")
     }
     out.push("\n</｜DSML｜invoke>")
+}
+
+priv fn trim_leading_newlines(text: str) -> str {
+    let raw: [u8] = text
+    let i: u64 = 0u64
+    while i < raw.len() && raw[i] == 10u8 { i += 1u64 }
+    text[i..raw.len()].clone()
+}
+
+/// `text` without the line ends behind it, and with `both` without those in front of it.
+priv fn trim_newlines(text: str, both: bool) -> str {
+    let raw: [u8] = text
+    let n = raw.len()
+    while n > 0u64 && raw[n - 1u64] == 10u8 { n -= 1u64 }
+    if both { trim_leading_newlines(text[0u64..n]) } else { text[0u64..n].clone() }
 }
 
 priv fn render_single_turn(
@@ -1886,6 +2019,46 @@ priv fn render_single_turn(
                         ci += 1u64
                     }
                     out.push("\n</｜DSML｜function_calls>")
+                }
+                out.push("<｜end▁of▁sentence｜>")
+            } else {
+                out.push("<｜User｜>")
+                out.push(body)
+            }
+        },
+        .DeepSeekV41 => {
+            if msg.role == "system" {
+                out.push("<｜System｜>")
+                out.push(body)
+            } else if msg.role == "assistant" {
+                out.push("<｜Assistant｜>")
+                if keep_thinking {
+                    out.push("<think>")
+                    out.push(think_text)
+                }
+                out.push("</think>")
+                if msg.tool_calls.is_empty() {
+                    out.push(body)
+                } else {
+                    // The blank line before the calls is part of the form; the model's own one is in `body`.
+                    out.push(trim_newlines(body, false))
+                    out.push("\n\n<｜DSML｜ calls>\n")
+                    for tc in msg.tool_calls {
+                        out.push("<｜DSML｜ invoke name=\"")
+                        out.push(tc.name)
+                        out.push("\">\n")
+                        let fields = extract_tool_args_fields_ordered(tc.arguments_json, tc.argument_order)
+                        if fields.is_empty() { out.push("\n") }
+                        for (k, is_text, val) in fields {
+                            out.push("<｜DSML｜ parameter name=\"")
+                            out.push(k)
+                            out.push(if is_text { "\" string=\"true\">" } else { "\" string=\"false\">" })
+                            out.push(if is_text { val } else { python_spaced_json(val) })
+                            out.push("</｜DSML｜ parameter>\n")
+                        }
+                        out.push("</｜DSML｜ invoke>\n")
+                    }
+                    out.push("</｜DSML｜ calls>")
                 }
                 out.push("<｜end▁of▁sentence｜>")
             } else {
@@ -2369,6 +2542,43 @@ priv fn render_single_turn(
             if msg.role == "system" {
                 out.push("<role>SYSTEM</role>")
                 out.push(body)
+            } else if msg.role == "tool" {
+                out.push("<role>OBSERVATION</role>\n<tool_response>\n")
+                out.push(body)
+                out.push("\n</tool_response>")
+            } else if msg.role == "assistant" {
+                out.push("<role>ASSISTANT</role>\n<think>")
+                out.push(trim_newlines(think_text, true))
+                out.push("</think>")
+                let text = body.clone()
+                if !msg.tool_calls.is_empty() { text = trim_newlines(text, false) }
+                if !think_text.is_empty() { text = trim_leading_newlines(text) }
+                out.push(text)
+                let first = true
+                for tc in msg.tool_calls {
+                    if !first || !text.is_empty() { out.push("\n") }
+                    first = false
+                    out.push("<tool_call>")
+                    out.push(tc.name)
+                    for (k, is_text, val) in extract_tool_args_fields_ordered(tc.arguments_json, tc.argument_order) {
+                        out.push("\n<arg_key>")
+                        out.push(k)
+                        out.push("</arg_key>\n<arg_value>")
+                        out.push(if is_text { val } else { python_spaced_json(val) })
+                        out.push("</arg_value>")
+                    }
+                    out.push("\n</tool_call>")
+                }
+            } else {
+                out.push("<role>HUMAN</role>")
+                out.push(body)
+            }
+            out.push("<|role_end|>")
+        },
+        .Bailing => {
+            if msg.role == "system" {
+                out.push("<role>SYSTEM</role>")
+                out.push(body)
                 out.push("<|role_end|>")
             } else if msg.role == "tool" {
                 out.push("<role>OBSERVATION</role>")
@@ -2454,6 +2664,12 @@ priv fn render_generation_suffix(family: ChatTemplateFamily, opts: ChatRenderOpt
             } else if opts.utility_task {
                 base.push("<think></think>")
             }
+            (base, strip_off)
+        },
+        .DeepSeekV41 => {
+            let base = "<｜Assistant｜>"
+            let strip_off = base.len().to_u32()
+            base.push(if eff_think { "<think>" } else { "</think>" })
             (base, strip_off)
         },
         .DeepSeekV3Chat => ("<｜Assistant｜>", 17u32),
@@ -2567,6 +2783,12 @@ priv fn render_generation_suffix(family: ChatTemplateFamily, opts: ChatRenderOpt
             (base, strip_off)
         },
         .Ling33 => {
+            let base = "<role>ASSISTANT</role>"
+            let strip_off = base.len().to_u32()
+            base.push(if eff_think { "\n<think>" } else { "\n<think></think>" })
+            (base, strip_off)
+        },
+        .Bailing => {
             let base = "<role>ASSISTANT</role>"
             let strip_off = base.len().to_u32()
             if eff_think {
@@ -2720,8 +2942,8 @@ priv fn digest_turn_into(
 priv fn compute_keep_thinking_flags(family: ChatTemplateFamily, folded: [ChatMessage], eff_opts: ChatRenderOptions) -> Vec<bool> {
     let total_turns = folded.len()
     let keep_flags: Vec<bool> = Vec.filled(total_turns, false)
-    if family == .Hy41 && !hy41_thinks(eff_opts) {
-        // Without thinking the model's template empties the old thinking too.
+    if (family == .Hy41 || family == .DeepSeekV41) && !hy41_thinks(eff_opts) {
+        // Without thinking these models' templates leave out the old thinking too.
         return keep_flags
     }
     if eff_opts.preserve_thinking {
@@ -2732,10 +2954,12 @@ priv fn compute_keep_thinking_flags(family: ChatTemplateFamily, folded: [ChatMes
             }
             idx += 1u64
         }
-    } else if family == .Qwen4 || family == .Hy41 || family == .Stego {
+    } else if family == .Qwen4 || family == .Hy41 || family == .DeepSeekV41 || family == .Stego {
         // Thinking since the last user turn stays, so a tool loop keeps its own train of thought.
         let idx = total_turns
-        while idx > 0u64 && folded[idx - 1u64].role != "user" {
+        while idx > 0u64 && folded[idx - 1u64].role != "user"
+            && (family != .DeepSeekV41 || folded[idx - 1u64].role != "system")
+        {
             idx -= 1u64
             keep_flags[idx] = folded[idx].role == "assistant"
         }
@@ -2797,7 +3021,11 @@ pub fn RenderMemoCache.render_incremental(
     }
     let folded = fold_strict_alternation_messages(family, messages)
     let tools_json = serialize_tools_for_family(family, tools)
+    // Pictures in a system text that moves into the preamble still count for every turn after it.
+    let folded_len = folded.len()
+    let first_media = if folded.is_empty() { 0u32 } else { turn_media(folded[0]) }
     let lead_system = take_lead_system(family, mut folded)
+    let lead_media = if folded.len() < folded_len { first_media } else { 0u32 }
     let preamble = render_preamble(family, tools_json, lead_system, eff_opts)
 
     let total_turns = folded.len()
@@ -2821,6 +3049,11 @@ pub fn RenderMemoCache.render_incremental(
     let ti: u64 = 0u64
     while ti < total_turns {
         digest_turn_into(mut sha, mut fnv, folded[ti], keep_flags[ti])
+        if family == .DeepSeekV41 && keep_flags[ti] && folded[ti].reasoning_content.is_empty() {
+            // `<think></think>` and `</think>` are two texts for the same turn.
+            sha.update(std.bytes.of_str("THINK:"))
+            fnv = fnv1a_extend(fnv, std.bytes.of_str("THINK:"))
+        }
         let snap: Vec<u8> = Vec.filled(32u64, 0u8)
         sha.finish_into(mut snap)
         let arr: [u8; 32] = [
@@ -2937,16 +3170,11 @@ pub fn RenderMemoCache.render_incremental(
 
     let roles: Vec<str> = Vec.with_capacity(total_turns)
     let cum_media: Vec<u32> = Vec.with_capacity(total_turns)
-    let running_media: u32 = 0u32
+    let running_media = lead_media
     let ri: u64 = 0u64
     while ri < total_turns {
         roles.push(folded[ri].role.clone())
-        let m_cnt = if folded[ri].media_count > 0u32 {
-            folded[ri].media_count
-        } else {
-            count_parts_media(folded[ri].parts)
-        }
-        running_media += m_cnt
+        running_media += turn_media(folded[ri])
         cum_media.push(running_media)
         ri += 1u64
     }
