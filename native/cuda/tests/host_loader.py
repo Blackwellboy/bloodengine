@@ -274,7 +274,7 @@ def dense(layers=1):
     return cfg, weights
 
 
-def gguf(path, arch, *, layers=7, heads=1, rope_freqs=None, norms=None, **metadata):
+def gguf(path, arch, *, layers=7, heads=1, rope_freqs=None, norms=None, extra=None, kinds=None, **metadata):
     def string(s):
         return pack("<Q", len(s)) + s.encode()
 
@@ -300,13 +300,18 @@ def gguf(path, arch, *, layers=7, heads=1, rope_freqs=None, norms=None, **metada
         tensors.update({name: (32,) for name in norms})
     if rope_freqs is not None:
         tensors["rope_freqs"] = (len(rope_freqs),)
+    tensors.update(extra or {})
     header = pack("<4sIQQ", b"GGUF", 3, len(tensors), len(fields))
     header += b"".join(string(key) + data for key, data in fields.items())
     data = bytearray()
     for name, dims in tensors.items():
-        header += string(name + ".weight") + pack("<I" + len(dims) * "Q" + "IQ", len(dims), *dims, 0, len(data))
+        kind = (kinds or {}).get(name, 0)
+        header += string(name + ".weight") + pack("<I" + len(dims) * "Q" + "IQ", len(dims), *dims, kind, len(data))
         if name == "rope_freqs":
             data.extend(pack(f"<{len(rope_freqs)}f", *rope_freqs))
+        elif kind:  # F16 or BF16
+            data.extend(bytes(2 * math.prod(dims)))
+            data.extend(bytes(-len(data) % 32))
         else:
             data.extend(pack("<f", (norms or {}).get(name, 0)) * math.prod(dims))
     path.write_bytes(header + bytes(-len(header) % 32) + data)

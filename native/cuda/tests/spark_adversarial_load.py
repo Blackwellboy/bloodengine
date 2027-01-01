@@ -376,7 +376,42 @@ def test_drafter_zero_fields():
                 assert result.stdout == "0" and field in result.stderr, (field, result.stdout, result.stderr)
 
 
+def test_good_layouts():
+    """Valid files with an unusual layout must still load."""
+    with TemporaryDirectory() as directory:
+        tmp = Path(directory)
+        build_loader(tmp)
+
+        # A null head_dim or tie_word_embeddings counts as not given.
+        cfg, weights = dense(1)
+        cfg.update(num_key_value_heads=2, head_dim=None, tie_word_embeddings=None)
+        weights["model.layers.0.self_attn.q_proj.weight"] = [32, 32]
+        weights["model.layers.0.self_attn.o_proj.weight"] = [32, 32]
+        (tmp / "config.json").write_text(json.dumps(cfg))
+        shard(tmp / "model.safetensors", weights)
+        load(tmp, tmp)
+
+        # GGUF experts are stacked in one tensor: (columns, rows, experts) in file order.
+        # Its tools also drop the last axis when it is 1, as in the shared expert's gate.
+        p, path = "blk.0.ffn_", tmp / "experts.gguf"
+        meta = {"qwen2moe." + k: pack("<II", 4, v) for k, v in
+                (("expert_count", 4), ("expert_used_count", 2), ("expert_feed_forward_length", 64))}
+        stacks = {p + "gate_exps": (32, 64, 4), p + "up_exps": (32, 64, 4), p + "down_exps": (64, 32, 4)}
+        shared = {p + "gate_shexp": (32, 64), p + "up_shexp": (32, 64), p + "down_shexp": (64, 32)}
+        for kind in (0, 1, 30):  # F32, F16, BF16
+            for gate in ((32,), (32, 1)):
+                extra = {p + "gate_inp": (32, 4), p + "gate_inp_shexp": gate, **stacks, **shared}
+                gguf(path, "qwen2moe", layers=1, extra=extra, kinds=dict.fromkeys(stacks, kind), **meta)
+                load(tmp, path)
+
+        # A stack with its axes in the wrong order is still refused.
+        extra = {p + "gate_inp": (32, 4), **stacks, p + "up_exps": (64, 32, 4)}
+        gguf(path, "qwen2moe", layers=1, extra=extra, **meta)
+        load(tmp, path, p + "up_exps.weight")
+
+
 if __name__ == "__main__":
     test_corrupt_and_mixed_models()
     test_oom_paths()
     test_drafter_zero_fields()
+    test_good_layouts()

@@ -74,6 +74,11 @@ struct JVal {
     std::map<std::string, JVal> obj;
 
     bool has(const std::string& k) const { return kind == JObj && obj.find(k) != obj.end(); }
+    // An optional setting written as null counts as not given.
+    bool has_value(const std::string& k) const {
+        const JVal* v = get(k);
+        return v && v->kind != JNull;
+    }
     const JVal* get(const std::string& k) const {
         if (kind != JObj) return nullptr;
         auto it = obj.find(k);
@@ -2155,7 +2160,12 @@ static bool read_matrix(
         fprintf(stderr, "Spark: unsupported dtype '%s' for matrix %s\n", pw->dtype.c_str(), wname.c_str());
         throw TensorLoadError{wname};
     }
-    if (pw->shape.size() != 2) {
+    // GGUF stacks all experts of a layer in one tensor, and its tools drop an axis of size 1.
+    const bool expert_stack = pw->shape.size() == 3 && prefix.size() > 5u &&
+                              prefix.compare(prefix.size() - 5u, 5u, "_exps") == 0 &&
+                              pw->shape[1] == full_N && pw->shape[2] == full_K;
+    const bool single_row = pw->shape.size() == 1 && full_N == 1u && pw->shape[0] == full_K;
+    if (pw->shape.size() != 2 && !expert_stack && !single_row) {
         fprintf(stderr, "Spark: matrix %s has %zu axes, expected 2\n", wname.c_str(), pw->shape.size());
         throw TensorLoadError{wname};
     }
@@ -6140,7 +6150,7 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             if (c_qheads <= 0) return bad_cfg_dim("num_attention_heads", c_qheads);
             const int64_t c_kvheads = cfg->get_i64("num_key_value_heads", is_gemma3 ? 4 : c_qheads);
             if (c_kvheads <= 0) return bad_cfg_dim("num_key_value_heads", c_kvheads);
-            const int64_t c_hdim = cfg->has("head_dim")
+            const int64_t c_hdim = cfg->has_value("head_dim")
                 ? cfg->get_i64("head_dim", 0)
                 : (is_gemma3 ? 256 : (c_hidden / c_qheads));
             if (c_hdim <= 0) return bad_cfg_dim("head_dim", c_hdim);
@@ -6413,7 +6423,7 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             if (e->embed_tokens.kind == MAT_NONE) throw TensorLoadError{mpref + "embed_tokens.weight"};
             if (!e->d_final_norm) throw TensorLoadError{mpref + "norm.weight"};
             // The setting can stand outside text_config, and Gemma shares the embeddings without naming it.
-            const bool has_tie_cfg = cfg->has("tie_word_embeddings") || root_cfg.has("tie_word_embeddings");
+            const bool has_tie_cfg = cfg->has_value("tie_word_embeddings") || root_cfg.has_value("tie_word_embeddings");
             const bool tied = cfg->get_bool("tie_word_embeddings", root_cfg.get_bool("tie_word_embeddings", is_gemma));
             ts.require(tied || has_any_matrix(ts, hpref + "lm_head"), "lm_head.");
             if (has_tie_cfg && !tied && !has_any_matrix(ts, hpref + "lm_head")) {
