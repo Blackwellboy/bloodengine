@@ -19,6 +19,9 @@ pub enum MediaNormProfile {
 
 pub const MEDIA_SPAN_NONE: u32 = 4294967295u32
 pub const MEDIA_HASH_BUCKETS: u32 = 256u32
+pub const MEDIA_ITEM_EMBED_BUDGET_BYTES: u64 = 536_870_912u64
+pub const MEDIA_PREPARED_AUDIO_BUDGET_BYTES: u64 = 268_435_456u64
+pub const MEDIA_PREP_CACHE_MAX_ENTRIES: u32 = 2048u32
 
 /// Exact 64-byte Apple Silicon cache-line `@derive(std.SoA)` multimodal embedding span row
 /// (`2 rows / 128 B line`) for sub-microsecond chronological alternating VL/audio cache lookup!
@@ -69,6 +72,78 @@ pub fn media_modality_code(m: MediaModality) -> u8 {
         .Audio16k => 1u8,
         .Video3D => 2u8,
     }
+}
+
+/// Chronological multimodal prefix-digest modality tag (`1 = Image`, `2 = Audio`, `3 = Video`).
+@inline(always)
+pub fn media_chronological_tag(m: MediaModality) -> u8 {
+    match m {
+        .Image2D => 1u8,
+        .Audio16k => 2u8,
+        .Video3D => 3u8,
+    }
+}
+
+/// Single multimodal input span ordered strictly by chronological message/part position.
+@derive(Copy, Eq, Show)
+pub struct ChronologicalMediaSpan {
+    pub modality: MediaModality,
+    pub position_idx: u32,
+    pub payload_digest: u64,
+}
+
+/// Extend a cumulative 64-bit chronological multimodal prefix digest with one ordered span
+/// `(modality_tag in {1=image, 2=audio, 3=video}, position_idx, payload_digest)` (`0` heap allocs).
+@inline
+@overflow(wrap)
+pub fn extend_chronological_media_digest(
+    prev_digest: u64,
+    modality_tag: u8,
+    position_idx: u32,
+    payload_digest: u64,
+) -> u64 {
+    let h: u64 = if prev_digest == 0u64 {
+        14695981039346656037u64
+    } else {
+        prev_digest
+    }
+    let tag_lane: u64 = 0x4D454431u64 ^ modality_tag.to_u64()
+    let pos_lane: u64 = (position_idx.to_u64() + 1u64) * 0x9e3779b97f4a7c15u64
+    h = (h ^ tag_lane) * 1099511628211u64
+    h = (h ^ pos_lane) * 1099511628211u64
+    h = (h ^ payload_digest) * 1099511628211u64
+    let m: u64 = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9u64
+    let fin: u64 = (m ^ (m >> 27)) * 0x94d049bb133111ebu64
+    let out = fin ^ (fin >> 31)
+    if out == 0u64 { 1u64 } else { out }
+}
+
+/// Compute cumulative chronological prefix digests into `out_digests` (`0` heap allocs):
+/// guarantees alternating `[image_0, audio_0, image_1, audio_1, video_0]` turns preserve exact
+/// shared prefix digests across multi-turn conversations and never collide with bucketed orderings.
+@inline
+pub fn compute_chronological_media_prefix_digests_into(
+    spans: [ChronologicalMediaSpan],
+    mut out_digests: [u64],
+) -> u64 {
+    let lim = if spans.len() < out_digests.len() { spans.len() } else { out_digests.len() }
+    let cur: u64 = 0u64
+    let i: u64 = 0u64
+    while i < lim {
+        let sp = spans[i]
+        let tag = media_chronological_tag(sp.modality)
+        cur = extend_chronological_media_digest(cur, tag, sp.position_idx, sp.payload_digest)
+        out_digests[i] = cur
+        i += 1u64
+    }
+    cur
+}
+
+/// Compute cumulative chronological prefix digests for an ordered slice of multimodal spans.
+pub fn compute_chronological_media_prefix_digests(spans: [ChronologicalMediaSpan]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled(spans.len(), 0u64)
+    let _ = compute_chronological_media_prefix_digests_into(spans, mut out)
+    out
 }
 
 @inline(always)
@@ -122,6 +197,7 @@ pub struct ItemEmbedCache {
     pub hits: u64,
     pub misses: u64,
     pub evictions: u64,
+    pub live_entries: u32,
 }
 
 pub fn ItemEmbedCache.new(max_items: u32, budget_bytes: u64) -> ItemEmbedCache {
@@ -161,6 +237,7 @@ pub fn ItemEmbedCache.new(max_items: u32, budget_bytes: u64) -> ItemEmbedCache {
         hits: 0u64,
         misses: 0u64,
         evictions: 0u64,
+        live_entries: 0u32,
     }
 }
 
@@ -239,6 +316,9 @@ priv fn media_evict_tail(mut cache: ItemEmbedCache, keep_slot: bool) -> u32 {
     cache.rows.alive[vu] = false
     cache.rows.embed_bytes[vu] = 0u64
     cache.evictions += 1u64
+    if cache.live_entries > 0u32 {
+        cache.live_entries -= 1u32
+    }
     if keep_slot {
         return v
     }
@@ -344,6 +424,7 @@ pub fn ItemEmbedCache.lookup_or_insert(
     cache.hash_heads[b] = slot
     media_push_lru_head(mut cache, slot)
     cache.used_bytes += req.embed_bytes
+    cache.live_entries += 1u32
 
     MediaDedupHit {
         slot_idx: slot,
@@ -373,4 +454,88 @@ pub fn ItemEmbedCache.dedup_chronological_into(
         i += 1u64
     }
     cache_hits
+}
+
+/// Clear all resident entries from `ItemEmbedCache` in-place (`0` heap allocs), returning reclaimed bytes.
+@inline
+pub fn ItemEmbedCache.clear(mut cache: ItemEmbedCache) -> u64 {
+    let freed = cache.used_bytes
+    while cache.lru_tail != MEDIA_SPAN_NONE {
+        let _ = media_evict_tail(mut cache, false)
+    }
+    cache.used_bytes = 0u64
+    cache.live_entries = 0u32
+    freed
+}
+
+/// Bounded dual-tier multimodal preparation cache tracker enforcing:
+/// - `512 MiB` item-embedding cache budget (`item_embeds`)
+/// - `256 MiB` prepared-audio cache budget (`prepared_audio`)
+/// - `2048` maximum entries per cache tier (`0` hot-path allocations!).
+pub struct MediaPrepCacheTracker {
+    pub item_embeds: ItemEmbedCache,
+    pub prepared_audio: ItemEmbedCache,
+    pub item_embed_budget_bytes: u64,
+    pub prepared_audio_budget_bytes: u64,
+    pub max_entries: u32,
+    pub total_clears: u64,
+}
+
+pub fn MediaPrepCacheTracker.with_budgets(
+    max_entries: u32,
+    item_embed_budget_bytes: u64,
+    prepared_audio_budget_bytes: u64,
+) -> MediaPrepCacheTracker {
+    let cap = if max_entries == 0u32 { MEDIA_PREP_CACHE_MAX_ENTRIES } else { max_entries }
+    let emb_budget = if item_embed_budget_bytes == 0u64 { MEDIA_ITEM_EMBED_BUDGET_BYTES } else { item_embed_budget_bytes }
+    let aud_budget = if prepared_audio_budget_bytes == 0u64 { MEDIA_PREPARED_AUDIO_BUDGET_BYTES } else { prepared_audio_budget_bytes }
+    MediaPrepCacheTracker {
+        item_embeds: ItemEmbedCache.new(cap, emb_budget),
+        prepared_audio: ItemEmbedCache.new(cap, aud_budget),
+        item_embed_budget_bytes: emb_budget,
+        prepared_audio_budget_bytes: aud_budget,
+        max_entries: cap,
+        total_clears: 0u64,
+    }
+}
+
+pub fn MediaPrepCacheTracker.new() -> MediaPrepCacheTracker {
+    MediaPrepCacheTracker.with_budgets(
+        MEDIA_PREP_CACHE_MAX_ENTRIES,
+        MEDIA_ITEM_EMBED_BUDGET_BYTES,
+        MEDIA_PREPARED_AUDIO_BUDGET_BYTES,
+    )
+}
+
+/// Lookup or insert an encoded multimodal item embedding within the `512 MiB` item-embed budget (`0` allocs).
+@inline
+pub fn MediaPrepCacheTracker.lookup_or_insert_embed(
+    mut tracker: MediaPrepCacheTracker,
+    req: MediaSpanRequest,
+) -> MediaDedupHit {
+    tracker.item_embeds.lookup_or_insert(req)
+}
+
+/// Lookup or insert a prepared audio clip within the `256 MiB` prepared-audio budget (`0` allocs).
+@inline
+pub fn MediaPrepCacheTracker.lookup_or_insert_audio(
+    mut tracker: MediaPrepCacheTracker,
+    req: MediaSpanRequest,
+) -> MediaDedupHit {
+    tracker.prepared_audio.lookup_or_insert(req)
+}
+
+/// Total resident bytes across both `item_embeds` and `prepared_audio` tiers.
+@inline(always)
+pub fn MediaPrepCacheTracker.total_used_bytes(tracker: MediaPrepCacheTracker) -> u64 {
+    tracker.item_embeds.used_bytes + tracker.prepared_audio.used_bytes
+}
+
+/// Immediately clear both media preparation caches (e.g. under memory pressure or model unload),
+/// returning total reclaimed bytes (`0` allocs).
+@inline
+pub fn MediaPrepCacheTracker.clear_all(mut tracker: MediaPrepCacheTracker) -> u64 {
+    let freed = tracker.item_embeds.clear() + tracker.prepared_audio.clear()
+    tracker.total_clears += 1u64
+    freed
 }

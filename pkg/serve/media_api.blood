@@ -3,8 +3,8 @@ namespace bloodengine.serve
 /// Maximum HTTP/1.1 header block size before `\r\n\r\n` (64 KiB).
 pub const MAX_HTTP_HEADER_BYTES: u64 = 65_536u64
 
-/// Maximum HTTP/1.1 request body size (64 MiB -> HTTP `413 Payload Too Large`).
-pub const MAX_HTTP_BODY_BYTES: u64 = 67_108_864u64
+/// Maximum HTTP/1.1 request body size (512 MiB -> HTTP `413 Payload Too Large`).
+pub const MAX_HTTP_BODY_BYTES: u64 = 536_870_912u64
 
 // ============================================================================
 // RFC 9112 Chunked Transfer-Encoding Decoder
@@ -83,7 +83,7 @@ pub fn chunked_body_is_complete(raw: [u8]) -> Result<bool, str> {
             }
         }
         if total_out + chunk_size > MAX_HTTP_BODY_BYTES {
-            return .Err("chunked payload exceeds 64 MiB limit")
+            return .Err("chunked payload exceeds 512 MiB limit")
         }
         if pos + chunk_size + 2u64 > raw.len() {
             return .Ok(false)
@@ -98,7 +98,7 @@ pub fn chunked_body_is_complete(raw: [u8]) -> Result<bool, str> {
 }
 
 /// Decode an RFC 9112 `Transfer-Encoding: chunked` HTTP/1.1 body into raw unframed bytes
-/// (supports hex sizes, `;ext` chunk extensions, CRLF framing, optional trailers, and 64 MiB cap).
+/// (supports hex sizes, `;ext` chunk extensions, CRLF framing, optional trailers, and 512 MiB cap).
 pub fn decode_chunked_transfer_body(raw: [u8]) -> Result<Vec<u8>, str> {
     let out: Vec<u8> = []
     let pos: u64 = 0u64
@@ -121,7 +121,7 @@ pub fn decode_chunked_transfer_body(raw: [u8]) -> Result<Vec<u8>, str> {
             }
         }
         if out.len() + chunk_size > MAX_HTTP_BODY_BYTES {
-            return .Err("chunked body exceeds 64 MiB limit")
+            return .Err("chunked body exceeds 512 MiB limit")
         }
         if pos + chunk_size + 2u64 > raw.len() {
             return .Err("truncated chunk data")
@@ -377,11 +377,15 @@ pub struct MediaAttachment {
     pub fnv64_digest: u64,
     pub estimated_tokens: u32,
     pub byte_len: u64,
+    pub position_idx: u32 = 0u32,
+    pub modality_tag: u8 = 0u8,
+    pub cumulative_prefix_digest: u64 = 0u64,
 }
 
 @derive(Eq, Show)
 pub struct MultimodalEnvelope {
     pub attachments: Vec<MediaAttachment>,
+    pub prefix_digests: Vec<u64> = [],
     pub combined_media_hash: u64,
     pub total_media_tokens: u32,
     pub image_count: u32,
@@ -392,6 +396,7 @@ pub struct MultimodalEnvelope {
 pub fn MultimodalEnvelope.empty() -> MultimodalEnvelope {
     MultimodalEnvelope {
         attachments: [],
+        prefix_digests: [],
         combined_media_hash: 0u64,
         total_media_tokens: 0u32,
         image_count: 0u32,
@@ -443,22 +448,33 @@ priv fn record_validated_media(
         }
         infer_mime_from_url_or_default(url_or_b64, def)
     }
+    let pos_idx = env.attachments.len().to_u32()
+    let mod_tag: u8 = match kind {
+        .Image => 1u8,
+        .Audio => 2u8,
+        .Video => 3u8,
+    }
+    // Hash every attachment in exact chronological message/part order with modality tag
+    // (`1=image, 2=audio, 3=video`), position index, and payload digest so alternating
+    // multimodal agent turns get exact prefix-cache hits and zero bucketed collisions!
+    let next_digest = bloodengine.runtime.extend_chronological_media_digest(
+        env.combined_media_hash,
+        mod_tag,
+        pos_idx,
+        digest,
+    )
+    env.combined_media_hash = next_digest
+    env.prefix_digests.push(next_digest)
     env.attachments.push(MediaAttachment {
         kind: kind,
         mime: mime,
         fnv64_digest: digest,
         estimated_tokens: est_toks,
         byte_len: raw.len(),
+        position_idx: pos_idx,
+        modality_tag: mod_tag,
+        cumulative_prefix_digest: next_digest,
     })
-    // Deterministic order-sensitive FNV-1a chain combine across all media attachments.
-    if env.combined_media_hash == 0u64 {
-        env.combined_media_hash = digest
-    } else {
-        let mix = std.bytes.Bytes.with_capacity(16u64)
-        mix.push_u64_le(env.combined_media_hash)
-        mix.push_u64_le(digest)
-        env.combined_media_hash = bloodengine.runtime.fnv1a_64(mix.view_of())
-    }
     env.total_media_tokens += est_toks
     match kind {
         .Image => { env.image_count += 1u32 },
@@ -2504,16 +2520,39 @@ pub fn handle_apply_chat_template(mut state: HttpServerState, req: HttpRequest) 
         utility_task: false,
         drop_thinking_with_context_count: 1u32,
     })
+    let rendered = r.prompt.clone()
+    let prefix_hex = r.prefix_sha256_hex.clone()
+    if add_gen && (!enable_think || effort == .None) {
+        let nt_syn = resolve_reasoning_syntax_with_stamp(
+            state.config.reasoning_parser_stamp,
+            state.config.model_arch,
+            model,
+        )
+        let with_pf = apply_no_think_assistant_prefill(rendered, nt_syn)
+        if with_pf.len() != rendered.len() {
+            rendered = with_pf
+            let h = std.crypto.sha256(std.bytes.of_str(rendered))
+            let hex_chars: [u8] = "0123456789abcdef"
+            let hb: Vec<u8> = Vec.with_capacity(64u64)
+            let hi: u64 = 0u64
+            while hi < 32u64 {
+                hb.push(hex_chars[(h[hi] >> 4u8).to_u64()])
+                hb.push(hex_chars[(h[hi] & 15u8).to_u64()])
+                hi += 1u64
+            }
+            prefix_hex = std.text.from_utf8_lossy(hb)
+        }
+    }
     let tok_ids: Vec<i32> = if !state.tokenizers.is_empty() {
-        state.tokenizers[0].encode(r.prompt)
+        state.tokenizers[0].encode(rendered)
     } else {
         let out_ids: Vec<i32> = []
-        for b in std.bytes.of_str(r.prompt) {
+        for b in std.bytes.of_str(rendered) {
             out_ids.push(b.to_i32() + 1i32)
         }
         out_ids
     }
-    let body = "{\"prompt\":${std.json.encode(r.prompt)},\"prefix_sha256\":${std.json.encode(r.prefix_sha256_hex)},\"token_count\":${tok_ids.len()},\"tokens\":["
+    let body = "{\"prompt\":${std.json.encode(rendered)},\"prefix_sha256\":${std.json.encode(prefix_hex)},\"token_count\":${tok_ids.len()},\"tokens\":["
     let i: u64 = 0u64
     while i < tok_ids.len() {
         if i > 0u64 { body.push(",") }

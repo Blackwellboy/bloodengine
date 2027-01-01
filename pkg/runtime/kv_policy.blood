@@ -183,3 +183,220 @@ pub fn select_kv_plan(
         },
     }
 }
+
+// ============================================================================
+// 10M-Context YaRN RoPE Scaling Planner & `<= 256` Split-K Grid-Overflow Guard
+// ============================================================================
+
+/// Configuration inputs for long-context YaRN RoPE scaling (`@budget(0, 0)`).
+@derive(Eq, Show)
+pub struct YarnRopeConfig {
+    pub factor: f64,
+    pub original_max_position_embeddings: u32,
+    pub target_max_position_embeddings: u32,
+    pub beta_fast: f64 = 32.0,
+    pub beta_slow: f64 = 1.0,
+    pub mscale: f64 = 1.0,
+    pub mscale_all_dim: f64 = 0.0,
+    pub explicit_attention_factor: f64 = 0.0,
+    pub has_mrope_3d: bool = false,
+    pub rope_theta: f64 = 1_000_000.0,
+    pub rotary_dim: u32 = 64u32,
+}
+
+/// Resolved YaRN RoPE plan including `rotary_magnitude` attention temperature and the
+/// `apply_rotary_magnitude_axis0_once` flag preventing 3x cubing across 3D `(T, H, W)` M-RoPE!
+@derive(Copy, Eq, Show)
+pub struct YarnRopePlan {
+    pub enabled: bool,
+    pub factor: f64,
+    pub effective_max_context: u32,
+    pub mscale: f64,
+    pub mscale_all_dim: f64,
+    pub rotary_magnitude: f32,
+    pub apply_rotary_magnitude_axis0_once: bool,
+    pub low_freq_wavelength_dim: f64,
+    pub high_freq_wavelength_dim: f64,
+    pub valid: bool,
+}
+
+/// Exact YaRN attention temperature helper (`1.0 + 0.1 * mscale * ln(scale)` when `scale > 1.0`).
+@inline
+pub fn yarn_get_mscale(scale: f64, mscale: f64) -> f64 {
+    if scale <= 1.0 {
+        return 1.0
+    }
+    1.0 + 0.1 * mscale * std.f64.ln(scale)
+}
+
+@inline
+priv fn yarn_find_correction_dim(
+    num_rotations: f64,
+    rotary_dim: u32,
+    rope_theta: f64,
+    max_pos: u32,
+) -> f64 {
+    if num_rotations <= 0.0 || rope_theta <= 1.0 || max_pos == 0u32 || rotary_dim == 0u32 {
+        return 0.0
+    }
+    let ratio = max_pos.to_f64() / (num_rotations * std.f64.TAU)
+    if ratio <= 0.0 {
+        return 0.0
+    }
+    let raw = (rotary_dim.to_f64() * std.f64.ln(ratio)) / (2.0 * std.f64.ln(rope_theta))
+    let max_dim = (rotary_dim - 1u32).to_f64()
+    if raw < 0.0 {
+        0.0
+    } else if raw > max_dim {
+        max_dim
+    } else {
+        raw
+    }
+}
+
+/// Resolve an exact YaRN `rope_scaling` plan (`@budget(0, 0)`) supporting 10M+ token contexts
+/// (e.g. `40x` over `262,144` native context = `10,485,760` tokens) and 3D M-RoPE axis-0-once
+/// `rotary_magnitude` application!
+@inline
+pub fn plan_yarn_rope(cfg: YarnRopeConfig) -> YarnRopePlan {
+    let orig_ctx = if cfg.original_max_position_embeddings == 0u32 {
+        32_768u32
+    } else {
+        cfg.original_max_position_embeddings
+    }
+    let eff_factor: f64 = if cfg.factor > 1.0 {
+        cfg.factor
+    } else if cfg.target_max_position_embeddings > orig_ctx {
+        cfg.target_max_position_embeddings.to_f64() / orig_ctx.to_f64()
+    } else if cfg.factor > 0.0 {
+        cfg.factor
+    } else {
+        1.0
+    }
+
+    let enabled = std.f64.is_finite(eff_factor) && eff_factor > 1.0
+    let scaled_ctx_f = orig_ctx.to_f64() * (if enabled { eff_factor } else { 1.0 })
+    let scaled_ctx: u32 = if !std.f64.is_finite(scaled_ctx_f) || scaled_ctx_f <= 0.0 {
+        orig_ctx
+    } else if scaled_ctx_f > 2_000_000_000.0 {
+        2_000_000_000u32
+    } else {
+        scaled_ctx_f.to_u32()
+    }
+    let eff_ctx = if cfg.target_max_position_embeddings > scaled_ctx {
+        cfg.target_max_position_embeddings
+    } else {
+        scaled_ctx
+    }
+
+    let mag_f64: f64 = if cfg.explicit_attention_factor > 0.0 {
+        cfg.explicit_attention_factor
+    } else if !enabled {
+        1.0
+    } else if cfg.mscale != 0.0 && cfg.mscale_all_dim != 0.0 {
+        yarn_get_mscale(eff_factor, cfg.mscale) / yarn_get_mscale(eff_factor, cfg.mscale_all_dim)
+    } else if cfg.mscale != 0.0 {
+        yarn_get_mscale(eff_factor, cfg.mscale)
+    } else {
+        yarn_get_mscale(eff_factor, 1.0)
+    }
+    let mag_f32 = mag_f64.to_f32()
+    let valid = std.f64.is_finite(eff_factor)
+        && eff_factor >= 1.0
+        && std.f32.is_finite(mag_f32)
+        && mag_f32 > 0.0f32
+
+    let low_dim = yarn_find_correction_dim(cfg.beta_fast, cfg.rotary_dim, cfg.rope_theta, orig_ctx)
+    let high_dim = yarn_find_correction_dim(cfg.beta_slow, cfg.rotary_dim, cfg.rope_theta, orig_ctx)
+
+    YarnRopePlan {
+        enabled: enabled,
+        factor: eff_factor,
+        effective_max_context: eff_ctx,
+        mscale: cfg.mscale,
+        mscale_all_dim: cfg.mscale_all_dim,
+        rotary_magnitude: if valid { mag_f32 } else { 1.0f32 },
+        apply_rotary_magnitude_axis0_once: cfg.has_mrope_3d && enabled && valid,
+        low_freq_wavelength_dim: low_dim,
+        high_freq_wavelength_dim: high_dim,
+        valid: valid,
+    }
+}
+
+pub const LONGCTX_SPLIT_K_THRESHOLD_TOKENS: u32 = 16_384u32
+pub const LONGCTX_SPLIT_K_MAX_BLOCKS: u32 = 256u32
+pub const METAL_MAX_GRID_DIM_X: u32 = 65_535u32
+
+/// Split-K partition plan bounding `> 16K` long-context decode/verify blocks to `<= 256`
+/// so multi-million-token attention never overflows 65K GPU grids or OOMs scratch buffers.
+@derive(Copy, Eq, Show)
+pub struct LongCtxSplitKPlan {
+    pub kv_len: u32,
+    pub keys_per_block: u32,
+    pub split_k_blocks: u32,
+    pub capped_longctx: bool,
+    pub scratch_bytes_per_head: u64,
+    pub grid_overflow_safe: bool,
+}
+
+@inline
+priv fn next_power_of_two_u32(v: u32) -> u32 {
+    if v <= 1u32 {
+        return 1u32
+    }
+    let p: u32 = 1u32
+    while p < v && p < 1_073_741_824u32 {
+        p = p << 1u32
+    }
+    p
+}
+
+/// Zero-allocation (`@budget(0, 0)`) split-K block planner:
+/// For `kv_len > 16_384`, scales `keys_per_block = max(256, next_pow2(ceil(kv_len / 256)))`
+/// so `split_k_blocks = ceil(kv_len / keys_per_block)` ALWAYS stays `<= 256` through 10M+ tokens!
+@inline
+pub fn plan_longctx_split_k_blocks(
+    kv_len: u32,
+    q_heads: u32,
+    head_dim: u32,
+) -> LongCtxSplitKPlan {
+    let eff_len = if kv_len == 0u32 { 1u32 } else { kv_len }
+    let eff_dim = if head_dim == 0u32 { 128u32 } else { head_dim }
+    let capped_longctx = eff_len > LONGCTX_SPLIT_K_THRESHOLD_TOKENS
+
+    let keys_per_block: u32 = if capped_longctx {
+        let min_kpb = (eff_len + LONGCTX_SPLIT_K_MAX_BLOCKS - 1u32) / LONGCTX_SPLIT_K_MAX_BLOCKS
+        let pow2_kpb = next_power_of_two_u32(min_kpb)
+        if pow2_kpb < 256u32 { 256u32 } else { pow2_kpb }
+    } else if eff_len <= 512u32 || (eff_len <= 2048u32 && q_heads < 32u32) {
+        16u32
+    } else if eff_len <= 2048u32 || (eff_len <= 4096u32 && q_heads < 32u32) {
+        32u32
+    } else if eff_len <= 8192u32 {
+        64u32
+    } else {
+        128u32
+    }
+
+    let blocks = (eff_len + keys_per_block - 1u32) / keys_per_block
+    let final_kpb = if blocks > LONGCTX_SPLIT_K_MAX_BLOCKS {
+        next_power_of_two_u32((eff_len + LONGCTX_SPLIT_K_MAX_BLOCKS - 1u32) / LONGCTX_SPLIT_K_MAX_BLOCKS)
+    } else {
+        keys_per_block
+    }
+    let final_blocks = (eff_len + final_kpb - 1u32) / final_kpb
+    // Per split-K block scratch: `[head_dim * f32] + (max_f32, sum_f32)`
+    let scratch_per_head = final_blocks.to_u64() * (eff_dim.to_u64() * 4u64 + 8u64)
+    let safe = final_blocks >= 1u32
+        && final_blocks <= LONGCTX_SPLIT_K_MAX_BLOCKS
+        && final_blocks <= METAL_MAX_GRID_DIM_X
+
+    LongCtxSplitKPlan {
+        kv_len: eff_len,
+        keys_per_block: final_kpb,
+        split_k_blocks: final_blocks,
+        capped_longctx: capped_longctx,
+        scratch_bytes_per_head: scratch_per_head,
+        grid_overflow_safe: safe,
+    }
+}

@@ -4223,3 +4223,428 @@ test "wave14i2-p3: audio STT/TTS WAV/voices/voice turn, images gen/edit, video g
     assert e1.combined_media_hash != 0u64 && e1.combined_media_hash != e2.combined_media_hash
     assert e1.total_media_tokens >= 784u32
 }
+
+// ============================================================================
+// Wave 16D: No-Think Assistant Prefill, Muse Glimmer Chunk-Invariant Streaming,
+// ReasoningSyntax.Disabled, Chronological Multimodal Digests + 512 MiB Cap,
+// Live SpecDec Multi-Token Burst + Mid-Burst Stop/Repetition Abort & 5-Door Propagation
+// ============================================================================
+
+priv fn run_reasoning_chunk_size(
+    syntax: ReasoningSyntax,
+    chunk_bytes: u64,
+    text: str,
+) -> (str, str) {
+    let p = StreamingReasoningParser.new(syntax, .High, .Enabled, 1024u32, "", [])
+    let raw = std.bytes.of_str(text)
+    let r_out = ""
+    let v_out = ""
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let end = if i + chunk_bytes < raw.len() { i + chunk_bytes } else { raw.len() }
+        let d = p.feed_bytes(raw[i..end])
+        r_out.push(d.reasoning_delta)
+        v_out.push(d.visible_delta)
+        i = end
+    }
+    let fin = p.finish()
+    r_out.push(fin.reasoning_delta)
+    v_out.push(fin.visible_delta)
+    (r_out, v_out)
+}
+
+test "wave16d-p1: no-think assistant prefill, Muse Glimmer chunk-invariant streaming & ReasoningSyntax.Disabled" {
+    // 1. Exact no-think assistant prefill across XML think (`Qwen3`, `DeepSeek`, `MiniCPM5`), `KimiThink`, `Gemma4Thought`, `Disabled`!
+    assert render_no_think_assistant_prefill(.Qwen3Think) == "<think>\n\n</think>\n"
+    assert render_no_think_assistant_prefill(.DeepSeekThink) == "<think>\n\n</think>\n"
+    assert render_no_think_assistant_prefill(.MiniCPM5) == "<think>\n\n</think>\n"
+    assert render_no_think_assistant_prefill(.KimiThink) == "◁think▷\n\n◁/think▷\n"
+    assert render_no_think_assistant_prefill(.Gemma4Thought) == "<|channel>thought\n\n<channel|>\n"
+    assert render_no_think_assistant_prefill(.Disabled) == ""
+
+    // `apply_no_think_assistant_prefill` never double-appends when already present!
+    let base_q = "<|im_start|>assistant\n"
+    let once_q = apply_no_think_assistant_prefill(base_q, .Qwen3Think)
+    assert once_q == "<|im_start|>assistant\n<think>\n\n</think>\n"
+    assert apply_no_think_assistant_prefill(once_q, .Qwen3Think) == once_q
+    assert !prompt_has_implicit_think_open(.Qwen3Think, once_q)
+    let once_k = apply_no_think_assistant_prefill(base_q, .KimiThink)
+    assert once_k.ends_with("◁think▷\n\n◁/think▷\n") && !prompt_has_implicit_think_open(.KimiThink, once_k)
+    let once_g = apply_no_think_assistant_prefill("<start_of_turn>model\n", .Gemma4Thought)
+    assert once_g.ends_with("<|channel>thought\n\n<channel|>\n") && !prompt_has_implicit_think_open(.Gemma4Thought, once_g)
+
+    // `/v1/chat/apply-template` injects exact no-think prefill for `enable_thinking: false` AND `reasoning_effort: "none"`!
+    let st_qwen = HttpServerState.new(HttpServerConfig { model_id: "openbmb/MiniCPM-o-5.5", model_arch: "minicpm5" })
+    let r_tpl_nt = dispatch_http_request(mut st_qwen, make_test_http_req(
+        .Post,
+        "/v1/chat/apply-template",
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"enable_thinking\":false}",
+        [],
+        true,
+    ))
+    assert r_tpl_nt.status == 200u16 && std.text.from_utf8_lossy(r_tpl_nt.body).contains("<think>\\n\\n</think>\\n")
+
+    let st_kimi = HttpServerState.new(HttpServerConfig { model_id: "moonshotai/Kimi-K2.5", model_arch: "kimi" })
+    let r_tpl_kimi = dispatch_http_request(mut st_kimi, make_test_http_req(
+        .Post,
+        "/v1/chat/apply-template",
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"reasoning_effort\":\"none\"}",
+        [],
+        true,
+    ))
+    assert r_tpl_kimi.status == 200u16 && std.text.from_utf8_lossy(r_tpl_kimi.body).contains("◁think▷\\n\\n◁/think▷\\n")
+
+    let st_g4 = HttpServerState.new(HttpServerConfig { model_id: "google/gemma-4-27b-it", model_arch: "gemma4" })
+    let r_tpl_g4 = dispatch_http_request(mut st_g4, make_test_http_req(
+        .Post,
+        "/v1/chat/apply-template",
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"enable_thinking\":false}",
+        [],
+        true,
+    ))
+    assert r_tpl_g4.status == 200u16 && std.text.from_utf8_lossy(r_tpl_g4.body).contains("<|channel>thought\\n\\n<channel|>\\n")
+
+    // Live mock-engine proof: with `enable_thinking: false` + small `max_tokens: 20` on MiniCPM-o-5.5,
+    // prompt ends with `<think>\n\n</think>\n` and visible content arrives on token 1 (NOT 0 visible tokens)!
+    let saw_prefill_no_think = false
+    let st_live_nt = HttpServerState.new(HttpServerConfig {
+        model_id: "openbmb/MiniCPM-o-5.5",
+        model_arch: "minicpm5",
+        prefix_cache_mode: "off",
+    })
+    st_live_nt.attach_live_engine(1601u64)
+    let r_nt_live = dispatch_http_request_with(
+        mut st_live_nt,
+        make_test_http_req(
+            .Post,
+            "/v1/chat/completions",
+            "{\"model\":\"openbmb/MiniCPM-o-5.5\",\"messages\":[{\"role\":\"user\",\"content\":\"Say hi\"}],\"enable_thinking\":false,\"max_tokens\":20}",
+            [],
+            true,
+        ),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 1601u64 },
+            .Prefill { prompt_ids, .. } => {
+                let decoded_prompt = decode_bytes_fallback_all(prompt_ids)
+                if decoded_prompt.ends_with("<think>\n\n</think>\n") {
+                    saw_prefill_no_think = true
+                }
+                // Model sees closed `<think>\n\n</think>\n` and immediately emits visible `'O'` on token 1!
+                .Prefill {
+                    res: LivePrefillResult {
+                        ok: true,
+                        first_token: 79i32, // 'O'
+                        stats: LiveStepTelemetry.zero(),
+                    },
+                }
+            },
+            .Decode { req, .. } => {
+                let out_toks: Vec<i32> = if req.last_token == 79i32 { [75i32] } else { [] } // 'K'
+                .Decode {
+                    res: LiveDecodeResult { ok: true, tokens: out_toks, stats: LiveStepTelemetry.zero() },
+                }
+            },
+            .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+            .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+            .ResetSession { .. } => .Reset { code: 0i32 },
+            .PhysFootprint => .Footprint { bytes: 0u64 },
+        }
+    }
+    assert saw_prefill_no_think
+    assert r_nt_live.status == 200u16 && std.text.from_utf8_lossy(r_nt_live.body).contains("\"content\":\"OK\"")
+
+    // 2. Muse Glimmer chunk-size invariance across 1-byte, 7-byte, and 1000-byte chunks + `<|message|` hold!
+    let muse_sample_1 = " to=self<|message|>step one to=user<|message|>Final answer!<|eom|>"
+    let m1_1 = run_reasoning_chunk_size(.MuseGlimmer, 1u64, muse_sample_1)
+    let m1_7 = run_reasoning_chunk_size(.MuseGlimmer, 7u64, muse_sample_1)
+    let m1_1000 = run_reasoning_chunk_size(.MuseGlimmer, 1000u64, muse_sample_1)
+    assert m1_1 == ("step one", "Final answer!")
+    assert m1_7 == m1_1 && m1_1000 == m1_1
+
+    let muse_sample_2 = "Lead to the path to=self<|message|>deep thought<|eom|> to=user<|message|>Visible reply"
+    let m2_1 = run_reasoning_chunk_size(.MuseGlimmer, 1u64, muse_sample_2)
+    let m2_7 = run_reasoning_chunk_size(.MuseGlimmer, 7u64, muse_sample_2)
+    let m2_1000 = run_reasoning_chunk_size(.MuseGlimmer, 1000u64, muse_sample_2)
+    assert m2_1 == ("deep thought", "Lead to the pathVisible reply")
+    assert m2_7 == m2_1 && m2_1000 == m2_1
+
+    // Explicit `<|message|` trailing-`>` hold under 1-byte streaming (never leaks `>` as content)!
+    let mp_hold = StreamingReasoningParser.new(.MuseGlimmer, .High, .Enabled, 1024u32, "", [])
+    let hd1 = mp_hold.feed(" to=user<|message|")
+    assert hd1.reasoning_delta == "" && hd1.visible_delta == ""
+    let hd2 = mp_hold.feed(">Hello")
+    let hd3 = mp_hold.finish()
+    assert hd2.visible_delta == "Hello" && hd3.visible_delta == "" && !hd2.visible_delta.contains(">")
+
+    // Open `<|message|` right at EOS consumes cleanly on `finish()` without leaking!
+    let mp_eos = StreamingReasoningParser.new(.MuseGlimmer, .High, .Enabled, 1024u32, "", [])
+    let he1 = mp_eos.feed(" to=self<|message|>thought to=user<|message|")
+    let he2 = mp_eos.finish()
+    assert he1.reasoning_delta == "thought" && he2.reasoning_delta == "" && he2.visible_delta == ""
+
+    // 3. Explicit empty reasoning-parser stamp (`ReasoningSyntax.Disabled`): never auto-detects or strips `<think>`!
+    assert resolve_reasoning_syntax_with_stamp(.Some(""), "qwen3", "Qwen/Qwen3-32B") == .Disabled
+    assert resolve_reasoning_syntax_with_stamp(.Some("   "), "deepseek", "deepseek-ai/DeepSeek-R1") == .Disabled
+    assert resolve_reasoning_syntax_with_stamp(.Some("disabled"), "minicpm5", "openbmb/MiniCPM-o-5.5") == .Disabled
+    assert resolve_reasoning_syntax_with_stamp(.Some("none"), "kimi", "moonshotai/Kimi-K2.5") == .Disabled
+    assert resolve_reasoning_syntax_with_stamp(.Some("glm_think_block"), "glm5", "zai/GLM-5.3") == .GlmThink
+    // Unrecognized vendor stamp degrades gracefully to model auto-detection instead of silencing reasoning!
+    assert resolve_reasoning_syntax_with_stamp(.Some("unknown_vendor_parser_v9"), "qwen3", "Qwen/Qwen3-32B") == .Qwen3Think
+
+    let dis_p = StreamingReasoningParser.new(.Disabled, .Medium, .Enabled, 1024u32, "", ["STOP"])
+    let dd1 = dis_p.feed("<think>keep me</think> and visible STOP trailing")
+    let dd2 = dis_p.finish()
+    assert dd1.reasoning_delta == "" && dd2.reasoning_delta == ""
+    assert dd1.visible_delta == "<think>keep me</think> and visible " && dd1.stopped_by_sequence
+
+    // Server with explicit empty stamp `.Some("")` neither strips `<think>` nor injects no-think prefill!
+    let st_dis = HttpServerState.new(HttpServerConfig {
+        model_id: "Qwen/Qwen3-32B",
+        model_arch: "qwen3",
+        prefix_cache_mode: "off",
+        reasoning_parser_stamp: .Some(""),
+    })
+    let r_tpl_dis = dispatch_http_request(mut st_dis, make_test_http_req(
+        .Post,
+        "/v1/chat/apply-template",
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"enable_thinking\":false}",
+        [],
+        true,
+    ))
+    assert r_tpl_dis.status == 200u16 && !std.text.from_utf8_lossy(r_tpl_dis.body).contains("<think>")
+}
+
+test "wave16d-p2: chronological alternating multimodal digest non-collision & 512 MiB body limit (512 MiB + 1 -> 413)" {
+    // 1. Chronological alternating `[img0, aud0, img1, aud1, vid0]` vs bucketed `[img0, img1, aud0, aud1, vid0]`!
+    let turn1_json = "{\"messages\":[{\"role\":\"user\",\"content\":[{\"image_url\":{\"url\":\"data:image/png;base64,SU1HXzA=\"}},{\"input_audio\":{\"data\":\"QVVEUDA=\",\"format\":\"wav\"}}]}]}"
+    let turn2_alt_json = "{\"messages\":[{\"role\":\"user\",\"content\":[{\"image_url\":{\"url\":\"data:image/png;base64,SU1HXzA=\"}},{\"input_audio\":{\"data\":\"QVVEUDA=\",\"format\":\"wav\"}}]},{\"role\":\"user\",\"content\":[{\"image_url\":{\"url\":\"data:image/png;base64,SU1HXzE=\"}},{\"input_audio\":{\"data\":\"QVVEUDE=\",\"format\":\"wav\"}},{\"video_url\":{\"url\":\"data:video/mp4;base64,VklEXzA=\"}}]}]}"
+    let turn2_bkt_json = "{\"messages\":[{\"role\":\"user\",\"content\":[{\"image_url\":{\"url\":\"data:image/png;base64,SU1HXzA=\"}},{\"image_url\":{\"url\":\"data:image/png;base64,SU1HXzE=\"}},{\"input_audio\":{\"data\":\"QVVEUDA=\",\"format\":\"wav\"}},{\"input_audio\":{\"data\":\"QVVEUDE=\",\"format\":\"wav\"}},{\"video_url\":{\"url\":\"data:video/mp4;base64,VklEXzA=\"}}]}]}"
+
+    let .Ok(e_t1) = extract_multimodal_envelope(std.bytes.of_str(turn1_json)) else { assert false; return }
+    let .Ok(e_alt) = extract_multimodal_envelope(std.bytes.of_str(turn2_alt_json)) else { assert false; return }
+    let .Ok(e_bkt) = extract_multimodal_envelope(std.bytes.of_str(turn2_bkt_json)) else { assert false; return }
+
+    assert e_t1.prefix_digests.len() == 2u64 && e_alt.prefix_digests.len() == 5u64 && e_bkt.prefix_digests.len() == 5u64
+    // Exact chronological prefix match across multi-turn alternating agent turns!
+    assert e_t1.prefix_digests[0] == e_alt.prefix_digests[0]
+    assert e_t1.prefix_digests[1] == e_alt.prefix_digests[1]
+    assert e_alt.attachments[0].modality_tag == 1u8 && e_alt.attachments[1].modality_tag == 2u8
+    assert e_alt.attachments[2].modality_tag == 1u8 && e_alt.attachments[3].modality_tag == 2u8 && e_alt.attachments[4].modality_tag == 3u8
+    // Alternating vs bucket-grouped MUST NOT collide!
+    assert e_alt.prefix_digests[1] != e_bkt.prefix_digests[1]
+    assert e_alt.combined_media_hash != e_bkt.combined_media_hash
+
+    // 2. `512 MiB` body cap verification (`536_870_912` accepted; `536_870_913` -> HTTP `413 Payload Too Large`)!
+    assert MAX_HTTP_BODY_BYTES == 536_870_912u64
+    let cfg_def = HttpServerConfig {}
+    assert cfg_def.max_request_body_bytes == 536_870_912u64
+
+    // Exact 512 MiB (`0x20000000`) chunk header passes limit check (waits for bytes); `512 MiB + 1` (`0x20000001`) fails!
+    assert chunked_body_is_complete("20000000\r\n") == .Ok(false)
+    assert chunked_body_is_complete("20000001\r\n").is_err()
+
+    // Loopback TCP `512 MiB + 1` Content-Length rejected immediately with HTTP `413 Payload Too Large`!
+    let st_512 = HttpServerState.new(HttpServerConfig { model_id: "w16d-512m" })
+    provide { std.sys.Net.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        let port = std.sys.Net.local_port(listener) catch { e => { std.sys.Net.close_quiet(move listener); fail e } }
+        let cli = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { e => { std.sys.Net.close_quiet(move listener); fail e } }
+        let over_hdr: [u8] = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 536870913\r\n\r\n{}"
+        std.sys.Net.send(cli, over_hdr) catch { e => { std.sys.Net.close_quiet(move cli); std.sys.Net.close_quiet(move listener); fail e } }
+        let peer = std.sys.Net.accept(listener) catch { e => { std.sys.Net.close_quiet(move cli); std.sys.Net.close_quiet(move listener); fail e } }
+        serve_single_tcp_connection(move peer, mut st_512, true) catch { e => { std.sys.Net.close_quiet(move cli); std.sys.Net.close_quiet(move listener); fail e } }
+        let raw_r = recv_all_loopback(cli) catch { e => { std.sys.Net.close_quiet(move cli); std.sys.Net.close_quiet(move listener); fail e } }
+        std.sys.Net.close_quiet(move cli)
+        std.sys.Net.close_quiet(move listener)
+        let r_txt = std.text.from_utf8_lossy(raw_r)
+        assert r_txt.starts_with("HTTP/1.1 413 Payload Too Large\r\n") && r_txt.contains("512 MiB")
+    }
+}
+
+test "wave16d-p3: live multi-token SpecDec burst, mid-burst stop_sequence truncation, RepetitionLoopDetector TCP SSE abort & 5-door param propagation" {
+    // Build compact BPE vocab for clean SpecDec burst, stop-sequence, and repetition-loop tokens!
+    let tok_json: [u8] = "{\"model\":{\"type\":\"BPE\",\"unk_token\":\"<unk>\",\"ignore_merges\":false,\"vocab\":{\"<unk>\":0,\"hi\":1,\"A\":10,\"B\":11,\"C\":12,\"D\":13,\"E\":14,\"STOP\":15,\"LEAK\":16,\"X\":17,\"Y\":18},\"merges\":[]},\"added_tokens\":[{\"id\":99,\"content\":\"<|im_end|>\",\"special\":true}],\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false},\"decoder\":{\"type\":\"ByteLevel\"}}"
+
+    // 1. Live TCP SSE: 4-token SpecDec burst in 1 `Decode` call (requesting `max_out_tokens == 16`)!
+    let .Ok(tok1) = parse_tokenizer_json(tok_json) else { assert false; return }
+    let st_burst = HttpServerState.new(HttpServerConfig { model_id: "qwen3-spec", model_arch: "qwen3", prefix_cache_mode: "off" })
+    st_burst.attach_live_engine(1610u64)
+    st_burst.attach_tokenizer(move tok1)
+    let decode_calls: u32 = 0u32
+    let saw_burst_cap_16 = false
+
+    provide { std.sys.Net.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        let port = std.sys.Net.local_port(listener) catch { e => { std.sys.Net.close_quiet(move listener); fail e } }
+
+        // (a) 4-token SpecDec burst in ONE `Decode` call -> all 4 tokens stream incrementally over TCP SSE!
+        let c1 = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { e => { std.sys.Net.close_quiet(move listener); fail e } }
+        let p1 = "{\"model\":\"qwen3-spec\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"enable_thinking\":false,\"stream\":true,\"max_tokens\":32}"
+        let w1 = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${p1.len()}\r\n\r\n${p1}"
+        std.sys.Net.send(c1, std.bytes.of_str(w1)) catch { e => { std.sys.Net.close_quiet(move c1); std.sys.Net.close_quiet(move listener); fail e } }
+        let peer1 = std.sys.Net.accept(listener) catch { e => { std.sys.Net.close_quiet(move c1); std.sys.Net.close_quiet(move listener); fail e } }
+        serve_single_tcp_connection_with(move peer1, mut st_burst, true) { cmd =>
+            match cmd {
+                .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 1610u64 },
+                .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 10i32, stats: LiveStepTelemetry.zero() } },
+                .Decode { req, .. } => {
+                    decode_calls += 1u32
+                    if req.max_out_tokens == 16u32 { saw_burst_cap_16 = true }
+                    // Single Decode call emits 4 accepted SpecDec tokens + EOS!
+                    .Decode {
+                        res: LiveDecodeResult {
+                            ok: true,
+                            tokens: [11i32, 12i32, 13i32, 14i32, 99i32],
+                            stats: LiveStepTelemetry {
+                                emitted_count: 5u32,
+                                specdec_accepted: 4u32,
+                                prefix_hit_tokens: 0u32,
+                                status_code: 0i32,
+                                ttft_or_step_us: 12.0,
+                                phys_footprint_bytes: 0u64,
+                                kv_bytes_resident: 4096u64,
+                                ssd_read_bytes: 0u64,
+                                ssd_write_bytes: 0u64,
+                                total_tokens_in_ctx: 10u64,
+                            },
+                        },
+                    }
+                },
+                .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+                .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+                .ResetSession { .. } => .Reset { code: 0i32 },
+                .PhysFootprint => .Footprint { bytes: 0u64 },
+            }
+        } catch { e => { std.sys.Net.close_quiet(move c1); std.sys.Net.close_quiet(move listener); fail e } }
+        let r1 = recv_all_loopback(c1) catch { e => { std.sys.Net.close_quiet(move c1); std.sys.Net.close_quiet(move listener); fail e } }
+        std.sys.Net.close_quiet(move c1)
+        let s1 = std.text.from_utf8_lossy(r1)
+        assert decode_calls == 1u32 && saw_burst_cap_16
+        assert s1.contains("\"content\":\"A\"") && s1.contains("\"content\":\"B\"") && s1.contains("\"content\":\"C\"")
+        assert s1.contains("\"content\":\"D\"") && s1.contains("\"content\":\"E\"") && s1.contains("data: [DONE]\n\n")
+
+        // (b) Mid-burst `stop_sequence` truncation over real TCP SSE (`[B, STOP, LEAK, E]` -> stops cleanly before `STOP`, ZERO `LEAK`!)
+        let c2 = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { e => { std.sys.Net.close_quiet(move listener); fail e } }
+        let p2 = "{\"model\":\"qwen3-spec\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"enable_thinking\":false,\"stop\":[\"STOP\"],\"stream\":true,\"max_tokens\":32}"
+        let w2 = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${p2.len()}\r\n\r\n${p2}"
+        std.sys.Net.send(c2, std.bytes.of_str(w2)) catch { e => { std.sys.Net.close_quiet(move c2); std.sys.Net.close_quiet(move listener); fail e } }
+        let peer2 = std.sys.Net.accept(listener) catch { e => { std.sys.Net.close_quiet(move c2); std.sys.Net.close_quiet(move listener); fail e } }
+        serve_single_tcp_connection_with(move peer2, mut st_burst, true) { cmd =>
+            match cmd {
+                .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 1610u64 },
+                .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 10i32, stats: LiveStepTelemetry.zero() } },
+                .Decode { .. } => .Decode {
+                    res: LiveDecodeResult {
+                        ok: true,
+                        tokens: [11i32, 15i32, 16i32, 14i32], // B, STOP, LEAK, E
+                        stats: LiveStepTelemetry.zero(),
+                    },
+                },
+                .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+                .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+                .ResetSession { .. } => .Reset { code: 0i32 },
+                .PhysFootprint => .Footprint { bytes: 0u64 },
+            }
+        } catch { e => { std.sys.Net.close_quiet(move c2); std.sys.Net.close_quiet(move listener); fail e } }
+        let r2 = recv_all_loopback(c2) catch { e => { std.sys.Net.close_quiet(move c2); std.sys.Net.close_quiet(move listener); fail e } }
+        std.sys.Net.close_quiet(move c2)
+        let s2 = std.text.from_utf8_lossy(r2)
+        assert s2.contains("\"content\":\"A\"") && s2.contains("\"content\":\"B\"")
+        assert !s2.contains("STOP") && !s2.contains("LEAK")
+        assert s2.contains("\"finish_reason\":\"stop\"") && s2.contains("data: [DONE]\n\n")
+
+        // (c) `RepetitionLoopDetector` abort over real TCP SSE inside 4-token SpecDec bursts!
+        let rep_calls: u32 = 0u32
+        let c3 = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { e => { std.sys.Net.close_quiet(move listener); fail e } }
+        let p3 = "{\"model\":\"qwen3-spec\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"enable_thinking\":false,\"stream\":true,\"max_tokens\":512}"
+        let w3 = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${p3.len()}\r\n\r\n${p3}"
+        std.sys.Net.send(c3, std.bytes.of_str(w3)) catch { e => { std.sys.Net.close_quiet(move c3); std.sys.Net.close_quiet(move listener); fail e } }
+        let peer3 = std.sys.Net.accept(listener) catch { e => { std.sys.Net.close_quiet(move c3); std.sys.Net.close_quiet(move listener); fail e } }
+        serve_single_tcp_connection_with(move peer3, mut st_burst, true) { cmd =>
+            match cmd {
+                .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 1610u64 },
+                .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 17i32, stats: LiveStepTelemetry.zero() } },
+                .Decode { .. } => {
+                    rep_calls += 1u32
+                    // Degenerate period-2 loop (`X, Y, X, Y`) emitted in 4-token bursts!
+                    .Decode {
+                        res: LiveDecodeResult {
+                            ok: true,
+                            tokens: [18i32, 17i32, 18i32, 17i32],
+                            stats: LiveStepTelemetry.zero(),
+                        },
+                    }
+                },
+                .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+                .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+                .ResetSession { .. } => .Reset { code: 0i32 },
+                .PhysFootprint => .Footprint { bytes: 0u64 },
+            }
+        } catch { e => { std.sys.Net.close_quiet(move c3); std.sys.Net.close_quiet(move listener); fail e } }
+        let r3 = recv_all_loopback(c3) catch { e => { std.sys.Net.close_quiet(move c3); std.sys.Net.close_quiet(move listener); fail e } }
+        std.sys.Net.close_quiet(move c3)
+        std.sys.Net.close_quiet(move listener)
+        let s3 = std.text.from_utf8_lossy(r3)
+        // Must abort right after Tier-1 detects the 128-token cycle (~32 4-token bursts), NOT run all 512 tokens!
+        assert rep_calls < 45u32
+        assert s3.contains("\"finish_reason\":\"stop\"") && s3.contains("data: [DONE]\n\n")
+    }
+
+    // 2. Full parameter propagation (`temperature`, `top_p`, `top_k`, `seed`, `stop_sequences`,
+    //    `response_format` json_schema, penalties, `enable_thinking`) across ALL 5 doors!
+    let doors: Vec<(str, str)> = [
+        ("/v1/chat/completions", "{\"model\":\"qwen3-5d\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"temperature\":0.75,\"top_p\":0.85,\"top_k\":40,\"seed\":1337,\"repetition_penalty\":1.15,\"frequency_penalty\":0.25,\"presence_penalty\":0.5,\"stop\":[\"STOP\"],\"enable_thinking\":false,\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"s\",\"schema\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"string\"}}}}},\"max_tokens\":32}"),
+        ("/v1/completions", "{\"model\":\"qwen3-5d\",\"prompt\":\"hi\",\"temperature\":0.75,\"top_p\":0.85,\"top_k\":40,\"seed\":1337,\"repetition_penalty\":1.15,\"frequency_penalty\":0.25,\"presence_penalty\":0.5,\"stop\":[\"STOP\"],\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"s\",\"schema\":{\"type\":\"object\"}}},\"max_tokens\":32}"),
+        ("/v1/responses", "{\"model\":\"qwen3-5d\",\"input\":\"hi\",\"temperature\":0.75,\"top_p\":0.85,\"top_k\":40,\"seed\":1337,\"repetition_penalty\":1.15,\"frequency_penalty\":0.25,\"presence_penalty\":0.5,\"stop\":[\"STOP\"],\"reasoning\":{\"effort\":\"none\"},\"text\":{\"format\":{\"type\":\"json_schema\",\"schema\":{\"type\":\"object\"}}},\"max_tokens\":32}"),
+        ("/v1/messages", "{\"model\":\"qwen3-5d\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"temperature\":0.75,\"top_p\":0.85,\"top_k\":40,\"seed\":1337,\"repetition_penalty\":1.15,\"frequency_penalty\":0.25,\"presence_penalty\":0.5,\"stop_sequences\":[\"STOP\"],\"thinking\":{\"type\":\"disabled\"},\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"s\",\"schema\":{\"type\":\"object\"}}},\"max_tokens\":32}"),
+        ("/api/chat", "{\"model\":\"qwen3-5d\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"think\":false,\"format\":{\"type\":\"object\"},\"options\":{\"temperature\":0.75,\"top_p\":0.85,\"top_k\":40,\"seed\":1337,\"repeat_penalty\":1.15,\"frequency_penalty\":0.25,\"presence_penalty\":0.5,\"stop\":[\"STOP\"],\"num_predict\":32},\"stream\":false}"),
+    ]
+
+    let .Ok(tok5) = parse_tokenizer_json(tok_json) else { assert false; return }
+    let st5 = HttpServerState.new(HttpServerConfig { model_id: "qwen3-5d", model_arch: "qwen3", prefix_cache_mode: "off" })
+    st5.attach_live_engine(1655u64)
+    st5.attach_tokenizer(move tok5)
+
+    for (path, payload) in doors {
+        let verified_req = false
+        let resp = dispatch_http_request_with(
+            mut st5,
+            make_test_http_req(.Post, path, payload, [], true),
+        ) { cmd =>
+            match cmd {
+                .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 1655u64 },
+                .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 10i32, stats: LiveStepTelemetry.zero() } },
+                .Decode { req, .. } => {
+                    if std.f64.abs(req.temperature.to_f64() - 0.75) < 1.0e-4
+                        && std.f64.abs(req.top_p.to_f64() - 0.85) < 1.0e-4
+                        && req.top_k == 40u32
+                        && req.rng_seed == 1337u64
+                        && req.max_out_tokens == 16u32
+                        && std.f64.abs(req.repetition_penalty.to_f64() - 1.15) < 1.0e-3
+                        && std.f64.abs(req.frequency_penalty.to_f64() - 0.25) < 1.0e-3
+                        && std.f64.abs(req.presence_penalty.to_f64() - 0.50) < 1.0e-3
+                        && req.response_format_kind == .JsonSchemaFsm
+                    {
+                        verified_req = true
+                    }
+                    .Decode {
+                        res: LiveDecodeResult {
+                            ok: true,
+                            tokens: [11i32, 15i32, 16i32], // B, STOP, LEAK -> stop must truncate!
+                            stats: LiveStepTelemetry.zero(),
+                        },
+                    }
+                },
+                .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+                .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+                .ResetSession { .. } => .Reset { code: 0i32 },
+                .PhysFootprint => .Footprint { bytes: 0u64 },
+            }
+        }
+        assert resp.status == 200u16
+        assert verified_req
+        let body_s = std.text.from_utf8_lossy(resp.body)
+        assert body_s.contains("AB") && !body_s.contains("STOP") && !body_s.contains("LEAK")
+    }
+}
