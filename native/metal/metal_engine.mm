@@ -14234,7 +14234,7 @@ kernel void be_m5_nax_bf16_coop(
             const float cfg_swiglu_limit = (float)cfg->f64("swiglu_limit", 0.0);
             const uint32_t swa_num_qh = (uint32_t)cfg->i64("swa_num_attention_heads", is_hy41 ? 64 : QH);
             const uint32_t hy_lat_dim = (uint32_t)cfg->i64("routed_expert_hidden_size", 0);
-            const bool cfg_rope_inter = cfg->boolean("rope_interleave", cfg->boolean("mrope_interleaved", mt == "deepseek_v2" || mt == "deepseek_v3" || mt == "glm4_moe_lite"));
+            const bool cfg_rope_inter = cfg->boolean("rope_interleave", cfg->boolean("mrope_interleaved", mt == "deepseek_v2" || mt == "deepseek_v3" || mt == "glm4_moe_lite" || is_hy41 || is_ling33));
             const bool cfg_kda_safe = cfg->boolean("kda_safe_gate", true);
             const float cfg_kda_lb = (float)cfg->f64("kda_lower_bound", -5.0);
             const uint32_t cfg_kda_ck = (uint32_t)cfg->i64("short_conv_kernel_size", 4);
@@ -14379,7 +14379,7 @@ kernel void be_m5_nax_bf16_coop(
             double ffn_clamp_thr = cfg->f64("ffn_clamp_threshold", 0.0);
             is_muse = (mt == "muse_glimmer" || mt == "muse_glimmer_text");
             embed_rmsnorm = is_muse;
-            bool is_qwen35 = (mt == "qwen3_5" || mt == "qwen3_5_text" || mt == "qwen3_5_moe" ||
+            bool is_qwen35 = (mt == "qwen3_5" || mt == "qwen3_5_text" || mt == "qwen3_5_moe" || mt == "qwen3_5_moe_text" ||
                               mt == "minicpmo" || mt == "minicpmv4_7" || tmt == "qwen3_5_text" || tmt == "qwen3_5_moe_text");
             bool is_qwen4 = (mt == "qwen4_moe" || mt == "qwen4_moe_text" || mt == "qwen4_exp" || mt == "qwen4_exp_text" || mt == "qwen4_vl");
             if (hc_count == 0u) hc_count = (uint32_t)cfg->i64("hc_count", 0);
@@ -14530,7 +14530,7 @@ kernel void be_m5_nax_bf16_coop(
                     if (be_ple_match_shard_key(kn.c_str(), nullptr) ||
                         kn.find(".ple.ngram_embedding.") != std::string::npos ||
                         kn.find(".engram_layer.multi_head_embedding.") != std::string::npos ||
-                        (kn.find(".ple.") != std::string::npos && kn.find(".shards.") != std::string::npos)) {
+                        (kn.find(".ple.") != std::string::npos && (kn.find(".shards.") != std::string::npos || kn.find(".shard_") != std::string::npos))) {
                         est_ple += kv.second.len;
                     }
                 }
@@ -14909,10 +14909,15 @@ kernel void be_m5_nax_bf16_coop(
                         dst.resize(it->second.len / 8);
                         g_mtl_fds.read_at(it->second.file, it->second.off, dst.data(), it->second.len);
                     };
+                    /* The makers' files keep the three hash tables one level down, next to the n-gram embedding. */
+                    const std::string pe = pp + ".ple_embedding";
                     rd_i64_vec(pp + ".layer_multipliers", pl.mults);
+                    if (pl.mults.empty()) rd_i64_vec(pe + ".layer_multipliers", pl.mults);
                     rd_i64_vec(pp + ".ngram_heads_offsets", pl.offsets);
+                    if (pl.offsets.empty()) rd_i64_vec(pe + ".ngram_heads_offsets", pl.offsets);
                     if (pl.offsets.empty()) rd_i64_vec(pp + ".head_offsets", pl.offsets);
                     rd_i64_vec(pp + ".ngram_heads_vocab_sizes", pl.sizes);
+                    if (pl.sizes.empty()) rd_i64_vec(pe + ".ngram_heads_vocab_sizes", pl.sizes);
                     if (pl.sizes.empty()) rd_i64_vec(pp + ".head_vocab_sizes", pl.sizes);
                     load_mtl_matrix(dev, ts, pp + ".key_proj",   hc_count * H, pl.ple_dim, pl.key_proj, tot_bytes, 0u, false);
                     load_mtl_matrix(dev, ts, pp + ".value_proj", H,            pl.ple_dim, pl.val_proj, tot_bytes, 0u, false);
@@ -14927,8 +14932,9 @@ kernel void be_m5_nax_bf16_coop(
                     pl.conv_st = [dev newBufferWithLength:c_hist * max_batch options:MTLResourceStorageModeShared];
                     memset([pl.conv_st contents], 0, c_hist * max_batch);
                     const std::string li_s = std::to_string(li);
-                    const std::string ple_shard_prefs[6] = {
+                    const std::string ple_shard_prefs[7] = {
                         pp + ".ngram_embedding.shards.",
+                        pp + ".ple_embedding.ngram_embedding.shard_", /* the makers' own name */
                         pp + ".ple_embedding.ngram_embedding.shards.",
                         mpref + "ple_embedding.ngram_embedding.shards.",
                         "language_model.model.layers." + li_s + ".ple.ple_embedding.ngram_embedding.shards.",
@@ -15004,6 +15010,7 @@ kernel void be_m5_nax_bf16_coop(
                         pl.shards.push_back(std::move(psh));
                     }
                     pl.active = (!pl.shards.empty() && !pl.mults.empty() && !pl.sizes.empty() && pl.conv_w != nil);
+                    if (!pl.active) fprintf(stderr, "WARNING: layer %u has n-gram (PLE) weights but its tables are missing or have unknown names; it runs without them\n", li);
                     pl.vram_all_ready = pl.active;
                     for (const auto& psh : pl.shards) if (!psh.res_w) { pl.vram_all_ready = false; break; }
                     if (pl.active && !pl.vram_all_ready) ssd_ple_layers.push_back(li);
