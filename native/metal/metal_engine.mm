@@ -7754,8 +7754,9 @@ struct MetalLayer {
     MetalMatrix qsa_qk;
     id<MTLBuffer> qsa_qn = nil, qsa_kn = nil, qsa_k_cache = nil;
     uint32_t qsa_budget = 0, qsa_comp = 4, qsa_hd = 128, qsa_nh = 4, qsa_kvh = 1, qsa_rdim = 32;
-    /* One token row per index head: its raw key, then its share of the finished block's pooled key */
-    uint32_t qsa_k_stride() const { return qsa_hd + (qsa_hd + qsa_comp - 1u) / qsa_comp; }
+    /* One token row per index head: its raw key, then its share of the finished block's pooled key, rounded up to the 4 values
+     * the scoring reads at once */
+    uint32_t qsa_k_stride() const { return qsa_hd + (((qsa_hd + qsa_comp - 1u) / qsa_comp + 3u) & ~3u); }
     size_t   qsa_row_bytes() const { return (size_t)qsa_kvh * qsa_k_stride() * 2u; }
 
     id<MTLBuffer> k_cache = nil, v_cache = nil, k_scale = nil, v_scale = nil;
@@ -17754,7 +17755,8 @@ kernel void be_m5_nax_bf16_coop(
                         ly.qsa_hd     = cfg_qsa_hd;
                         ly.qsa_nh     = cfg_qsa_nh;
                         ly.qsa_kvh    = cfg_qsa_kvh;
-                        ly.qsa_rdim   = std::max<uint32_t>(2u, std::min(ly.qsa_hd, (uint32_t)llround((double)ly.qsa_hd * (double)prf)));
+                        /* The index keys turn with the attention's own cos/sin, so the count comes from its head width */
+                        ly.qsa_rdim   = std::max<uint32_t>(2u, std::min(ly.qsa_hd, (uint32_t)llround((double)HD * (double)prf)));
                         load_mtl_matrix(dev, ts, lp + ".self_attn.indexer.index_qk_proj", (ly.qsa_nh + ly.qsa_kvh) * ly.qsa_hd, H, ly.qsa_qk, tot_bytes);
                         ly.qsa_qn = load_vec_f32_mtl(dev, ts, lp + ".self_attn.indexer.q_layernorm.weight", tot_bytes);
                         ly.qsa_kn = load_vec_f32_mtl(dev, ts, lp + ".self_attn.indexer.k_layernorm.weight", tot_bytes);
@@ -20473,6 +20475,19 @@ kernel void be_m5_qmm_nax_64x64(
         } prof_pf, prof_dec;
         MetalProfAcc* cur_prof = &prof_pf;
         bool g_use_conc = false;
+        /* Qwen4 QSA: pool again every block that ends in the last 64 tokens before `from`, or in [from, to) */
+        auto enc_qsa_pool = [&](id<MTLComputeCommandEncoder> enc, const MetalLayer& ly, uint32_t slot, uint32_t from, uint32_t to) -> bool {
+            const uint32_t b0 = (from > 64u ? from - 64u : 0u) / ly.qsa_comp, b1 = to / ly.qsa_comp;
+            if (b1 <= b0) return false;
+            struct { uint32_t b0, n, n_kh, hd, rdim, comp, kst; float eps; uint32_t uo; float th, sc, msc; } qbp = {
+                b0, b1 - b0, ly.qsa_kvh, ly.qsa_hd, ly.qsa_rdim, ly.qsa_comp, ly.qsa_k_stride(), eps, unit_off, ly.rope_theta, ly.rope_scale, ly.rope_mscale
+            };
+            [enc setComputePipelineState:nax_eng.p_qsa_pool_blocks];
+            [enc setBuffer:ly.qsa_k_cache offset:(NSUInteger)((size_t)slot * max_seq * ly.qsa_row_bytes()) atIndex:0]; [enc setBuffer:ly.qsa_kn offset:0 atIndex:1];
+            [enc setBytes:&qbp length:sizeof(qbp) atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake(b1 - b0, ly.qsa_kvh, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            return true;
+        };
         auto conc_barrier = [&](id<MTLComputeCommandEncoder> enc) {
             if (g_use_conc) {
                 [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
@@ -24084,16 +24099,7 @@ kernel void be_m5_qmm_nax_64x64(
                         /* Pool the blocks these rows finish. The last 64 tokens are pooled again each time: a rejected draft
                          * may have finished one of them, and a committed tree path moves raw keys without pooling. */
                         for (const auto& r : qsa_runs) {
-                            const uint32_t b0 = (r.pos > 64u ? r.pos - 64u : 0u) / ly.qsa_comp;
-                            const uint32_t b1 = (r.pos + (is_tree ? 0u : r.n)) / ly.qsa_comp;
-                            if (b1 <= b0) continue;
-                            struct { uint32_t b0, n, n_kh, hd, rdim, comp, kst; float eps; uint32_t uo; float th, sc, msc; } qbp = {
-                                b0, b1 - b0, ly.qsa_kvh, ly.qsa_hd, ly.qsa_rdim, ly.qsa_comp, k_st, eps, unit_off, ly.rope_theta, ly.rope_scale, ly.rope_mscale
-                            };
-                            [enc setComputePipelineState:nax_eng.p_qsa_pool_blocks];
-                            [enc setBuffer:ly.qsa_k_cache offset:qsa_k_off(r.slot) atIndex:0]; [enc setBuffer:ly.qsa_kn offset:0 atIndex:1];
-                            [enc setBytes:&qbp length:sizeof(qbp) atIndex:2];
-                            [enc dispatchThreadgroups:MTLSizeMake(b1 - b0, ly.qsa_kvh, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)]; cnt_disp();
+                            if (enc_qsa_pool(enc, ly, r.slot, r.pos, r.pos + (is_tree ? 0u : r.n))) cnt_disp();
                         }
                         conc_barrier(enc);
                     }
@@ -24123,23 +24129,26 @@ kernel void be_m5_qmm_nax_64x64(
                         return;
                     }
                     const bool qsa_ready = qsa_past_budget && nax_eng.p_sdpa_q8_qsa_sparse && b_qsa_scores && b_qsa_sel && b_qsa_cnt;
-                    /* Reading (M >= 17): every row picks its own blocks, as in writing */
-                    const uint32_t qsa_gqa = (l_kvh > 0u) ? (QH / l_kvh) : 1u;
-                    const bool qsa_read = qsa_ready && !is_batch && !is_tree && M >= 17u && l_hd <= 256u && (l_hd & 31u) == 0u && nax_eng.p_sdpa_q8_qsa_rows != nil;
-                    const bool use_qsa_sparse = qsa_ready && !qsa_read && (kv_cache_mode == BE_KV_INT8) && (M <= sdpa_max_m);
-                    const bool has_ag = ly.fused_q_gate || (ly.agate.kind != 0 && ly.gate_mode != 2u);
-                    const uint32_t has_sk = ly.attn_sinks ? 1u : 0u;
-                    id<MTLBuffer> sk_buf = ly.attn_sinks ? ly.attn_sinks : b_dummy;
-                    struct { uint32_t M, sp, qh, kvh, hd; float sc, cap; uint32_t win, hg, hs; } sp = {
-                        M, start_pos, QH, l_kvh, l_hd, l_attn_sc, attn_softcap, ly.window, has_ag ? 1u : 0u, has_sk
-                    };
-                    const bool can_tier_a_fa = (!is_tree && !use_qsa_sparse) && (M >= 17u) && (l_hd == 64u || l_hd == 128u || l_hd == 256u || l_hd == 512u) &&
+                    const bool fa_ok = !is_tree && (M >= 17u) && (l_hd == 64u || l_hd == 128u || l_hd == 256u || l_hd == 512u) &&
                                                ((nax_eng.has_m5_nax && b_q_half != nil &&
                                                  ((l_hd == 64u && nax_eng.p_nax_fa_d64) || (l_hd == 128u && nax_eng.p_nax_fa_d128) ||
                                                   (l_hd == 256u && nax_eng.p_nax_fa_d256) || (l_hd == 512u && nax_eng.p_nax_fa_d512))) ||
                                                 (!nax_eng.has_m5_nax &&
                                                  ((l_hd == 512u && nax_eng.p_m3_sdpa_q8_mma_d512 != nil) ||
                                                   (l_hd != 512u && nax_eng.p_m3_sdpa_q8_mma != nil))));
+                    /* Reading (M >= 17): every row picks its own blocks, as in writing. Any head width FlashAttention takes, and every width
+                     * with INT8 K/V, which needs no unpacking first. */
+                    const uint32_t qsa_gqa = (l_kvh > 0u) ? (QH / l_kvh) : 1u;
+                    const bool qsa_read = qsa_ready && !is_batch && !is_tree && M >= 17u && (fa_ok || kv_cache_mode == BE_KV_INT8);
+                    const bool qsa_rows = l_hd <= 256u && (l_hd & 31u) == 0u && nax_eng.p_sdpa_q8_qsa_rows != nil;
+                    const bool use_qsa_sparse = qsa_ready && !qsa_read && (kv_cache_mode == BE_KV_INT8) && (M <= sdpa_max_m);
+                    const bool can_tier_a_fa = !use_qsa_sparse && (fa_ok || qsa_read);
+                    const bool has_ag = ly.fused_q_gate || (ly.agate.kind != 0 && ly.gate_mode != 2u);
+                    const uint32_t has_sk = ly.attn_sinks ? 1u : 0u;
+                    id<MTLBuffer> sk_buf = ly.attn_sinks ? ly.attn_sinks : b_dummy;
+                    struct { uint32_t M, sp, qh, kvh, hd; float sc, cap; uint32_t win, hg, hs; } sp = {
+                        M, start_pos, QH, l_kvh, l_hd, l_attn_sc, attn_softcap, ly.window, has_ag ? 1u : 0u, has_sk
+                    };
                     if (has_msa_idx_run) {
                         uint32_t tot_k = start_pos + M;
                         uint32_t nblks = (tot_k + ly.msa_block_size - 1u) / ly.msa_block_size;
@@ -24347,15 +24356,21 @@ kernel void be_m5_qmm_nax_64x64(
                                     n, start_pos + m0, QH, l_kvh, l_hd, l_attn_sc, attn_softcap, 0u, has_ag ? 1u : 0u, has_sk,
                                     ly.qsa_comp, qsa_b_blks, mtp.loaded ? 2u : 0u
                                 };
-                                [enc setComputePipelineState:nax_eng.p_sdpa_q8_qsa_rows];
+                                [enc setComputePipelineState:(qsa_rows ? nax_eng.p_sdpa_q8_qsa_rows : nax_eng.p_sdpa_q8_qsa_sparse)];
                                 [enc setBuffer:b_q offset:row_f atIndex:0];
                                 [enc setBuffer:fa_k offset:fa_doff atIndex:1]; [enc setBuffer:fa_ks offset:fa_soff atIndex:2];
                                 [enc setBuffer:fa_v offset:fa_doff atIndex:3]; [enc setBuffer:fa_vs offset:fa_soff atIndex:4];
                                 [enc setBuffer:(has_ag ? b_ag : b_dummy) offset:(has_ag ? row_f : 0u) atIndex:5];
                                 [enc setBuffer:b_attn offset:row_f atIndex:6];
                                 [enc setBuffer:b_qsa_sel offset:0 atIndex:7]; [enc setBuffer:b_qsa_cnt offset:0 atIndex:8];
-                                [enc setBytes:&qap length:sizeof(qap) atIndex:9]; [enc setBuffer:sk_buf offset:0 atIndex:10];
-                                [enc dispatchThreadgroups:MTLSizeMake((QH + hpg - 1u) / hpg, n, 1) threadsPerThreadgroup:MTLSizeMake(hpg * 32u, 1, 1)]; cnt_disp();
+                                [enc setBytes:&qap length:sizeof(qap) atIndex:9];
+                                if (qsa_rows) {
+                                    [enc setBuffer:sk_buf offset:0 atIndex:10];
+                                    [enc dispatchThreadgroups:MTLSizeMake((QH + hpg - 1u) / hpg, n, 1) threadsPerThreadgroup:MTLSizeMake(hpg * 32u, 1, 1)]; cnt_disp();
+                                } else {
+                                    [enc setBytes:&tm_ref length:sizeof(tm_ref) atIndex:10]; [enc setBuffer:sk_buf offset:0 atIndex:11];
+                                    [enc dispatchThreadgroups:MTLSizeMake(QH, n, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)]; cnt_disp();
+                                }
                             }
                         } else if (nax_eng.has_m5_nax) {
                             const bool use_bdv_fa = (getenv("BE_FA_BDV") != nullptr && atoi(getenv("BE_FA_BDV")) != 0) &&
@@ -30773,7 +30788,7 @@ kernel void be_m5_qmm_nax_64x64(
         {
             /* Sparse attention's index keys are saved with the prompt: a new layout must not read files of an older one */
             uint64_t qsa_layout = 0ULL;
-            for (const auto& ly : layers) if (ly.qsa_k_cache) qsa_layout = 2ULL;
+            for (const auto& ly : layers) if (ly.qsa_k_cache) qsa_layout = 3ULL;
             uint64_t sig[12] = { L, H, QH, KVH, HD, V, num_loops, qsa_layout,
                                  (uint64_t)(mtp.loaded ? 1u : 0u), (uint64_t)(mla_kv_lora + mla_pe_dim),
                                  (uint64_t)kv_cache_mode, 0x5731324353574134ULL };
@@ -31577,6 +31592,18 @@ kernel void be_m5_qmm_nax_64x64(
             if (n_tok == 0u || (!use_ram_cache && !has_scache)) return 0ULL;
             if (has_mflash_async) mflash_async.drain_all();
             if (has_mflash_recycler) mflash_recycler.drain_all();
+            if (nax_eng.p_qsa_pool_blocks != nil) {
+                /* A committed draft path moves raw index keys; their blocks are pooled by the next step. Saving comes before it,
+                 * and a 4K slab is never pooled again, so do it here. */
+                id<MTLCommandBuffer> pcb = nil;
+                id<MTLComputeCommandEncoder> penc = nil;
+                for (const auto& ly : layers) {
+                    if (ly.qsa_k_cache == nil || ly.qsa_kn == nil) continue;
+                    if (penc == nil) { pcb = [queue commandBuffer]; penc = [pcb computeCommandEncoder]; }
+                    (void)enc_qsa_pool(penc, ly, 0u, n_tok, n_tok);
+                }
+                if (penc != nil) { [penc endEncoding]; [pcb commit]; [pcb waitUntilCompleted]; }
+            }
             const uint64_t eff_tag = model_tag ^ (vit.cur_media_hash * 0x9E3779B97F4A7C15ULL) ^ (audio_tower.cur_media_hash * 0xBF58476D1CE4E5B9ULL);
             auto ts0 = std::chrono::steady_clock::now();
             uint64_t lo = 0, hi = 0;
