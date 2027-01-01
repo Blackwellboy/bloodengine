@@ -4109,15 +4109,15 @@ kernel void be_ds41_moe_prefill_scatter_add(
 }
 
 kernel void be_ds41_moe_prefill_gather_bf16(
-    const device bfloat *x_in [[buffer(0)]],
-    const device int *sorted_tok [[buffer(1)]], /* [routes] -> token m */
-    device bfloat *x_sorted [[buffer(2)]],      /* [routes, K] */
-    constant uint2 &rk [[buffer(3)]],           /* (routes, K) */
+    const device float *x_in [[buffer(0)]],       /* [M, K] */
+    const device int *sorted_route [[buffer(1)]], /* [routes] -> original route m*topk+slot */
+    device bfloat *x_sorted [[buffer(2)]],        /* [routes, K] */
+    constant uint4 &p [[buffer(3)]],              /* (routes, K, topk, unused) */
     uint2 gid [[thread_position_in_grid]])
 {
     uint k = gid.x, r = gid.y;
-    if (k >= rk.y || r >= rk.x) return;
-    x_sorted[ulong(r) * rk.y + k] = x_in[ulong(sorted_tok[r]) * rk.y + k];
+    if (k >= p.y || r >= p.x) return;
+    x_sorted[ulong(r) * p.y + k] = bfloat(x_in[ulong(uint(sorted_route[r]) / p.z) * p.y + k]);
 }
 )MSL";
 
