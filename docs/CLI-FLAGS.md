@@ -61,10 +61,17 @@ Running `bloodengine run --model <path>` or `bloodengine serve --model <path>` w
 ### Speculative Decoding (Rule-0 Adaptive)
 | Canonical Flag | Legacy Alias | Values / Default | Meaning |
 |---|---|---|---|
-| `--spec <mode>` | `--spec 0\|1` | `auto\|off\|on\|dflash2\|dfly2\|dspark\|mtp\|ngram\|sam` | Speculative decoding lane (`auto` = Rule-0 adaptive across detected drafter + SAM) |
+| `--spec <mode>` | `--spec 0\|1` | `auto\|off\|on\|dflash2\|dfly2\|dspark\|mtp\|ngram\|sam` | Speculative decoding lane (`auto` = Rule-0 adaptive across detected drafter + SAM; note: Spark `serve` drafts on greedy `temperature: 0` requests by default while sampled `temperature > 0` requests use GPU certified batched sampling) |
 | `--draft-dir <dir>` | — | path | Explicit drafter directory (`auto` checks `<model>/dflash2`, `dfly2`, `dspark`) |
 | `--draft-k <N>` | — | `0` (adaptive) or `1..32` | Starting/fixed draft depth (`0` = Rule-0 adaptive, never hard-capped) |
 | `--spec-parity` | — | bool | Verify strict `0-ULP` greedy parity (`AR == SpecDec`, `diff=-1`) |
+
+### HTTP Server & Browser CORS (`bloodengine serve`)
+| Canonical Flag | Legacy Alias | Values / Default | Meaning |
+|---|---|---|---|
+| `--host <addr>` | — | `127.0.0.1` | Bind address for the 5-door HTTP/1.1 + SSE server |
+| `--port <P>` | — | `8000` | Listen port for HTTP/SSE endpoints |
+| `--allowed-origin <origin>` | — | repeatable (default: browser `Origin` headers refused with `403` for drive-by CSRF safety) | Permit cross-origin browser UI requests from `<origin>` (pass `--allowed-origin http://127.0.0.1:8899` or `--allowed-origin null` for local `file://` chat pages) |
 
 ### Continuous Batching & Multi-Node Distributed Topology (`1× / 2× / 4×` Spark & Datacenter)
 | Canonical Flag | Legacy Alias | Values / Default | Meaning |

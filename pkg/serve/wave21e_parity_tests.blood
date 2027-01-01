@@ -1859,11 +1859,10 @@ test "a reply that reaches the end of the context stops with length on every pat
         let _ = try std.sys.Net.set_nonblocking(c, true)
         let _ = try std.sys.Net.send(c, std.bytes.of_str(wire))
         let rx = std.bytes.Bytes.with_capacity(4096u64)
-        let spins: u32 = 0u32
-        while spins < 400u32 && !std.text.from_utf8_lossy(rx.view_of()).contains("[DONE]") {
+        let dl = std.perf.now_ns() + 10_000_000_000u64
+        while std.perf.now_ns() < dl && !std.text.from_utf8_lossy(rx.view_of()).contains("[DONE]") {
             let _ = srv.poll_and_step(mut st, |cmd| w25_small_context_engine(cmd, mut pos), |_| .Unavailable)
             let _ = w21e_recv_nb(c, mut rx)
-            spins += 1u32
         }
         std.sys.Net.close_quiet(move c)
         srv.close()

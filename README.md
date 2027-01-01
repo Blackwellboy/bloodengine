@@ -191,12 +191,14 @@ Formats are auto-detected per tensor from model files — mixed-precision and dy
 
 ### 1. Install Blood `v0.0.30` & Build BloodEngine
 
+> **Linux prerequisite:** `blood test` and `blood build` require **Clang 18+** in `PATH` (`clang --version`); without it, native tests are reported as `refused`.
+
 ```sh
 # Install Blood v0.0.30 toolchain
 curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh | sh
 export PATH="$HOME/.blood/bin:$PATH"
 
-# Verify workspace (277/277 tests, 0 lint findings) and build the CLI
+# Verify workspace (363/363 tests, 0 lint findings) and build the CLI
 blood check
 blood lint
 blood test --show-output
@@ -209,7 +211,13 @@ blood build bloodengine.cli.main -o ./bloodengine
 # Apple Silicon Metal (M1–M5 Max/Ultra)
 ./scripts/build_metal_aot.sh
 
-# NVIDIA CUDA 13+ (DGX Spark + Blackwell GB300 / B300 / B200 / RTX PRO 6000)
+# NVIDIA CUDA 13+ — DGX Spark (GB10 sm_121a) only (fastest build, ~4× faster compile)
+cmake -S native/cuda -B native/cuda/build \
+  -DBE_SPARK_ARCHS="121a" \
+  -DBE_BUILD_BLACKWELL=OFF
+cmake --build native/cuda/build -j
+
+# NVIDIA CUDA 13+ — Full multi-target (DGX Spark + Blackwell GB300 / B300 / B200 / RTX PRO 6000)
 cmake -S native/cuda -B native/cuda/build \
   -DBE_SPARK_ARCHS="121a" \
   -DBE_BLACKWELL_ARCHS="100a;103a;103f;120a"
