@@ -646,3 +646,203 @@ test "wave20c: nemochonk mistral5 mistral_large4 deepseek_v41 gguf arch bg4_v3 a
     let tq2_schemes = detect_module_schemes(tq2_v2_entries)
     assert tq2_schemes.len() == 1u64 && tq2_schemes[0].scheme == .JangTQ { bits: 2u8 }
 }
+
+test "wave22d: stego sibling ple imatrix and mmproj filename classification" {
+    // Valid PLE sidecars across dash/underscore/prefix/suffix/case variants
+    assert is_ple_sidecar_filename("Stego-ple-BF16.gguf")
+    assert is_ple_sidecar_filename("Stego-ple-Q8_0.gguf")
+    assert is_ple_sidecar_filename("ple-Stego-Q8_0.gguf")
+    assert is_ple_sidecar_filename("Stego_ple_Q8_0.gguf")
+    assert is_ple_sidecar_filename("Stego-ple.gguf")
+    assert is_ple_sidecar_filename("Stego_ple.gguf")
+    assert is_ple_sidecar_filename("ple_Q8_0.gguf")
+    assert is_ple_sidecar_filename("STEGO-PLE-BF16.GGUF")
+    assert is_ple_sidecar_filename("/models/stego/Stego-1.0-35B-A3B-ple-F16.gguf")
+
+    // Invalid / hidden / partial / non-delimited PLE names strictly rejected
+    assert !is_ple_sidecar_filename("Stego-1.0-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf")
+    assert !is_ple_sidecar_filename("Stego-IQ1_MX.gguf")
+    assert !is_ple_sidecar_filename("Stego-imatrix.gguf")
+    assert !is_ple_sidecar_filename(".Stego-ple-BF16.gguf")
+    assert !is_ple_sidecar_filename("Stego-ple-BF16.part.gguf")
+    assert !is_ple_sidecar_filename("Stego-ple-BF16.tmp.gguf")
+    assert !is_ple_sidecar_filename("Stego-ple-BF16.gguf.download")
+    assert !is_ple_sidecar_filename("apple.gguf")
+    assert !is_ple_sidecar_filename("complete.gguf")
+    assert !is_ple_sidecar_filename("ple.gguf")
+    assert !is_ple_sidecar_filename("foo-pleat-Q8_0.gguf")
+    assert !is_ple_sidecar_filename("réseau")
+
+    // Imatrix detection & rejection of hidden/partial/unrelated files
+    assert is_imatrix_filename("Stego-imatrix.gguf")
+    assert is_imatrix_filename("Stego_imatrix.gguf")
+    assert is_imatrix_filename("imatrix.gguf")
+    assert is_imatrix_filename("IMATRIX-v2.GGUF")
+    assert !is_imatrix_filename("foo-imatrix-Q8_0.gguf")
+    assert !is_imatrix_filename(".Stego-imatrix.gguf")
+    assert !is_imatrix_filename("Stego-imatrix.tmp.gguf")
+    assert !is_imatrix_filename("Stego-IQ1_MX.gguf")
+
+    // MMProj detection & rejection of hidden/partial/primary files
+    assert is_mmproj_filename("mmproj-BF16.gguf")
+    assert is_mmproj_filename("mmproj-F16.gguf")
+    assert is_mmproj_filename("mmproj-F32.gguf")
+    assert is_mmproj_filename("mmproj-Q8_0.gguf")
+    assert is_mmproj_filename("mmproj.gguf")
+    assert is_mmproj_filename("mmproj-Stego-1.0-35B-A3B-F16.gguf")
+    assert is_mmproj_filename("Stego-mmproj-BF16.gguf")
+    assert !is_mmproj_filename(".mmproj-BF16.gguf")
+    assert !is_mmproj_filename("mmproj-BF16.part.gguf")
+    assert !is_mmproj_filename("mmproj-F16.tmp.gguf")
+    assert !is_mmproj_filename("mmproj-BF16.gguf.part")
+    assert !is_mmproj_filename("Stego-IQ1_MX.gguf")
+
+    // Primary GGUF exclusion check
+    assert !is_non_primary_gguf_filename("Stego-1.0-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf")
+    assert !is_non_primary_gguf_filename("Stego-IQ1_MX.gguf")
+    assert is_non_primary_gguf_filename("Stego-ple-BF16.gguf")
+    assert is_non_primary_gguf_filename("Stego-imatrix.gguf")
+    assert is_non_primary_gguf_filename("mmproj-BF16.gguf")
+    assert is_non_primary_gguf_filename(".Stego-ple-BF16.gguf")
+    assert is_non_primary_gguf_filename("Stego-ple-BF16.part.gguf")
+}
+
+test "wave22d: stego ple model stem normalization and deterministic priority ranking" {
+    // Split + UD-Q4_K_M and IQ1_MX stem extraction
+    assert ple_model_stem("Stego-1.0-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf", false) == "stego-1.0-35b-a3b"
+    assert ple_model_stem("Stego-1.0-35B-A3B-UD-IQ1_M-00001-of-00002.gguf", false) == "stego-1.0-35b-a3b"
+    assert ple_model_stem("Stego-IQ1_MX.gguf", false) == "stego"
+    assert ple_model_stem("Stego-TQ1_0.gguf", false) == "stego"
+    assert ple_model_stem("Stego-ple-BF16.gguf", true) == "stego"
+    assert ple_model_stem("Stego-ple-Q8_0.gguf", true) == "stego"
+    assert ple_model_stem("ple-Stego-Q8_0.gguf", true) == "stego"
+    assert ple_model_stem("Stego_ple_Q8_0.gguf", true) == "stego"
+    assert ple_model_stem("Stego-1.0-35B-A3B-ple-BF16.gguf", true) == "stego-1.0-35b-a3b"
+    assert ple_model_stem("ple-Stego-1.0-35B-A3B-Q8_0.gguf", true) == "stego-1.0-35b-a3b"
+
+    // Full priority chain for split Stego-1.0-35B-A3B:
+    // matching stem (BF16 > F16 > Q8_0 > lex) > non-matching stem (BF16 > F16 > Q8_0 > lex)
+    let split_primary = "Stego-1.0-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf"
+    let cands_full: Vec<str> = [
+        "Other-ple-ZZZ.gguf",
+        "Other-ple-Q8_0.gguf",
+        "Other-ple-F16.gguf",
+        "Other-ple-BF16.gguf",
+        "Stego-1.0-35B-A3B-ple-ZZZ.gguf",
+        "Stego-1.0-35B-A3B-ple-AAA.gguf",
+        "Stego-1.0-35B-A3B-ple-Q8_0.gguf",
+        "Stego-1.0-35B-A3B-ple-F16.gguf",
+        "STEGO-1.0-35B-A3B-ple-BF16.GGUF",
+        ".Stego-1.0-35B-A3B-ple-BF16.gguf",
+        "Stego-1.0-35B-A3B-ple-BF16.part.gguf",
+        "Stego-imatrix.gguf",
+        "mmproj-BF16.gguf",
+        split_primary.clone(),
+    ]
+    assert select_best_ple_sidecar(split_primary, cands_full) == .Some("STEGO-1.0-35B-A3B-ple-BF16.GGUF")
+
+    let cands_no_bf16: Vec<str> = [
+        "Other-ple-BF16.gguf",
+        "Stego-1.0-35B-A3B-ple-Q8_0.gguf",
+        "Stego-1.0-35B-A3B-ple-F16.gguf",
+        ".Stego-1.0-35B-A3B-ple-BF16.gguf",
+        "Stego-1.0-35B-A3B-ple-BF16.part.gguf",
+    ]
+    assert select_best_ple_sidecar(split_primary, cands_no_bf16) == .Some("Stego-1.0-35B-A3B-ple-F16.gguf")
+
+    let cands_q8: Vec<str> = [
+        "Other-ple-BF16.gguf",
+        "Stego-1.0-35B-A3B-ple-ZZZ.gguf",
+        "Stego-1.0-35B-A3B-ple-AAA.gguf",
+        "Stego-1.0-35B-A3B-ple-Q8_0.gguf",
+    ]
+    assert select_best_ple_sidecar(split_primary, cands_q8) == .Some("Stego-1.0-35B-A3B-ple-Q8_0.gguf")
+
+    let cands_lex: Vec<str> = [
+        "Other-ple-BF16.gguf",
+        "Stego-1.0-35B-A3B-ple-ZZZ.gguf",
+        "Stego-1.0-35B-A3B-ple-AAA.gguf",
+    ]
+    assert select_best_ple_sidecar(split_primary, cands_lex) == .Some("Stego-1.0-35B-A3B-ple-AAA.gguf")
+
+    // Stego-IQ1_MX stem matching: BF16 > Q8_0, and prefix `ple-Stego-Q8_0.gguf` beats `Other-ple-BF16.gguf`
+    assert select_best_ple_sidecar("Stego-IQ1_MX.gguf", [
+        ".Stego-ple-BF16.gguf",
+        "Stego-ple-BF16.part.gguf",
+        "Stego-imatrix.gguf",
+        "Stego-ple-Q8_0.gguf",
+        "Stego-ple-BF16.gguf",
+        "Other-ple-BF16.gguf",
+    ]) == .Some("Stego-ple-BF16.gguf")
+
+    assert select_best_ple_sidecar("Stego-IQ1_MX.gguf", [
+        "Other-ple-BF16.gguf",
+        "ple-Stego-Q8_0.gguf",
+        "Stego-imatrix.gguf",
+    ]) == .Some("ple-Stego-Q8_0.gguf")
+
+    // Fallback to non-matching stem when no stem match exists; None when only ignored/invalid files exist
+    assert select_best_ple_sidecar("Stego-IQ1_MX.gguf", [
+        "Other-ple-Q8_0.gguf",
+        "Other-ple-F16.gguf",
+        "Other-ple-BF16.gguf",
+    ]) == .Some("Other-ple-BF16.gguf")
+
+    assert select_best_ple_sidecar("Stego-IQ1_MX.gguf", [
+        ".Stego-ple-BF16.gguf",
+        "Stego-ple-BF16.part.gguf",
+        "Stego-imatrix.gguf",
+        "mmproj-BF16.gguf",
+    ]) == .None
+}
+
+test "wave22d: sibling mmproj sidecar deterministic priority bf16 over f16 over f32 over lex" {
+    let primary = "Stego-1.0-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf"
+
+    // Exact preference: mmproj-BF16.gguf > mmproj-F16.gguf > mmproj-F32.gguf > lex
+    assert select_best_mmproj_sidecar(primary, [
+        primary.clone(),
+        ".mmproj-BF16.gguf",
+        "mmproj-BF16.part.gguf",
+        "mmproj-F16.tmp.gguf",
+        "Stego-ple-BF16.gguf",
+        "Stego-imatrix.gguf",
+        "mmproj-Q8_0.gguf",
+        "mmproj-F32.gguf",
+        "mmproj-F16.gguf",
+        "mmproj-BF16.gguf",
+        "mmproj-A.gguf",
+    ]) == .Some("mmproj-BF16.gguf")
+
+    assert select_best_mmproj_sidecar(primary, [
+        "mmproj-Q8_0.gguf",
+        "mmproj-F32.gguf",
+        "mmproj-F16.gguf",
+        "mmproj-A.gguf",
+    ]) == .Some("mmproj-F16.gguf")
+
+    assert select_best_mmproj_sidecar(primary, [
+        "mmproj-Q8_0.gguf",
+        "mmproj-F32.gguf",
+        "mmproj-A.gguf",
+    ]) == .Some("mmproj-F32.gguf")
+
+    assert select_best_mmproj_sidecar(primary, [
+        "mmproj-Q8_0.gguf",
+        "mmproj-A.gguf",
+    ]) == .Some("mmproj-A.gguf")
+
+    // Named model mmproj sidecars rank BF16 > F16 > F32 > Q8_0
+    assert select_best_mmproj_sidecar("Stego-IQ1_MX.gguf", [
+        "mmproj-Stego-F32.gguf",
+        "mmproj-Stego-F16.gguf",
+        "mmproj-Stego-BF16.gguf",
+    ]) == .Some("mmproj-Stego-BF16.gguf")
+
+    assert select_best_mmproj_sidecar("Stego-IQ1_MX.gguf", [
+        ".mmproj-BF16.gguf",
+        "mmproj-BF16.part.gguf",
+        "Stego-ple-BF16.gguf",
+        "Stego-imatrix.gguf",
+    ]) == .None
+}

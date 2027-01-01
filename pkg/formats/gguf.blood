@@ -1234,3 +1234,393 @@ pub fn to_hf_tokenizer_json(gtok: GgufEmbeddedTokenizer) -> str {
     w.end_object()
     w.finish()
 }
+
+// ============================================================================
+// Sibling PLE & MMProj Sidecar Discovery & Deterministic Candidate Ranking
+// ============================================================================
+
+priv fn gguf_basename(path_or_name: str) -> str {
+    let n = path_or_name.len()
+    let last_sep: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < n {
+        let b = path_or_name.byte(i)
+        if b == 47u8 || b == 92u8 {
+            last_sep = .Some(i)
+        }
+        i += 1u64
+    }
+    if last_sep is .Some(pos) {
+        if pos + 1u64 >= n {
+            return ""
+        }
+        return path_or_name[(pos + 1u64)..n].clone()
+    }
+    path_or_name.clone()
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_ascii_alnum_or_underscore(b: u8) -> bool {
+    is_ascii_digit(b) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+priv fn is_gguf_delim(b: u8) -> bool {
+    b == 45u8 || b == 95u8 || b == 46u8
+}
+
+priv fn has_gguf_temp_suffix(low: str) -> bool {
+    low.ends_with(".part")
+        || low.ends_with(".tmp")
+        || low.ends_with(".temp")
+        || low.ends_with(".download")
+        || low.ends_with(".incomplete")
+        || low.ends_with(".partial")
+}
+
+/// Returns true when `name` is a hidden (leading `.`) or partial/temporary `.gguf` artifact
+/// (`.part`, `.tmp`, `.temp`, `.download`, `.incomplete`, `.partial`) that must be ignored
+/// during primary GGUF and sibling PLE/MMProj discovery.
+pub fn is_temp_or_partial_gguf_filename(name: str) -> bool {
+    let base = gguf_basename(name)
+    if base.is_empty() || base.starts_with(".") {
+        return true
+    }
+    let low = std.text.ascii_lower_str(base)
+    if has_gguf_temp_suffix(low) {
+        return true
+    }
+    if !low.ends_with(".gguf") || low.len() <= 5u64 {
+        return false
+    }
+    has_gguf_temp_suffix(low[0u64..(low.len() - 5u64)])
+}
+
+priv fn completed_gguf_stem(name: str) -> Option<str> {
+    let base = gguf_basename(name)
+    if base.is_empty() || base.starts_with(".") {
+        return .None
+    }
+    if is_temp_or_partial_gguf_filename(base) {
+        return .None
+    }
+    let low = std.text.ascii_lower_str(base)
+    if low.len() <= 5u64 || !low.ends_with(".gguf") {
+        return .None
+    }
+    .Some(low[0u64..(low.len() - 5u64)].clone())
+}
+
+/// Returns true when `name` is a completed PLE sidecar `.gguf` filename with a delimited `ple`
+/// component (`*-ple-*.gguf`, `*_ple_*.gguf`, `*-ple.gguf`, `*_ple.gguf`, `ple-*.gguf`, `ple_*.gguf`),
+/// strictly rejecting hidden `.` files and `.part`/temp artifacts.
+pub fn is_ple_sidecar_filename(name: str) -> bool {
+    let .Some(stem) = completed_gguf_stem(name) else {
+        return false
+    }
+    if is_imatrix_filename(name) {
+        return false
+    }
+    stem.contains("-ple-")
+        || stem.contains("_ple_")
+        || stem.ends_with("-ple")
+        || stem.ends_with("_ple")
+        || stem.starts_with("ple-")
+        || stem.starts_with("ple_")
+}
+
+/// Returns true when `name` is a completed importance-matrix `.gguf` file (`*-imatrix.gguf`,
+/// `*_imatrix.gguf`, or `imatrix*.gguf`), which must never be selected as primary model or sidecar.
+pub fn is_imatrix_filename(name: str) -> bool {
+    let .Some(stem) = completed_gguf_stem(name) else {
+        return false
+    }
+    stem.ends_with("-imatrix") || stem.ends_with("_imatrix") || stem.starts_with("imatrix")
+}
+
+/// Returns true when `name` is a completed `mmproj*.gguf` vision projector sidecar filename
+/// (ignoring hidden `.` files and `.part`/temp artifacts).
+pub fn is_mmproj_filename(name: str) -> bool {
+    let .Some(stem) = completed_gguf_stem(name) else {
+        return false
+    }
+    if is_imatrix_filename(name) {
+        return false
+    }
+    stem == "mmproj"
+        || stem.starts_with("mmproj-")
+        || stem.starts_with("mmproj_")
+        || stem.contains("-mmproj")
+        || stem.contains("_mmproj")
+}
+
+/// Returns true when `name` must be excluded from primary text-GGUF selection.
+pub fn is_non_primary_gguf_filename(name: str) -> bool {
+    if completed_gguf_stem(name).is_none() {
+        return true
+    }
+    is_mmproj_filename(name) || is_ple_sidecar_filename(name) || is_imatrix_filename(name)
+}
+
+priv fn strip_gguf_split_suffix(stem: str) -> str {
+    let n = stem.len()
+    // Matches `-DDDDD-of-DDDDD` (15 ASCII bytes) at end of stem.
+    if n < 16u64 {
+        return stem.clone()
+    }
+    let start = n - 15u64
+    if stem.byte(start) != 45u8 {
+        return stem.clone()
+    }
+    if stem[(start + 6u64)..(start + 10u64)] != "-of-" {
+        return stem.clone()
+    }
+    let i: u64 = 0u64
+    while i < 5u64 {
+        if !is_ascii_digit(stem.byte(start + 1u64 + i)) || !is_ascii_digit(stem.byte(start + 10u64 + i)) {
+            return stem.clone()
+        }
+        i += 1u64
+    }
+    stem[0u64..start].clone()
+}
+
+priv fn is_gguf_quant_rest(rest: str) -> bool {
+    if rest.is_empty() || !is_ascii_digit(rest.byte(0u64)) {
+        return false
+    }
+    let n = rest.len()
+    let i: u64 = 0u64
+    while i < n {
+        if !is_ascii_alnum_or_underscore(rest.byte(i)) {
+            return false
+        }
+        i += 1u64
+    }
+    let d: u64 = 0u64
+    while d < n && is_ascii_digit(rest.byte(d)) {
+        d += 1u64
+    }
+    d == n || rest.byte(d) == 95u8
+}
+
+priv fn strip_gguf_quant_suffix(stem: str) -> str {
+    let n = stem.len()
+    let i: u64 = 0u64
+    while i < n {
+        if is_gguf_delim(stem.byte(i)) && i + 1u64 < n {
+            let suffix = stem[(i + 1u64)..n]
+            let quant = if suffix.starts_with("ud-") || suffix.starts_with("ud_") {
+                suffix[3u64..suffix.len()]
+            } else {
+                suffix
+            }
+            if quant == "bf16"
+                || quant == "f16"
+                || quant == "f32"
+                || quant == "f64"
+                || quant == "mxfp4"
+                || quant == "nvfp4"
+            {
+                return stem[0u64..i].clone()
+            }
+            if quant.starts_with("iq") && is_gguf_quant_rest(quant[2u64..quant.len()]) {
+                return stem[0u64..i].clone()
+            }
+            if quant.starts_with("tq") && is_gguf_quant_rest(quant[2u64..quant.len()]) {
+                return stem[0u64..i].clone()
+            }
+            if quant.starts_with("q") && is_gguf_quant_rest(quant[1u64..quant.len()]) {
+                return stem[0u64..i].clone()
+            }
+        }
+        i += 1u64
+    }
+    stem.clone()
+}
+
+/// Extract the canonical lowercased model stem used to match primary GGUF models with sibling
+/// PLE sidecars, stripping `.gguf`, split suffixes (`-00001-of-00002`), quant suffixes
+/// (`-Q4_K_M`, `-UD-Q4_K_M`, `-IQ1_MX`, `-TQ1_0`, `-BF16`, `-F16`, `-Q8_0`), and (when
+/// `is_sidecar == true`) delimited `ple` markers (`-ple-`, `_ple_`, `-ple`, `_ple`, `ple-`, `ple_`).
+pub fn ple_model_stem(path_or_name: str, is_sidecar: bool) -> str {
+    let base = gguf_basename(path_or_name)
+    let low = std.text.ascii_lower_str(base)
+    let no_ext = if low.ends_with(".gguf") && low.len() > 5u64 {
+        low[0u64..(low.len() - 5u64)].clone()
+    } else {
+        low
+    }
+    let no_split = strip_gguf_split_suffix(no_ext)
+    let raw = strip_gguf_quant_suffix(no_split)
+    if !is_sidecar {
+        return raw
+    }
+    let dash_ple: Option<u64> = try raw.find("-ple-")
+    if dash_ple is .Some(pos) {
+        return raw[0u64..pos].clone()
+    }
+    let under_ple: Option<u64> = try raw.find("_ple_")
+    if under_ple is .Some(pos) {
+        return raw[0u64..pos].clone()
+    }
+    if raw.ends_with("-ple") && raw.len() > 4u64 {
+        return raw[0u64..(raw.len() - 4u64)].clone()
+    }
+    if raw.ends_with("_ple") && raw.len() > 4u64 {
+        return raw[0u64..(raw.len() - 4u64)].clone()
+    }
+    if raw.starts_with("ple-") && raw.len() > 4u64 {
+        return raw[4u64..raw.len()].clone()
+    }
+    if raw.starts_with("ple_") && raw.len() > 4u64 {
+        return raw[4u64..raw.len()].clone()
+    }
+    raw
+}
+
+priv fn stem_has_delimited_suffix(stem: str, suffix: str) -> bool {
+    let slen = suffix.len()
+    if stem.len() <= slen || !stem.ends_with(suffix) {
+        return false
+    }
+    is_gguf_delim(stem.byte(stem.len() - slen - 1u64))
+}
+
+priv fn ple_quant_rank(base_name: str) -> u8 {
+    let low = std.text.ascii_lower_str(base_name)
+    let stem = if low.ends_with(".gguf") && low.len() > 5u64 {
+        low[0u64..(low.len() - 5u64)].clone()
+    } else {
+        low
+    }
+    if stem_has_delimited_suffix(stem, "bf16") {
+        return 0u8
+    }
+    if stem_has_delimited_suffix(stem, "f16") {
+        return 1u8
+    }
+    if stem_has_delimited_suffix(stem, "q8_0") {
+        return 2u8
+    }
+    3u8
+}
+
+priv fn mmproj_candidate_rank(base_name: str) -> u8 {
+    if base_name == "mmproj-BF16.gguf" {
+        return 0u8
+    }
+    let low = std.text.ascii_lower_str(base_name)
+    if low == "mmproj-bf16.gguf" {
+        return 1u8
+    }
+    if base_name == "mmproj-F16.gguf" {
+        return 2u8
+    }
+    if low == "mmproj-f16.gguf" {
+        return 3u8
+    }
+    if base_name == "mmproj-F32.gguf" {
+        return 4u8
+    }
+    if low == "mmproj-f32.gguf" {
+        return 5u8
+    }
+    let stem = if low.ends_with(".gguf") && low.len() > 5u64 {
+        low[0u64..(low.len() - 5u64)].clone()
+    } else {
+        low
+    }
+    if stem_has_delimited_suffix(stem, "bf16") {
+        return 6u8
+    }
+    if stem_has_delimited_suffix(stem, "f16") {
+        return 7u8
+    }
+    if stem_has_delimited_suffix(stem, "f32") {
+        return 8u8
+    }
+    9u8
+}
+
+/// Deterministically select the highest-priority sibling PLE sidecar from `candidates` for
+/// `primary_model_name`:
+/// matching model stem (ignoring split `-00001-of-00002` and quant suffixes) > `BF16` > `F16` >
+/// `Q8_0` > lexicographical filename order. Strictly ignores hidden `.` files, `.part`/temp files,
+/// imatrix files, non-PLE files, and `primary_model_name` itself.
+pub fn select_best_ple_sidecar(primary_model_name: str, candidates: [str]) -> Option<str> {
+    let primary_base = gguf_basename(primary_model_name)
+    let primary_stem = ple_model_stem(primary_model_name, false)
+
+    let has_best = false
+    let best_orig = ""
+    let best_base = ""
+    let best_non_match = true
+    let best_qrank: u8 = 255u8
+
+    for cand in candidates {
+        let base = gguf_basename(cand)
+        if !is_ple_sidecar_filename(base) || base == primary_base {
+            continue
+        }
+        let non_match = !(ple_model_stem(base, true) == primary_stem)
+        let qrank = ple_quant_rank(base)
+        let better = if !has_best {
+            true
+        } else if non_match != best_non_match {
+            !non_match
+        } else if qrank != best_qrank {
+            qrank < best_qrank
+        } else {
+            std.text.cmp(base, best_base) == .Less
+        }
+        if better {
+            has_best = true
+            best_orig = cand.clone()
+            best_base = base
+            best_non_match = non_match
+            best_qrank = qrank
+        }
+    }
+
+    if has_best { .Some(best_orig) } else { .None }
+}
+
+/// Deterministically select the highest-priority sibling `mmproj*.gguf` vision sidecar from
+/// `candidates` for `primary_model_name`:
+/// `mmproj-BF16.gguf` > `mmproj-F16.gguf` > `mmproj-F32.gguf` > named `BF16` > `F16` > `F32` >
+/// lexicographical filename order. Strictly ignores hidden `.` files, `.part`/temp files,
+/// imatrix/PLE files, and `primary_model_name` itself.
+pub fn select_best_mmproj_sidecar(primary_model_name: str, candidates: [str]) -> Option<str> {
+    let primary_base = gguf_basename(primary_model_name)
+
+    let has_best = false
+    let best_orig = ""
+    let best_base = ""
+    let best_rank: u8 = 255u8
+
+    for cand in candidates {
+        let base = gguf_basename(cand)
+        if !is_mmproj_filename(base) || base == primary_base {
+            continue
+        }
+        let rank = mmproj_candidate_rank(base)
+        let better = if !has_best {
+            true
+        } else if rank != best_rank {
+            rank < best_rank
+        } else {
+            std.text.cmp(base, best_base) == .Less
+        }
+        if better {
+            has_best = true
+            best_orig = cand.clone()
+            best_base = base
+            best_rank = rank
+        }
+    }
+
+    if has_best { .Some(best_orig) } else { .None }
+}

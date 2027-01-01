@@ -16,7 +16,9 @@
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <memory>
+#include <string>
 #include <vector>
 #include "../include/be_metal_aot.h"
 #include "../common/be_gguf_iq_grids.h"
@@ -55,6 +57,14 @@ inline half4 gf_e2m1x4_to_half4(uint u16) {
     return as_type<half4>(ushort4(h0, h1, h2, h3)) * half4(16384.0h);
 }
 inline float4 gf_e2m1x4_to_f4(uint u16) { return float4(gf_e2m1x4_to_half4(u16)); }
+inline half4 gf_e2m1_nib4_to_half4(uint nib4_u32) {
+    ushort4 b = ushort4(ushort(nib4_u32 & 0xFu), ushort((nib4_u32 >> 8u) & 0xFu),
+                        ushort((nib4_u32 >> 16u) & 0xFu), ushort((nib4_u32 >> 24u) & 0xFu));
+    ushort4 h = ((b & 0x0008u) << 12u) | ((b & 0x0007u) << 9u);
+    return as_type<half4>(h) * half4(16384.0h);
+}
+inline float4 gf_e2m1_lo4_to_f4(uint q4) { return float4(gf_e2m1_nib4_to_half4(q4)); }
+inline float4 gf_e2m1_hi4_to_f4(uint q4) { return float4(gf_e2m1_nib4_to_half4(q4 >> 4u)); }
 constant int8_t kGfIq4Nl[16] = {
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
 };
@@ -138,6 +148,9 @@ inline uint gf_rd_u16(device const uint8_t *p, uint o) { return uint(p[o]) | (ui
 inline uint gf_rd_u32(device const uint8_t *p, uint o) {
     return uint(p[o]) | (uint(p[o + 1u]) << 8u) | (uint(p[o + 2u]) << 16u) | (uint(p[o + 3u]) << 24u);
 }
+inline uint gf_rd_u32_p(device const uint8_t *p, uint o) {
+    return as_type<uint>(*(device const packed_uchar4 *)(p + o));
+}
 
 inline void gf_q4k_sc(device const uint8_t *sc, uint idx, thread uint &s_out, thread uint &m_out) {
     if (idx < 4u) {
@@ -147,6 +160,11 @@ inline void gf_q4k_sc(device const uint8_t *sc, uint idx, thread uint &s_out, th
         s_out = (sc[idx + 4u] & 15u) | ((sc[idx - 4u] >> 6u) << 4u);
         m_out = (sc[idx + 4u] >> 4u) | ((sc[idx] >> 6u) << 4u);
     }
+}
+inline int gf_q3k_sc(device const uint8_t *sc12, uint is) {
+    uint low4 = (is < 8u) ? (sc12[is] & 15u) : ((sc12[is - 8u] >> 4u) & 15u);
+    uint hi2  = (sc12[8u + (is & 3u)] >> (2u * (is >> 2u))) & 3u;
+    return int(low4 | (hi2 << 4u)) - 32;
 }
 
 /* ============================================================================
@@ -669,22 +687,14 @@ kernel void be_m5_deq_gguf_row_i8(
                     dst[b * 256u + 128u + s * 32u + lane] = int8_t(clamp(int(rint(float(t1) * sc)), -127, 127));
                 }
             } else {
-                /* TQ1_0: 5 base-3 trits per byte across 48 qs bytes + 4 qh bytes (16 elems) */
+                /* TQ1_0: 5 base-3 trits per byte across 48 qs bytes + 4 qh bytes (16 elems), branchless pow3 */
                 for (uint i = lane; i < 256u; i += 32u) {
-                    int t = 0;
-                    if (i < 240u) {
-                        uint grp = i / 160u, rem = i - grp * 160u;
-                        uint byte_i = (grp == 0u) ? (rem & 31u) : (32u + (rem & 15u));
-                        uint pow_i  = (grp == 0u) ? (rem >> 5u) : (rem >> 4u);
-                        uint q = bp[byte_i];
-                        for (uint k = 0u; k < pow_i; ++k) q = (q * 3u) & 255u;
-                        t = int((q * 3u) >> 8u) - 1;
-                    } else {
-                        uint rem = i - 240u;
-                        uint q = bp[48u + (rem & 3u)];
-                        for (uint k = 0u; k < (rem >> 2u); ++k) q = (q * 3u) & 255u;
-                        t = int((q * 3u) >> 8u) - 1;
-                    }
+                    uint byte_v, pw;
+                    if (i < 160u)      { byte_v = bp[i & 31u];                pw = i >> 5u; }
+                    else if (i < 240u) { uint r = i - 160u; byte_v = bp[32u + (r & 15u)]; pw = r >> 4u; }
+                    else               { uint r = i - 240u; byte_v = bp[48u + (r & 3u)];  pw = r >> 2u; }
+                    uint p3 = (pw == 0u) ? 1u : ((pw == 1u) ? 3u : ((pw == 2u) ? 9u : ((pw == 3u) ? 27u : 81u)));
+                    int t = int((3u * ((byte_v * p3) & 255u)) >> 8u) - 1;
                     dst[b * 256u + i] = int8_t(clamp(int(rint(float(t) * sc)), -127, 127));
                 }
             }
@@ -917,16 +927,20 @@ kernel void be_m5_deq_gguf_row_i8(
             }
         }
     } else if (FC_DEQ_KIND == 19u && p.bits == 29u) {
-        /* GGUF IQ1_M (56 B / 256 weights) */
+        /* GGUF IQ1_M (56 B / 256 weights): 1-load packed_ushort4 scales + coalesced char4 stores! */
         uint bpr = p.K >> 8u;
         device const uint8_t *row_b = w + ulong(gn) * bpr * 56u;
         uint ib32 = lane >> 2u, l8 = lane & 3u;
+        uint sc_w = ib32 >> 1u, sc_sh = 6u * (ib32 & 1u) + 3u * (l8 >> 1u);
+        uint sh4 = 4u * (l8 & 1u);
         float am = 0.0f;
         for (uint b = 0u; b < bpr; ++b) {
             device const uint8_t *bp = row_b + ulong(b) * 56u;
-            uint s0 = gf_rd_u16(bp, 48u), s1 = gf_rd_u16(bp, 50u), s2 = gf_rd_u16(bp, 52u), s3 = gf_rd_u16(bp, 54u);
-            float d = fabs(gf_fp16(uint16_t((s0 >> 12u) | ((s1 >> 8u) & 0xF0u) | ((s2 >> 4u) & 0xF00u) | (s3 & 0xF000u))));
-            uint sc = (gf_rd_u16(bp, 48u + 2u * (ib32 >> 1u)) >> (6u * (ib32 & 1u) + 3u * (l8 >> 1u))) & 7u;
+            ushort4 sv = *(device const packed_ushort4 *)(bp + 48u);
+            float d = fabs(gf_fp16(uint16_t((uint(sv.x) >> 12u) | ((uint(sv.y) >> 8u) & 0xF0u) |
+                                            ((uint(sv.z) >> 4u) & 0xF00u) | (uint(sv.w) & 0xF000u))));
+            uint sw = (sc_w == 0u) ? uint(sv.x) : ((sc_w == 1u) ? uint(sv.y) : ((sc_w == 2u) ? uint(sv.z) : uint(sv.w)));
+            uint sc = (sw >> sc_sh) & 7u;
             am = max(am, d * float(2u * sc + 1u) * 1.125f);
         }
         am = simd_max(am);
@@ -934,21 +948,56 @@ kernel void be_m5_deq_gguf_row_i8(
         if (lane == 0u) w_sc[lr] = (am > 0.0f) ? (am * (1.0f / 127.0f)) : 0.0f;
         for (uint b = 0u; b < bpr; ++b) {
             device const uint8_t *bp = row_b + ulong(b) * 56u;
-            uint s0 = gf_rd_u16(bp, 48u), s1 = gf_rd_u16(bp, 50u), s2 = gf_rd_u16(bp, 52u), s3 = gf_rd_u16(bp, 54u);
-            float d = gf_fp16(uint16_t((s0 >> 12u) | ((s1 >> 8u) & 0xF0u) | ((s2 >> 4u) & 0xF00u) | (s3 & 0xF000u))) * inv;
-            uint sh4 = 4u * (l8 & 1u);
+            ushort4 sv = *(device const packed_ushort4 *)(bp + 48u);
+            float d = gf_fp16(uint16_t((uint(sv.x) >> 12u) | ((uint(sv.y) >> 8u) & 0xF0u) |
+                                       ((uint(sv.z) >> 4u) & 0xF00u) | (uint(sv.w) & 0xF000u))) * inv;
+            uint sw = (sc_w == 0u) ? uint(sv.x) : ((sc_w == 1u) ? uint(sv.y) : ((sc_w == 2u) ? uint(sv.z) : uint(sv.w)));
+            uint sc = (sw >> sc_sh) & 7u;
             uint qh = bp[32u + 2u * ib32 + (l8 >> 1u)];
             uint idx = uint(bp[4u * ib32 + l8]) | (((qh >> sh4) & 7u) << 8u);
-            uint sc = (gf_rd_u16(bp, 48u + 2u * (ib32 >> 1u)) >> (6u * (ib32 & 1u) + 3u * (l8 >> 1u))) & 7u;
             float db = d * float(2u * sc + 1u);
             float delta = (qh & (8u << sh4)) ? -0.125f : 0.125f;
             ulong g64 = iq_gr->iq1s[idx];
-            uint base = b * 256u + ib32 * 32u + l8 * 8u;
-            #pragma clang loop unroll(full)
-            for (uint j = 0u; j < 8u; ++j) {
-                float gv = float(int(int8_t((g64 >> (8u * j)) & 0xFFUL))) + delta;
-                dst[base + j] = int8_t(clamp(int(rint(db * gv)), -127, 127));
-            }
+            float4 v0 = rint((float4(as_type<char4>(uint(g64))) + delta) * db);
+            float4 v1 = rint((float4(as_type<char4>(uint(g64 >> 32u))) + delta) * db);
+            uint dst4 = (b * 256u + ib32 * 32u + l8 * 8u) >> 2u;
+            d4[dst4]      = char4(int8_t(clamp(int(v0.x), -127, 127)), int8_t(clamp(int(v0.y), -127, 127)),
+                                  int8_t(clamp(int(v0.z), -127, 127)), int8_t(clamp(int(v0.w), -127, 127)));
+            d4[dst4 + 1u] = char4(int8_t(clamp(int(v1.x), -127, 127)), int8_t(clamp(int(v1.y), -127, 127)),
+                                  int8_t(clamp(int(v1.z), -127, 127)), int8_t(clamp(int(v1.w), -127, 127)));
+        }
+    } else if (FC_DEQ_KIND == 19u && p.bits == 39u) {
+        /* GGUF MXFP4 (17 B / 32 weights) -> Row-INT8 */
+        uint bpr = p.K >> 5u;
+        device const uint8_t *row_b = w + ulong(gn) * bpr * 17ul;
+        float am = 0.0f;
+        for (uint b = lane; b < bpr; b += 32u) {
+            am = max(am, gf_ue8m0(row_b[ulong(b) * 17ul]));
+        }
+        am = simd_max(am) * 6.0f;
+        float inv = (am > 0.0f) ? (127.0f / am) : 0.0f;
+        if (lane == 0u) w_sc[lr] = (am > 0.0f) ? (am * (1.0f / 127.0f)) : 0.0f;
+        for (uint b = lane; b < bpr; b += 32u) {
+            device const uint8_t *bp = row_b + ulong(b) * 17ul;
+            float sc = gf_ue8m0(bp[0]) * inv;
+            uint qx = as_type<uint>(*(device const packed_uchar4 *)(bp + 1u));
+            uint qy = as_type<uint>(*(device const packed_uchar4 *)(bp + 5u));
+            uint qz = as_type<uint>(*(device const packed_uchar4 *)(bp + 9u));
+            uint qw = as_type<uint>(*(device const packed_uchar4 *)(bp + 13u));
+            #define GF_MX4_ST4(FV, DST) do { \
+                float4 _v = rint((FV) * sc); \
+                d4[(DST)] = char4(int8_t(clamp(int(_v.x), -127, 127)), int8_t(clamp(int(_v.y), -127, 127)), \
+                                  int8_t(clamp(int(_v.z), -127, 127)), int8_t(clamp(int(_v.w), -127, 127))); \
+            } while (0)
+            GF_MX4_ST4(gf_e2m1_lo4_to_f4(qx), b * 8u + 0u);
+            GF_MX4_ST4(gf_e2m1_lo4_to_f4(qy), b * 8u + 1u);
+            GF_MX4_ST4(gf_e2m1_lo4_to_f4(qz), b * 8u + 2u);
+            GF_MX4_ST4(gf_e2m1_lo4_to_f4(qw), b * 8u + 3u);
+            GF_MX4_ST4(gf_e2m1_hi4_to_f4(qx), b * 8u + 4u);
+            GF_MX4_ST4(gf_e2m1_hi4_to_f4(qy), b * 8u + 5u);
+            GF_MX4_ST4(gf_e2m1_hi4_to_f4(qz), b * 8u + 6u);
+            GF_MX4_ST4(gf_e2m1_hi4_to_f4(qw), b * 8u + 7u);
+            #undef GF_MX4_ST4
         }
     }
     (void)d4;
@@ -1855,7 +1904,7 @@ kernel void be_m_gemv_gguf_iq1m_fast(
     uint q_off = 4u * ib32 + l8;
     uint qh_off = 32u + 2u * ib32 + (l8 >> 1u);
     uint sh4 = 4u * (l8 & 1u);
-    uint sc_off = 48u + 2u * (ib32 >> 1u);
+    uint sc_w = ib32 >> 1u;
     uint sc_sh = 6u * (ib32 & 1u) + 3u * (l8 >> 1u);
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
     for (uint b = 0u; b < bpr; ++b) {
@@ -1865,11 +1914,13 @@ kernel void be_m_gemv_gguf_iq1m_fast(
         float sx = (s4.x + s4.y) + (s4.z + s4.w);
         #define GF_IQ1M_ROW(RB, ACC) do { \
             device const uint8_t *bp = (RB) + ulong(b) * 56ul; \
-            uint s0 = gf_rd_u16(bp, 48u), s1 = gf_rd_u16(bp, 50u), s2 = gf_rd_u16(bp, 52u), s3 = gf_rd_u16(bp, 54u); \
-            float d = gf_fp16(uint16_t((s0 >> 12u) | ((s1 >> 8u) & 0xF0u) | ((s2 >> 4u) & 0xF00u) | (s3 & 0xF000u))); \
+            ushort4 sv = *(device const packed_ushort4 *)(bp + 48u); \
+            float d = gf_fp16(uint16_t((uint(sv.x) >> 12u) | ((uint(sv.y) >> 8u) & 0xF0u) | \
+                                       ((uint(sv.z) >> 4u) & 0xF00u) | (uint(sv.w) & 0xF000u))); \
+            uint sw = (sc_w == 0u) ? uint(sv.x) : ((sc_w == 1u) ? uint(sv.y) : ((sc_w == 2u) ? uint(sv.z) : uint(sv.w))); \
             uint qh = bp[qh_off]; \
             uint idx = uint(bp[q_off]) | (((qh >> sh4) & 7u) << 8u); \
-            uint sc = (gf_rd_u16(bp, sc_off) >> sc_sh) & 7u; \
+            uint sc = (sw >> sc_sh) & 7u; \
             float db = d * float(2u * sc + 1u); \
             float delta = (qh & (8u << sh4)) ? -0.125f : 0.125f; \
             ulong g64 = iq_gr->iq1s[idx]; \
@@ -1992,6 +2043,252 @@ kernel void be_m_gemv_gguf_tq2_0_fast(
         GF_TQ20_ROW(rb2, a2);
         GF_TQ20_ROW(rb3, a3);
         #undef GF_TQ20_ROW
+    }
+    a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2); a3 = simd_sum(a3);
+    if (lane == 0u) {
+        y[ulong(m) * p.N + r0] = a0;
+        if (last >= 1u) y[ulong(m) * p.N + r0 + 1u] = a1;
+        if (last >= 2u) y[ulong(m) * p.N + r0 + 2u] = a2;
+        if (last >= 3u) y[ulong(m) * p.N + r0 + 3u] = a3;
+    }
+}
+
+/* 2g3c. Vectorized 4-Row/SG GGUF MXFP4 (gt=39), Q2_K, Q3_K, Q5_K Decode GEMVs
+ *       (2 SGs=64t, 8 rows/TG, 4x x reuse, 16B float4/packed_uint4 loads, 0 B alloca, 0 BC, GOLD!) */
+kernel void be_m_gemv_gguf_mxfp4_fast(
+    device const uint8_t *w [[buffer(0)]],
+    device const float *x [[buffer(1)]],
+    device float *y [[buffer(2)]],
+    constant GfGemvP &p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    uint r0 = (tgid.x * 2u + sg) * 4u, m = tgid.y;
+    if (r0 >= p.N || m >= p.M) return;
+    uint last = min(3u, p.N - 1u - r0);
+    uint bpr = p.K >> 5u;
+    ulong row_bytes = ulong(bpr) * 17ul;
+    device const uint8_t *rb0 = w + ulong(r0) * row_bytes;
+    device const uint8_t *rb1 = w + ulong(r0 + min(1u, last)) * row_bytes;
+    device const uint8_t *rb2 = w + ulong(r0 + min(2u, last)) * row_bytes;
+    device const uint8_t *rb3 = w + ulong(r0 + last) * row_bytes;
+    device const float4 *x4 = (device const float4 *)(x + ulong(m) * p.K);
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (uint b = lane; b < bpr; b += 32u) {
+        float4 x0 = x4[b * 8u + 0u], x1 = x4[b * 8u + 1u], x2 = x4[b * 8u + 2u], x3 = x4[b * 8u + 3u];
+        float4 x4v = x4[b * 8u + 4u], x5 = x4[b * 8u + 5u], x6 = x4[b * 8u + 6u], x7 = x4[b * 8u + 7u];
+        #define GF_MXFP4_ROW(RB, ACC) do { \
+            device const uint8_t *bp = (RB) + ulong(b) * 17ul; \
+            float sc = gf_ue8m0(bp[0]); \
+            uint qx = as_type<uint>(*(device const packed_uchar4 *)(bp + 1u)); \
+            uint qy = as_type<uint>(*(device const packed_uchar4 *)(bp + 5u)); \
+            uint qz = as_type<uint>(*(device const packed_uchar4 *)(bp + 9u)); \
+            uint qw = as_type<uint>(*(device const packed_uchar4 *)(bp + 13u)); \
+            float dp = dot(gf_e2m1_lo4_to_f4(qx), x0) + dot(gf_e2m1_lo4_to_f4(qy), x1) \
+                     + dot(gf_e2m1_lo4_to_f4(qz), x2) + dot(gf_e2m1_lo4_to_f4(qw), x3) \
+                     + dot(gf_e2m1_hi4_to_f4(qx), x4v) + dot(gf_e2m1_hi4_to_f4(qy), x5) \
+                     + dot(gf_e2m1_hi4_to_f4(qz), x6) + dot(gf_e2m1_hi4_to_f4(qw), x7); \
+            (ACC) = fma(dp, sc, (ACC)); \
+        } while (0)
+        GF_MXFP4_ROW(rb0, a0);
+        GF_MXFP4_ROW(rb1, a1);
+        GF_MXFP4_ROW(rb2, a2);
+        GF_MXFP4_ROW(rb3, a3);
+        #undef GF_MXFP4_ROW
+    }
+    a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2); a3 = simd_sum(a3);
+    if (lane == 0u) {
+        y[ulong(m) * p.N + r0] = a0;
+        if (last >= 1u) y[ulong(m) * p.N + r0 + 1u] = a1;
+        if (last >= 2u) y[ulong(m) * p.N + r0 + 2u] = a2;
+        if (last >= 3u) y[ulong(m) * p.N + r0 + 3u] = a3;
+    }
+}
+
+kernel void be_m_gemv_gguf_q2k_fast(
+    device const uint8_t *w [[buffer(0)]],
+    device const float *x [[buffer(1)]],
+    device float *y [[buffer(2)]],
+    constant GfGemvP &p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    uint r0 = (tgid.x * 2u + sg) * 4u, m = tgid.y;
+    if (r0 >= p.N || m >= p.M) return;
+    uint last = min(3u, p.N - 1u - r0);
+    uint bpr = p.K >> 8u;
+    ulong row_bytes = ulong(bpr) * 84ul;
+    device const uint8_t *rb0 = w + ulong(r0) * row_bytes;
+    device const uint8_t *rb1 = w + ulong(r0 + min(1u, last)) * row_bytes;
+    device const uint8_t *rb2 = w + ulong(r0 + min(2u, last)) * row_bytes;
+    device const uint8_t *rb3 = w + ulong(r0 + last) * row_bytes;
+    device const float4 *x4 = (device const float4 *)(x + ulong(m) * p.K);
+    uint g = lane >> 4u;
+    uint s0 = ((lane >> 3u) & 1u) * 2u;
+    uint l4 = (lane & 7u) * 4u;
+    uint q_off = 16u + g * 32u + l4;
+    uint qsh0 = 2u * s0, qsh1 = qsh0 + 2u;
+    uint sc_i0 = g * 8u + s0 * 2u + (l4 >> 4u);
+    uint sc_i1 = sc_i0 + 2u;
+    uint xoff0 = g * 32u + s0 * 8u + (lane & 7u);
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (uint b = 0u; b < bpr; ++b) {
+        float4 xv0 = x4[b * 64u + xoff0];
+        float4 xv1 = x4[b * 64u + xoff0 + 8u];
+        float sx0 = (xv0.x + xv0.y) + (xv0.z + xv0.w);
+        float sx1 = (xv1.x + xv1.y) + (xv1.z + xv1.w);
+        #define GF_Q2K_ROW(RB, ACC) do { \
+            device const uint8_t *bp = (RB) + ulong(b) * 84ul; \
+            float d = gf_fp16(uint16_t(gf_rd_u16(bp, 80u))); \
+            float dm = gf_fp16(uint16_t(gf_rd_u16(bp, 82u))); \
+            uint8_t scb0 = bp[sc_i0], scb1 = bp[sc_i1]; \
+            uint q4 = gf_rd_u32_p(bp, q_off); \
+            float4 w0 = float4(float((q4 >> (0u + qsh0)) & 3u), float((q4 >> (8u + qsh0)) & 3u), \
+                               float((q4 >> (16u + qsh0)) & 3u), float((q4 >> (24u + qsh0)) & 3u)); \
+            float4 w1 = float4(float((q4 >> (0u + qsh1)) & 3u), float((q4 >> (8u + qsh1)) & 3u), \
+                               float((q4 >> (16u + qsh1)) & 3u), float((q4 >> (24u + qsh1)) & 3u)); \
+            float sp = fma(float(scb0 & 15u), dot(w0, xv0), float(scb1 & 15u) * dot(w1, xv1)); \
+            float sm = fma(float(scb0 >> 4u), sx0, float(scb1 >> 4u) * sx1); \
+            (ACC) = fma(d, sp, fma(-dm, sm, (ACC))); \
+        } while (0)
+        GF_Q2K_ROW(rb0, a0);
+        GF_Q2K_ROW(rb1, a1);
+        GF_Q2K_ROW(rb2, a2);
+        GF_Q2K_ROW(rb3, a3);
+        #undef GF_Q2K_ROW
+    }
+    a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2); a3 = simd_sum(a3);
+    if (lane == 0u) {
+        y[ulong(m) * p.N + r0] = a0;
+        if (last >= 1u) y[ulong(m) * p.N + r0 + 1u] = a1;
+        if (last >= 2u) y[ulong(m) * p.N + r0 + 2u] = a2;
+        if (last >= 3u) y[ulong(m) * p.N + r0 + 3u] = a3;
+    }
+}
+
+kernel void be_m_gemv_gguf_q3k_fast(
+    device const uint8_t *w [[buffer(0)]],
+    device const float *x [[buffer(1)]],
+    device float *y [[buffer(2)]],
+    constant GfGemvP &p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    uint r0 = (tgid.x * 2u + sg) * 4u, m = tgid.y;
+    if (r0 >= p.N || m >= p.M) return;
+    uint last = min(3u, p.N - 1u - r0);
+    uint bpr = p.K >> 8u;
+    ulong row_bytes = ulong(bpr) * 110ul;
+    device const uint8_t *rb0 = w + ulong(r0) * row_bytes;
+    device const uint8_t *rb1 = w + ulong(r0 + min(1u, last)) * row_bytes;
+    device const uint8_t *rb2 = w + ulong(r0 + min(2u, last)) * row_bytes;
+    device const uint8_t *rb3 = w + ulong(r0 + last) * row_bytes;
+    device const float4 *x4 = (device const float4 *)(x + ulong(m) * p.K);
+    uint g = lane >> 4u;
+    uint s0 = ((lane >> 3u) & 1u) * 2u;
+    uint l4 = (lane & 7u) * 4u;
+    uint q_off = 32u + g * 32u + l4;
+    uint qsh0 = 2u * s0, qsh1 = qsh0 + 2u;
+    uint hsh0 = 4u * g + s0, hsh1 = hsh0 + 1u;
+    uint sc_i0 = g * 8u + s0 * 2u + (l4 >> 4u);
+    uint sc_i1 = sc_i0 + 2u;
+    uint xoff0 = g * 32u + s0 * 8u + (lane & 7u);
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (uint b = 0u; b < bpr; ++b) {
+        float4 xv0 = x4[b * 64u + xoff0];
+        float4 xv1 = x4[b * 64u + xoff0 + 8u];
+        #define GF_Q3K_ROW(RB, ACC) do { \
+            device const uint8_t *bp = (RB) + ulong(b) * 110ul; \
+            float d = gf_fp16(uint16_t(gf_rd_u16(bp, 108u))); \
+            int sc0 = gf_q3k_sc(bp + 96u, sc_i0); \
+            int sc1 = gf_q3k_sc(bp + 96u, sc_i1); \
+            uint q4 = gf_rd_u32_p(bp, q_off); \
+            uint hm4 = gf_rd_u32_p(bp, l4); \
+            float4 w0 = float4( \
+                float(int((((q4 >> (0u  + qsh0)) & 3u) | ((((hm4 >> 0u)  >> hsh0) & 1u) << 2u))) - 4), \
+                float(int((((q4 >> (8u  + qsh0)) & 3u) | ((((hm4 >> 8u)  >> hsh0) & 1u) << 2u))) - 4), \
+                float(int((((q4 >> (16u + qsh0)) & 3u) | ((((hm4 >> 16u) >> hsh0) & 1u) << 2u))) - 4), \
+                float(int((((q4 >> (24u + qsh0)) & 3u) | ((((hm4 >> 24u) >> hsh0) & 1u) << 2u))) - 4)); \
+            float4 w1 = float4( \
+                float(int((((q4 >> (0u  + qsh1)) & 3u) | ((((hm4 >> 0u)  >> hsh1) & 1u) << 2u))) - 4), \
+                float(int((((q4 >> (8u  + qsh1)) & 3u) | ((((hm4 >> 8u)  >> hsh1) & 1u) << 2u))) - 4), \
+                float(int((((q4 >> (16u + qsh1)) & 3u) | ((((hm4 >> 16u) >> hsh1) & 1u) << 2u))) - 4), \
+                float(int((((q4 >> (24u + qsh1)) & 3u) | ((((hm4 >> 24u) >> hsh1) & 1u) << 2u))) - 4)); \
+            (ACC) = fma(d, fma(float(sc0), dot(w0, xv0), float(sc1) * dot(w1, xv1)), (ACC)); \
+        } while (0)
+        GF_Q3K_ROW(rb0, a0);
+        GF_Q3K_ROW(rb1, a1);
+        GF_Q3K_ROW(rb2, a2);
+        GF_Q3K_ROW(rb3, a3);
+        #undef GF_Q3K_ROW
+    }
+    a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2); a3 = simd_sum(a3);
+    if (lane == 0u) {
+        y[ulong(m) * p.N + r0] = a0;
+        if (last >= 1u) y[ulong(m) * p.N + r0 + 1u] = a1;
+        if (last >= 2u) y[ulong(m) * p.N + r0 + 2u] = a2;
+        if (last >= 3u) y[ulong(m) * p.N + r0 + 3u] = a3;
+    }
+}
+
+kernel void be_m_gemv_gguf_q5k_fast(
+    device const uint8_t *w [[buffer(0)]],
+    device const float *x [[buffer(1)]],
+    device float *y [[buffer(2)]],
+    constant GfGemvP &p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    uint r0 = (tgid.x * 2u + sg) * 4u, m = tgid.y;
+    if (r0 >= p.N || m >= p.M) return;
+    uint last = min(3u, p.N - 1u - r0);
+    uint bpr = p.K >> 8u;
+    ulong row_bytes = ulong(bpr) * 176ul;
+    device const uint8_t *rb0 = w + ulong(r0) * row_bytes;
+    device const uint8_t *rb1 = w + ulong(r0 + min(1u, last)) * row_bytes;
+    device const uint8_t *rb2 = w + ulong(r0 + min(2u, last)) * row_bytes;
+    device const uint8_t *rb3 = w + ulong(r0 + last) * row_bytes;
+    device const float *xr = x + ulong(m) * p.K;
+    uint grp = lane >> 3u, in_g = (lane & 7u) * 4u;
+    uint sh_lo = grp * 2u, sh_hi = sh_lo + 1u;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (uint b = 0u; b < bpr; ++b) {
+        uint kb = b * 256u + grp * 64u + in_g;
+        float4 xlo = *(device const float4 *)(xr + kb);
+        float4 xhi = *(device const float4 *)(xr + kb + 32u);
+        float sxl = (xlo.x + xlo.y) + (xlo.z + xlo.w);
+        float sxh = (xhi.x + xhi.y) + (xhi.z + xhi.w);
+        #define GF_Q5K_ROW(RB, ACC) do { \
+            device const uint8_t *bp = (RB) + ulong(b) * 176ul; \
+            float d = gf_fp16(uint16_t(gf_rd_u16(bp, 0u))); \
+            float dm = gf_fp16(uint16_t(gf_rd_u16(bp, 2u))); \
+            uint sl, ml, sh, mh; \
+            gf_q4k_sc(bp + 4u, sh_lo, sl, ml); \
+            gf_q4k_sc(bp + 4u, sh_hi, sh, mh); \
+            uint q4 = gf_rd_u32_p(bp, 48u + grp * 32u + in_g); \
+            uint h4 = gf_rd_u32_p(bp, 16u + in_g); \
+            float4 vlo = float4( \
+                float((q4 & 15u) | ((((h4 >> 0u)  >> sh_lo) & 1u) << 4u)), \
+                float(((q4 >> 8u)  & 15u) | ((((h4 >> 8u)  >> sh_lo) & 1u) << 4u)), \
+                float(((q4 >> 16u) & 15u) | ((((h4 >> 16u) >> sh_lo) & 1u) << 4u)), \
+                float(((q4 >> 24u) & 15u) | ((((h4 >> 24u) >> sh_lo) & 1u) << 4u))); \
+            float4 vhi = float4( \
+                float(((q4 >> 4u)  & 15u) | ((((h4 >> 0u)  >> sh_hi) & 1u) << 4u)), \
+                float(((q4 >> 12u) & 15u) | ((((h4 >> 8u)  >> sh_hi) & 1u) << 4u)), \
+                float(((q4 >> 20u) & 15u) | ((((h4 >> 16u) >> sh_hi) & 1u) << 4u)), \
+                float(((q4 >> 28u) & 15u) | ((((h4 >> 24u) >> sh_hi) & 1u) << 4u))); \
+            (ACC) = fma(d * float(sl), dot(vlo, xlo), fma(-dm * float(ml), sxl, \
+                    fma(d * float(sh), dot(vhi, xhi), fma(-dm * float(mh), sxh, (ACC))))); \
+        } while (0)
+        GF_Q5K_ROW(rb0, a0);
+        GF_Q5K_ROW(rb1, a1);
+        GF_Q5K_ROW(rb2, a2);
+        GF_Q5K_ROW(rb3, a3);
+        #undef GF_Q5K_ROW
     }
     a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2); a3 = simd_sum(a3);
     if (lane == 0u) {
@@ -2239,6 +2536,271 @@ kernel void be_m_fgu_gguf_iq4nl_fast(
     if (lane == 0u) act[ulong(m) * p.N + row] = gf_act_mul(ag, au, p.ak);
 }
 
+/* 2i2. Vectorized M=1 Fused Gate+Up+Act for Q2_K, Q3_K, Q5_K, Q6_K, MXFP4 (4 SGs=128t, 16B loads, 0B alloca, GOLD!) */
+kernel void be_m_fgu_gguf_mxfp4_fast(
+    device const uint8_t *wg [[buffer(0)]],
+    device const uint8_t *wu [[buffer(1)]],
+    device const float *x [[buffer(2)]],
+    device float *act [[buffer(3)]],
+    constant GfGemvP &p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    uint row = tgid.x * 4u + sg, m = tgid.y;
+    if (row >= p.N || m >= p.M) return;
+    uint bpr = p.K >> 5u;
+    ulong row_bytes = ulong(bpr) * 17ul;
+    device const uint8_t *rbg = wg + ulong(row) * row_bytes;
+    device const uint8_t *rbu = wu + ulong(row) * row_bytes;
+    device const float4 *x4 = (device const float4 *)(x + ulong(m) * p.K);
+    float ag = 0.0f, au = 0.0f;
+    for (uint b = lane; b < bpr; b += 32u) {
+        float4 x0 = x4[b * 8u + 0u], x1 = x4[b * 8u + 1u], x2 = x4[b * 8u + 2u], x3 = x4[b * 8u + 3u];
+        float4 x4v = x4[b * 8u + 4u], x5 = x4[b * 8u + 5u], x6 = x4[b * 8u + 6u], x7 = x4[b * 8u + 7u];
+        #define GF_FGU_MXFP4(RB, ACC) do { \
+            device const uint8_t *bp = (RB) + ulong(b) * 17ul; \
+            float sc = gf_ue8m0(bp[0]); \
+            uint qx = as_type<uint>(*(device const packed_uchar4 *)(bp + 1u)); \
+            uint qy = as_type<uint>(*(device const packed_uchar4 *)(bp + 5u)); \
+            uint qz = as_type<uint>(*(device const packed_uchar4 *)(bp + 9u)); \
+            uint qw = as_type<uint>(*(device const packed_uchar4 *)(bp + 13u)); \
+            float dp = dot(gf_e2m1_lo4_to_f4(qx), x0) + dot(gf_e2m1_lo4_to_f4(qy), x1) \
+                     + dot(gf_e2m1_lo4_to_f4(qz), x2) + dot(gf_e2m1_lo4_to_f4(qw), x3) \
+                     + dot(gf_e2m1_hi4_to_f4(qx), x4v) + dot(gf_e2m1_hi4_to_f4(qy), x5) \
+                     + dot(gf_e2m1_hi4_to_f4(qz), x6) + dot(gf_e2m1_hi4_to_f4(qw), x7); \
+            (ACC) = fma(dp, sc, (ACC)); \
+        } while (0)
+        GF_FGU_MXFP4(rbg, ag);
+        GF_FGU_MXFP4(rbu, au);
+        #undef GF_FGU_MXFP4
+    }
+    ag = simd_sum(ag); au = simd_sum(au);
+    if (lane == 0u) act[ulong(m) * p.N + row] = gf_act_mul(ag, au, p.ak);
+}
+
+kernel void be_m_fgu_gguf_q2k_fast(
+    device const uint8_t *wg [[buffer(0)]],
+    device const uint8_t *wu [[buffer(1)]],
+    device const float *x [[buffer(2)]],
+    device float *act [[buffer(3)]],
+    constant GfGemvP &p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    uint row = tgid.x * 4u + sg, m = tgid.y;
+    if (row >= p.N || m >= p.M) return;
+    uint bpr = p.K >> 8u;
+    ulong row_bytes = ulong(bpr) * 84ul;
+    device const uint8_t *rbg = wg + ulong(row) * row_bytes;
+    device const uint8_t *rbu = wu + ulong(row) * row_bytes;
+    device const float4 *x4 = (device const float4 *)(x + ulong(m) * p.K);
+    uint g = lane >> 4u;
+    uint s0 = ((lane >> 3u) & 1u) * 2u;
+    uint l4 = (lane & 7u) * 4u;
+    uint q_off = 16u + g * 32u + l4;
+    uint qsh0 = 2u * s0, qsh1 = qsh0 + 2u;
+    uint sc_i0 = g * 8u + s0 * 2u + (l4 >> 4u);
+    uint sc_i1 = sc_i0 + 2u;
+    uint xoff0 = g * 32u + s0 * 8u + (lane & 7u);
+    float ag = 0.0f, au = 0.0f;
+    for (uint b = 0u; b < bpr; ++b) {
+        float4 xv0 = x4[b * 64u + xoff0];
+        float4 xv1 = x4[b * 64u + xoff0 + 8u];
+        float sx0 = (xv0.x + xv0.y) + (xv0.z + xv0.w);
+        float sx1 = (xv1.x + xv1.y) + (xv1.z + xv1.w);
+        #define GF_FGU_Q2K(RB, ACC) do { \
+            device const uint8_t *bp = (RB) + ulong(b) * 84ul; \
+            float d = gf_fp16(uint16_t(gf_rd_u16(bp, 80u))); \
+            float dm = gf_fp16(uint16_t(gf_rd_u16(bp, 82u))); \
+            uint8_t scb0 = bp[sc_i0], scb1 = bp[sc_i1]; \
+            uint q4 = gf_rd_u32_p(bp, q_off); \
+            float4 w0 = float4(float((q4 >> (0u + qsh0)) & 3u), float((q4 >> (8u + qsh0)) & 3u), \
+                               float((q4 >> (16u + qsh0)) & 3u), float((q4 >> (24u + qsh0)) & 3u)); \
+            float4 w1 = float4(float((q4 >> (0u + qsh1)) & 3u), float((q4 >> (8u + qsh1)) & 3u), \
+                               float((q4 >> (16u + qsh1)) & 3u), float((q4 >> (24u + qsh1)) & 3u)); \
+            float sp = fma(float(scb0 & 15u), dot(w0, xv0), float(scb1 & 15u) * dot(w1, xv1)); \
+            float sm = fma(float(scb0 >> 4u), sx0, float(scb1 >> 4u) * sx1); \
+            (ACC) = fma(d, sp, fma(-dm, sm, (ACC))); \
+        } while (0)
+        GF_FGU_Q2K(rbg, ag);
+        GF_FGU_Q2K(rbu, au);
+        #undef GF_FGU_Q2K
+    }
+    ag = simd_sum(ag); au = simd_sum(au);
+    if (lane == 0u) act[ulong(m) * p.N + row] = gf_act_mul(ag, au, p.ak);
+}
+
+kernel void be_m_fgu_gguf_q3k_fast(
+    device const uint8_t *wg [[buffer(0)]],
+    device const uint8_t *wu [[buffer(1)]],
+    device const float *x [[buffer(2)]],
+    device float *act [[buffer(3)]],
+    constant GfGemvP &p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    uint row = tgid.x * 4u + sg, m = tgid.y;
+    if (row >= p.N || m >= p.M) return;
+    uint bpr = p.K >> 8u;
+    ulong row_bytes = ulong(bpr) * 110ul;
+    device const uint8_t *rbg = wg + ulong(row) * row_bytes;
+    device const uint8_t *rbu = wu + ulong(row) * row_bytes;
+    device const float4 *x4 = (device const float4 *)(x + ulong(m) * p.K);
+    uint g = lane >> 4u;
+    uint s0 = ((lane >> 3u) & 1u) * 2u;
+    uint l4 = (lane & 7u) * 4u;
+    uint q_off = 32u + g * 32u + l4;
+    uint qsh0 = 2u * s0, qsh1 = qsh0 + 2u;
+    uint hsh0 = 4u * g + s0, hsh1 = hsh0 + 1u;
+    uint sc_i0 = g * 8u + s0 * 2u + (l4 >> 4u);
+    uint sc_i1 = sc_i0 + 2u;
+    uint xoff0 = g * 32u + s0 * 8u + (lane & 7u);
+    float ag = 0.0f, au = 0.0f;
+    for (uint b = 0u; b < bpr; ++b) {
+        float4 xv0 = x4[b * 64u + xoff0];
+        float4 xv1 = x4[b * 64u + xoff0 + 8u];
+        #define GF_FGU_Q3K(RB, ACC) do { \
+            device const uint8_t *bp = (RB) + ulong(b) * 110ul; \
+            float d = gf_fp16(uint16_t(gf_rd_u16(bp, 108u))); \
+            int sc0 = gf_q3k_sc(bp + 96u, sc_i0); \
+            int sc1 = gf_q3k_sc(bp + 96u, sc_i1); \
+            uint q4 = gf_rd_u32_p(bp, q_off); \
+            uint hm4 = gf_rd_u32_p(bp, l4); \
+            float4 w0 = float4( \
+                float(int((((q4 >> (0u  + qsh0)) & 3u) | ((((hm4 >> 0u)  >> hsh0) & 1u) << 2u))) - 4), \
+                float(int((((q4 >> (8u  + qsh0)) & 3u) | ((((hm4 >> 8u)  >> hsh0) & 1u) << 2u))) - 4), \
+                float(int((((q4 >> (16u + qsh0)) & 3u) | ((((hm4 >> 16u) >> hsh0) & 1u) << 2u))) - 4), \
+                float(int((((q4 >> (24u + qsh0)) & 3u) | ((((hm4 >> 24u) >> hsh0) & 1u) << 2u))) - 4)); \
+            float4 w1 = float4( \
+                float(int((((q4 >> (0u  + qsh1)) & 3u) | ((((hm4 >> 0u)  >> hsh1) & 1u) << 2u))) - 4), \
+                float(int((((q4 >> (8u  + qsh1)) & 3u) | ((((hm4 >> 8u)  >> hsh1) & 1u) << 2u))) - 4), \
+                float(int((((q4 >> (16u + qsh1)) & 3u) | ((((hm4 >> 16u) >> hsh1) & 1u) << 2u))) - 4), \
+                float(int((((q4 >> (24u + qsh1)) & 3u) | ((((hm4 >> 24u) >> hsh1) & 1u) << 2u))) - 4)); \
+            (ACC) = fma(d, fma(float(sc0), dot(w0, xv0), float(sc1) * dot(w1, xv1)), (ACC)); \
+        } while (0)
+        GF_FGU_Q3K(rbg, ag);
+        GF_FGU_Q3K(rbu, au);
+        #undef GF_FGU_Q3K
+    }
+    ag = simd_sum(ag); au = simd_sum(au);
+    if (lane == 0u) act[ulong(m) * p.N + row] = gf_act_mul(ag, au, p.ak);
+}
+
+kernel void be_m_fgu_gguf_q5k_fast(
+    device const uint8_t *wg [[buffer(0)]],
+    device const uint8_t *wu [[buffer(1)]],
+    device const float *x [[buffer(2)]],
+    device float *act [[buffer(3)]],
+    constant GfGemvP &p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    uint row = tgid.x * 4u + sg, m = tgid.y;
+    if (row >= p.N || m >= p.M) return;
+    uint bpr = p.K >> 8u;
+    ulong row_bytes = ulong(bpr) * 176ul;
+    device const uint8_t *rbg = wg + ulong(row) * row_bytes;
+    device const uint8_t *rbu = wu + ulong(row) * row_bytes;
+    device const float *xr = x + ulong(m) * p.K;
+    uint grp = lane >> 3u, in_g = (lane & 7u) * 4u;
+    uint sh_lo = grp * 2u, sh_hi = sh_lo + 1u;
+    float ag = 0.0f, au = 0.0f;
+    for (uint b = 0u; b < bpr; ++b) {
+        uint kb = b * 256u + grp * 64u + in_g;
+        float4 xlo = *(device const float4 *)(xr + kb);
+        float4 xhi = *(device const float4 *)(xr + kb + 32u);
+        float sxl = (xlo.x + xlo.y) + (xlo.z + xlo.w);
+        float sxh = (xhi.x + xhi.y) + (xhi.z + xhi.w);
+        #define GF_FGU_Q5K(RB, ACC) do { \
+            device const uint8_t *bp = (RB) + ulong(b) * 176ul; \
+            float d = gf_fp16(uint16_t(gf_rd_u16(bp, 0u))); \
+            float dm = gf_fp16(uint16_t(gf_rd_u16(bp, 2u))); \
+            uint sl, ml, sh, mh; \
+            gf_q4k_sc(bp + 4u, sh_lo, sl, ml); \
+            gf_q4k_sc(bp + 4u, sh_hi, sh, mh); \
+            uint q4 = gf_rd_u32_p(bp, 48u + grp * 32u + in_g); \
+            uint h4 = gf_rd_u32_p(bp, 16u + in_g); \
+            float4 vlo = float4( \
+                float((q4 & 15u) | ((((h4 >> 0u)  >> sh_lo) & 1u) << 4u)), \
+                float(((q4 >> 8u)  & 15u) | ((((h4 >> 8u)  >> sh_lo) & 1u) << 4u)), \
+                float(((q4 >> 16u) & 15u) | ((((h4 >> 16u) >> sh_lo) & 1u) << 4u)), \
+                float(((q4 >> 24u) & 15u) | ((((h4 >> 24u) >> sh_lo) & 1u) << 4u))); \
+            float4 vhi = float4( \
+                float(((q4 >> 4u)  & 15u) | ((((h4 >> 0u)  >> sh_hi) & 1u) << 4u)), \
+                float(((q4 >> 12u) & 15u) | ((((h4 >> 8u)  >> sh_hi) & 1u) << 4u)), \
+                float(((q4 >> 20u) & 15u) | ((((h4 >> 16u) >> sh_hi) & 1u) << 4u)), \
+                float(((q4 >> 28u) & 15u) | ((((h4 >> 24u) >> sh_hi) & 1u) << 4u))); \
+            (ACC) = fma(d * float(sl), dot(vlo, xlo), fma(-dm * float(ml), sxl, \
+                    fma(d * float(sh), dot(vhi, xhi), fma(-dm * float(mh), sxh, (ACC))))); \
+        } while (0)
+        GF_FGU_Q5K(rbg, ag);
+        GF_FGU_Q5K(rbu, au);
+        #undef GF_FGU_Q5K
+    }
+    ag = simd_sum(ag); au = simd_sum(au);
+    if (lane == 0u) act[ulong(m) * p.N + row] = gf_act_mul(ag, au, p.ak);
+}
+
+kernel void be_m_fgu_gguf_q6k_fast(
+    device const uint8_t *wg [[buffer(0)]],
+    device const uint8_t *wu [[buffer(1)]],
+    device const float *x [[buffer(2)]],
+    device float *act [[buffer(3)]],
+    constant GfGemvP &p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    uint row = tgid.x * 4u + sg, m = tgid.y;
+    if (row >= p.N || m >= p.M) return;
+    uint bpr = p.K >> 8u;
+    ulong row_bytes = ulong(bpr) * 210ul;
+    device const uint8_t *rbg = wg + ulong(row) * row_bytes;
+    device const uint8_t *rbu = wu + ulong(row) * row_bytes;
+    device const float4 *x4 = (device const float4 *)(x + ulong(m) * p.K);
+    uint hh = lane >> 4u;
+    uint sp = (lane >> 3u) & 1u;
+    uint l4 = (lane & 7u) * 4u;
+    uint ql_off = hh * 64u + sp * 32u + l4;
+    uint qh_off = 128u + hh * 32u + l4;
+    uint qhs_lo = sp * 2u, qhs_hi = (sp + 2u) * 2u;
+    uint sc_lo_i = hh * 8u + sp * 2u + (l4 >> 4u);
+    uint sc_hi_i = sc_lo_i + 4u;
+    uint xoff_lo = hh * 32u + sp * 8u + (lane & 7u);
+    float ag = 0.0f, au = 0.0f;
+    for (uint b = 0u; b < bpr; ++b) {
+        float4 xv_lo = x4[b * 64u + xoff_lo];
+        float4 xv_hi = x4[b * 64u + xoff_lo + 16u];
+        #define GF_FGU_Q6K(RB, ACC) do { \
+            device const uint8_t *bp = (RB) + ulong(b) * 210ul; \
+            float d = gf_fp16(uint16_t(gf_rd_u16(bp, 208u))); \
+            device const int8_t *sc = (device const int8_t *)(bp + 192u); \
+            uint ql4 = gf_rd_u32_p(bp, ql_off); \
+            uint qh4 = gf_rd_u32_p(bp, qh_off); \
+            float4 w_lo = float4( \
+                float(int(((ql4 >> 0u)  & 15u) | ((((qh4 >> 0u)  >> qhs_lo) & 3u) << 4u)) - 32), \
+                float(int(((ql4 >> 8u)  & 15u) | ((((qh4 >> 8u)  >> qhs_lo) & 3u) << 4u)) - 32), \
+                float(int(((ql4 >> 16u) & 15u) | ((((qh4 >> 16u) >> qhs_lo) & 3u) << 4u)) - 32), \
+                float(int(((ql4 >> 24u) & 15u) | ((((qh4 >> 24u) >> qhs_lo) & 3u) << 4u)) - 32)); \
+            float4 w_hi = float4( \
+                float(int(((ql4 >> 4u)  & 15u) | ((((qh4 >> 0u)  >> qhs_hi) & 3u) << 4u)) - 32), \
+                float(int(((ql4 >> 12u) & 15u) | ((((qh4 >> 8u)  >> qhs_hi) & 3u) << 4u)) - 32), \
+                float(int(((ql4 >> 20u) & 15u) | ((((qh4 >> 16u) >> qhs_hi) & 3u) << 4u)) - 32), \
+                float(int(((ql4 >> 28u) & 15u) | ((((qh4 >> 24u) >> qhs_hi) & 3u) << 4u)) - 32)); \
+            (ACC) = fma(d, fma(float(sc[sc_lo_i]), dot(w_lo, xv_lo), float(sc[sc_hi_i]) * dot(w_hi, xv_hi)), (ACC)); \
+        } while (0)
+        GF_FGU_Q6K(rbg, ag);
+        GF_FGU_Q6K(rbu, au);
+        #undef GF_FGU_Q6K
+    }
+    ag = simd_sum(ag); au = simd_sum(au);
+    if (lane == 0u) act[ulong(m) * p.N + row] = gf_act_mul(ag, au, p.ak);
+}
+
 struct GfFguFp4P { uint M; uint N; uint K; uint nv; uint ak; float gm0; float gm1; };
 kernel void be_m_fgu_fp4_micro_fast(
     device const uint *gw [[buffer(0)]], device const uint8_t *gs [[buffer(1)]],
@@ -2342,6 +2904,97 @@ kernel void be_m_embed_gguf(
         uint sc = ((bp[4u + (g >> 1u)] >> (4u * (g & 1u))) & 15u) | (((sh >> (2u * g)) & 3u) << 4u);
         uint q = (bp[8u + 16u * g + (r & 15u)] >> (4u * ((r & 31u) >> 4u))) & 15u;
         val = d * float(int(sc) - 32) * float(kGfIq4Nl[q]);
+    } else if (p.kind == 19u && p.ext_gt == 17u) {
+        uint bpr = p.H >> 8u, b = h >> 8u, r = h & 255u;
+        uint g = r >> 5u, l = (r & 31u) >> 3u, j = r & 7u;
+        device const uint8_t *bp = w + (tok * bpr + b) * 74u;
+        float d = gf_fp16(uint16_t(gf_rd_u16(bp, 0u)));
+        uint q = gf_rd_u16(bp, 2u + 8u * g + 2u * l);
+        uint ls = (bp[66u + g] >> (4u * (l >> 1u))) & 15u;
+        uint signs = gf_ksigns(q >> 9u);
+        uint mag = uint((iq_gr->iq2xs[q & 511u] >> (8u * j)) & 255UL);
+        val = d * (0.25f * (0.5f + float(ls))) * float(mag) * (((signs >> j) & 1u) ? -1.0f : 1.0f);
+    } else if (p.kind == 19u && p.ext_gt == 22u) {
+        uint bpr = p.H >> 8u, b = h >> 8u, r = h & 255u;
+        uint g = r >> 5u, l = (r & 31u) >> 3u, j = r & 7u;
+        device const uint8_t *bp = w + (tok * bpr + b) * 82u;
+        float d = gf_fp16(uint16_t(gf_rd_u16(bp, 0u)));
+        uint idx = uint(bp[2u + 4u * g + l]) | (((uint(bp[66u + g]) >> (2u * l)) & 3u) << 8u);
+        uint ls = (bp[74u + g] >> (4u * (l >> 1u))) & 15u;
+        uint signs = bp[34u + 4u * g + l];
+        uint mag = uint((iq_gr->iq2s[idx] >> (8u * j)) & 255UL);
+        val = d * (0.25f * (0.5f + float(ls))) * float(mag) * (((signs >> j) & 1u) ? -1.0f : 1.0f);
+    } else if (p.kind == 19u && p.ext_gt == 18u) {
+        uint bpr = p.H >> 8u, b = h >> 8u, r = h & 255u;
+        uint g = r >> 5u, l = (r & 31u) >> 3u, j = r & 7u;
+        device const uint8_t *bp = w + (tok * bpr + b) * 98u;
+        float d = gf_fp16(uint16_t(gf_rd_u16(bp, 0u)));
+        uint aux = gf_rd_u32(bp, 66u + 4u * g);
+        uint signs = gf_ksigns((aux >> (7u * l)) & 127u);
+        uint mag = (iq_gr->iq3xxs[bp[2u + 8u * g + 2u * l + (j >> 2u)]] >> (8u * (j & 3u))) & 255u;
+        val = d * (0.5f * (0.5f + float(aux >> 28u))) * float(mag) * (((signs >> j) & 1u) ? -1.0f : 1.0f);
+    } else if (p.kind == 19u && p.ext_gt == 21u) {
+        uint bpr = p.H >> 8u, b = h >> 8u, r = h & 255u;
+        uint g = r >> 5u, l = (r & 31u) >> 3u, j = r & 7u;
+        device const uint8_t *bp = w + (tok * bpr + b) * 110u;
+        float d = gf_fp16(uint16_t(gf_rd_u16(bp, 0u)));
+        uint sc = (bp[106u + (g >> 1u)] >> (4u * (g & 1u))) & 15u;
+        uint qh = bp[66u + g];
+        uint sub = j >> 2u;
+        uint idx = uint(bp[2u + 8u * g + 2u * l + sub]) | (((qh >> (2u * l + sub)) & 1u) << 8u);
+        uint mag = (iq_gr->iq3s[idx] >> (8u * (j & 3u))) & 255u;
+        uint signs = bp[74u + 4u * g + l];
+        val = d * float(1u + 2u * sc) * float(mag) * (((signs >> j) & 1u) ? -1.0f : 1.0f);
+    } else if (p.kind == 19u && p.ext_gt == 19u) {
+        uint bpr = p.H >> 8u, b = h >> 8u, r = h & 255u;
+        uint g = r >> 5u, l = (r & 31u) >> 3u, j = r & 7u;
+        device const uint8_t *bp = w + (tok * bpr + b) * 50u;
+        float d = gf_fp16(uint16_t(gf_rd_u16(bp, 0u)));
+        uint qh = gf_rd_u16(bp, 34u + 2u * g);
+        uint idx = uint(bp[2u + 4u * g + l]) | (((qh >> (3u * l)) & 7u) << 8u);
+        float gv = float(int(int8_t((iq_gr->iq1s[idx] >> (8u * j)) & 255UL)));
+        float delta = (qh & 0x8000u) ? -0.125f : 0.125f;
+        val = d * float(2u * ((qh >> 12u) & 7u) + 1u) * (gv + delta);
+    } else if (p.kind == 19u && p.ext_gt == 29u) {
+        uint bpr = p.H >> 8u, b = h >> 8u, r = h & 255u;
+        uint g = r >> 5u, l = (r & 31u) >> 3u, j = r & 7u;
+        device const uint8_t *bp = w + (tok * bpr + b) * 56u;
+        ushort4 sv = *(device const packed_ushort4 *)(bp + 48u);
+        float d = gf_fp16(uint16_t((uint(sv.x) >> 12u) | ((uint(sv.y) >> 8u) & 0xF0u) |
+                                   ((uint(sv.z) >> 4u) & 0xF00u) | (uint(sv.w) & 0xF000u)));
+        uint sc_w = g >> 1u;
+        uint sw = (sc_w == 0u) ? uint(sv.x) : ((sc_w == 1u) ? uint(sv.y) : ((sc_w == 2u) ? uint(sv.z) : uint(sv.w)));
+        uint sc = (sw >> (6u * (g & 1u) + 3u * (l >> 1u))) & 7u;
+        uint sh4 = 4u * (l & 1u);
+        uint qh = bp[32u + 2u * g + (l >> 1u)];
+        uint idx = uint(bp[4u * g + l]) | (((qh >> sh4) & 7u) << 8u);
+        float gv = float(int(int8_t((iq_gr->iq1s[idx] >> (8u * j)) & 255UL)));
+        float delta = (qh & (8u << sh4)) ? -0.125f : 0.125f;
+        val = d * float(2u * sc + 1u) * (gv + delta);
+    } else if (p.kind == 19u && p.ext_gt == 34u) {
+        uint bpr = p.H >> 8u, b = h >> 8u, r = h & 255u;
+        device const uint8_t *bp = w + (tok * bpr + b) * 54u;
+        float d = gf_fp16(uint16_t(gf_rd_u16(bp, 52u)));
+        uint byte_v, pw;
+        if (r < 160u)      { byte_v = bp[r & 31u];                pw = r >> 5u; }
+        else if (r < 240u) { uint rm = r - 160u; byte_v = bp[32u + (rm & 15u)]; pw = rm >> 4u; }
+        else               { uint rm = r - 240u; byte_v = bp[48u + (rm & 3u)];  pw = rm >> 2u; }
+        uint p3 = (pw == 0u) ? 1u : ((pw == 1u) ? 3u : ((pw == 2u) ? 9u : ((pw == 3u) ? 27u : 81u)));
+        val = float(int((3u * ((byte_v * p3) & 255u)) >> 8u) - 1) * d;
+    } else if (p.kind == 19u && p.ext_gt == 35u) {
+        uint bpr = p.H >> 8u, b = h >> 8u, r = h & 255u;
+        device const uint8_t *bp = w + (tok * bpr + b) * 66u;
+        float d = gf_fp16(uint16_t(gf_rd_u16(bp, 64u)));
+        uint q = (bp[32u * (r >> 7u) + (r & 31u)] >> (2u * ((r & 127u) >> 5u))) & 3u;
+        val = float(int(q) - 1) * d;
+    } else if (p.kind == 19u && p.ext_gt == 39u) {
+        uint bpr = p.H >> 5u, b = h >> 5u, l = h & 31u;
+        device const uint8_t *bp = w + (tok * bpr + b) * 17u;
+        float d = gf_ue8m0(bp[0]);
+        uint8_t qb = bp[1u + (l & 15u)];
+        uint nib = (l < 16u) ? (qb & 15u) : (qb >> 4u);
+        ushort hb = ((ushort(nib) & 0x0008u) << 12u) | ((ushort(nib) & 0x0007u) << 9u);
+        val = float(as_type<half>(hb) * half(16384.0h)) * d;
     }
     out[ulong(m) * p.H + h] = val * p.scale;
 }
@@ -2538,7 +3191,561 @@ kernel void be_m_moe_mxfp8_dn(
     }
 }
 
-/* 3c. GGUF 3D MoE Gate+Up+Act (Q4_K=8, Q6_K=10, Q8_0=7, Q4_0=5, IQ4_NL=12; works for M>=1 via tgid.y = m*top_k + slot!) */
+/* 3c. GGUF 3D MoE Exact M=1 & M=2..8 Verify Helpers (ALL 21 GGUF Codecs, 0-ULP M=1 == M=2..8, 16B loads!) */
+__attribute__((always_inline)) inline void gf_moe_gguf_dot_fc(
+    uint gt,
+    device const uint8_t *rb0,
+    device const uint8_t *rb1,
+    bool do_two,
+    device const GfIqGrids *iq_gr,
+    device const float *xr,
+    uint K,
+    uint lane,
+    thread float &a0,
+    thread float &a1)
+{
+    device const float4 *x4 = (device const float4 *)xr;
+    if (gt == 29u) {
+        /* IQ1_M (56 B / 256): 1-load packed_ushort4 scales + 2x x4 loads (Stego-IQ1_MX!) */
+        uint bpr = K >> 8u;
+        uint ib32 = lane >> 2u, l8 = lane & 3u;
+        uint q_off = 4u * ib32 + l8;
+        uint qh_off = 32u + 2u * ib32 + (l8 >> 1u);
+        uint sh4 = 4u * (l8 & 1u);
+        uint sc_w = ib32 >> 1u;
+        uint sc_sh = 6u * (ib32 & 1u) + 3u * (l8 >> 1u);
+        for (uint b = 0u; b < bpr; ++b) {
+            uint xoff = b * 64u + ib32 * 8u + l8 * 2u;
+            float4 xa = x4[xoff], xb4 = x4[xoff + 1u];
+            float4 s4 = xa + xb4;
+            float sx = (s4.x + s4.y) + (s4.z + s4.w);
+            #define GF_M_IQ1M(RB, ACC) do { \
+                device const uint8_t *bp = (RB) + ulong(b) * 56ul; \
+                ushort4 sv = *(device const packed_ushort4 *)(bp + 48u); \
+                float d = gf_fp16(uint16_t((uint(sv.x) >> 12u) | ((uint(sv.y) >> 8u) & 0xF0u) | \
+                                           ((uint(sv.z) >> 4u) & 0xF00u) | (uint(sv.w) & 0xF000u))); \
+                uint sw = (sc_w == 0u) ? uint(sv.x) : ((sc_w == 1u) ? uint(sv.y) : ((sc_w == 2u) ? uint(sv.z) : uint(sv.w))); \
+                uint sc = (sw >> sc_sh) & 7u; \
+                uint qh = bp[qh_off]; \
+                uint idx = uint(bp[q_off]) | (((qh >> sh4) & 7u) << 8u); \
+                float db = d * float(2u * sc + 1u); \
+                float delta = (qh & (8u << sh4)) ? -0.125f : 0.125f; \
+                ulong g64 = iq_gr->iq1s[idx]; \
+                float4 w0 = float4(as_type<char4>(uint(g64))); \
+                float4 w1 = float4(as_type<char4>(uint(g64 >> 32u))); \
+                (ACC) = fma(db, fma(delta, sx, dot(w0, xa) + dot(w1, xb4)), (ACC)); \
+            } while (0)
+            GF_M_IQ1M(rb0, a0);
+            if (do_two) GF_M_IQ1M(rb1, a1);
+            #undef GF_M_IQ1M
+        }
+    } else if (gt == 19u) {
+        /* IQ1_S (50 B / 256) */
+        uint bpr = K >> 8u;
+        uint ib32 = lane >> 2u, l8 = lane & 3u;
+        uint q_off = 2u + 4u * ib32 + l8;
+        uint qh_off = 34u + 2u * ib32;
+        uint qh_sh = 3u * l8;
+        for (uint b = 0u; b < bpr; ++b) {
+            uint xoff = b * 64u + ib32 * 8u + l8 * 2u;
+            float4 xa = x4[xoff], xb4 = x4[xoff + 1u];
+            float4 s4 = xa + xb4;
+            float sx = (s4.x + s4.y) + (s4.z + s4.w);
+            #define GF_M_IQ1S(RB, ACC) do { \
+                device const uint8_t *bp = (RB) + ulong(b) * 50ul; \
+                float d = gf_fp16(uint16_t(gf_rd_u16(bp, 0u))); \
+                uint qh = gf_rd_u16(bp, qh_off); \
+                uint idx = uint(bp[q_off]) | (((qh >> qh_sh) & 7u) << 8u); \
+                float db = d * float(2u * ((qh >> 12u) & 7u) + 1u); \
+                float delta = (qh & 0x8000u) ? -0.125f : 0.125f; \
+                ulong g64 = iq_gr->iq1s[idx]; \
+                float4 w0 = float4(as_type<char4>(uint(g64))); \
+                float4 w1 = float4(as_type<char4>(uint(g64 >> 32u))); \
+                (ACC) = fma(db, fma(delta, sx, dot(w0, xa) + dot(w1, xb4)), (ACC)); \
+            } while (0)
+            GF_M_IQ1S(rb0, a0);
+            if (do_two) GF_M_IQ1S(rb1, a1);
+            #undef GF_M_IQ1S
+        }
+    } else if (gt == 17u) {
+        /* IQ2_XS (74 B / 256) */
+        uint bpr = K >> 8u;
+        uint ib32 = lane >> 2u, l8 = lane & 3u;
+        uint q_off = 2u + 8u * ib32 + 2u * l8;
+        uint ls_sh = 4u * (l8 >> 1u);
+        for (uint b = 0u; b < bpr; ++b) {
+            uint xoff = b * 64u + ib32 * 8u + l8 * 2u;
+            float4 xa = x4[xoff], xb4 = x4[xoff + 1u];
+            #define GF_M_IQ2XS(RB, ACC) do { \
+                device const uint8_t *bp = (RB) + ulong(b) * 74ul; \
+                float d = gf_fp16(uint16_t(gf_rd_u16(bp, 0u))); \
+                uint q = gf_rd_u16(bp, q_off); \
+                uint ls = (bp[66u + ib32] >> ls_sh) & 15u; \
+                ulong g64 = iq_gr->iq2xs[q & 511u]; \
+                uint sgn = gf_ksigns(q >> 9u); \
+                float4 w0 = float4(as_type<uchar4>(uint(g64))) * select(float4(1.0f), float4(-1.0f), bool4(sgn & 1u, sgn & 2u, sgn & 4u, sgn & 8u)); \
+                float4 w1 = float4(as_type<uchar4>(uint(g64 >> 32u))) * select(float4(1.0f), float4(-1.0f), bool4(sgn & 16u, sgn & 32u, sgn & 64u, sgn & 128u)); \
+                (ACC) = fma(d * (0.25f * (0.5f + float(ls))), dot(w0, xa) + dot(w1, xb4), (ACC)); \
+            } while (0)
+            GF_M_IQ2XS(rb0, a0);
+            if (do_two) GF_M_IQ2XS(rb1, a1);
+            #undef GF_M_IQ2XS
+        }
+    } else if (gt == 22u) {
+        /* IQ2_S (82 B / 256) */
+        uint bpr = K >> 8u;
+        uint ib32 = lane >> 2u, l8 = lane & 3u;
+        uint q_off = 2u + 4u * ib32 + l8;
+        uint s_off = 34u + 4u * ib32 + l8;
+        uint ls_sh = 4u * (l8 >> 1u);
+        for (uint b = 0u; b < bpr; ++b) {
+            uint xoff = b * 64u + ib32 * 8u + l8 * 2u;
+            float4 xa = x4[xoff], xb4 = x4[xoff + 1u];
+            #define GF_M_IQ2S(RB, ACC) do { \
+                device const uint8_t *bp = (RB) + ulong(b) * 82ul; \
+                float d = gf_fp16(uint16_t(gf_rd_u16(bp, 0u))); \
+                uint idx = uint(bp[q_off]) | (((uint(bp[66u + ib32]) >> (2u * l8)) & 3u) << 8u); \
+                uint ls = (bp[74u + ib32] >> ls_sh) & 15u; \
+                ulong g64 = iq_gr->iq2s[idx]; \
+                uint sgn = bp[s_off]; \
+                float4 w0 = float4(as_type<uchar4>(uint(g64))) * select(float4(1.0f), float4(-1.0f), bool4(sgn & 1u, sgn & 2u, sgn & 4u, sgn & 8u)); \
+                float4 w1 = float4(as_type<uchar4>(uint(g64 >> 32u))) * select(float4(1.0f), float4(-1.0f), bool4(sgn & 16u, sgn & 32u, sgn & 64u, sgn & 128u)); \
+                (ACC) = fma(d * (0.25f * (0.5f + float(ls))), dot(w0, xa) + dot(w1, xb4), (ACC)); \
+            } while (0)
+            GF_M_IQ2S(rb0, a0);
+            if (do_two) GF_M_IQ2S(rb1, a1);
+            #undef GF_M_IQ2S
+        }
+    } else if (gt == 21u) {
+        /* IQ3_S (110 B / 256) */
+        uint bpr = K >> 8u;
+        uint ib32 = lane >> 2u, l8 = lane & 3u;
+        uint sc_byte = 106u + (ib32 >> 1u), sc_sh = 4u * (ib32 & 1u);
+        uint q_off = 2u + 8u * ib32 + 2u * l8;
+        uint s_off = 74u + 4u * ib32 + l8;
+        for (uint b = 0u; b < bpr; ++b) {
+            uint xoff = b * 64u + ib32 * 8u + l8 * 2u;
+            float4 xa = x4[xoff], xb4 = x4[xoff + 1u];
+            #define GF_M_IQ3S(RB, ACC) do { \
+                device const uint8_t *bp = (RB) + ulong(b) * 110ul; \
+                float d = gf_fp16(uint16_t(gf_rd_u16(bp, 0u))); \
+                uint sc = (bp[sc_byte] >> sc_sh) & 15u; \
+                uint qh = bp[66u + ib32]; \
+                uint i0 = uint(bp[q_off])      | (((qh >> (2u * l8)) & 1u) << 8u); \
+                uint i1 = uint(bp[q_off + 1u]) | (((qh >> (2u * l8 + 1u)) & 1u) << 8u); \
+                uint g0 = iq_gr->iq3s[i0], g1 = iq_gr->iq3s[i1]; \
+                uint sgn = bp[s_off]; \
+                float4 w0 = float4(as_type<uchar4>(g0)) * select(float4(1.0f), float4(-1.0f), bool4(sgn & 1u, sgn & 2u, sgn & 4u, sgn & 8u)); \
+                float4 w1 = float4(as_type<uchar4>(g1)) * select(float4(1.0f), float4(-1.0f), bool4(sgn & 16u, sgn & 32u, sgn & 64u, sgn & 128u)); \
+                (ACC) = fma(d * float(1u + 2u * sc), dot(w0, xa) + dot(w1, xb4), (ACC)); \
+            } while (0)
+            GF_M_IQ3S(rb0, a0);
+            if (do_two) GF_M_IQ3S(rb1, a1);
+            #undef GF_M_IQ3S
+        }
+    } else if (gt == 16u) {
+        /* IQ2_XXS (66 B / 256) */
+        uint bpr = K >> 8u;
+        uint ib32 = lane >> 2u, l8 = lane & 3u;
+        for (uint b = 0u; b < bpr; ++b) {
+            uint xoff = b * 64u + ib32 * 8u + l8 * 2u;
+            float4 xa = x4[xoff], xb4 = x4[xoff + 1u];
+            #define GF_M_IQ2XXS(RB, ACC) do { \
+                device const uint8_t *bp = (RB) + ulong(b) * 66ul; \
+                float d = gf_fp16(uint16_t(gf_rd_u16(bp, 0u))); \
+                uint aux32 = gf_rd_u32(bp, 6u + ib32 * 8u); \
+                float db = d * (0.25f * (0.5f + float(aux32 >> 28u))); \
+                ulong g64 = iq_gr->iq2xxs[bp[2u + ib32 * 8u + l8]]; \
+                uint sgn = gf_ksigns((aux32 >> (7u * l8)) & 127u); \
+                float4 w0 = float4(as_type<uchar4>(uint(g64))) * select(float4(1.0f), float4(-1.0f), bool4(sgn & 1u, sgn & 2u, sgn & 4u, sgn & 8u)); \
+                float4 w1 = float4(as_type<uchar4>(uint(g64 >> 32u))) * select(float4(1.0f), float4(-1.0f), bool4(sgn & 16u, sgn & 32u, sgn & 64u, sgn & 128u)); \
+                (ACC) = fma(db, dot(w0, xa) + dot(w1, xb4), (ACC)); \
+            } while (0)
+            GF_M_IQ2XXS(rb0, a0);
+            if (do_two) GF_M_IQ2XXS(rb1, a1);
+            #undef GF_M_IQ2XXS
+        }
+    } else if (gt == 18u) {
+        /* IQ3_XXS (98 B / 256) */
+        uint bpr = K >> 8u;
+        uint ib32 = lane >> 2u, l8 = lane & 3u;
+        for (uint b = 0u; b < bpr; ++b) {
+            uint xoff = b * 64u + ib32 * 8u + l8 * 2u;
+            float4 xa = x4[xoff], xb4 = x4[xoff + 1u];
+            #define GF_M_IQ3XXS(RB, ACC) do { \
+                device const uint8_t *bp = (RB) + ulong(b) * 98ul; \
+                float d = gf_fp16(uint16_t(gf_rd_u16(bp, 0u))); \
+                uint aux = gf_rd_u32(bp, 66u + ib32 * 4u); \
+                float db = d * (0.5f * (0.5f + float(aux >> 28u))); \
+                uint g0 = iq_gr->iq3xxs[bp[2u + ib32 * 8u + l8 * 2u]]; \
+                uint g1 = iq_gr->iq3xxs[bp[2u + ib32 * 8u + l8 * 2u + 1u]]; \
+                uint sgn = gf_ksigns((aux >> (7u * l8)) & 127u); \
+                float4 w0 = float4(as_type<uchar4>(g0)) * select(float4(1.0f), float4(-1.0f), bool4(sgn & 1u, sgn & 2u, sgn & 4u, sgn & 8u)); \
+                float4 w1 = float4(as_type<uchar4>(g1)) * select(float4(1.0f), float4(-1.0f), bool4(sgn & 16u, sgn & 32u, sgn & 64u, sgn & 128u)); \
+                (ACC) = fma(db, dot(w0, xa) + dot(w1, xb4), (ACC)); \
+            } while (0)
+            GF_M_IQ3XXS(rb0, a0);
+            if (do_two) GF_M_IQ3XXS(rb1, a1);
+            #undef GF_M_IQ3XXS
+        }
+    } else if (gt == 23u) {
+        /* IQ4_XS (136 B / 256) */
+        uint bpr = K >> 8u;
+        uint g = lane >> 2u, l4 = (lane & 3u) * 4u;
+        uint sc_byte = 4u + (g >> 1u), sc_sh = 4u * (g & 1u), h_sh = 2u * g, q_off = 8u + 16u * g + l4;
+        for (uint b = 0u; b < bpr; ++b) {
+            uint kb = b * 256u + g * 32u + l4;
+            float4 xlo = *(device const float4 *)(xr + kb);
+            float4 xhi = *(device const float4 *)(xr + kb + 16u);
+            #define GF_M_IQ4XS(RB, ACC) do { \
+                device const uint8_t *bp = (RB) + ulong(b) * 136ul; \
+                float d = gf_fp16(uint16_t(gf_rd_u16(bp, 0u))); \
+                uint h = gf_rd_u16(bp, 2u); \
+                uint sc = ((bp[sc_byte] >> sc_sh) & 15u) | (((h >> h_sh) & 3u) << 4u); \
+                uint q4 = gf_rd_u32(bp, q_off); \
+                float4 vlo = float4(float(kGfIq4Nl[q4 & 15u]), float(kGfIq4Nl[(q4 >> 8u) & 15u]), \
+                                    float(kGfIq4Nl[(q4 >> 16u) & 15u]), float(kGfIq4Nl[(q4 >> 24u) & 15u])); \
+                float4 vhi = float4(float(kGfIq4Nl[(q4 >> 4u) & 15u]), float(kGfIq4Nl[(q4 >> 12u) & 15u]), \
+                                    float(kGfIq4Nl[(q4 >> 20u) & 15u]), float(kGfIq4Nl[(q4 >> 28u) & 15u])); \
+                (ACC) = fma(d * float(int(sc) - 32), dot(vlo, xlo) + dot(vhi, xhi), (ACC)); \
+            } while (0)
+            GF_M_IQ4XS(rb0, a0);
+            if (do_two) GF_M_IQ4XS(rb1, a1);
+            #undef GF_M_IQ4XS
+        }
+    } else if (gt == 34u) {
+        /* TQ1_0 (54 B / 256): vectorized 2x float4 */
+        uint bpr = K >> 8u;
+        uint g4 = (lane & 7u) * 4u;
+        uint ch0 = lane >> 3u;
+        uint p3_ch0 = (ch0 == 0u) ? 1u : ((ch0 == 1u) ? 3u : ((ch0 == 2u) ? 9u : 27u));
+        uint xoff2 = (lane < 8u) ? (32u + lane) : ((lane < 28u) ? (40u + (lane - 8u)) : (60u + (lane - 28u)));
+        uint b2_off = (lane < 8u) ? (lane * 4u) : ((lane < 28u) ? (32u + ((lane - 8u) & 3u) * 4u) : 48u);
+        uint p2_idx = (lane < 8u) ? 4u : ((lane < 28u) ? ((lane - 8u) >> 2u) : (lane - 28u));
+        uint p3_ch2 = (p2_idx == 0u) ? 1u : ((p2_idx == 1u) ? 3u : ((p2_idx == 2u) ? 9u : ((p2_idx == 3u) ? 27u : 81u)));
+        for (uint b = 0u; b < bpr; ++b) {
+            float4 xv0 = x4[b * 64u + ch0 * 8u + (lane & 7u)];
+            float4 xv1 = x4[b * 64u + xoff2];
+            #define GF_M_TQ10_DEC4(U32, P3) float4( \
+                float(int((3u * (((U32) & 255u) * (P3) & 255u)) >> 8u) - 1), \
+                float(int((3u * ((((U32) >> 8u) & 255u) * (P3) & 255u)) >> 8u) - 1), \
+                float(int((3u * ((((U32) >> 16u) & 255u) * (P3) & 255u)) >> 8u) - 1), \
+                float(int((3u * ((((U32) >> 24u) & 255u) * (P3) & 255u)) >> 8u) - 1))
+            #define GF_M_TQ10(RB, ACC) do { \
+                device const uint8_t *bp = (RB) + ulong(b) * 54ul; \
+                float d = gf_fp16(uint16_t(gf_rd_u16(bp, 52u))); \
+                uint w0 = gf_rd_u32(bp, g4), w1 = gf_rd_u32(bp, b2_off); \
+                (ACC) = fma(dot(GF_M_TQ10_DEC4(w0, p3_ch0), xv0) + dot(GF_M_TQ10_DEC4(w1, p3_ch2), xv1), d, (ACC)); \
+            } while (0)
+            GF_M_TQ10(rb0, a0);
+            if (do_two) GF_M_TQ10(rb1, a1);
+            #undef GF_M_TQ10
+            #undef GF_M_TQ10_DEC4
+        }
+    } else if (gt == 35u) {
+        /* TQ2_0 (66 B / 256): vectorized 2x float4 */
+        uint bpr = K >> 8u;
+        uint hh = lane >> 4u;
+        uint sh_base = ((lane >> 3u) & 1u) * 4u;
+        uint l4 = (lane & 7u) * 4u;
+        uint xoff0 = hh * 32u + ((lane >> 3u) & 1u) * 16u + (lane & 7u);
+        for (uint b = 0u; b < bpr; ++b) {
+            float4 xv0 = x4[b * 64u + xoff0];
+            float4 xv1 = x4[b * 64u + xoff0 + 8u];
+            #define GF_M_TQ20(RB, ACC) do { \
+                device const uint8_t *bp = (RB) + ulong(b) * 66ul; \
+                float d = gf_fp16(uint16_t(gf_rd_u16(bp, 64u))); \
+                uint q4 = gf_rd_u32(bp, hh * 32u + l4); \
+                float4 w0 = float4(float(int(((q4 >> (0u + sh_base)) & 3u)) - 1), float(int(((q4 >> (8u + sh_base)) & 3u)) - 1), \
+                                   float(int(((q4 >> (16u + sh_base)) & 3u)) - 1), float(int(((q4 >> (24u + sh_base)) & 3u)) - 1)); \
+                float4 w1 = float4(float(int(((q4 >> (2u + sh_base)) & 3u)) - 1), float(int(((q4 >> (10u + sh_base)) & 3u)) - 1), \
+                                   float(int(((q4 >> (18u + sh_base)) & 3u)) - 1), float(int(((q4 >> (26u + sh_base)) & 3u)) - 1)); \
+                (ACC) = fma(dot(w0, xv0) + dot(w1, xv1), d, (ACC)); \
+            } while (0)
+            GF_M_TQ20(rb0, a0);
+            if (do_two) GF_M_TQ20(rb1, a1);
+            #undef GF_M_TQ20
+        }
+    } else if (gt == 39u) {
+        /* GGUF MXFP4 (17 B / 32 weights): 16B packed_uint4 + branchless E2M1 */
+        uint bpr = K >> 5u;
+        for (uint b = lane; b < bpr; b += 32u) {
+            float4 x0 = x4[b * 8u + 0u], x1 = x4[b * 8u + 1u], x2 = x4[b * 8u + 2u], x3 = x4[b * 8u + 3u];
+            float4 x4v = x4[b * 8u + 4u], x5 = x4[b * 8u + 5u], x6 = x4[b * 8u + 6u], x7 = x4[b * 8u + 7u];
+            #define GF_M_MXFP4(RB, ACC) do { \
+                device const uint8_t *bp = (RB) + ulong(b) * 17ul; \
+                float sc = gf_ue8m0(bp[0]); \
+                uint qx = as_type<uint>(*(device const packed_uchar4 *)(bp + 1u)); \
+                uint qy = as_type<uint>(*(device const packed_uchar4 *)(bp + 5u)); \
+                uint qz = as_type<uint>(*(device const packed_uchar4 *)(bp + 9u)); \
+                uint qw = as_type<uint>(*(device const packed_uchar4 *)(bp + 13u)); \
+                float dp = dot(gf_e2m1_lo4_to_f4(qx), x0) + dot(gf_e2m1_lo4_to_f4(qy), x1) \
+                         + dot(gf_e2m1_lo4_to_f4(qz), x2) + dot(gf_e2m1_lo4_to_f4(qw), x3) \
+                         + dot(gf_e2m1_hi4_to_f4(qx), x4v) + dot(gf_e2m1_hi4_to_f4(qy), x5) \
+                         + dot(gf_e2m1_hi4_to_f4(qz), x6) + dot(gf_e2m1_hi4_to_f4(qw), x7); \
+                (ACC) = fma(dp, sc, (ACC)); \
+            } while (0)
+            GF_M_MXFP4(rb0, a0);
+            if (do_two) GF_M_MXFP4(rb1, a1);
+            #undef GF_M_MXFP4
+        }
+    } else if (gt == 8u) {
+        /* Q8_0 (34 B / 32): 4 lanes/block, coalesced 16B float4 x loads! */
+        uint bpr = K >> 5u;
+        uint q_in = (lane & 3u) * 8u;
+        for (uint blk0 = 0u; blk0 < bpr; blk0 += 8u) {
+            uint b = blk0 + (lane >> 2u);
+            if (b < bpr) {
+                uint xoff = b * 8u + (lane & 3u) * 2u;
+                float4 xa = x4[xoff], xb4 = x4[xoff + 1u];
+                #define GF_M_Q80(RB, ACC) do { \
+                    device const uint8_t *bp = (RB) + ulong(b) * 34ul; \
+                    float d = gf_fp16(uint16_t(gf_rd_u16(bp, 0u))); \
+                    float4 w0 = float4(as_type<char4>(gf_rd_u32(bp, 2u + q_in))); \
+                    float4 w1 = float4(as_type<char4>(gf_rd_u32(bp, 6u + q_in))); \
+                    (ACC) = fma(d, dot(w0, xa) + dot(w1, xb4), (ACC)); \
+                } while (0)
+                GF_M_Q80(rb0, a0);
+                if (do_two) GF_M_Q80(rb1, a1);
+                #undef GF_M_Q80
+            }
+        }
+    } else if (gt == 12u) {
+        /* Q4_K (144 B / 256) */
+        uint bpr = K >> 8u, grp = lane >> 3u, in_g = (lane & 7u) * 4u;
+        for (uint b = 0u; b < bpr; ++b) {
+            uint kb = b * 256u + grp * 64u + in_g;
+            float4 xlo = *(device const float4 *)(xr + kb);
+            float4 xhi = *(device const float4 *)(xr + kb + 32u);
+            float sxl = (xlo.x + xlo.y) + (xlo.z + xlo.w), sxh = (xhi.x + xhi.y) + (xhi.z + xhi.w);
+            #define GF_M_Q4K(RB, ACC) do { \
+                device const uint8_t *bp = (RB) + ulong(b) * 144ul; \
+                float d = gf_fp16(uint16_t(gf_rd_u16(bp, 0u))), dm = gf_fp16(uint16_t(gf_rd_u16(bp, 2u))); \
+                uint sl, ml, sh, mh; gf_q4k_sc(bp + 4u, grp*2u, sl, ml); gf_q4k_sc(bp + 4u, grp*2u+1u, sh, mh); \
+                uint q4 = gf_rd_u32(bp, 16u + grp * 32u + in_g); \
+                float4 vlo = float4(float(q4&15u), float((q4>>8u)&15u), float((q4>>16u)&15u), float((q4>>24u)&15u)); \
+                float4 vhi = float4(float((q4>>4u)&15u), float((q4>>12u)&15u), float((q4>>20u)&15u), float((q4>>28u)&15u)); \
+                (ACC) = fma(d*float(sl), dot(vlo, xlo), fma(-dm*float(ml), sxl, fma(d*float(sh), dot(vhi, xhi), fma(-dm*float(mh), sxh, (ACC))))); \
+            } while (0)
+            GF_M_Q4K(rb0, a0);
+            if (do_two) GF_M_Q4K(rb1, a1);
+            #undef GF_M_Q4K
+        }
+    } else if (gt == 13u) {
+        /* Q5_K (176 B / 256) */
+        uint bpr = K >> 8u, grp = lane >> 3u, in_g = (lane & 7u) * 4u;
+        uint hb0 = grp * 2u, hb1 = grp * 2u + 1u;
+        for (uint b = 0u; b < bpr; ++b) {
+            uint kb = b * 256u + grp * 64u + in_g;
+            float4 xlo = *(device const float4 *)(xr + kb);
+            float4 xhi = *(device const float4 *)(xr + kb + 32u);
+            float sxl = (xlo.x + xlo.y) + (xlo.z + xlo.w), sxh = (xhi.x + xhi.y) + (xhi.z + xhi.w);
+            #define GF_M_Q5K(RB, ACC) do { \
+                device const uint8_t *bp = (RB) + ulong(b) * 176ul; \
+                float d = gf_fp16(uint16_t(gf_rd_u16(bp, 0u))), dm = gf_fp16(uint16_t(gf_rd_u16(bp, 2u))); \
+                uint sl, ml, sh, mh; gf_q4k_sc(bp + 4u, hb0, sl, ml); gf_q4k_sc(bp + 4u, hb1, sh, mh); \
+                uint qh4 = gf_rd_u32(bp, 16u + in_g); \
+                uint q4 = gf_rd_u32(bp, 48u + grp * 32u + in_g); \
+                float4 vlo = float4(float((q4 & 15u) | (((qh4 >> (0u + hb0)) & 1u) << 4u)), \
+                                    float(((q4 >> 8u) & 15u) | (((qh4 >> (8u + hb0)) & 1u) << 4u)), \
+                                    float(((q4 >> 16u) & 15u) | (((qh4 >> (16u + hb0)) & 1u) << 4u)), \
+                                    float(((q4 >> 24u) & 15u) | (((qh4 >> (24u + hb0)) & 1u) << 4u))); \
+                float4 vhi = float4(float(((q4 >> 4u) & 15u) | (((qh4 >> (0u + hb1)) & 1u) << 4u)), \
+                                    float(((q4 >> 12u) & 15u) | (((qh4 >> (8u + hb1)) & 1u) << 4u)), \
+                                    float(((q4 >> 20u) & 15u) | (((qh4 >> (16u + hb1)) & 1u) << 4u)), \
+                                    float(((q4 >> 28u) & 15u) | (((qh4 >> (24u + hb1)) & 1u) << 4u))); \
+                (ACC) = fma(d*float(sl), dot(vlo, xlo), fma(-dm*float(ml), sxl, fma(d*float(sh), dot(vhi, xhi), fma(-dm*float(mh), sxh, (ACC))))); \
+            } while (0)
+            GF_M_Q5K(rb0, a0);
+            if (do_two) GF_M_Q5K(rb1, a1);
+            #undef GF_M_Q5K
+        }
+    } else if (gt == 14u) {
+        /* Q6_K (210 B / 256): coalesced 2x float4 loads */
+        uint bpr = K >> 8u;
+        uint hh = lane >> 4u, qp = (lane >> 3u) & 1u, l4 = (lane & 7u) * 4u;
+        uint ql_off = hh * 64u + qp * 32u + l4;
+        uint qh_off = 128u + hh * 32u + l4;
+        uint sc_lo_i = hh * 8u + qp * 2u + (l4 >> 4u);
+        uint sh_lo = qp * 2u, sh_hi = 4u + qp * 2u;
+        for (uint b = 0u; b < bpr; ++b) {
+            uint kb = b * 256u + hh * 128u + qp * 32u + l4;
+            float4 xlo = *(device const float4 *)(xr + kb);
+            float4 xhi = *(device const float4 *)(xr + kb + 64u);
+            #define GF_M_Q6K(RB, ACC) do { \
+                device const uint8_t *bp = (RB) + ulong(b) * 210ul; \
+                float d = gf_fp16(uint16_t(gf_rd_u16(bp, 208u))); \
+                device const int8_t *sc = (device const int8_t *)(bp + 192u); \
+                uint ql4 = gf_rd_u32(bp, ql_off), qh4 = gf_rd_u32(bp, qh_off); \
+                float4 vlo = float4(float(int((ql4 & 15u) | (((qh4 >> (0u + sh_lo)) & 3u) << 4u)) - 32), \
+                                    float(int(((ql4 >> 8u) & 15u) | (((qh4 >> (8u + sh_lo)) & 3u) << 4u)) - 32), \
+                                    float(int(((ql4 >> 16u) & 15u) | (((qh4 >> (16u + sh_lo)) & 3u) << 4u)) - 32), \
+                                    float(int(((ql4 >> 24u) & 15u) | (((qh4 >> (24u + sh_lo)) & 3u) << 4u)) - 32)); \
+                float4 vhi = float4(float(int(((ql4 >> 4u) & 15u) | (((qh4 >> (0u + sh_hi)) & 3u) << 4u)) - 32), \
+                                    float(int(((ql4 >> 12u) & 15u) | (((qh4 >> (8u + sh_hi)) & 3u) << 4u)) - 32), \
+                                    float(int(((ql4 >> 20u) & 15u) | (((qh4 >> (16u + sh_hi)) & 3u) << 4u)) - 32), \
+                                    float(int(((ql4 >> 28u) & 15u) | (((qh4 >> (24u + sh_hi)) & 3u) << 4u)) - 32)); \
+                (ACC) = fma(d, fma(float(sc[sc_lo_i]), dot(vlo, xlo), float(sc[sc_lo_i + 4u]) * dot(vhi, xhi)), (ACC)); \
+            } while (0)
+            GF_M_Q6K(rb0, a0);
+            if (do_two) GF_M_Q6K(rb1, a1);
+            #undef GF_M_Q6K
+        }
+    } else if (gt == 10u) {
+        /* Q2_K (84 B / 256) */
+        uint bpr = K >> 8u;
+        uint g = lane >> 4u, s2 = (lane >> 3u) & 1u, l4 = (lane & 7u) * 4u;
+        uint s0 = s2 * 2u, s1 = s0 + 1u;
+        for (uint b = 0u; b < bpr; ++b) {
+            uint kb = b * 256u + g * 128u + s0 * 32u + l4;
+            float4 xa = *(device const float4 *)(xr + kb);
+            float4 xb4 = *(device const float4 *)(xr + kb + 32u);
+            float sxa = (xa.x + xa.y) + (xa.z + xa.w), sxb = (xb4.x + xb4.y) + (xb4.z + xb4.w);
+            #define GF_M_Q2K(RB, ACC) do { \
+                device const uint8_t *bp = (RB) + ulong(b) * 84ul; \
+                float d = gf_fp16(uint16_t(gf_rd_u16(bp, 80u))), dm = gf_fp16(uint16_t(gf_rd_u16(bp, 82u))); \
+                uint8_t sc0 = bp[g * 8u + s0 * 2u + (l4 >> 4u)], sc1 = bp[g * 8u + s1 * 2u + (l4 >> 4u)]; \
+                uint q4 = gf_rd_u32(bp, 16u + g * 32u + l4); \
+                float4 v0 = float4(float((q4 >> (0u + 2u*s0)) & 3u), float((q4 >> (8u + 2u*s0)) & 3u), \
+                                   float((q4 >> (16u + 2u*s0)) & 3u), float((q4 >> (24u + 2u*s0)) & 3u)); \
+                float4 v1 = float4(float((q4 >> (0u + 2u*s1)) & 3u), float((q4 >> (8u + 2u*s1)) & 3u), \
+                                   float((q4 >> (16u + 2u*s1)) & 3u), float((q4 >> (24u + 2u*s1)) & 3u)); \
+                (ACC) = fma(d*float(sc0&15u), dot(v0, xa), fma(-dm*float(sc0>>4u), sxa, \
+                        fma(d*float(sc1&15u), dot(v1, xb4), fma(-dm*float(sc1>>4u), sxb, (ACC))))); \
+            } while (0)
+            GF_M_Q2K(rb0, a0);
+            if (do_two) GF_M_Q2K(rb1, a1);
+            #undef GF_M_Q2K
+        }
+    } else if (gt == 11u) {
+        /* Q3_K (110 B / 256) */
+        uint bpr = K >> 8u;
+        uint g = lane >> 4u, s2 = (lane >> 3u) & 1u, l4 = (lane & 7u) * 4u;
+        uint s0 = s2 * 2u, s1 = s0 + 1u;
+        uint is0 = g * 8u + s0 * 2u + (l4 >> 4u), is1 = g * 8u + s1 * 2u + (l4 >> 4u);
+        for (uint b = 0u; b < bpr; ++b) {
+            uint kb = b * 256u + g * 128u + s0 * 32u + l4;
+            float4 xa = *(device const float4 *)(xr + kb);
+            float4 xb4 = *(device const float4 *)(xr + kb + 32u);
+            #define GF_M_Q3K(RB, ACC) do { \
+                device const uint8_t *bp = (RB) + ulong(b) * 110ul; \
+                float d = gf_fp16(uint16_t(gf_rd_u16(bp, 108u))); \
+                device const uint8_t *sc12 = bp + 96u; \
+                uint lo0 = (is0 < 8u) ? (sc12[is0] & 15u) : ((sc12[is0 - 8u] >> 4u) & 15u); \
+                uint hi0 = (sc12[8u + (is0 & 3u)] >> (2u * (is0 >> 2u))) & 3u; \
+                uint lo1 = (is1 < 8u) ? (sc12[is1] & 15u) : ((sc12[is1 - 8u] >> 4u) & 15u); \
+                uint hi1 = (sc12[8u + (is1 & 3u)] >> (2u * (is1 >> 2u))) & 3u; \
+                uint qhw = gf_rd_u32(bp, l4), qsw = gf_rd_u32(bp, 32u + g * 32u + l4); \
+                float4 v0 = float4(float(int(((qsw >> (0u + 2u*s0)) & 3u) | (((qhw >> (0u + 4u*g + s0)) & 1u) << 2u)) - 4), \
+                                   float(int(((qsw >> (8u + 2u*s0)) & 3u) | (((qhw >> (8u + 4u*g + s0)) & 1u) << 2u)) - 4), \
+                                   float(int(((qsw >> (16u + 2u*s0)) & 3u) | (((qhw >> (16u + 4u*g + s0)) & 1u) << 2u)) - 4), \
+                                   float(int(((qsw >> (24u + 2u*s0)) & 3u) | (((qhw >> (24u + 4u*g + s0)) & 1u) << 2u)) - 4)); \
+                float4 v1 = float4(float(int(((qsw >> (0u + 2u*s1)) & 3u) | (((qhw >> (0u + 4u*g + s1)) & 1u) << 2u)) - 4), \
+                                   float(int(((qsw >> (8u + 2u*s1)) & 3u) | (((qhw >> (8u + 4u*g + s1)) & 1u) << 2u)) - 4), \
+                                   float(int(((qsw >> (16u + 2u*s1)) & 3u) | (((qhw >> (16u + 4u*g + s1)) & 1u) << 2u)) - 4), \
+                                   float(int(((qsw >> (24u + 2u*s1)) & 3u) | (((qhw >> (24u + 4u*g + s1)) & 1u) << 2u)) - 4)); \
+                (ACC) = fma(d, fma(float(int(lo0 | (hi0 << 4u)) - 32), dot(v0, xa), float(int(lo1 | (hi1 << 4u)) - 32) * dot(v1, xb4)), (ACC)); \
+            } while (0)
+            GF_M_Q3K(rb0, a0);
+            if (do_two) GF_M_Q3K(rb1, a1);
+            #undef GF_M_Q3K
+        }
+    } else if (gt == 3u) {
+        /* Q4_1 (20 B / 32) */
+        uint bpr = K >> 5u;
+        for (uint b = lane; b < bpr; b += 32u) {
+            float4 x0=x4[b*8u], x1=x4[b*8u+1u], x2=x4[b*8u+2u], x3=x4[b*8u+3u], x4v=x4[b*8u+4u], x5=x4[b*8u+5u], x6=x4[b*8u+6u], x7=x4[b*8u+7u];
+            float4 s4 = (x0 + x1) + (x2 + x3) + (x4v + x5) + (x6 + x7);
+            float sx = (s4.x + s4.y) + (s4.z + s4.w);
+            #define GF_M_Q41(RB, ACC) do { \
+                device const uint8_t *bp = (RB) + ulong(b) * 20ul; \
+                float sc = gf_fp16(uint16_t(gf_rd_u16(bp, 0u))), mn = gf_fp16(uint16_t(gf_rd_u16(bp, 2u))); \
+                uint w0=gf_rd_u32(bp,4u), w1=gf_rd_u32(bp,8u), w2=gf_rd_u32(bp,12u), w3=gf_rd_u32(bp,16u); \
+                float dp = dot(float4(float(w0&15u), float((w0>>8u)&15u), float((w0>>16u)&15u), float((w0>>24u)&15u)), x0) \
+                         + dot(float4(float(w1&15u), float((w1>>8u)&15u), float((w1>>16u)&15u), float((w1>>24u)&15u)), x1) \
+                         + dot(float4(float(w2&15u), float((w2>>8u)&15u), float((w2>>16u)&15u), float((w2>>24u)&15u)), x2) \
+                         + dot(float4(float(w3&15u), float((w3>>8u)&15u), float((w3>>16u)&15u), float((w3>>24u)&15u)), x3) \
+                         + dot(float4(float((w0>>4u)&15u), float((w0>>12u)&15u), float((w0>>20u)&15u), float((w0>>28u)&15u)), x4v) \
+                         + dot(float4(float((w1>>4u)&15u), float((w1>>12u)&15u), float((w1>>20u)&15u), float((w1>>28u)&15u)), x5) \
+                         + dot(float4(float((w2>>4u)&15u), float((w2>>12u)&15u), float((w2>>20u)&15u), float((w2>>28u)&15u)), x6) \
+                         + dot(float4(float((w3>>4u)&15u), float((w3>>12u)&15u), float((w3>>20u)&15u), float((w3>>28u)&15u)), x7); \
+                (ACC) = fma(dp, sc, fma(sx, mn, (ACC))); \
+            } while (0)
+            GF_M_Q41(rb0, a0);
+            if (do_two) GF_M_Q41(rb1, a1);
+            #undef GF_M_Q41
+        }
+    } else if (gt == 6u || gt == 7u) {
+        /* Q5_0 (22 B / 32) & Q5_1 (24 B / 32) */
+        bool is_51 = (gt == 7u);
+        uint bpr = K >> 5u;
+        for (uint b = lane; b < bpr; b += 32u) {
+            float4 x0=x4[b*8u], x1=x4[b*8u+1u], x2=x4[b*8u+2u], x3=x4[b*8u+3u], x4v=x4[b*8u+4u], x5=x4[b*8u+5u], x6=x4[b*8u+6u], x7=x4[b*8u+7u];
+            float4 s4 = (x0 + x1) + (x2 + x3) + (x4v + x5) + (x6 + x7);
+            float sx = (s4.x + s4.y) + (s4.z + s4.w);
+            #define GF_M_Q5X(RB, ACC) do { \
+                device const uint8_t *bp = (RB) + ulong(b) * (is_51 ? 24ul : 22ul); \
+                float sc = gf_fp16(uint16_t(gf_rd_u16(bp, 0u))); \
+                float mn = is_51 ? gf_fp16(uint16_t(gf_rd_u16(bp, 2u))) : (-16.0f * sc); \
+                uint qh = gf_rd_u32(bp, is_51 ? 4u : 2u); \
+                uint qo = is_51 ? 8u : 6u; \
+                uint w0=gf_rd_u32(bp,qo), w1=gf_rd_u32(bp,qo+4u), w2=gf_rd_u32(bp,qo+8u), w3=gf_rd_u32(bp,qo+12u); \
+                float dp = dot(float4(float((w0&15u)|(((qh>>0u)&1u)<<4u)), float(((w0>>8u)&15u)|(((qh>>1u)&1u)<<4u)), float(((w0>>16u)&15u)|(((qh>>2u)&1u)<<4u)), float(((w0>>24u)&15u)|(((qh>>3u)&1u)<<4u))), x0) \
+                         + dot(float4(float((w1&15u)|(((qh>>4u)&1u)<<4u)), float(((w1>>8u)&15u)|(((qh>>5u)&1u)<<4u)), float(((w1>>16u)&15u)|(((qh>>6u)&1u)<<4u)), float(((w1>>24u)&15u)|(((qh>>7u)&1u)<<4u))), x1) \
+                         + dot(float4(float((w2&15u)|(((qh>>8u)&1u)<<4u)), float(((w2>>8u)&15u)|(((qh>>9u)&1u)<<4u)), float(((w2>>16u)&15u)|(((qh>>10u)&1u)<<4u)), float(((w2>>24u)&15u)|(((qh>>11u)&1u)<<4u))), x2) \
+                         + dot(float4(float((w3&15u)|(((qh>>12u)&1u)<<4u)), float(((w3>>8u)&15u)|(((qh>>13u)&1u)<<4u)), float(((w3>>16u)&15u)|(((qh>>14u)&1u)<<4u)), float(((w3>>24u)&15u)|(((qh>>15u)&1u)<<4u))), x3) \
+                         + dot(float4(float(((w0>>4u)&15u)|(((qh>>16u)&1u)<<4u)), float(((w0>>12u)&15u)|(((qh>>17u)&1u)<<4u)), float(((w0>>20u)&15u)|(((qh>>18u)&1u)<<4u)), float(((w0>>28u)&15u)|(((qh>>19u)&1u)<<4u))), x4v) \
+                         + dot(float4(float(((w1>>4u)&15u)|(((qh>>20u)&1u)<<4u)), float(((w1>>12u)&15u)|(((qh>>21u)&1u)<<4u)), float(((w1>>20u)&15u)|(((qh>>22u)&1u)<<4u)), float(((w1>>28u)&15u)|(((qh>>23u)&1u)<<4u))), x5) \
+                         + dot(float4(float(((w2>>4u)&15u)|(((qh>>24u)&1u)<<4u)), float(((w2>>12u)&15u)|(((qh>>25u)&1u)<<4u)), float(((w2>>20u)&15u)|(((qh>>26u)&1u)<<4u)), float(((w2>>28u)&15u)|(((qh>>27u)&1u)<<4u))), x6) \
+                         + dot(float4(float(((w3>>4u)&15u)|(((qh>>28u)&1u)<<4u)), float(((w3>>12u)&15u)|(((qh>>29u)&1u)<<4u)), float(((w3>>20u)&15u)|(((qh>>30u)&1u)<<4u)), float(((w3>>28u)&15u)|(((qh>>31u)&1u)<<4u))), x7); \
+                (ACC) = fma(dp, sc, fma(sx, mn, (ACC))); \
+            } while (0)
+            GF_M_Q5X(rb0, a0);
+            if (do_two) GF_M_Q5X(rb1, a1);
+            #undef GF_M_Q5X
+        }
+    } else {
+        /* IQ4_NL (20) or Q4_0 (2), 18 B / 32 */
+        bool is_nl = (gt == 20u);
+        uint bpr = K >> 5u;
+        for (uint b = lane; b < bpr; b += 32u) {
+            float4 x0=x4[b*8u], x1=x4[b*8u+1u], x2=x4[b*8u+2u], x3=x4[b*8u+3u], x4v=x4[b*8u+4u], x5=x4[b*8u+5u], x6=x4[b*8u+6u], x7=x4[b*8u+7u];
+            #define GF_M_IQ4X(RB, ACC) do { \
+                device const uint8_t *bp = (RB) + ulong(b) * 18ul; \
+                float sc = gf_fp16(uint16_t(gf_rd_u16(bp, 0u))); \
+                uint w0=gf_rd_u32(bp,2u), w1=gf_rd_u32(bp,6u), w2=gf_rd_u32(bp,10u), w3=gf_rd_u32(bp,14u); \
+                float dp = 0.0f; \
+                if (is_nl) { \
+                    dp += dot(float4(kGfIq4Nl[w0&15u],kGfIq4Nl[(w0>>8u)&15u],kGfIq4Nl[(w0>>16u)&15u],kGfIq4Nl[(w0>>24u)&15u]),x0) \
+                        + dot(float4(kGfIq4Nl[w1&15u],kGfIq4Nl[(w1>>8u)&15u],kGfIq4Nl[(w1>>16u)&15u],kGfIq4Nl[(w1>>24u)&15u]),x1) \
+                        + dot(float4(kGfIq4Nl[w2&15u],kGfIq4Nl[(w2>>8u)&15u],kGfIq4Nl[(w2>>16u)&15u],kGfIq4Nl[(w2>>24u)&15u]),x2) \
+                        + dot(float4(kGfIq4Nl[w3&15u],kGfIq4Nl[(w3>>8u)&15u],kGfIq4Nl[(w3>>16u)&15u],kGfIq4Nl[(w3>>24u)&15u]),x3) \
+                        + dot(float4(kGfIq4Nl[(w0>>4u)&15u],kGfIq4Nl[(w0>>12u)&15u],kGfIq4Nl[(w0>>20u)&15u],kGfIq4Nl[(w0>>28u)&15u]),x4v) \
+                        + dot(float4(kGfIq4Nl[(w1>>4u)&15u],kGfIq4Nl[(w1>>12u)&15u],kGfIq4Nl[(w1>>20u)&15u],kGfIq4Nl[(w1>>28u)&15u]),x5) \
+                        + dot(float4(kGfIq4Nl[(w2>>4u)&15u],kGfIq4Nl[(w2>>12u)&15u],kGfIq4Nl[(w2>>20u)&15u],kGfIq4Nl[(w2>>28u)&15u]),x6) \
+                        + dot(float4(kGfIq4Nl[(w3>>4u)&15u],kGfIq4Nl[(w3>>12u)&15u],kGfIq4Nl[(w3>>20u)&15u],kGfIq4Nl[(w3>>28u)&15u]),x7); \
+                } else { \
+                    dp += dot(float4(float(int(w0&15u)-8),float(int((w0>>8u)&15u)-8),float(int((w0>>16u)&15u)-8),float(int((w0>>24u)&15u)-8)),x0) \
+                        + dot(float4(float(int(w1&15u)-8),float(int((w1>>8u)&15u)-8),float(int((w1>>16u)&15u)-8),float(int((w1>>24u)&15u)-8)),x1) \
+                        + dot(float4(float(int(w2&15u)-8),float(int((w2>>8u)&15u)-8),float(int((w2>>16u)&15u)-8),float(int((w2>>24u)&15u)-8)),x2) \
+                        + dot(float4(float(int(w3&15u)-8),float(int((w3>>8u)&15u)-8),float(int((w3>>16u)&15u)-8),float(int((w3>>24u)&15u)-8)),x3) \
+                        + dot(float4(float(int((w0>>4u)&15u)-8),float(int((w0>>12u)&15u)-8),float(int((w0>>20u)&15u)-8),float(int((w0>>28u)&15u)-8)),x4v) \
+                        + dot(float4(float(int((w1>>4u)&15u)-8),float(int((w1>>12u)&15u)-8),float(int((w1>>20u)&15u)-8),float(int((w1>>28u)&15u)-8)),x5) \
+                        + dot(float4(float(int((w2>>4u)&15u)-8),float(int((w2>>12u)&15u)-8),float(int((w2>>20u)&15u)-8),float(int((w2>>28u)&15u)-8)),x6) \
+                        + dot(float4(float(int((w3>>4u)&15u)-8),float(int((w3>>12u)&15u)-8),float(int((w3>>20u)&15u)-8),float(int((w3>>28u)&15u)-8)),x7); \
+                } \
+                (ACC) = fma(dp, sc, (ACC)); \
+            } while (0)
+            GF_M_IQ4X(rb0, a0);
+            if (do_two) GF_M_IQ4X(rb1, a1);
+            #undef GF_M_IQ4X
+        }
+    }
+}
+
+/* 3c. GGUF 3D MoE Gate+Up+Act (FC_DEQ_KIND==0: legacy Q4_K/Q6_K/Q8_0/Q4_0/IQ4_NL with 0 extra buffers;
+ *     FC_DEQ_KIND>0: specialized across ALL 21 GGUF codecs incl. IQ1_M/IQ1_S/IQ2_XS/IQ2_S/IQ3_S/TQ1_0/TQ2_0;
+ *     exact 0-ULP M=1 == M=2..8 verify via tgid.y = m*top_k + slot!) */
 kernel void be_m_moe_gguf_gu(
     device const uint8_t *gw [[buffer(0)]],
     device const uint8_t *uw [[buffer(1)]],
@@ -2546,6 +3753,7 @@ kernel void be_m_moe_gguf_gu(
     device const float *x [[buffer(3)]],
     device float *act [[buffer(4)]],
     constant GfMoeP &p [[buffer(5)]],
+    device const GfIqGrids *iq_gr [[buffer(6)]],
     uint2 tgid [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]])
@@ -2560,7 +3768,9 @@ kernel void be_m_moe_gguf_gu(
     device const float *xr = x + ulong(m_tok) * p.K;
     float ag = 0.0f, au = 0.0f;
 
-    if (p.bits == 8u) { /* Q4_K */
+    if (FC_DEQ_KIND != 0u) {
+        gf_moe_gguf_dot_fc(FC_DEQ_KIND, gb, ub, true, iq_gr, xr, p.K, lane, ag, au);
+    } else if (p.bits == 8u) { /* Q4_K */
         uint bpr = p.K >> 8u, grp = lane >> 3u, in_g = (lane & 7u) * 4u;
         for (uint b = 0u; b < bpr; ++b) {
             uint kb = b * 256u + grp * 64u + in_g;
@@ -2652,13 +3862,14 @@ kernel void be_m_moe_gguf_gu(
     if (lane == 0u) act[ulong(gslot) * p.N + row] = gf_act_mul(ag, au, p.ak);
 }
 
-/* 3d. GGUF 3D MoE Down + Weighted Combine + Optional Shared Add (works for M>=1 via tgid.y = m!) */
+/* 3d. GGUF 3D MoE Down + Weighted Combine + Optional Shared Add (exact 0-ULP M=1 == M=2..8 across ALL 21 codecs!) */
 kernel void be_m_moe_gguf_dn(
     device const uint8_t *dw [[buffer(0)]],
     device const int *top_ids [[buffer(1)]], device const float *top_w [[buffer(2)]],
     device const float *act [[buffer(3)]], device float *out [[buffer(4)]],
     device const float *sh_out [[buffer(5)]], device const float *sh_gate [[buffer(6)]],
     constant GfMoeP &p [[buffer(7)]],
+    device const GfIqGrids *iq_gr [[buffer(8)]],
     uint2 tgid [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]])
@@ -2673,7 +3884,10 @@ kernel void be_m_moe_gguf_dn(
         device const uint8_t *db = dw + (ulong(ex) * p.N + row) * p.bsz_row;
         device const float *xr = act + ulong(gslot) * p.K;
         float acc = 0.0f;
-        if (p.bits == 8u) {
+        if (FC_DEQ_KIND != 0u) {
+            float dummy_a1 = 0.0f;
+            gf_moe_gguf_dot_fc(FC_DEQ_KIND, db, db, false, iq_gr, xr, p.K, lane, acc, dummy_a1);
+        } else if (p.bits == 8u) {
             uint bpr = p.K >> 8u, grp = lane >> 3u, in_g = (lane & 7u) * 4u;
             for (uint b = 0u; b < bpr; ++b) {
                 uint kb = b * 256u + grp * 64u + in_g;
@@ -3054,7 +4268,7 @@ kernel void be_m3_qmm_gguf_q6k_sg32(
         }
         {
             uint lr = tid >> 1u, h16 = tid & 1u, gr = n0 + lr;
-            threadgroup float *dw = sW + lr * 36u + h16 * 16u;
+            threadgroup float4 *dw = (threadgroup float4 *)(sW + lr * 36u + h16 * 16u);
             if (gr < p.N) {
                 uint b256 = k0 >> 8u, r256 = k0 & 255u;
                 uint hh = r256 >> 7u, sub = (r256 & 127u) >> 5u;
@@ -3066,12 +4280,18 @@ kernel void be_m3_qmm_gguf_q6k_sg32(
                 uint ql_sh = (sub >= 2u) ? 4u : 0u;
                 uint qh_sh = sub * 2u;
                 #pragma clang loop unroll(full)
-                for (uint l = 0u; l < 16u; ++l) {
-                    int q6 = int(((bp[ql_off + l] >> ql_sh) & 15u) | (((bp[qh_off + l] >> qh_sh) & 3u) << 4u)) - 32;
-                    dw[l] = float(q6) * sc;
+                for (uint j = 0u; j < 4u; ++j) {
+                    uint l4 = j * 4u;
+                    uint ql4 = gf_rd_u32(bp, ql_off + l4);
+                    uint qh4 = gf_rd_u32(bp, qh_off + l4);
+                    dw[j] = float4(
+                        float(int((((ql4 >>  0u) >> ql_sh) & 15u) | ((((qh4 >>  0u) >> qh_sh) & 3u) << 4u)) - 32),
+                        float(int((((ql4 >>  8u) >> ql_sh) & 15u) | ((((qh4 >>  8u) >> qh_sh) & 3u) << 4u)) - 32),
+                        float(int((((ql4 >> 16u) >> ql_sh) & 15u) | ((((qh4 >> 16u) >> qh_sh) & 3u) << 4u)) - 32),
+                        float(int((((ql4 >> 24u) >> ql_sh) & 15u) | ((((qh4 >> 24u) >> qh_sh) & 3u) << 4u)) - 32)) * sc;
                 }
             } else {
-                for (uint l = 0u; l < 16u; ++l) dw[l] = 0.0f;
+                dw[0] = 0.0f; dw[1] = 0.0f; dw[2] = 0.0f; dw[3] = 0.0f;
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -4159,9 +5379,12 @@ __attribute__((always_inline)) inline void gf_deq16_gguf_ext_to_tg(
         float d = 0.0f, db = 0.0f;
         uint qh16 = 0u;
         if (is_1m) {
-            uint s0 = gf_rd_u16(bp, 48u), s1 = gf_rd_u16(bp, 50u), s2 = gf_rd_u16(bp, 52u), s3 = gf_rd_u16(bp, 54u);
-            d = gf_fp16(uint16_t((s0 >> 12u) | ((s1 >> 8u) & 0xF0u) | ((s2 >> 4u) & 0xF00u) | (s3 & 0xF000u)));
-            uint sc = (gf_rd_u16(bp, 48u + 2u * (g >> 1u)) >> (6u * (g & 1u) + 3u * h16)) & 7u;
+            ushort4 sv = *(device const packed_ushort4 *)(bp + 48u);
+            d = gf_fp16(uint16_t((uint(sv.x) >> 12u) | ((uint(sv.y) >> 8u) & 0xF0u) |
+                                 ((uint(sv.z) >> 4u) & 0xF00u) | (uint(sv.w) & 0xF000u)));
+            uint sc_w = g >> 1u;
+            uint sw = (sc_w == 0u) ? uint(sv.x) : ((sc_w == 1u) ? uint(sv.y) : ((sc_w == 2u) ? uint(sv.z) : uint(sv.w)));
+            uint sc = (sw >> (6u * (g & 1u) + 3u * h16)) & 7u;
             db = d * float(2u * sc + 1u);
             qh16 = bp[32u + 2u * g + h16];
         } else {
@@ -4224,6 +5447,16 @@ __attribute__((always_inline)) inline void gf_deq16_gguf_ext_to_tg(
             float4 fv = float4(tq1_at(i0), tq1_at(i0 + 1u), tq1_at(i0 + 2u), tq1_at(i0 + 3u));
             dw[j] = half4(clamp(fv, -65504.0f, 65504.0f));
         }
+    } else if (gt == 39u) {
+        /* GGUF MXFP4 (17 B / 32 weights, branchless E2M1) */
+        uint bpr = K >> 5u, b = k0 >> 5u;
+        device const uint8_t *bp = w + (ulong(gr) * bpr + b) * 17ul;
+        float sc = gf_ue8m0(bp[0]);
+        uint sh = h16 * 4u;
+        dw[0] = half4(clamp(float4(gf_e2m1_nib4_to_half4(as_type<uint>(*(device const packed_uchar4 *)(bp + 1u))  >> sh)) * sc, -65504.0f, 65504.0f));
+        dw[1] = half4(clamp(float4(gf_e2m1_nib4_to_half4(as_type<uint>(*(device const packed_uchar4 *)(bp + 5u))  >> sh)) * sc, -65504.0f, 65504.0f));
+        dw[2] = half4(clamp(float4(gf_e2m1_nib4_to_half4(as_type<uint>(*(device const packed_uchar4 *)(bp + 9u))  >> sh)) * sc, -65504.0f, 65504.0f));
+        dw[3] = half4(clamp(float4(gf_e2m1_nib4_to_half4(as_type<uint>(*(device const packed_uchar4 *)(bp + 13u)) >> sh)) * sc, -65504.0f, 65504.0f));
     } else {
         dw[0] = half4(0.0h); dw[1] = half4(0.0h); dw[2] = half4(0.0h); dw[3] = half4(0.0h);
     }
@@ -5249,9 +6482,12 @@ __attribute__((always_inline)) inline void gf_deq16_gguf_row_to_tg(
         device const uint8_t *bp = row_ptr + ulong(b) * (is_1m ? 56ul : 50ul);
         float d = 0.0f, db = 0.0f; uint qh16 = 0u;
         if (is_1m) {
-            uint s0 = gf_rd_u16(bp, 48u), s1 = gf_rd_u16(bp, 50u), s2 = gf_rd_u16(bp, 52u), s3 = gf_rd_u16(bp, 54u);
-            d = gf_fp16(uint16_t((s0 >> 12u) | ((s1 >> 8u) & 0xF0u) | ((s2 >> 4u) & 0xF00u) | (s3 & 0xF000u)));
-            uint sc = (gf_rd_u16(bp, 48u + 2u * (g >> 1u)) >> (6u * (g & 1u) + 3u * h16)) & 7u;
+            ushort4 sv = *(device const packed_ushort4 *)(bp + 48u);
+            d = gf_fp16(uint16_t((uint(sv.x) >> 12u) | ((uint(sv.y) >> 8u) & 0xF0u) |
+                                 ((uint(sv.z) >> 4u) & 0xF00u) | (uint(sv.w) & 0xF000u)));
+            uint sc_w = g >> 1u;
+            uint sw = (sc_w == 0u) ? uint(sv.x) : ((sc_w == 1u) ? uint(sv.y) : ((sc_w == 2u) ? uint(sv.z) : uint(sv.w)));
+            uint sc = (sw >> (6u * (g & 1u) + 3u * h16)) & 7u;
             db = d * float(2u * sc + 1u);
             qh16 = bp[32u + 2u * g + h16];
         } else {
@@ -5305,6 +6541,15 @@ __attribute__((always_inline)) inline void gf_deq16_gguf_row_to_tg(
             dw[j] = half4(clamp(float4(gf_tq1_elem(bp, i0, d), gf_tq1_elem(bp, i0 + 1u, d),
                                        gf_tq1_elem(bp, i0 + 2u, d), gf_tq1_elem(bp, i0 + 3u, d)), -65504.0f, 65504.0f));
         }
+    } else if (gt == 39u) {
+        /* GGUF MXFP4 (17 B / 32 weights, branchless E2M1) */
+        device const uint8_t *bp = row_ptr + ulong(k0 >> 5u) * 17ul;
+        float sc = gf_ue8m0(bp[0]);
+        uint sh = h16 * 4u;
+        dw[0] = half4(clamp(float4(gf_e2m1_nib4_to_half4(as_type<uint>(*(device const packed_uchar4 *)(bp + 1u))  >> sh)) * sc, -65504.0f, 65504.0f));
+        dw[1] = half4(clamp(float4(gf_e2m1_nib4_to_half4(as_type<uint>(*(device const packed_uchar4 *)(bp + 5u))  >> sh)) * sc, -65504.0f, 65504.0f));
+        dw[2] = half4(clamp(float4(gf_e2m1_nib4_to_half4(as_type<uint>(*(device const packed_uchar4 *)(bp + 9u))  >> sh)) * sc, -65504.0f, 65504.0f));
+        dw[3] = half4(clamp(float4(gf_e2m1_nib4_to_half4(as_type<uint>(*(device const packed_uchar4 *)(bp + 13u)) >> sh)) * sc, -65504.0f, 65504.0f));
     } else {
         dw[0] = half4(0.0h); dw[1] = half4(0.0h); dw[2] = half4(0.0h); dw[3] = half4(0.0h);
     }
@@ -5521,6 +6766,16 @@ constant int8_t kGfNaxIq4Nl[16] = {
 
 inline uint gf_nax_ksigns(uint v7) { return v7 | ((uint(popcount(v7)) & 1u) << 7u); }
 inline float gf_nax_fp16(uint16_t u) { return float(as_type<half>(u)); }
+inline float gf_nax_ue8m0(uint8_t e) {
+    if (e == 255u) return 0.0f;
+    return (e == 0u) ? as_type<float>(0x00400000u) : as_type<float>(uint(e) << 23u);
+}
+inline half4 gf_nax_e2m1_nib4_to_half4(uint nib4_u32) {
+    ushort4 b = ushort4(ushort(nib4_u32 & 0xFu), ushort((nib4_u32 >> 8u) & 0xFu),
+                        ushort((nib4_u32 >> 16u) & 0xFu), ushort((nib4_u32 >> 24u) & 0xFu));
+    ushort4 h = ((b & 0x0008u) << 12u) | ((b & 0x0007u) << 9u);
+    return as_type<half4>(h) * half4(16384.0h);
+}
 inline uint gf_nax_rd_u16(device const uint8_t *p, uint o) { return uint(p[o]) | (uint(p[o + 1u]) << 8u); }
 inline uint gf_nax_rd_u32(device const uint8_t *p, uint o) {
     return uint(p[o]) | (uint(p[o + 1u]) << 8u) | (uint(p[o + 2u]) << 16u) | (uint(p[o + 3u]) << 24u);
@@ -5843,9 +7098,12 @@ __attribute__((always_inline)) inline void gf_nax_deq16_gguf_row_to_tg(
         device const uint8_t *bp = row_ptr + ulong(b) * (is_1m ? 56ul : 50ul);
         float d = 0.0f, db = 0.0f; uint qh16 = 0u;
         if (is_1m) {
-            uint s0 = gf_nax_rd_u16(bp, 48u), s1 = gf_nax_rd_u16(bp, 50u), s2 = gf_nax_rd_u16(bp, 52u), s3 = gf_nax_rd_u16(bp, 54u);
-            d = gf_nax_fp16(uint16_t((s0 >> 12u) | ((s1 >> 8u) & 0xF0u) | ((s2 >> 4u) & 0xF00u) | (s3 & 0xF000u)));
-            uint sc = (gf_nax_rd_u16(bp, 48u + 2u * (g >> 1u)) >> (6u * (g & 1u) + 3u * h16)) & 7u;
+            ushort4 sv = *(device const packed_ushort4 *)(bp + 48u);
+            d = gf_nax_fp16(uint16_t((uint(sv.x) >> 12u) | ((uint(sv.y) >> 8u) & 0xF0u) |
+                                     ((uint(sv.z) >> 4u) & 0xF00u) | (uint(sv.w) & 0xF000u)));
+            uint sc_w = g >> 1u;
+            uint sw = (sc_w == 0u) ? uint(sv.x) : ((sc_w == 1u) ? uint(sv.y) : ((sc_w == 2u) ? uint(sv.z) : uint(sv.w)));
+            uint sc = (sw >> (6u * (g & 1u) + 3u * h16)) & 7u;
             db = d * float(2u * sc + 1u);
             qh16 = bp[32u + 2u * g + h16];
         } else {
@@ -5899,6 +7157,15 @@ __attribute__((always_inline)) inline void gf_nax_deq16_gguf_row_to_tg(
             dw[j] = half4(clamp(float4(gf_nax_tq1_elem(bp, i0, d), gf_nax_tq1_elem(bp, i0 + 1u, d),
                                        gf_nax_tq1_elem(bp, i0 + 2u, d), gf_nax_tq1_elem(bp, i0 + 3u, d)), -65504.0f, 65504.0f));
         }
+    } else if (gt == 39u) {
+        /* GGUF MXFP4 (17 B / 32 weights, branchless E2M1) */
+        device const uint8_t *bp = row_ptr + ulong(k0 >> 5u) * 17ul;
+        float sc = gf_nax_ue8m0(bp[0]);
+        uint sh = h16 * 4u;
+        dw[0] = half4(clamp(float4(gf_nax_e2m1_nib4_to_half4(as_type<uint>(*(device const packed_uchar4 *)(bp + 1u))  >> sh)) * sc, -65504.0f, 65504.0f));
+        dw[1] = half4(clamp(float4(gf_nax_e2m1_nib4_to_half4(as_type<uint>(*(device const packed_uchar4 *)(bp + 5u))  >> sh)) * sc, -65504.0f, 65504.0f));
+        dw[2] = half4(clamp(float4(gf_nax_e2m1_nib4_to_half4(as_type<uint>(*(device const packed_uchar4 *)(bp + 9u))  >> sh)) * sc, -65504.0f, 65504.0f));
+        dw[3] = half4(clamp(float4(gf_nax_e2m1_nib4_to_half4(as_type<uint>(*(device const packed_uchar4 *)(bp + 13u)) >> sh)) * sc, -65504.0f, 65504.0f));
     } else {
         dw[0] = half4(0.0h); dw[1] = half4(0.0h); dw[2] = half4(0.0h); dw[3] = half4(0.0h);
     }
@@ -6134,6 +7401,7 @@ static inline uint32_t be_gguf_row_bytes(uint32_t gt, uint32_t K) {
         case 29u: return (K >> 8u) * 56u;   /* IQ1_M */
         case 34u: return (K >> 8u) * 54u;   /* TQ1_0 */
         case 35u: return (K >> 8u) * 66u;   /* TQ2_0 */
+        case 39u: return (K >> 5u) * 17u;   /* MXFP4 */
         default:  return 0u;
     }
 }
@@ -6161,6 +7429,7 @@ static inline const char *be_gguf_gt_name(uint32_t gt) {
         case 29u: return "IQ1_M";
         case 34u: return "TQ1_0";
         case 35u: return "TQ2_0";
+        case 39u: return "MXFP4";
         default:  return "UNKNOWN";
     }
 }
@@ -6199,6 +7468,8 @@ struct MetalGgufFp4Engine {
     id<MTLComputePipelineState> p_moe_mxfp8_dn = nil;
     id<MTLComputePipelineState> p_moe_gguf_gu = nil;
     id<MTLComputePipelineState> p_moe_gguf_dn = nil;
+    id<MTLComputePipelineState> p_moe_gguf_gu_fc[40] = {nil};
+    id<MTLComputePipelineState> p_moe_gguf_dn_fc[40] = {nil};
     id<MTLComputePipelineState> p_sc_prefill_par = nil;
     id<MTLComputePipelineState> p_sc_save_st = nil;
     id<MTLComputePipelineState> p_m3_q4k_sg32 = nil;
@@ -6243,12 +7514,21 @@ struct MetalGgufFp4Engine {
     id<MTLComputePipelineState> p_gemv_iq1m_fast = nil;
     id<MTLComputePipelineState> p_gemv_tq1_0_fast = nil;
     id<MTLComputePipelineState> p_gemv_tq2_0_fast = nil;
+    id<MTLComputePipelineState> p_gemv_mxfp4_fast = nil;
+    id<MTLComputePipelineState> p_gemv_q2k_fast = nil;
+    id<MTLComputePipelineState> p_gemv_q3k_fast = nil;
+    id<MTLComputePipelineState> p_gemv_q5k_fast = nil;
+    id<MTLComputePipelineState> p_fgu_mxfp4_fast = nil;
+    id<MTLComputePipelineState> p_fgu_q2k_fast = nil;
+    id<MTLComputePipelineState> p_fgu_q3k_fast = nil;
+    id<MTLComputePipelineState> p_fgu_q5k_fast = nil;
+    id<MTLComputePipelineState> p_fgu_q6k_fast = nil;
     id<MTLComputePipelineState> p_m3_gguf_ext_h8x8 = nil;
-    /* Grouped-3D GGUF MoE Prefill PSOs (indexed by canonical ggml_type 0..35; 0 = generic fallback) */
-    id<MTLComputePipelineState> p_m3_moe_gu_gguf[36] = {nil};
-    id<MTLComputePipelineState> p_m3_moe_dn_gguf[36] = {nil};
-    id<MTLComputePipelineState> p_m5_moe_gu_gguf[36] = {nil};
-    id<MTLComputePipelineState> p_m5_moe_dn_gguf[36] = {nil};
+    /* Grouped-3D GGUF MoE Prefill PSOs (indexed by canonical ggml_type 0..39; 0 = generic fallback) */
+    id<MTLComputePipelineState> p_m3_moe_gu_gguf[40] = {nil};
+    id<MTLComputePipelineState> p_m3_moe_dn_gguf[40] = {nil};
+    id<MTLComputePipelineState> p_m5_moe_gu_gguf[40] = {nil};
+    id<MTLComputePipelineState> p_m5_moe_dn_gguf[40] = {nil};
     id<MTLComputePipelineState> p_moe_gguf_unsort_comb = nil;
 
     id<MTLComputePipelineState> mk_fc_lib(id<MTLLibrary> L, const char *nm, uint32_t kind) {
@@ -6269,25 +7549,37 @@ struct MetalGgufFp4Engine {
         return ps;
     }
 
+    id<MTLComputePipelineState> get_m_moe_gguf_gu(uint32_t gt) {
+        uint32_t idx = (gt < 40u) ? gt : 0u;
+        if (idx == 0u) return p_moe_gguf_gu;
+        if (!p_moe_gguf_gu_fc[idx]) p_moe_gguf_gu_fc[idx] = mk_fc_lib(lib_base_, "be_m_moe_gguf_gu", idx);
+        return p_moe_gguf_gu_fc[idx] ? p_moe_gguf_gu_fc[idx] : p_moe_gguf_gu;
+    }
+    id<MTLComputePipelineState> get_m_moe_gguf_dn(uint32_t gt) {
+        uint32_t idx = (gt < 40u) ? gt : 0u;
+        if (idx == 0u) return p_moe_gguf_dn;
+        if (!p_moe_gguf_dn_fc[idx]) p_moe_gguf_dn_fc[idx] = mk_fc_lib(lib_base_, "be_m_moe_gguf_dn", idx);
+        return p_moe_gguf_dn_fc[idx] ? p_moe_gguf_dn_fc[idx] : p_moe_gguf_dn;
+    }
     id<MTLComputePipelineState> get_m3_moe_gu_gguf(uint32_t gt) {
-        uint32_t idx = (gt < 36u) ? gt : 0u;
+        uint32_t idx = (gt < 40u) ? gt : 0u;
         if (!p_m3_moe_gu_gguf[idx]) p_m3_moe_gu_gguf[idx] = mk_fc_lib(lib_base_, "be_m3_moe_gu_gguf_h8x8", idx);
         return p_m3_moe_gu_gguf[idx] ? p_m3_moe_gu_gguf[idx] : p_m3_moe_gu_gguf[0];
     }
     id<MTLComputePipelineState> get_m3_moe_dn_gguf(uint32_t gt) {
-        uint32_t idx = (gt < 36u) ? gt : 0u;
+        uint32_t idx = (gt < 40u) ? gt : 0u;
         if (!p_m3_moe_dn_gguf[idx]) p_m3_moe_dn_gguf[idx] = mk_fc_lib(lib_base_, "be_m3_moe_dn_gguf_h8x8", idx);
         return p_m3_moe_dn_gguf[idx] ? p_m3_moe_dn_gguf[idx] : p_m3_moe_dn_gguf[0];
     }
     id<MTLComputePipelineState> get_m5_moe_gu_gguf(uint32_t gt) {
         if (!lib_nax_) return nil;
-        uint32_t idx = (gt < 36u) ? gt : 0u;
+        uint32_t idx = (gt < 40u) ? gt : 0u;
         if (!p_m5_moe_gu_gguf[idx]) p_m5_moe_gu_gguf[idx] = mk_fc_lib(lib_nax_, "be_m5_moe_gu_gguf_bm64_nax", idx);
         return p_m5_moe_gu_gguf[idx] ? p_m5_moe_gu_gguf[idx] : p_m5_moe_gu_gguf[0];
     }
     id<MTLComputePipelineState> get_m5_moe_dn_gguf(uint32_t gt) {
         if (!lib_nax_) return nil;
-        uint32_t idx = (gt < 36u) ? gt : 0u;
+        uint32_t idx = (gt < 40u) ? gt : 0u;
         if (!p_m5_moe_dn_gguf[idx]) p_m5_moe_dn_gguf[idx] = mk_fc_lib(lib_nax_, "be_m5_moe_dn_gguf_bm64_nax", idx);
         return p_m5_moe_dn_gguf[idx] ? p_m5_moe_dn_gguf[idx] : p_m5_moe_dn_gguf[0];
     }
@@ -6358,8 +7650,8 @@ struct MetalGgufFp4Engine {
         p_moe_fp4_dn       = mk("be_m_moe_fp4_micro_dn");
         p_moe_mxfp8_gu     = mk("be_m_moe_mxfp8_gu");
         p_moe_mxfp8_dn     = mk("be_m_moe_mxfp8_dn");
-        p_moe_gguf_gu      = mk("be_m_moe_gguf_gu");
-        p_moe_gguf_dn      = mk("be_m_moe_gguf_dn");
+        p_moe_gguf_gu      = mk_fc("be_m_moe_gguf_gu", 0u);
+        p_moe_gguf_dn      = mk_fc("be_m_moe_gguf_dn", 0u);
         p_sc_prefill_par   = mk("be_m_shortconv_prefill_par");
         p_sc_save_st       = mk("be_m_shortconv_save_state");
         p_m3_q4k_sg32      = mk("be_m3_qmm_gguf_q4k_sg32");
@@ -6406,6 +7698,15 @@ struct MetalGgufFp4Engine {
         p_gemv_iq1m_fast   = mk("be_m_gemv_gguf_iq1m_fast");
         p_gemv_tq1_0_fast  = mk("be_m_gemv_gguf_tq1_0_fast");
         p_gemv_tq2_0_fast  = mk("be_m_gemv_gguf_tq2_0_fast");
+        p_gemv_mxfp4_fast  = mk("be_m_gemv_gguf_mxfp4_fast");
+        p_gemv_q2k_fast    = mk("be_m_gemv_gguf_q2k_fast");
+        p_gemv_q3k_fast    = mk("be_m_gemv_gguf_q3k_fast");
+        p_gemv_q5k_fast    = mk("be_m_gemv_gguf_q5k_fast");
+        p_fgu_mxfp4_fast   = mk("be_m_fgu_gguf_mxfp4_fast");
+        p_fgu_q2k_fast     = mk("be_m_fgu_gguf_q2k_fast");
+        p_fgu_q3k_fast     = mk("be_m_fgu_gguf_q3k_fast");
+        p_fgu_q5k_fast     = mk("be_m_fgu_gguf_q5k_fast");
+        p_fgu_q6k_fast     = mk("be_m_fgu_gguf_q6k_fast");
         p_m3_gguf_ext_h8x8 = mk("be_m3_qmm_gguf_ext_h8x8_32x64");
         p_moe_gguf_unsort_comb = mk("be_m_moe_gguf_unsort_combine");
 
@@ -6618,6 +7919,103 @@ static inline double be_gf_host_deq_elem(uint32_t gt, const uint8_t *row, uint32
         double sgn = ((signs >> j) & 1u) ? -1.0 : 1.0;
         return d * (0.5 * (0.5 + double(aux >> 28u))) * double(mag) * sgn;
     }
+    if (gt == 16u) {
+        const uint8_t *bp = row + size_t(k >> 8u) * 66u;
+        uint32_t r = k & 255u, g = r >> 5u, l = (r & 31u) >> 3u, j = r & 7u;
+        double d = be_gf_host_fp16_to_f32(be_gf_host_rd_u16(bp, 0u));
+        uint32_t aux = be_gf_host_rd_u32(bp, 6u + 8u * g);
+        uint32_t v7 = (aux >> (7u * l)) & 127u;
+        uint32_t signs = v7 | ((uint32_t(__builtin_popcount(v7)) & 1u) << 7u);
+        uint32_t mag = uint32_t((kBeHostIqGrids.iq2xxs[bp[2u + 8u * g + l]] >> (8u * j)) & 255ULL);
+        double sgn = ((signs >> j) & 1u) ? -1.0 : 1.0;
+        return d * (0.25 * (0.5 + double(aux >> 28u))) * double(mag) * sgn;
+    }
+    if (gt == 17u) {
+        const uint8_t *bp = row + size_t(k >> 8u) * 74u;
+        uint32_t r = k & 255u, g = r >> 5u, l = (r & 31u) >> 3u, j = r & 7u;
+        double d = be_gf_host_fp16_to_f32(be_gf_host_rd_u16(bp, 0u));
+        uint32_t q = be_gf_host_rd_u16(bp, 2u + 8u * g + 2u * l);
+        uint32_t ls = (bp[66u + g] >> (4u * (l >> 1u))) & 15u;
+        uint32_t v7 = q >> 9u;
+        uint32_t signs = v7 | ((uint32_t(__builtin_popcount(v7)) & 1u) << 7u);
+        uint32_t mag = uint32_t((kBeHostIqGrids.iq2xs[q & 511u] >> (8u * j)) & 255ULL);
+        double sgn = ((signs >> j) & 1u) ? -1.0 : 1.0;
+        return d * (0.25 * (0.5 + double(ls))) * double(mag) * sgn;
+    }
+    if (gt == 22u) {
+        const uint8_t *bp = row + size_t(k >> 8u) * 82u;
+        uint32_t r = k & 255u, g = r >> 5u, l = (r & 31u) >> 3u, j = r & 7u;
+        double d = be_gf_host_fp16_to_f32(be_gf_host_rd_u16(bp, 0u));
+        uint32_t idx = uint32_t(bp[2u + 4u * g + l]) | (((uint32_t(bp[66u + g]) >> (2u * l)) & 3u) << 8u);
+        uint32_t ls = (bp[74u + g] >> (4u * (l >> 1u))) & 15u;
+        uint32_t signs = bp[34u + 4u * g + l];
+        uint32_t mag = uint32_t((kBeHostIqGrids.iq2s[idx] >> (8u * j)) & 255ULL);
+        double sgn = ((signs >> j) & 1u) ? -1.0 : 1.0;
+        return d * (0.25 * (0.5 + double(ls))) * double(mag) * sgn;
+    }
+    if (gt == 19u) {
+        const uint8_t *bp = row + size_t(k >> 8u) * 50u;
+        uint32_t r = k & 255u, g = r >> 5u, l = (r & 31u) >> 3u, j = r & 7u;
+        double d = be_gf_host_fp16_to_f32(be_gf_host_rd_u16(bp, 0u));
+        uint32_t qh = be_gf_host_rd_u16(bp, 34u + 2u * g);
+        uint32_t idx = uint32_t(bp[2u + 4u * g + l]) | (((qh >> (3u * l)) & 7u) << 8u);
+        double gv = double(static_cast<int8_t>((kBeHostIqGrids.iq1s[idx] >> (8u * j)) & 255ULL));
+        double delta = (qh & 0x8000u) ? -0.125 : 0.125;
+        return d * double(2u * ((qh >> 12u) & 7u) + 1u) * (gv + delta);
+    }
+    if (gt == 29u) {
+        const uint8_t *bp = row + size_t(k >> 8u) * 56u;
+        uint32_t r = k & 255u, g = r >> 5u, l = (r & 31u) >> 3u, j = r & 7u;
+        uint32_t s0 = be_gf_host_rd_u16(bp, 48u), s1 = be_gf_host_rd_u16(bp, 50u);
+        uint32_t s2 = be_gf_host_rd_u16(bp, 52u), s3 = be_gf_host_rd_u16(bp, 54u);
+        uint16_t d16 = static_cast<uint16_t>((s0 >> 12u) | ((s1 >> 8u) & 0xF0u) |
+                                             ((s2 >> 4u) & 0xF00u) | (s3 & 0xF000u));
+        double d = be_gf_host_fp16_to_f32(d16);
+        uint32_t sw = be_gf_host_rd_u16(bp, 48u + 2u * (g >> 1u));
+        uint32_t sc = (sw >> (6u * (g & 1u) + 3u * (l >> 1u))) & 7u;
+        uint32_t sh4 = 4u * (l & 1u);
+        uint32_t qh = bp[32u + 2u * g + (l >> 1u)];
+        uint32_t idx = uint32_t(bp[4u * g + l]) | (((qh >> sh4) & 7u) << 8u);
+        double gv = double(static_cast<int8_t>((kBeHostIqGrids.iq1s[idx] >> (8u * j)) & 255ULL));
+        double delta = (qh & (8u << sh4)) ? -0.125 : 0.125;
+        return d * double(2u * sc + 1u) * (gv + delta);
+    }
+    if (gt == 34u) {
+        const uint8_t *bp = row + size_t(k >> 8u) * 54u;
+        uint32_t r = k & 255u;
+        double d = be_gf_host_fp16_to_f32(be_gf_host_rd_u16(bp, 52u));
+        uint32_t byte_v = 0u, pw = 0u;
+        if (r < 160u)      { byte_v = bp[r & 31u]; pw = r >> 5u; }
+        else if (r < 240u) { uint32_t rm = r - 160u; byte_v = bp[32u + (rm & 15u)]; pw = rm >> 4u; }
+        else               { uint32_t rm = r - 240u; byte_v = bp[48u + (rm & 3u)]; pw = rm >> 2u; }
+        static constexpr uint32_t kP3[5] = {1u, 3u, 9u, 27u, 81u};
+        uint32_t q = (byte_v * kP3[pw]) & 255u;
+        return double(int((3u * q) >> 8u) - 1) * d;
+    }
+    if (gt == 35u) {
+        const uint8_t *bp = row + size_t(k >> 8u) * 66u;
+        uint32_t r = k & 255u;
+        double d = be_gf_host_fp16_to_f32(be_gf_host_rd_u16(bp, 64u));
+        uint32_t q = (bp[32u * (r >> 7u) + (r & 31u)] >> (2u * ((r & 127u) >> 5u))) & 3u;
+        return double(int(q) - 1) * d;
+    }
+    if (gt == 39u) {
+        static constexpr double kE2M1[16] = {
+            0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+            -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0
+        };
+        const uint8_t *bp = row + size_t(k >> 5u) * 17u;
+        uint8_t e = bp[0];
+        float d = 0.0f;
+        if (e != 255u) {
+            uint32_t bits = (e == 0u) ? 0x00400000u : (uint32_t(e) << 23u);
+            std::memcpy(&d, &bits, sizeof(d));
+        }
+        uint32_t l = k & 31u;
+        uint8_t qb = bp[1u + (l & 15u)];
+        uint32_t q = (l < 16u) ? (qb & 15u) : (qb >> 4u);
+        return double(d) * kE2M1[q];
+    }
     return 0.0;
 }
 
@@ -6636,7 +8034,7 @@ static inline void be_gf_host_fill_gguf_tensor(uint32_t gt, uint32_t rows, uint3
         return be_gf_host_f32_to_fp16(lo + (hi - lo) * u);
     };
 
-    const bool is32 = (gt == 2u || gt == 3u || gt == 6u || gt == 7u || gt == 8u || gt == 20u);
+    const bool is32 = (gt == 2u || gt == 3u || gt == 6u || gt == 7u || gt == 8u || gt == 20u || gt == 39u);
     const uint32_t bpr = is32 ? (K >> 5u) : (K >> 8u);
     const uint32_t bsz = bsz_row / bpr;
     for (uint32_t r = 0; r < rows; ++r) {
@@ -6656,6 +8054,21 @@ static inline void be_gf_host_fill_gguf_tensor(uint32_t gt, uint32_t rows, uint3
             else if (gt == 23u) { be_gf_host_wr_u16(bp, 0u, rand_sc(0.0001f, 0.0003f)); }
             else if (gt == 21u) { be_gf_host_wr_u16(bp, 0u, rand_sc(0.0001f, 0.0003f)); }
             else if (gt == 18u) { be_gf_host_wr_u16(bp, 0u, rand_sc(0.0002f, 0.0006f)); }
+            else if (gt == 16u) { be_gf_host_wr_u16(bp, 0u, rand_sc(0.0004f, 0.0012f)); }
+            else if (gt == 17u) { be_gf_host_wr_u16(bp, 0u, rand_sc(0.0004f, 0.0012f)); }
+            else if (gt == 22u) { be_gf_host_wr_u16(bp, 0u, rand_sc(0.0004f, 0.0012f)); }
+            else if (gt == 19u) { be_gf_host_wr_u16(bp, 0u, rand_sc(0.004f, 0.012f)); }
+            else if (gt == 29u) {
+                uint16_t d16 = rand_sc(0.004f, 0.012f);
+                for (uint32_t si = 0u; si < 4u; ++si) {
+                    uint16_t lo12 = static_cast<uint16_t>(nxt() & 0x0FFFu);
+                    uint16_t hi4  = static_cast<uint16_t>(((d16 >> (si * 4u)) & 0x0Fu) << 12u);
+                    be_gf_host_wr_u16(bp, 48u + si * 2u, static_cast<uint16_t>(lo12 | hi4));
+                }
+            }
+            else if (gt == 34u) { be_gf_host_wr_u16(bp, 52u, rand_sc(0.02f, 0.06f)); }
+            else if (gt == 35u) { be_gf_host_wr_u16(bp, 64u, rand_sc(0.02f, 0.06f)); }
+            else if (gt == 39u) { bp[0] = static_cast<uint8_t>(120u + (nxt() % 7u)); }
         }
     }
 }
@@ -6775,6 +8188,14 @@ static inline bool be_m_gguf_moe_selftest(id<MTLDevice> dev, id<MTLCommandQueue>
         {3u, 0u},  /* Q4_1   + SiLU  */
         {6u, 0u},  /* Q5_0   + SiLU  */
         {7u, 0u},  /* Q5_1   + SiLU  */
+        {29u, 0u}, /* IQ1_M  + SiLU  */
+        {19u, 0u}, /* IQ1_S  + SiLU  */
+        {17u, 0u}, /* IQ2_XS + SiLU  */
+        {22u, 0u}, /* IQ2_S  + SiLU  */
+        {16u, 0u}, /* IQ2_XXS+ SiLU  */
+        {34u, 0u}, /* TQ1_0  + SiLU  */
+        {35u, 0u}, /* TQ2_0  + SiLU  */
+        {39u, 0u}, /* MXFP4  + SiLU  */
     };
 
     bool all_ok = true;
@@ -6922,4 +8343,293 @@ static inline bool be_m_gguf_moe_selftest(id<MTLDevice> dev, id<MTLCommandQueue>
         }
     }
     return all_ok;
+}
+
+/* ============================================================================
+ * PART 9: Deterministic Sibling PLE & MMProj Sidecar Discovery (C++20)
+ *   Priority:
+ *     - PLE: matching model stem (stripping split -00001-of-00002 and quant
+ *            suffixes like -Q4_K_M / -IQ1_MX / -UD-Q4_K_M) > BF16 > F16 > Q8_0
+ *            > lexicographical filename order.
+ *     - MMProj: mmproj-BF16.gguf > mmproj-F16.gguf > mmproj-F32.gguf >
+ *               named BF16 > F16 > F32 > lexicographical filename order.
+ *   Strictly ignores hidden '.' files, .part/temp artifacts, directories,
+ *   imatrix files (*-imatrix.gguf / *_imatrix.gguf / imatrix*.gguf), and self.
+ * ============================================================================ */
+static inline std::string be_gguf_ascii_lower(const std::string &s) {
+    std::string out = s;
+    for (char &c : out) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
+    }
+    return out;
+}
+
+static inline std::string be_gguf_basename(const std::string &path) {
+    size_t pos = path.find_last_of("/\\");
+    return (pos == std::string::npos) ? path : path.substr(pos + 1u);
+}
+
+static inline bool be_gguf_ends_with(const std::string &s, const char *suf) {
+    const size_t slen = std::strlen(suf);
+    return s.size() >= slen && s.compare(s.size() - slen, slen, suf) == 0;
+}
+
+static inline bool be_gguf_starts_with(const std::string &s, const char *pre) {
+    const size_t plen = std::strlen(pre);
+    return s.size() >= plen && s.compare(0u, plen, pre) == 0;
+}
+
+static inline bool be_gguf_is_delim(char c) {
+    return c == '-' || c == '_' || c == '.';
+}
+
+static inline bool be_gguf_is_digit(char c) {
+    return c >= '0' && c <= '9';
+}
+
+static inline bool be_gguf_is_alnum_or_us(char c) {
+    return be_gguf_is_digit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+}
+
+static inline bool be_gguf_has_temp_suffix(const std::string &low) {
+    return be_gguf_ends_with(low, ".part")
+        || be_gguf_ends_with(low, ".tmp")
+        || be_gguf_ends_with(low, ".temp")
+        || be_gguf_ends_with(low, ".download")
+        || be_gguf_ends_with(low, ".incomplete")
+        || be_gguf_ends_with(low, ".partial");
+}
+
+static inline bool be_gguf_is_temp_or_partial_name(const std::string &name) {
+    const std::string base = be_gguf_basename(name);
+    if (base.empty() || base[0] == '.') return true;
+    const std::string low = be_gguf_ascii_lower(base);
+    if (be_gguf_has_temp_suffix(low)) return true;
+    if (!be_gguf_ends_with(low, ".gguf") || low.size() <= 5u) return false;
+    return be_gguf_has_temp_suffix(low.substr(0u, low.size() - 5u));
+}
+
+static inline bool be_gguf_completed_stem(const std::string &name, std::string &stem_out) {
+    const std::string base = be_gguf_basename(name);
+    if (base.empty() || base[0] == '.') return false;
+    if (be_gguf_is_temp_or_partial_name(base)) return false;
+    const std::string low = be_gguf_ascii_lower(base);
+    if (low.size() <= 5u || !be_gguf_ends_with(low, ".gguf")) return false;
+    stem_out = low.substr(0u, low.size() - 5u);
+    return true;
+}
+
+static inline bool be_gguf_is_imatrix_name(const std::string &name) {
+    std::string stem;
+    if (!be_gguf_completed_stem(name, stem)) return false;
+    return be_gguf_ends_with(stem, "-imatrix")
+        || be_gguf_ends_with(stem, "_imatrix")
+        || be_gguf_starts_with(stem, "imatrix");
+}
+
+static inline bool be_gguf_is_ple_sidecar_name(const std::string &name) {
+    std::string stem;
+    if (!be_gguf_completed_stem(name, stem)) return false;
+    if (be_gguf_is_imatrix_name(name)) return false;
+    return stem.find("-ple-") != std::string::npos
+        || stem.find("_ple_") != std::string::npos
+        || be_gguf_ends_with(stem, "-ple")
+        || be_gguf_ends_with(stem, "_ple")
+        || be_gguf_starts_with(stem, "ple-")
+        || be_gguf_starts_with(stem, "ple_");
+}
+
+static inline bool be_gguf_is_mmproj_name(const std::string &name) {
+    std::string stem;
+    if (!be_gguf_completed_stem(name, stem)) return false;
+    if (be_gguf_is_imatrix_name(name)) return false;
+    return stem == "mmproj"
+        || be_gguf_starts_with(stem, "mmproj-")
+        || be_gguf_starts_with(stem, "mmproj_")
+        || stem.find("-mmproj") != std::string::npos
+        || stem.find("_mmproj") != std::string::npos;
+}
+
+static inline std::string be_gguf_strip_split_suffix(const std::string &stem) {
+    if (stem.size() < 16u) return stem;
+    const size_t start = stem.size() - 15u;
+    if (stem[start] != '-') return stem;
+    if (stem.compare(start + 6u, 4u, "-of-") != 0) return stem;
+    for (size_t i = 0u; i < 5u; ++i) {
+        if (!be_gguf_is_digit(stem[start + 1u + i]) || !be_gguf_is_digit(stem[start + 10u + i])) {
+            return stem;
+        }
+    }
+    return stem.substr(0u, start);
+}
+
+static inline bool be_gguf_is_quant_rest(const std::string &rest) {
+    if (rest.empty() || !be_gguf_is_digit(rest[0])) return false;
+    for (char c : rest) {
+        if (!be_gguf_is_alnum_or_us(c)) return false;
+    }
+    size_t d = 0u;
+    while (d < rest.size() && be_gguf_is_digit(rest[d])) ++d;
+    return d == rest.size() || rest[d] == '_';
+}
+
+static inline std::string be_gguf_strip_quant_suffix(const std::string &stem) {
+    for (size_t i = 0u; i < stem.size(); ++i) {
+        if (be_gguf_is_delim(stem[i]) && i + 1u < stem.size()) {
+            std::string suffix = stem.substr(i + 1u);
+            std::string quant = (be_gguf_starts_with(suffix, "ud-") || be_gguf_starts_with(suffix, "ud_"))
+                ? suffix.substr(3u) : suffix;
+            if (quant == "bf16" || quant == "f16" || quant == "f32" ||
+                quant == "f64" || quant == "mxfp4" || quant == "nvfp4") {
+                return stem.substr(0u, i);
+            }
+            if (be_gguf_starts_with(quant, "iq") && be_gguf_is_quant_rest(quant.substr(2u))) {
+                return stem.substr(0u, i);
+            }
+            if (be_gguf_starts_with(quant, "tq") && be_gguf_is_quant_rest(quant.substr(2u))) {
+                return stem.substr(0u, i);
+            }
+            if (be_gguf_starts_with(quant, "q") && be_gguf_is_quant_rest(quant.substr(1u))) {
+                return stem.substr(0u, i);
+            }
+        }
+    }
+    return stem;
+}
+
+static inline std::string be_gguf_ple_model_stem(const std::string &path_or_name, bool is_sidecar) {
+    const std::string low = be_gguf_ascii_lower(be_gguf_basename(path_or_name));
+    const std::string no_ext = (be_gguf_ends_with(low, ".gguf") && low.size() > 5u)
+        ? low.substr(0u, low.size() - 5u) : low;
+    const std::string raw = be_gguf_strip_quant_suffix(be_gguf_strip_split_suffix(no_ext));
+    if (!is_sidecar) return raw;
+    size_t pos = raw.find("-ple-");
+    if (pos != std::string::npos) return raw.substr(0u, pos);
+    pos = raw.find("_ple_");
+    if (pos != std::string::npos) return raw.substr(0u, pos);
+    if (be_gguf_ends_with(raw, "-ple") && raw.size() > 4u) return raw.substr(0u, raw.size() - 4u);
+    if (be_gguf_ends_with(raw, "_ple") && raw.size() > 4u) return raw.substr(0u, raw.size() - 4u);
+    if (be_gguf_starts_with(raw, "ple-") && raw.size() > 4u) return raw.substr(4u);
+    if (be_gguf_starts_with(raw, "ple_") && raw.size() > 4u) return raw.substr(4u);
+    return raw;
+}
+
+static inline bool be_gguf_stem_has_delimited_suffix(const std::string &stem, const char *suf) {
+    const size_t slen = std::strlen(suf);
+    if (stem.size() <= slen || !be_gguf_ends_with(stem, suf)) return false;
+    return be_gguf_is_delim(stem[stem.size() - slen - 1u]);
+}
+
+static inline uint8_t be_gguf_ple_quant_rank(const std::string &base_name) {
+    const std::string low = be_gguf_ascii_lower(base_name);
+    const std::string stem = (be_gguf_ends_with(low, ".gguf") && low.size() > 5u)
+        ? low.substr(0u, low.size() - 5u) : low;
+    if (be_gguf_stem_has_delimited_suffix(stem, "bf16")) return 0u;
+    if (be_gguf_stem_has_delimited_suffix(stem, "f16"))  return 1u;
+    if (be_gguf_stem_has_delimited_suffix(stem, "q8_0")) return 2u;
+    return 3u;
+}
+
+static inline uint8_t be_gguf_mmproj_rank(const std::string &base_name) {
+    if (base_name == "mmproj-BF16.gguf") return 0u;
+    const std::string low = be_gguf_ascii_lower(base_name);
+    if (low == "mmproj-bf16.gguf") return 1u;
+    if (base_name == "mmproj-F16.gguf") return 2u;
+    if (low == "mmproj-f16.gguf") return 3u;
+    if (base_name == "mmproj-F32.gguf") return 4u;
+    if (low == "mmproj-f32.gguf") return 5u;
+    const std::string stem = (be_gguf_ends_with(low, ".gguf") && low.size() > 5u)
+        ? low.substr(0u, low.size() - 5u) : low;
+    if (be_gguf_stem_has_delimited_suffix(stem, "bf16")) return 6u;
+    if (be_gguf_stem_has_delimited_suffix(stem, "f16"))  return 7u;
+    if (be_gguf_stem_has_delimited_suffix(stem, "f32"))  return 8u;
+    return 9u;
+}
+
+static inline std::string be_discover_sibling_ple_gguf(const std::string &model_path) {
+    if (model_path.empty()) return std::string();
+    std::error_code ec;
+    const std::filesystem::path mp(model_path);
+    const bool is_dir = std::filesystem::is_directory(mp, ec);
+    const std::filesystem::path dir = is_dir ? mp
+        : (mp.has_parent_path() && !mp.parent_path().empty() ? mp.parent_path() : std::filesystem::path("."));
+    const std::string self_name = is_dir ? std::string() : mp.filename().string();
+    const std::string model_stem = is_dir ? std::string() : be_gguf_ple_model_stem(self_name, false);
+
+    bool has_best = false;
+    bool best_non_match = true;
+    uint8_t best_qrank = 255u;
+    std::string best_fname;
+    std::filesystem::path best_path;
+
+    std::filesystem::directory_iterator it(dir, ec);
+    if (ec) return std::string();
+    for (const auto &entry : it) {
+        std::error_code eec;
+        if (!entry.is_regular_file(eec) || eec) continue;
+        const std::string fname = entry.path().filename().string();
+        if (!be_gguf_is_ple_sidecar_name(fname)) continue;
+        if (!self_name.empty() && fname == self_name) continue;
+        const bool non_match = is_dir ? true : (be_gguf_ple_model_stem(fname, true) != model_stem);
+        const uint8_t qrank = be_gguf_ple_quant_rank(fname);
+        bool better = false;
+        if (!has_best) {
+            better = true;
+        } else if (non_match != best_non_match) {
+            better = !non_match;
+        } else if (qrank != best_qrank) {
+            better = (qrank < best_qrank);
+        } else {
+            better = (fname < best_fname);
+        }
+        if (better) {
+            has_best = true;
+            best_non_match = non_match;
+            best_qrank = qrank;
+            best_fname = fname;
+            best_path = entry.path();
+        }
+    }
+    return has_best ? best_path.string() : std::string();
+}
+
+static inline std::string be_discover_sibling_mmproj_gguf(const std::string &model_path) {
+    if (model_path.empty()) return std::string();
+    std::error_code ec;
+    const std::filesystem::path mp(model_path);
+    const bool is_dir = std::filesystem::is_directory(mp, ec);
+    const std::filesystem::path dir = is_dir ? mp
+        : (mp.has_parent_path() && !mp.parent_path().empty() ? mp.parent_path() : std::filesystem::path("."));
+    const std::string self_name = is_dir ? std::string() : mp.filename().string();
+
+    bool has_best = false;
+    uint8_t best_rank = 255u;
+    std::string best_fname;
+    std::filesystem::path best_path;
+
+    std::filesystem::directory_iterator it(dir, ec);
+    if (ec) return std::string();
+    for (const auto &entry : it) {
+        std::error_code eec;
+        if (!entry.is_regular_file(eec) || eec) continue;
+        const std::string fname = entry.path().filename().string();
+        if (!be_gguf_is_mmproj_name(fname)) continue;
+        if (!self_name.empty() && fname == self_name) continue;
+        const uint8_t rank = be_gguf_mmproj_rank(fname);
+        bool better = false;
+        if (!has_best) {
+            better = true;
+        } else if (rank != best_rank) {
+            better = (rank < best_rank);
+        } else {
+            better = (fname < best_fname);
+        }
+        if (better) {
+            has_best = true;
+            best_rank = rank;
+            best_fname = fname;
+            best_path = entry.path();
+        }
+    }
+    return has_best ? best_path.string() : std::string();
 }
