@@ -162,7 +162,7 @@ struct Qwen4Runtime {
     struct Layer { bool is_qsa = false, has_indexer = false; uint32_t idx_pooled_done = 0u; };
     uint32_t idx_block_size = 4u;
     int32_t* d_mtp_ids = nullptr;
-    bool run_mtp_rows_dev(be_engine*, const float*, const int32_t*, uint32_t, uint32_t, const int32_t*, int, bool) { return false; }
+    bool run_mtp_rows_dev(be_engine*, const float*, const int32_t*, uint32_t, uint32_t, const int32_t*, int, bool, const float* = nullptr) { return false; }
     struct { std::vector<Layer> layers; uint32_t kv_len = 0u; bool loaded = true; int32_t last_anchor = -1; uint32_t last_pos = 0xFFFFFFFFu; bool engaged = false; } mtp;
     bool loaded = true;
     uint32_t max_seq = 128u;
@@ -189,8 +189,13 @@ struct Qwen4Runtime {
     bloodengine::spark::qwen4::PleHistoryState snap_ple_hist;
     static bool q4_zero_replay_enabled() { return getenv("BE_QWEN4_ZERO_REPLAY") != nullptr; }
     bool ensure_snapshot_memory() { return true; }
+    struct { bool active = false; } exl3_emb;
+    float* d_mtp_emb = nullptr;
+    bool ensure_exl3_yh_for_graph(be_engine*) { return true; }
+    bool ensure_mtp_scratch(uint32_t) { return true; }
+    bool embed_rows(be_engine*, const int32_t*, const int32_t*, uint32_t, float*) { return true; }
 
-    bool run_mtp_rows(be_engine*, const float*, const int32_t*, uint32_t, uint32_t, bool) {
+    bool run_mtp_rows(be_engine*, const float*, const int32_t*, uint32_t, uint32_t, bool, const float* = nullptr) {
         if (g_drop_phase == 1) g_roce_proxy_fault = true;
         return true;
     }
@@ -217,6 +222,8 @@ struct Hy41Runtime {
         float d_conf_p[8]{1, 1, 1, 1, 1, 1, 1, 1};
         float conf_thresh = 0.0f;
         float cum_stop = 0.0f;
+        float ema_acc_rate = 0.5f;
+        bool is_nvfp4_moe = false;
         uint32_t prev_prop_k = 0u;
     } dfly;
     uint32_t tp_ws = 2u;
