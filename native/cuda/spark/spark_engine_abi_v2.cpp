@@ -951,6 +951,10 @@ static int32_t prefill_session_locked(
     const int32_t *full_prompt_for_cache = prompt_ids;
     uint32_t full_prompt_len_for_cache = prompt_len;
 
+    /* Set again once this part is read. If it is cancelled, the record no longer describes the state. */
+    const bool still_reading = rec.just_prefilled;
+    rec.just_prefilled = false;
+
     if (rec.restored_prefix_pending) {
         const uint32_t saved_pos = rec.restored_verified_on_gpu ? rec.emitted_pos : rec.pending_restore_len;
         const std::string pending_key = rec.pending_restore_key;
@@ -1061,6 +1065,19 @@ static int32_t prefill_session_locked(
                 final_ctx_pos = prompt_len;
             }
         }
+    } else if (!fresh_slot && !(engine->prefix_cache_enabled && engine->has_verified_pool) &&
+               engine->num_batch_slots <= 1u && still_reading && !rec.append_blocked &&
+               rec.emitted_pos > 0u && rec.kv_pos == rec.emitted_pos &&
+               rec.kv_tokens.size() == rec.emitted_pos && prompt_len > rec.emitted_pos &&
+               std::memcmp(rec.kv_tokens.data(), prompt_ids,
+                           static_cast<size_t>(rec.emitted_pos) * sizeof(int32_t)) == 0) {
+        /* The next part of a prompt this chat is still reading: the server sends a long one as [0..2048),
+         * [0..4096), ... Read only what is new. Once a word was written the prompt starts over, because a drafter
+         * may have taken the state further than the reply. */
+        input_off = rec.emitted_pos;
+        kv_start_pos = rec.emitted_pos;
+        prefix_hit_tokens = rec.prefix_hit_tokens;  /* nothing came from saved chats */
+        final_ctx_pos = prompt_len;
     } else {
         if (!fresh_slot) {
             const int32_t rrc = (engine->num_batch_slots <= 1u)
@@ -1897,6 +1914,7 @@ int32_t be_engine_v2_submit_step(
                 slot_samp = &rec->sampling_cfg;
             }
 
+            rec->just_prefilled = false;  /* the state moves on without a prefill */
             be_spark_batch_slot_req_t &sr = reqs[b];
             std::memset(&sr, 0, sizeof(sr));
             sr.slot_idx    = rec->slot_idx;
