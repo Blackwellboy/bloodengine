@@ -2773,6 +2773,7 @@ priv fn run_serve_command(args: Vec<str>) -> u8 needs {
         ssd_cache_mb: ssd_mb,
         model_arch: model_arch,
         max_batch_slots: if cfg.max_batch == 0u32 { 16u32 } else if cfg.max_batch > 16u32 { 16u32 } else { cfg.max_batch },
+        allow_stub_placeholders: cfg.smoke,
     })
 
     if cfg.smoke {

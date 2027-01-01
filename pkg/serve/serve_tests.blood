@@ -2928,6 +2928,7 @@ priv fn make_test_http_req(
 test "wave12a3: 5-door HTTP/1.1+SSE router covers all 21 routes, security guards & live loopback TCP" {
     let state = HttpServerState.new(HttpServerConfig {
         host: "127.0.0.1",
+        allow_stub_placeholders: true,
         port: 0u16,
         api_key: "secret-key-42",
         allowed_origins: ["http://localhost:3000"],
@@ -3195,12 +3196,15 @@ test "wave13c1: live 5-door pipeline wires RenderMemo, LoadedTokenizer, SpecDec,
     state.attach_tokenizer(move tok)
     assert state.has_live_engine() && state.has_tokenizer()
 
+    let ping_tools_oai = "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"ping\",\"description\":\"p\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}]"
+    let ping_tools_anth = "\"tools\":[{\"name\":\"ping\",\"description\":\"p\",\"input_schema\":{\"type\":\"object\",\"properties\":{}}}]"
+
     // 1. Cold turn: RenderMemo -> LoadedTokenizer -> prefill -> SpecDec decode -> Reasoning+Tool -> SseFramer -> TerminalWait SSD Save!
     provide { LiveInferenceEngine.Wave13Mock(false) } {
         let req_chat = make_test_http_req(
             .Post,
             "/v1/chat/completions",
-            "{\"model\":\"llama3-live\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true,\"max_tokens\":16}",
+            "{\"model\":\"llama3-live\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],${ping_tools_oai},\"stream\":true,\"max_tokens\":16}",
             [],
             true,
         )
@@ -3221,7 +3225,7 @@ test "wave13c1: live 5-door pipeline wires RenderMemo, LoadedTokenizer, SpecDec,
         let req_nonstream = make_test_http_req(
             .Post,
             "/v1/chat/completions",
-            "{\"model\":\"llama3-live\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":false,\"max_tokens\":16}",
+            "{\"model\":\"llama3-live\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],${ping_tools_oai},\"stream\":false,\"max_tokens\":16}",
             [],
             true,
         )
@@ -3238,7 +3242,7 @@ test "wave13c1: live 5-door pipeline wires RenderMemo, LoadedTokenizer, SpecDec,
         let req_anth = make_test_http_req(
             .Post,
             "/v1/messages",
-            "{\"model\":\"llama3-live\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\",\"cache_control\":{\"type\":\"ephemeral\"}}]}],\"stream\":true,\"max_tokens\":16}",
+            "{\"model\":\"llama3-live\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\",\"cache_control\":{\"type\":\"ephemeral\"}}]}],${ping_tools_anth},\"stream\":true,\"max_tokens\":16}",
             [],
             true,
         )
@@ -3253,7 +3257,7 @@ test "wave13c1: live 5-door pipeline wires RenderMemo, LoadedTokenizer, SpecDec,
         let req_resp = make_test_http_req(
             .Post,
             "/v1/responses",
-            "{\"model\":\"llama3-live\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true,\"max_tokens\":16}",
+            "{\"model\":\"llama3-live\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],${ping_tools_oai},\"stream\":true,\"max_tokens\":16}",
             [],
             true,
         )
@@ -3268,7 +3272,7 @@ test "wave13c1: live 5-door pipeline wires RenderMemo, LoadedTokenizer, SpecDec,
         let req_ochat = make_test_http_req(
             .Post,
             "/api/chat",
-            "{\"model\":\"llama3-live\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":16}",
+            "{\"model\":\"llama3-live\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],${ping_tools_oai},\"max_tokens\":16}",
             [],
             true,
         )
@@ -3278,7 +3282,7 @@ test "wave13c1: live 5-door pipeline wires RenderMemo, LoadedTokenizer, SpecDec,
         let req_ogen = make_test_http_req(
             .Post,
             "/api/generate",
-            "{\"model\":\"llama3-live\",\"prompt\":\"hi\",\"max_tokens\":16}",
+            "{\"model\":\"llama3-live\",\"prompt\":\"hi\",${ping_tools_oai},\"max_tokens\":16}",
             [],
             true,
         )
@@ -3294,7 +3298,7 @@ test "wave13c1: live 5-door pipeline wires RenderMemo, LoadedTokenizer, SpecDec,
             let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch {
                 e => { std.sys.Net.close_quiet(move listener); fail e }
             }
-            let payload = "{\"model\":\"llama3-live\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true}"
+            let payload = "{\"model\":\"llama3-live\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],${ping_tools_oai},\"stream\":true}"
             let wire_req = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${payload.len()}\r\n\r\n${payload}"
             std.sys.Net.send(client, std.bytes.of_str(wire_req)) catch {
                 e => { std.sys.Net.close_quiet(move client); std.sys.Net.close_quiet(move listener); fail e }
@@ -3715,6 +3719,7 @@ test "wave14i2-p1: RFC 9112 chunked transfer, multi-packet loopback TCP, 413 cap
         port: 0u16,
         model_id: "w14i2-model",
         allowed_origins: ["http://localhost:5173"],
+        allow_stub_placeholders: true,
     })
     provide { std.sys.Net.Live } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
@@ -3960,6 +3965,7 @@ test "wave14i2-p2: exhaustive params, /v1/completions, /v1/responses CRUD+chaini
         model_id: "universal-32b",
         max_context: 8192u32,
         model_arch: "qwen3",
+        allow_stub_placeholders: true,
     })
     state.attach_tokenizer(move tok)
 
@@ -4063,6 +4069,7 @@ test "wave14i2-p3: audio STT/TTS WAV/voices/voice turn, images gen/edit, video g
         max_context: 16384u32,
         metal_backend_name: "Metal-V2",
         kv_precision: "INT8",
+        allow_stub_placeholders: true,
     })
     let wav_bin = build_wav_pcm16_bytes(24000u32, 1u16, synthesize_deterministic_speech_pcm("hello world", 1.0, 24000u32))
     let png_bin = build_minimal_png_bytes()
@@ -4656,7 +4663,12 @@ test "wave16d-p3: live multi-token SpecDec burst, mid-burst stop_sequence trunca
         assert resp.status == 200u16
         assert verified_req
         let body_s = std.text.from_utf8_lossy(resp.body)
-        assert body_s.contains("AB") && !body_s.contains("STOP") && !body_s.contains("LEAK")
+        assert body_s.contains("AB") && !body_s.contains("ABSTOP") && !body_s.contains("LEAK")
+        if path == "/v1/messages" {
+            assert body_s.contains("\"stop_reason\":\"stop_sequence\"") && body_s.contains("\"stop_sequence\":\"STOP\"")
+        } else {
+            assert !body_s.contains("STOP")
+        }
     }
 }
 
@@ -5041,7 +5053,7 @@ test "wave17a-p0-live-http-sse: skip_special_tokens=false live decode, multi-EOS
         // (a) OpenAI TCP SSE incremental `tool_calls` BEFORE subsequent visible token!
         let step_a: u32 = 0u32
         let ca = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { e => { std.sys.Net.close_quiet(move listener); fail e } }
-        let pa = "{\"model\":\"Qwen/Qwen3-32B\",\"messages\":[{\"role\":\"user\",\"content\":\"go\"}],\"enable_thinking\":false,\"stream\":true,\"max_tokens\":32}"
+        let pa = "{\"model\":\"Qwen/Qwen3-32B\",\"messages\":[{\"role\":\"user\",\"content\":\"go\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"parameters\":{\"type\":\"object\"}}}] ,\"enable_thinking\":false,\"stream\":true,\"max_tokens\":32}"
         let wa = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${pa.len()}\r\n\r\n${pa}"
         std.sys.Net.send(ca, std.bytes.of_str(wa)) catch { e => { std.sys.Net.close_quiet(move ca); std.sys.Net.close_quiet(move listener); fail e } }
         let peera = std.sys.Net.accept(listener) catch { e => { std.sys.Net.close_quiet(move ca); std.sys.Net.close_quiet(move listener); fail e } }
@@ -5075,7 +5087,7 @@ test "wave17a-p0-live-http-sse: skip_special_tokens=false live decode, multi-EOS
 
         // (b) Ollama `/api/chat` streaming `message.thinking` deltas + final `message.tool_calls`!
         let cb = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { e => { std.sys.Net.close_quiet(move listener); fail e } }
-        let pb = "{\"model\":\"Qwen/Qwen3-32B\",\"prompt\":\"go\",\"stream\":true}"
+        let pb = "{\"model\":\"Qwen/Qwen3-32B\",\"prompt\":\"go\",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"parameters\":{\"type\":\"object\"}}}],\"stream\":true}"
         let wb = "POST /api/chat HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${pb.len()}\r\n\r\n${pb}"
         std.sys.Net.send(cb, std.bytes.of_str(wb)) catch { e => { std.sys.Net.close_quiet(move cb); std.sys.Net.close_quiet(move listener); fail e } }
         let peerb = std.sys.Net.accept(listener) catch { e => { std.sys.Net.close_quiet(move cb); std.sys.Net.close_quiet(move listener); fail e } }
@@ -5547,20 +5559,25 @@ test "wave18c-d2: BundleSamplingDefaults, DRY/XTC/TFS/typical_p, generated-only 
     assert fsm_body.contains("{\\\"ok\\\":true}") && !fsm_body.contains("BAD")
 
     // Also verify Wave 17E sampling + `text.format` / `format` on `/v1/responses`, `/v1/messages`, and `/api/chat`!
+    let st_stub_doors = HttpServerState.new(HttpServerConfig {
+        model_id: "w18c-sampling-32b",
+        model_arch: "qwen3",
+        allow_stub_placeholders: true,
+    })
     let r_resp_door = dispatch_http_request(
-        mut st,
+        mut st_stub_doors,
         make_test_http_req(.Post, "/v1/responses", "{\"input\":\"hi\",\"typical_p\":0.9,\"tfs_z\":0.9,\"text\":{\"format\":{\"type\":\"json_schema\",\"schema\":{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"}},\"required\":[\"ok\"],\"additionalProperties\":false}}}}", [], true),
     )
     assert r_resp_door.status == 200u16 && std.text.from_utf8_lossy(r_resp_door.body).contains("{\\\"ok\\\":true}")
 
     let r_msg_door = dispatch_http_request(
-        mut st,
+        mut st_stub_doors,
         make_test_http_req(.Post, "/v1/messages", "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"typical_p\":0.9,\"tfs_z\":0.9,\"dry_multiplier\":0.5,\"max_tokens\":16}", [], true),
     )
     assert r_msg_door.status == 200u16
 
     let r_oll_door = dispatch_http_request(
-        mut st,
+        mut st_stub_doors,
         make_test_http_req(.Post, "/api/chat", "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":false,\"options\":{\"typical_p\":0.9,\"tfs_z\":0.9,\"xtc_probability\":0.2,\"dry_multiplier\":0.5}}", [], true),
     )
     assert r_oll_door.status == 200u16
@@ -5695,7 +5712,7 @@ test "wave18c-d2: BundleSamplingDefaults, DRY/XTC/TFS/typical_p, generated-only 
     let pos_idx0 = rr_t2_body.find("\"index\":0") catch { NotFound { .. } => 0u64 }
     assert pos_idx1 < pos_idx0
 
-    let st_headless = HttpServerState.new(HttpServerConfig { model_id: "w18c-headless" })
+    let st_headless = HttpServerState.new(HttpServerConfig { model_id: "w18c-headless", allow_stub_placeholders: true })
     let rr_t3 = dispatch_http_request(
         mut st_headless,
         make_test_http_req(
@@ -6196,4 +6213,1490 @@ test "wave18c-d4: live concurrent C=8 simultaneous TCP HTTP/SSE clients via Batc
         assert srv_fb.active_batch_slots() == 0u32 && srv_fb.active_connections() == 0u32
         srv_fb.close()
     }
+}
+
+// ============================================================================
+// Wave 18C: Multi-Turn Prefix Cache Correctness, Special-Delimiter Preservation,
+// Fenced Code-Block </think> Immunity, Full Tool Rendering + History + tool_choice,
+// Overlong-Prompt 400 + Disconnect Cancellation, .MuseGlimmer Jinja & 5-Door Parity
+// ============================================================================
+
+priv fn ascii_mock_token_ids(text: str) -> Vec<i32> {
+    let raw: [u8] = text
+    let out: Vec<i32> = Vec.with_capacity(raw.len() + 1u64)
+    for b in raw {
+        out.push(b.to_i32())
+    }
+    if out.is_empty() {
+        out.push(32i32)
+    }
+    out
+}
+
+test "wave18c-p1: multi-turn 6-turn prefix cache >90% reuse, odd lengths 137/317/1025/4097 RoPE corruption guard, thinking-strip Turn-3 immunity & alternating VL media prefix hit" {
+    // 1. 6-Turn growing conversation (`Turn 1 .. Turn 6`) verifying exact token-by-token KV reconstruction
+    //    and `> 90%` prefix token reuse via `pre_final_user_key_hex` == Turn `k-1`'s `post_reply_key_hex`!
+    let tok_json: [u8] = "{\"model\":{\"type\":\"BPE\",\"unk_token\":\"<unk>\",\"ignore_merges\":false,\"vocab\":{\"<unk>\":0,\"a\":1,\"b\":2,\"c\":3,\"d\":4,\"e\":5,\" \":6,\"\\n\":7,\"R\":8,\"1\":9,\"2\":10,\"3\":11,\"4\":12,\"5\":13,\"6\":14},\"merges\":[]},\"added_tokens\":[{\"id\":100,\"content\":\"<|begin_of_text|>\",\"special\":true},{\"id\":101,\"content\":\"<|start_header_id|>\",\"special\":true},{\"id\":102,\"content\":\"<|end_header_id|>\",\"special\":true},{\"id\":103,\"content\":\"<|eot_id|>\",\"special\":true},{\"id\":104,\"content\":\"system\",\"special\":false},{\"id\":105,\"content\":\"user\",\"special\":false},{\"id\":106,\"content\":\"assistant\",\"special\":false}],\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false},\"decoder\":{\"type\":\"ByteLevel\"}}"
+    let .Ok(tok) = parse_tokenizer_json(tok_json) else { assert false; return }
+
+    let st_mt = HttpServerState.new(HttpServerConfig {
+        model_id: "meta-llama/Llama-3.3-70B",
+        model_arch: "llama",
+        max_context: 16384u32,
+        prefix_cache_mode: "ssd",
+    })
+    st_mt.attach_live_engine(1801u64)
+    st_mt.attach_tokenizer(move tok)
+
+    // Build a ~220-token system prompt so Turns 3..6 exceed 90% prefix cache hit ratio!
+    let long_sys = ""
+    let si: u32 = 0u32
+    while si < 220u32 {
+        long_sys.push("a")
+        si += 1u32
+    }
+
+    let ssd_store: Map<str, Vec<i32>> = Map.new()
+    let active_kv: Vec<i32> = []
+    let history_json = "{\"role\":\"system\",\"content\":${std.json.encode(long_sys)}}"
+    let turn_idx: u32 = 1u32
+    while turn_idx <= 6u32 {
+        let user_msg = "b c ${turn_idx}"
+        history_json.push(",{\"role\":\"user\",\"content\":${std.json.encode(user_msg)}}")
+        let req_body = "{\"model\":\"meta-llama/Llama-3.3-70B\",\"messages\":[${history_json}],\"max_tokens\":8}"
+        let reply_digit: i32 = (8u32 + turn_idx).to_i32()
+        let loaded_hit_len: u32 = 0u32
+        let prefilled_delta_len: u32 = 0u32
+
+        let resp = dispatch_http_request_with(
+            mut st_mt,
+            make_test_http_req(.Post, "/v1/chat/completions", req_body, [], true),
+        ) { cmd =>
+            match cmd {
+                .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 1801u64 },
+                .LoadPrefixSsd { cache_key_hex, .. } => {
+                    if ssd_store.lookup(cache_key_hex) is .Some(saved_vec) {
+                        active_kv = saved_vec.view_of().to_vec()
+                        loaded_hit_len = active_kv.len().to_u32()
+                        .LoadPrefix {
+                            res: LivePrefixLoadResult {
+                                hit: true,
+                                restored_tokens: loaded_hit_len,
+                                stats: LiveStepTelemetry {
+                                    emitted_count: 0u32,
+                                    specdec_accepted: 0u32,
+                                    prefix_hit_tokens: loaded_hit_len,
+                                    status_code: 0i32,
+                                    ttft_or_step_us: 5.0,
+                                    phys_footprint_bytes: 0u64,
+                                    kv_bytes_resident: active_kv.len() * 256u64,
+                                    ssd_read_bytes: 4096u64,
+                                    ssd_write_bytes: 0u64,
+                                    total_tokens_in_ctx: active_kv.len(),
+                                },
+                            },
+                        }
+                    } else {
+                        .LoadPrefix {
+                            res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() },
+                        }
+                    }
+                },
+                .Prefill { prompt_ids, .. } => {
+                    prefilled_delta_len = prompt_ids.len().to_u32()
+                    for pid in prompt_ids {
+                        active_kv.push(pid)
+                    }
+                    .Prefill {
+                        res: LivePrefillResult {
+                            ok: true,
+                            first_token: 8i32, // 'R'
+                            stats: LiveStepTelemetry.zero(),
+                        },
+                    }
+                },
+                .Decode { req, .. } => {
+                    active_kv.push(req.last_token)
+                    let next_toks: Vec<i32> = if req.last_token == 8i32 {
+                        [reply_digit]
+                    } else {
+                        [103i32] // <|eot_id|>
+                    }
+                    .Decode {
+                        res: LiveDecodeResult { ok: true, tokens: next_toks, stats: LiveStepTelemetry.zero() },
+                    }
+                },
+                .SavePrefixSsd { cache_key_hex, .. } => {
+                    ssd_store.insert(cache_key_hex.clone(), active_kv.view_of().to_vec())
+                    .SavePrefix {
+                        stats: LiveStepTelemetry {
+                            emitted_count: 0u32,
+                            specdec_accepted: 0u32,
+                            prefix_hit_tokens: 0u32,
+                            status_code: 0i32,
+                            ttft_or_step_us: 0.0,
+                            phys_footprint_bytes: 0u64,
+                            kv_bytes_resident: active_kv.len() * 256u64,
+                            ssd_read_bytes: 0u64,
+                            ssd_write_bytes: 4096u64,
+                            total_tokens_in_ctx: active_kv.len(),
+                        },
+                    }
+                },
+                .ResetSession { .. } => {
+                    active_kv.clear()
+                    .Reset { code: 0i32 }
+                },
+                .PhysFootprint => .Footprint { bytes: 0u64 },
+                .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+                .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+            }
+        }
+        assert resp.status == 200u16
+        let rbody = std.text.from_utf8_lossy(resp.body)
+        let expected_reply = "R${turn_idx}"
+        assert rbody.contains("\"content\":${std.json.encode(expected_reply)}")
+        if turn_idx == 1u32 {
+            assert loaded_hit_len == 0u32 && prefilled_delta_len > 220u32
+        } else {
+            // Every growing turn `2..6` MUST hit the previous turn's saved post-reply KV checkpoint
+            // and prefill ONLY the newly appended `<|eot_id|> + user_turn + assistant_header` delta!
+            assert loaded_hit_len > 220u32 && prefilled_delta_len < 24u32
+            let total_prompt = loaded_hit_len + prefilled_delta_len
+            assert (loaded_hit_len * 100u32) >= (total_prompt * 90u32)
+            assert rbody.contains("\"cached_tokens\":${loaded_hit_len}")
+        }
+        history_json.push(",{\"role\":\"assistant\",\"content\":${std.json.encode(expected_reply)}}")
+        turn_idx += 1u32
+    }
+    assert st_mt.prefix_cache_hits == 5u64 && st_mt.ssd_prefix_saves == 6u64
+
+    // Also verify block-aligned partial prefix restore (`restored_tokens = (saved / 16) * 16 < saved`)!
+    let partial_checked = false
+    let req_t7 = "{\"model\":\"meta-llama/Llama-3.3-70B\",\"messages\":[${history_json},{\"role\":\"user\",\"content\":\"b c\"}],\"max_tokens\":4}"
+    let resp_t7 = dispatch_http_request_with(
+        mut st_mt,
+        make_test_http_req(.Post, "/v1/chat/completions", req_t7, [], true),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { .. } => .Avail { ok: true },
+            .LoadPrefixSsd { cache_key_hex, .. } => {
+                if ssd_store.lookup(cache_key_hex) is .Some(sv) {
+                    let aligned = ((sv.len() / 16u64) * 16u64).to_u32()
+                    partial_checked = aligned > 0u32 && aligned.to_u64() <= sv.len()
+                    .LoadPrefix { res: LivePrefixLoadResult { hit: true, restored_tokens: aligned, stats: LiveStepTelemetry.zero() } }
+                } else {
+                    .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } }
+                }
+            },
+            .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 8i32, stats: LiveStepTelemetry.zero() } },
+            .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: [103i32], stats: LiveStepTelemetry.zero() } },
+            .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+            .ResetSession { .. } => .Reset { code: 0i32 },
+            .PhysFootprint => .Footprint { bytes: 0u64 },
+                .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+                .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+        }
+    }
+    assert resp_t7.status == 200u16 && partial_checked && st_mt.prefix_cache_hits == 6u64
+
+    // 2. Odd unaligned prompt token counts (`137`, `317`, `1025`, `4097`):
+    //    Verify `probe_and_restore_verified_prefix` NEVER restores an entry with `restored_tokens >= prompt_len`
+    //    (preventing the `+100` RoPE offset corruption!) and immediately calls `ResetSession`!
+    let odd_shapes: Vec<u32> = [137u32, 317u32, 1025u32, 4097u32]
+    for target_len in odd_shapes {
+        let st_odd = HttpServerState.new(HttpServerConfig {
+            model_id: "odd-shape-guard",
+            max_context: 8192u32,
+            prefix_cache_mode: "ssd",
+        })
+        st_odd.attach_live_engine(1802u64)
+        // Raw completion (`/v1/completions`) with fallback byte tokenizer gives exact `target_len` tokens!
+        let odd_prompt = ""
+        let oi: u32 = 0u32
+        while oi < target_len {
+            odd_prompt.push("x")
+            oi += 1u32
+        }
+        let reset_on_reject: u32 = 0u32
+        let saw_exact_full_prefill = false
+        let r_odd = dispatch_http_request_with(
+            mut st_odd,
+            make_test_http_req(
+                .Post,
+                "/v1/completions",
+                "{\"model\":\"odd-shape-guard\",\"prompt\":${std.json.encode(odd_prompt)},\"max_tokens\":4}",
+                [],
+                true,
+            ),
+        ) { cmd =>
+            match cmd {
+                .IsAvailable { .. } => .Avail { ok: true },
+                // Simulate corrupted / post-completion SSD entry returning `target_len + 100` tokens!
+                .LoadPrefixSsd { .. } => .LoadPrefix {
+                    res: LivePrefixLoadResult {
+                        hit: true,
+                        restored_tokens: target_len + 100u32,
+                        stats: LiveStepTelemetry.zero(),
+                    },
+                },
+                .ResetSession { .. } => {
+                    reset_on_reject += 1u32
+                    .Reset { code: 0i32 }
+                },
+                .Prefill { prompt_ids, .. } => {
+                    if prompt_ids.len() == target_len.to_u64() {
+                        saw_exact_full_prefill = true
+                    }
+                    .Prefill { res: LivePrefillResult { ok: true, first_token: 65i32, stats: LiveStepTelemetry.zero() } }
+                },
+                .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: [], stats: LiveStepTelemetry.zero() } },
+                .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+                .PhysFootprint => .Footprint { bytes: 0u64 },
+                .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+                .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+            }
+        }
+        assert r_odd.status == 200u16
+        // 1 ResetSession from rejecting `restored_tokens == target_len + 100`, + 1 ResetSession at turn end!
+        assert reset_on_reject == 2u32
+        assert saw_exact_full_prefill
+        assert st_odd.prefix_cache_hits == 0u64
+    }
+
+    // 3. Thinking-strip Turn-2 / Turn-3 prefix immunity + `preserve_thinking` + `reasoning`/`thinking` aliases!
+    let st_q3 = HttpServerState.new(HttpServerConfig { model_id: "Qwen/Qwen3-32B", model_arch: "qwen3", prefix_cache_mode: "ssd" })
+    st_q3.attach_live_engine(1803u64)
+    let seen_prompts: Vec<str> = []
+    let t2_msgs = "[{\"role\":\"user\",\"content\":\"q1\"},{\"role\":\"assistant\",\"reasoning_content\":\"secret1\",\"content\":\"a1\"},{\"role\":\"user\",\"content\":\"q2\"}]"
+    let t3_msgs = "[{\"role\":\"user\",\"content\":\"q1\"},{\"role\":\"assistant\",\"reasoning\":\"secret1\",\"content\":\"a1\"},{\"role\":\"user\",\"content\":\"q2\"},{\"role\":\"assistant\",\"thinking\":\"secret2\",\"content\":\"a2\"},{\"role\":\"user\",\"content\":\"q3\"}]"
+
+    for m_payload in [t2_msgs, t3_msgs.clone()] {
+        let r_q = dispatch_http_request_with(
+            mut st_q3,
+            make_test_http_req(.Post, "/v1/chat/completions", "{\"messages\":${m_payload},\"max_tokens\":2}", [], true),
+        ) { cmd =>
+            match cmd {
+                .IsAvailable { .. } => .Avail { ok: true },
+                .Prefill { prompt_ids, .. } => {
+                    seen_prompts.push(decode_bytes_fallback_all(prompt_ids))
+                    .Prefill { res: LivePrefillResult { ok: true, first_token: 79i32, stats: LiveStepTelemetry.zero() } }
+                },
+                .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: [], stats: LiveStepTelemetry.zero() } },
+                .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+                .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+                .ResetSession { .. } => .Reset { code: 0i32 },
+                .PhysFootprint => .Footprint { bytes: 0u64 },
+                .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+                .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+            }
+        }
+        assert r_q.status == 200u16
+    }
+    assert seen_prompts.len() == 2u64
+    // Both Turn 2 and Turn 3 strip `secret1` immediately so Turn 3 shares Turn 2's exact Turn-1 prefix bytes!
+    let want_t1_prefix = "<|im_start|>user\nq1<|im_end|>\n<|im_start|>assistant\na1<|im_end|>\n<|im_start|>user\nq2<|im_end|>\n"
+    assert seen_prompts[0].starts_with(want_t1_prefix) && !seen_prompts[0].contains("secret1")
+    assert seen_prompts[1].starts_with(want_t1_prefix) && !seen_prompts[1].contains("secret1") && !seen_prompts[1].contains("secret2")
+
+    // With `chat_template_kwargs: {"preserve_thinking": true}`, historical `reasoning`/`thinking` aliases ARE preserved!
+    let kept_prompt = ""
+    let r_keep = dispatch_http_request_with(
+        mut st_q3,
+        make_test_http_req(
+            .Post,
+            "/v1/chat/completions",
+            "{\"messages\":${t3_msgs},\"chat_template_kwargs\":{\"preserve_thinking\":true},\"max_tokens\":2}",
+            [],
+            true,
+        ),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { .. } => .Avail { ok: true },
+            .Prefill { prompt_ids, .. } => {
+                kept_prompt = decode_bytes_fallback_all(prompt_ids)
+                .Prefill { res: LivePrefillResult { ok: true, first_token: 79i32, stats: LiveStepTelemetry.zero() } }
+            },
+            .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: [], stats: LiveStepTelemetry.zero() } },
+            .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+            .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+            .ResetSession { .. } => .Reset { code: 0i32 },
+            .PhysFootprint => .Footprint { bytes: 0u64 },
+                .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+                .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+        }
+    }
+    assert r_keep.status == 200u16
+    assert kept_prompt.contains("<think>\nsecret1\n</think>\na1") && kept_prompt.contains("<think>\nsecret2\n</think>\na2")
+
+    // 4. Alternating multimodal VL agent turns (`Image #1` on Turn 1 -> `Image #2` added on Turn 2 hits Turn 1's checkpoint)!
+    let vl_tok_json: [u8] = "{\"model\":{\"type\":\"BPE\",\"unk_token\":\"<unk>\",\"ignore_merges\":false,\"vocab\":{\"<unk>\":0,\"A\":15},\"merges\":[]},\"added_tokens\":[{\"id\":100,\"content\":\"<|begin_of_text|>\",\"special\":true},{\"id\":101,\"content\":\"<|start_header_id|>\",\"special\":true},{\"id\":102,\"content\":\"<|end_header_id|>\",\"special\":true},{\"id\":103,\"content\":\"<|eot_id|>\",\"special\":true}],\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false},\"decoder\":{\"type\":\"ByteLevel\"}}"
+    let .Ok(vl_tok) = parse_tokenizer_json(vl_tok_json) else { assert false; return }
+    let st_vl = HttpServerState.new(HttpServerConfig {
+        model_id: "meta-llama/Llama-3.2-11B-Vision",
+        model_arch: "llama",
+        max_context: 16384u32,
+        prefix_cache_mode: "ssd",
+    })
+    st_vl.attach_live_engine(1804u64)
+    st_vl.attach_tokenizer(move vl_tok)
+    let vl_ssd: Map<str, u32> = Map.new()
+    let vl_t1 = "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,SU1HXzE=\"}},{\"type\":\"text\",\"text\":\"A\"}]}],\"max_tokens\":4}"
+    let vl_kv_len: u32 = 0u32
+    let r_vl1 = dispatch_http_request_with(
+        mut st_vl,
+        make_test_http_req(.Post, "/v1/chat/completions", vl_t1, [], true),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { .. } => .Avail { ok: true },
+            .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+            .Prefill { prompt_ids, .. } => {
+                vl_kv_len = prompt_ids.len().to_u32()
+                .Prefill { res: LivePrefillResult { ok: true, first_token: 15i32, stats: LiveStepTelemetry.zero() } } // "A"
+            },
+            .Decode { .. } => {
+                vl_kv_len += 1u32
+                .Decode { res: LiveDecodeResult { ok: true, tokens: [103i32], stats: LiveStepTelemetry.zero() } } // <|eot_id|>
+            },
+            .SavePrefixSsd { cache_key_hex, .. } => {
+                vl_ssd.insert(cache_key_hex.clone(), vl_kv_len)
+                .SavePrefix { stats: LiveStepTelemetry.zero() }
+            },
+            .ResetSession { .. } => .Reset { code: 0i32 },
+            .PhysFootprint => .Footprint { bytes: 0u64 },
+                .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+                .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+        }
+    }
+    assert r_vl1.status == 200u16 && vl_ssd.len() == 1u64
+
+    let vl_t2 = "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,SU1HXzE=\"}},{\"type\":\"text\",\"text\":\"A\"}]},{\"role\":\"assistant\",\"content\":\"A\"},{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,SU1HXzI=\"}},{\"type\":\"text\",\"text\":\"A\"}]}],\"max_tokens\":4}"
+    let r_vl2 = dispatch_http_request_with(
+        mut st_vl,
+        make_test_http_req(.Post, "/v1/chat/completions", vl_t2, [], true),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { .. } => .Avail { ok: true },
+            .LoadPrefixSsd { cache_key_hex, .. } => {
+                if vl_ssd.lookup(cache_key_hex) is .Some(n) {
+                    .LoadPrefix { res: LivePrefixLoadResult { hit: true, restored_tokens: n, stats: LiveStepTelemetry.zero() } }
+                } else {
+                    .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } }
+                }
+            },
+            .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 15i32, stats: LiveStepTelemetry.zero() } },
+            .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: [103i32], stats: LiveStepTelemetry.zero() } },
+            .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+            .ResetSession { .. } => .Reset { code: 0i32 },
+            .PhysFootprint => .Footprint { bytes: 0u64 },
+                .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+                .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+        }
+    }
+    assert r_vl2.status == 200u16 && st_vl.prefix_cache_hits == 1u64
+}
+
+test "wave18c-p2: special reasoning/tool delimiter preservation, multi-EOS + ignore_eos control-token filter, native-EOS think promotion & fenced code-block </think> immunity" {
+    // 1. Special tokens `<think>`, `</think>`, `<tool_call>`, `</tool_call>` marked `"special": true`
+    //    MUST NOT be stripped before `StreamingTurnPipeline`, while `<|im_end|>`, `<|eot_id|>`, `<pad>`,
+    //    and `<|endoftext|>` act as multi-EOS / filtered control tokens!
+    let sp_tok_json: [u8] = "{\"model\":{\"type\":\"BPE\",\"unk_token\":\"<unk>\",\"ignore_merges\":false,\"vocab\":{\"<unk>\":0,\"hi\":1,\"deep\":10,\"Hi\":11,\"{\\\"name\\\":\\\"ping\\\",\\\"arguments\\\":{}}\":12,\"after\":13},\"merges\":[]},\"added_tokens\":[{\"id\":90,\"content\":\"<think>\",\"special\":true},{\"id\":91,\"content\":\"</think>\",\"special\":true},{\"id\":92,\"content\":\"<tool_call>\",\"special\":true},{\"id\":93,\"content\":\"</tool_call>\",\"special\":true},{\"id\":94,\"content\":\"<pad>\",\"special\":true},{\"id\":95,\"content\":\"<|endoftext|>\",\"special\":true},{\"id\":98,\"content\":\"<|eot_id|>\",\"special\":true},{\"id\":99,\"content\":\"<|im_end|>\",\"special\":true}],\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false},\"decoder\":{\"type\":\"ByteLevel\"}}"
+    let .Ok(sp_tok) = parse_tokenizer_json(sp_tok_json) else { assert false; return }
+
+    let st_sp = HttpServerState.new(HttpServerConfig {
+        model_id: "llama-special-delim",
+        model_arch: "llama",
+        prefix_cache_mode: "off",
+    })
+    st_sp.attach_live_engine(1820u64)
+    st_sp.attach_tokenizer(move sp_tok)
+
+    let ping_tools = "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"ping\",\"description\":\"p\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}]"
+
+    // Buffered + Multi-EOS (`<|eot_id|>` id=98 stops generation cleanly even though `tok.eos_id` was `<|im_end|>` id=99, and `<pad>` id=94 is stripped!)
+    let r_sp = dispatch_http_request_with(
+        mut st_sp,
+        make_test_http_req(
+            .Post,
+            "/v1/chat/completions",
+            "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],${ping_tools},\"max_tokens\":16}",
+            [],
+            true,
+        ),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { .. } => .Avail { ok: true },
+            .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 90i32, stats: LiveStepTelemetry.zero() } },
+            .Decode { .. } => .Decode {
+                res: LiveDecodeResult {
+                    ok: true,
+                    tokens: [10i32, 91i32, 94i32, 11i32, 92i32, 12i32, 93i32, 98i32, 13i32],
+                    stats: LiveStepTelemetry.zero(),
+                },
+            },
+            .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+            .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+            .ResetSession { .. } => .Reset { code: 0i32 },
+            .PhysFootprint => .Footprint { bytes: 0u64 },
+                .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+                .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+        }
+    }
+    assert r_sp.status == 200u16
+    let sp_body = std.text.from_utf8_lossy(r_sp.body)
+    assert sp_body.contains("\"reasoning_content\":\"deep\"")
+    assert sp_body.contains("\"content\":\"Hi\"") && !sp_body.contains("<pad>") && !sp_body.contains("after")
+    assert sp_body.contains("\"name\":\"ping\"") && sp_body.contains("\"finish_reason\":\"tool_calls\"")
+
+    // Also verify over real loopback TCP SSE streaming (`try_stream_live_tcp_request`)!
+    provide { std.sys.Net.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        let port = std.sys.Net.local_port(listener) catch { e => { std.sys.Net.close_quiet(move listener); fail e } }
+        let cli = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { e => { std.sys.Net.close_quiet(move listener); fail e } }
+        let pl = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],${ping_tools},\"stream\":true,\"max_tokens\":16}"
+        let wr = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${pl.len()}\r\n\r\n${pl}"
+        std.sys.Net.send(cli, std.bytes.of_str(wr)) catch { e => { std.sys.Net.close_quiet(move cli); std.sys.Net.close_quiet(move listener); fail e } }
+        let peer = std.sys.Net.accept(listener) catch { e => { std.sys.Net.close_quiet(move cli); std.sys.Net.close_quiet(move listener); fail e } }
+        serve_single_tcp_connection_with(move peer, mut st_sp, true) { cmd =>
+            match cmd {
+                .IsAvailable { .. } => .Avail { ok: true },
+                .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 90i32, stats: LiveStepTelemetry.zero() } },
+                .Decode { .. } => .Decode {
+                    res: LiveDecodeResult {
+                        ok: true,
+                        tokens: [10i32, 91i32, 94i32, 11i32, 92i32, 12i32, 93i32, 98i32, 13i32],
+                        stats: LiveStepTelemetry.zero(),
+                    },
+                },
+                .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+                .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+                .ResetSession { .. } => .Reset { code: 0i32 },
+                .PhysFootprint => .Footprint { bytes: 0u64 },
+                .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+                .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+            }
+        } catch { e => { std.sys.Net.close_quiet(move cli); std.sys.Net.close_quiet(move listener); fail e } }
+        let tcp_raw = recv_all_loopback(cli) catch { e => { std.sys.Net.close_quiet(move cli); std.sys.Net.close_quiet(move listener); fail e } }
+        std.sys.Net.close_quiet(move cli)
+        std.sys.Net.close_quiet(move listener)
+        let tcp_s = std.text.from_utf8_lossy(tcp_raw)
+        assert tcp_s.contains("reasoning_content") && tcp_s.contains("\"name\":\"ping\"")
+        assert !tcp_s.contains("<pad>") && !tcp_s.contains("after")
+    }
+
+    // With `"ignore_eos": true`: continues past `<|eot_id|>` / `<|im_end|>` / `<|endoftext|>` while filtering all control tokens!
+    let r_ign = dispatch_http_request_with(
+        mut st_sp,
+        make_test_http_req(
+            .Post,
+            "/v1/chat/completions",
+            "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"ignore_eos\":true,\"max_tokens\":5}",
+            [],
+            true,
+        ),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { .. } => .Avail { ok: true },
+            .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 11i32, stats: LiveStepTelemetry.zero() } },
+            .Decode { .. } => .Decode {
+                res: LiveDecodeResult {
+                    ok: true,
+                    tokens: [98i32, 95i32, 94i32, 13i32], // <|eot_id|>, <|endoftext|>, <pad>, "after"
+                    stats: LiveStepTelemetry.zero(),
+                },
+            },
+            .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+            .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+            .ResetSession { .. } => .Reset { code: 0i32 },
+            .PhysFootprint => .Footprint { bytes: 0u64 },
+                .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+                .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+        }
+    }
+    let ign_body = std.text.from_utf8_lossy(r_ign.body)
+    assert r_ign.status == 200u16 && ign_body.contains("\"content\":\"Hiafter\"")
+    assert !ign_body.contains("<|eot_id|>") && !ign_body.contains("<|endoftext|>") && !ign_body.contains("<pad>")
+
+    // 2. Native-EOS promotion of template-opened unclosed `<think>` vs `max_tokens` (`length`) cutoff!
+    let .Ok(q_tok) = parse_tokenizer_json(sp_tok_json) else { assert false; return }
+    let st_promo = HttpServerState.new(HttpServerConfig {
+        model_id: "Qwen/Qwen3-8B",
+        model_arch: "qwen3",
+        prefix_cache_mode: "off",
+    })
+    st_promo.attach_live_engine(1821u64)
+    st_promo.attach_tokenizer(move q_tok)
+
+    // (a) Stopped by native EOS (`99` = `<|im_end|>`): unclosed template-opened `<think>` promotes to visible `content`!
+    let r_eos_promo = dispatch_http_request_with(
+        mut st_promo,
+        make_test_http_req(.Post, "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":8}", [], true),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { .. } => .Avail { ok: true },
+            .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 11i32, stats: LiveStepTelemetry.zero() } }, // "Hi"
+            .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: [99i32], stats: LiveStepTelemetry.zero() } }, // <|im_end|>
+            .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+            .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+            .ResetSession { .. } => .Reset { code: 0i32 },
+            .PhysFootprint => .Footprint { bytes: 0u64 },
+                .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+                .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+        }
+    }
+    let promo_body = std.text.from_utf8_lossy(r_eos_promo.body)
+    assert r_eos_promo.status == 200u16 && promo_body.contains("\"content\":\"Hi\"") && !promo_body.contains("\"reasoning_content\":\"Hi\"")
+
+    // (b) Cut off by `max_tokens: 1` (`!stopped_by_native_eos`): MUST stay in `reasoning_content` (`finish_reason == "length"`)!
+    let r_len_keep = dispatch_http_request_with(
+        mut st_promo,
+        make_test_http_req(.Post, "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":1}", [], true),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { .. } => .Avail { ok: true },
+            .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 10i32, stats: LiveStepTelemetry.zero() } }, // "deep"
+            .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: [11i32], stats: LiveStepTelemetry.zero() } },
+            .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+            .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+            .ResetSession { .. } => .Reset { code: 0i32 },
+            .PhysFootprint => .Footprint { bytes: 0u64 },
+                .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+                .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+        }
+    }
+    let len_body = std.text.from_utf8_lossy(r_len_keep.body)
+    assert r_len_keep.status == 200u16 && len_body.contains("\"reasoning_content\":\"deep\"") && len_body.contains("\"finish_reason\":\"length\"")
+
+    // 3. Fenced triple-backtick code-block `</think>` immunity & leading whitespace skip before `<think>` across 1/3/1000-byte chunks!
+    let fenced_sample = "  \n\t<think>Step 1:\n```xml\n<think>inner</think>\n```\nStep 2 done.</think>Clean visible answer!"
+    let f_1 = run_reasoning_chunk_size(.Qwen3Think, 1u64, fenced_sample)
+    let f_3 = run_reasoning_chunk_size(.Qwen3Think, 3u64, fenced_sample)
+    let f_all = run_reasoning_chunk_size(.Qwen3Think, 1000u64, fenced_sample)
+    let want_r = "Step 1:\n```xml\n<think>inner</think>\n```\nStep 2 done."
+    assert f_1 == (want_r, "Clean visible answer!")
+    assert f_3 == f_1 && f_all == f_1
+}
+
+test "wave18c-p3: declared tool rendering + property order, $$ref schema coercion, multi-turn tool history (OpenAI/Anthropic/Responses), tool_choice, no-tools guard & max_tokens incomplete tool text" {
+    let st_t = HttpServerState.new(HttpServerConfig {
+        model_id: "Qwen/Qwen3-Coder-32B",
+        model_arch: "qwen3",
+        prefix_cache_mode: "off",
+    })
+    st_t.attach_live_engine(1830u64)
+
+    // 1. Declared `tools` passed to `render_incremental` preserving exact property order (`z_path`, `a_count`, `m_flag`)
+    //    AND `$$ref` / `$$defs` local JSON Pointer type resolution for XML parameter coercion!
+    let ref_tools = "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"edit_item\",\"description\":\"Edit item\",\"parameters\":{\"type\":\"object\",\"$$defs\":{\"CountInt\":{\"type\":\"integer\"},\"FlagBool\":{\"type\":\"boolean\"}},\"properties\":{\"z_path\":{\"type\":\"string\"},\"a_count\":{\"$$ref\":\"#/$$defs/CountInt\"},\"m_flag\":{\"$$ref\":\"#/$$defs/FlagBool\"}},\"required\":[\"z_path\",\"a_count\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"other_fn\",\"description\":\"Other\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}]"
+    let xml_out_ids = ascii_mock_token_ids("<tool_call><function=edit_item><parameter=z_path>pkg/a.blood</parameter><parameter=a_count>42</parameter><parameter=m_flag>true</parameter></function></tool_call>")
+    let captured_prompt = ""
+    let r_xml = dispatch_http_request_with(
+        mut st_t,
+        make_test_http_req(
+            .Post,
+            "/v1/chat/completions",
+            "{\"messages\":[{\"role\":\"user\",\"content\":\"run\"}],\"enable_thinking\":false,${ref_tools},\"max_tokens\":256}",
+            [],
+            true,
+        ),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { .. } => .Avail { ok: true },
+            .Prefill { prompt_ids, .. } => {
+                captured_prompt = decode_bytes_fallback_all(prompt_ids)
+                .Prefill { res: LivePrefillResult { ok: true, first_token: xml_out_ids[0], stats: LiveStepTelemetry.zero() } }
+            },
+            .Decode { .. } => .Decode {
+                res: LiveDecodeResult {
+                    ok: true,
+                    tokens: xml_out_ids.slice(1u64, xml_out_ids.len()),
+                    stats: LiveStepTelemetry.zero(),
+                },
+            },
+            .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+            .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+            .ResetSession { .. } => .Reset { code: 0i32 },
+            .PhysFootprint => .Footprint { bytes: 0u64 },
+                .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+                .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+        }
+    }
+    assert r_xml.status == 200u16
+    // Prompt MUST contain `<tools>` with caller's exact property order (`z_path` < `a_count` < `m_flag`)!
+    assert captured_prompt.contains("<tools>") && captured_prompt.contains("\"name\":\"edit_item\"")
+    let p_z = captured_prompt.find("\"z_path\"") catch { NotFound { .. } => 99999u64 }
+    let p_a = captured_prompt.find("\"a_count\"") catch { NotFound { .. } => 99999u64 }
+    let p_m = captured_prompt.find("\"m_flag\"") catch { NotFound { .. } => 99999u64 }
+    assert p_z < p_a && p_a < p_m
+    // XML parameters coerced via `$$ref` to JSON integer `42` and boolean `true` (not quoted strings)!
+    let xml_body = std.text.from_utf8_lossy(r_xml.body)
+    assert xml_body.contains("\\\"z_path\\\":\\\"pkg/a.blood\\\"")
+    assert xml_body.contains("\\\"a_count\\\":42")
+    assert xml_body.contains("\\\"m_flag\\\":true")
+
+    // 2. Multi-turn tool history across OpenAI, Anthropic (with interleaved user text!), and Responses!
+    // (a) OpenAI `tool_calls` + `role: "tool"`
+    let oai_hist_r = dispatch_http_request(mut st_t, make_test_http_req(
+        .Post,
+        "/v1/chat/apply-template",
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"check\"},{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"edit_item\",\"arguments\":\"{\\\"z_path\\\":\\\"x\\\",\\\"a_count\\\":1}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"call_1\",\"name\":\"edit_item\",\"content\":\"done_ok\"}],\"enable_thinking\":false}",
+        [],
+        true,
+    ))
+    let oai_hist_s = std.text.from_utf8_lossy(oai_hist_r.body)
+    assert oai_hist_r.status == 200u16 && oai_hist_s.contains("<tool_call>") && oai_hist_s.contains("edit_item") && oai_hist_s.contains("<tool_response>\\ndone_ok\\n</tool_response>")
+
+    // (b) Anthropic `tool_use` (with object `input` & `id`) + interleaved user text before & after `tool_result`!
+    let anth_hist_prompt = ""
+    let anth_hist_req = "{\"messages\":[{\"role\":\"user\",\"content\":\"calc\"},{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"t0\"},{\"type\":\"redacted_thinking\",\"data\":\"enc_blob\"},{\"type\":\"tool_use\",\"id\":\"toolu_9\",\"name\":\"edit_item\",\"input\":{\"z_path\":\"f\",\"a_count\":7}}]},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"BEFORE_TR\"},{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_9\",\"content\":\"RESULT_49\"},{\"type\":\"text\",\"text\":\"AFTER_TR\"}]}],\"thinking\":{\"type\":\"disabled\"},\"max_tokens\":4}"
+    let r_anth_h = dispatch_http_request_with(
+        mut st_t,
+        make_test_http_req(.Post, "/v1/messages", anth_hist_req, [], true),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { .. } => .Avail { ok: true },
+            .Prefill { prompt_ids, .. } => {
+                anth_hist_prompt = decode_bytes_fallback_all(prompt_ids)
+                .Prefill { res: LivePrefillResult { ok: true, first_token: 79i32, stats: LiveStepTelemetry.zero() } }
+            },
+            .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: [], stats: LiveStepTelemetry.zero() } },
+            .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+            .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+            .ResetSession { .. } => .Reset { code: 0i32 },
+            .PhysFootprint => .Footprint { bytes: 0u64 },
+                .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+                .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+        }
+    }
+    assert r_anth_h.status == 200u16
+    assert anth_hist_prompt.contains("\"a_count\":7")
+    let pos_before = anth_hist_prompt.find("BEFORE_TR") catch { NotFound { .. } => 99999u64 }
+    let pos_res = anth_hist_prompt.find("RESULT_49") catch { NotFound { .. } => 99999u64 }
+    let pos_after = anth_hist_prompt.find("AFTER_TR") catch { NotFound { .. } => 99999u64 }
+    assert pos_before < pos_res && pos_res < pos_after
+
+    // (c) Responses `input` array with `function_call` + `function_call_output`!
+    let resp_hist_prompt = ""
+    let resp_hist_req = "{\"input\":[{\"type\":\"message\",\"role\":\"user\",\"content\":\"go\"},{\"type\":\"function_call\",\"call_id\":\"call_77\",\"name\":\"edit_item\",\"arguments\":\"{\\\"z_path\\\":\\\"r\\\",\\\"a_count\\\":3}\"},{\"type\":\"function_call_output\",\"call_id\":\"call_77\",\"output\":\"RESP_TOOL_OK\"}],\"reasoning\":{\"effort\":\"none\"},\"max_tokens\":4}"
+    let r_resp_h = dispatch_http_request_with(
+        mut st_t,
+        make_test_http_req(.Post, "/v1/responses", resp_hist_req, [], true),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { .. } => .Avail { ok: true },
+            .Prefill { prompt_ids, .. } => {
+                resp_hist_prompt = decode_bytes_fallback_all(prompt_ids)
+                .Prefill { res: LivePrefillResult { ok: true, first_token: 79i32, stats: LiveStepTelemetry.zero() } }
+            },
+            .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: [], stats: LiveStepTelemetry.zero() } },
+            .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+            .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+            .ResetSession { .. } => .Reset { code: 0i32 },
+            .PhysFootprint => .Footprint { bytes: 0u64 },
+                .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+                .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+        }
+    }
+    assert r_resp_h.status == 200u16 && resp_hist_prompt.contains("edit_item") && resp_hist_prompt.contains("RESP_TOOL_OK")
+
+    // 3. No-tools guard (`tools` omitted OR `tool_choice: "none"`): prose quoting `<tool_call>` stays intact!
+    let prose_tc = ascii_mock_token_ids("Doc: <tool_call>{\"name\":\"other_fn\",\"arguments\":{}}</tool_call> end")
+    let r_notools = dispatch_http_request_with(
+        mut st_t,
+        make_test_http_req(.Post, "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"explain\"}],\"enable_thinking\":false,\"max_tokens\":128}", [], true),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { .. } => .Avail { ok: true },
+            .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: prose_tc[0], stats: LiveStepTelemetry.zero() } },
+            .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: prose_tc.slice(1u64, prose_tc.len()), stats: LiveStepTelemetry.zero() } },
+            .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+            .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+            .ResetSession { .. } => .Reset { code: 0i32 },
+            .PhysFootprint => .Footprint { bytes: 0u64 },
+                .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+                .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+        }
+    }
+    let notools_s = std.text.from_utf8_lossy(r_notools.body)
+    assert r_notools.status == 200u16 && notools_s.contains("Doc: <tool_call>") && !notools_s.contains("\"tool_calls\"")
+
+    let r_tcnone = dispatch_http_request_with(
+        mut st_t,
+        make_test_http_req(.Post, "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"explain\"}],\"enable_thinking\":false,${ref_tools},\"tool_choice\":\"none\",\"max_tokens\":128}", [], true),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { .. } => .Avail { ok: true },
+            .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: prose_tc[0], stats: LiveStepTelemetry.zero() } },
+            .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: prose_tc.slice(1u64, prose_tc.len()), stats: LiveStepTelemetry.zero() } },
+            .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+            .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+            .ResetSession { .. } => .Reset { code: 0i32 },
+            .PhysFootprint => .Footprint { bytes: 0u64 },
+                .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+                .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+        }
+    }
+    let tcnone_s = std.text.from_utf8_lossy(r_tcnone.body)
+    assert r_tcnone.status == 200u16 && tcnone_s.contains("Doc: <tool_call>") && !tcnone_s.contains("\"tool_calls\"")
+
+    // 4. `allowed_tools` allowlist enforcement (`422` when disallowed tool emitted; `200` + `parallel_tool_calls: false` cap <= 1)!
+    let two_calls = ascii_mock_token_ids("<tool_call>{\"name\":\"other_fn\",\"arguments\":{}}</tool_call><tool_call>{\"name\":\"edit_item\",\"arguments\":{\"z_path\":\"ok\",\"a_count\":1}}</tool_call><tool_call>{\"name\":\"edit_item\",\"arguments\":{\"z_path\":\"second\",\"a_count\":2}}</tool_call>")
+    let r_allow_fail = dispatch_http_request_with(
+        mut st_t,
+        make_test_http_req(
+            .Post,
+            "/v1/chat/completions",
+            "{\"messages\":[{\"role\":\"user\",\"content\":\"go\"}],\"enable_thinking\":false,${ref_tools},\"tool_choice\":{\"type\":\"allowed_tools\",\"mode\":\"required\",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"edit_item\"}}]},\"max_tokens\":256}",
+            [],
+            true,
+        ),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { .. } => .Avail { ok: true },
+            .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: prose_tc[0], stats: LiveStepTelemetry.zero() } },
+            .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: prose_tc.slice(1u64, prose_tc.len()), stats: LiveStepTelemetry.zero() } },
+            .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+            .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+            .ResetSession { .. } => .Reset { code: 0i32 },
+            .PhysFootprint => .Footprint { bytes: 0u64 },
+                .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+                .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+        }
+    }
+    assert r_allow_fail.status == 422u16
+
+    let r_allow_ok = dispatch_http_request_with(
+        mut st_t,
+        make_test_http_req(
+            .Post,
+            "/v1/chat/completions",
+            "{\"messages\":[{\"role\":\"user\",\"content\":\"go\"}],\"enable_thinking\":false,${ref_tools},\"parallel_tool_calls\":false,\"tool_choice\":{\"type\":\"allowed_tools\",\"mode\":\"required\",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"edit_item\"}}]},\"max_tokens\":256}",
+            [],
+            true,
+        ),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { .. } => .Avail { ok: true },
+            .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: two_calls[0], stats: LiveStepTelemetry.zero() } },
+            .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: two_calls.slice(1u64, two_calls.len()), stats: LiveStepTelemetry.zero() } },
+            .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+            .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+            .ResetSession { .. } => .Reset { code: 0i32 },
+            .PhysFootprint => .Footprint { bytes: 0u64 },
+                .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+                .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+        }
+    }
+    let allow_ok_s = std.text.from_utf8_lossy(r_allow_ok.body)
+    // Disallowed `other_fn` filtered out, first `edit_item` accepted, second `edit_item` suppressed by `parallel_tool_calls: false`!
+    assert r_allow_ok.status == 200u16 && allow_ok_s.contains("\\\"z_path\\\":\\\"ok\\\"")
+    assert !allow_ok_s.contains("other_fn") && !allow_ok_s.contains("second")
+
+    // 5. Cut-off incomplete `<tool_call>` at `max_tokens` (`finish_reason == "length"`) returned as plain text!
+    let cutoff_tc = ascii_mock_token_ids("<tool_call>{\"name\":\"edit_item\",\"arguments\":{\"z_path\":\"cut")
+    let r_cutoff = dispatch_http_request_with(
+        mut st_t,
+        make_test_http_req(
+            .Post,
+            "/v1/chat/completions",
+            "{\"messages\":[{\"role\":\"user\",\"content\":\"go\"}],\"enable_thinking\":false,${ref_tools},\"max_tokens\":${cutoff_tc.len()}}",
+            [],
+            true,
+        ),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { .. } => .Avail { ok: true },
+            .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: cutoff_tc[0], stats: LiveStepTelemetry.zero() } },
+            .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: cutoff_tc.slice(1u64, cutoff_tc.len()), stats: LiveStepTelemetry.zero() } },
+            .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+            .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+            .ResetSession { .. } => .Reset { code: 0i32 },
+            .PhysFootprint => .Footprint { bytes: 0u64 },
+                .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+                .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+        }
+    }
+    let cutoff_s = std.text.from_utf8_lossy(r_cutoff.body)
+    assert r_cutoff.status == 200u16 && cutoff_s.contains("\"finish_reason\":\"length\"")
+    assert cutoff_s.contains("<tool_call>") && !cutoff_s.contains("\"tool_calls\"")
+}
+
+test "wave18c-p4: exact tokenized overlong-prompt 400 (buffered + TCP), zero 'ok' fallback on live engine error, >32-bit max_tokens clamp, empty messages 400 & silent-thinking TCP disconnect cancel" {
+    // 1. Exact tokenized `prompt_ids.len() > max_context` returns HTTP 400 (`context_length_exceeded`)
+    //    BEFORE sending HTTP 200 SSE headers, even when rough `est_tokens` (`len / 4`) is `< max_context`!
+    let st_ctx = HttpServerState.new(HttpServerConfig {
+        model_id: "small-ctx-live",
+        model_arch: "qwen3",
+        max_context: 12u32,
+        prefix_cache_mode: "off",
+    })
+    st_ctx.attach_live_engine(1840u64)
+
+    // `"hi"` has `est_tokens == 1 < 12`, but rendered ChatML prompt is >40 bytes/tokens (> 12)!
+    let r_over_buf = dispatch_http_request_with(
+        mut st_ctx,
+        make_test_http_req(.Post, "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":4}", [], true),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { .. } => .Avail { ok: true },
+            _ => .Reset { code: 0i32 },
+        }
+    }
+    assert r_over_buf.status == 400u16 && std.text.from_utf8_lossy(r_over_buf.body).contains("context_length_exceeded")
+
+    // Verify TCP streaming ALSO returns HTTP 400 (NEVER HTTP 200 SSE or `"ok"`!) AND live engine failures return 503 / 500 / SSE error!
+    let st_err = HttpServerState.new(HttpServerConfig {
+        model_id: "err-live",
+        model_arch: "qwen3",
+        max_context: 4096u32,
+        prefix_cache_mode: "ssd",
+    })
+    st_err.attach_live_engine(1841u64)
+
+    // (a) `IsAvailable == false` -> HTTP 503 (never `"ok"`!)
+    let r_503 = dispatch_http_request_with(
+        mut st_err,
+        make_test_http_req(.Post, "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", [], true),
+    ) { _ => .Avail { ok: false } }
+    assert r_503.status == 503u16 && !std.text.from_utf8_lossy(r_503.body).contains("\"content\":\"ok\"")
+
+    // (b) `Prefill.ok == false` -> HTTP 500 (never `"ok"`!)
+    let r_500 = dispatch_http_request_with(
+        mut st_err,
+        make_test_http_req(.Post, "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", [], true),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { .. } => .Avail { ok: true },
+            .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: false, first_token: -1i32, stats: LiveStepTelemetry.zero() } },
+            _ => .Reset { code: 0i32 },
+        }
+    }
+    assert r_500.status == 500u16 && !std.text.from_utf8_lossy(r_500.body).contains("\"content\":\"ok\"")
+
+    provide { std.sys.Net.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        let port = std.sys.Net.local_port(listener) catch { e => { std.sys.Net.close_quiet(move listener); fail e } }
+
+        // TCP streaming overlong prompt -> HTTP/1.1 400 Bad Request!
+        let c_over = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { e => { std.sys.Net.close_quiet(move listener); fail e } }
+        let pl_over = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true,\"max_tokens\":4}"
+        let wr_over = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${pl_over.len()}\r\n\r\n${pl_over}"
+        std.sys.Net.send(c_over, std.bytes.of_str(wr_over)) catch { e => { std.sys.Net.close_quiet(move c_over); std.sys.Net.close_quiet(move listener); fail e } }
+        let p_over = std.sys.Net.accept(listener) catch { e => { std.sys.Net.close_quiet(move c_over); std.sys.Net.close_quiet(move listener); fail e } }
+        serve_single_tcp_connection_with(move p_over, mut st_ctx, true) { cmd =>
+            match cmd {
+                .IsAvailable { .. } => .Avail { ok: true },
+                _ => .Reset { code: 0i32 },
+            }
+        } catch { e => { std.sys.Net.close_quiet(move c_over); std.sys.Net.close_quiet(move listener); fail e } }
+        let b_over = recv_all_loopback(c_over) catch { e => { std.sys.Net.close_quiet(move c_over); std.sys.Net.close_quiet(move listener); fail e } }
+        std.sys.Net.close_quiet(move c_over)
+        let s_over = std.text.from_utf8_lossy(b_over)
+        assert s_over.starts_with("HTTP/1.1 400 Bad Request\r\n") && s_over.contains("context_length_exceeded")
+
+        // TCP streaming Prefill failure -> HTTP/1.1 500 Internal Server Error!
+        let c_pf = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { e => { std.sys.Net.close_quiet(move listener); fail e } }
+        std.sys.Net.send(c_pf, std.bytes.of_str(wr_over)) catch { e => { std.sys.Net.close_quiet(move c_pf); std.sys.Net.close_quiet(move listener); fail e } }
+        let p_pf = std.sys.Net.accept(listener) catch { e => { std.sys.Net.close_quiet(move c_pf); std.sys.Net.close_quiet(move listener); fail e } }
+        serve_single_tcp_connection_with(move p_pf, mut st_err, true) { cmd =>
+            match cmd {
+                .IsAvailable { .. } => .Avail { ok: true },
+                .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: false, first_token: -1i32, stats: LiveStepTelemetry.zero() } },
+                _ => .Reset { code: 0i32 },
+            }
+        } catch { e => { std.sys.Net.close_quiet(move c_pf); std.sys.Net.close_quiet(move listener); fail e } }
+        let b_pf = recv_all_loopback(c_pf) catch { e => { std.sys.Net.close_quiet(move c_pf); std.sys.Net.close_quiet(move listener); fail e } }
+        std.sys.Net.close_quiet(move c_pf)
+        assert std.text.from_utf8_lossy(b_pf).starts_with("HTTP/1.1 500 Internal Server Error\r\n")
+
+        // TCP streaming mid-decode failure -> terminal SSE error frame & 0 SSD saves!
+        let c_df = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { e => { std.sys.Net.close_quiet(move listener); fail e } }
+        std.sys.Net.send(c_df, std.bytes.of_str(wr_over)) catch { e => { std.sys.Net.close_quiet(move c_df); std.sys.Net.close_quiet(move listener); fail e } }
+        let p_df = std.sys.Net.accept(listener) catch { e => { std.sys.Net.close_quiet(move c_df); std.sys.Net.close_quiet(move listener); fail e } }
+        serve_single_tcp_connection_with(move p_df, mut st_err, true) { cmd =>
+            match cmd {
+                .IsAvailable { .. } => .Avail { ok: true },
+                .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 66i32, stats: LiveStepTelemetry.zero() } },
+                .Decode { .. } => .Decode { res: LiveDecodeResult { ok: false, tokens: [], stats: LiveStepTelemetry.zero() } },
+                _ => .Reset { code: 0i32 },
+            }
+        } catch { e => { std.sys.Net.close_quiet(move c_df); std.sys.Net.close_quiet(move listener); fail e } }
+        let b_df = recv_all_loopback(c_df) catch { e => { std.sys.Net.close_quiet(move c_df); std.sys.Net.close_quiet(move listener); fail e } }
+        std.sys.Net.close_quiet(move c_df)
+        let s_df = std.text.from_utf8_lossy(b_df)
+        assert s_df.contains("internal_server_error") && st_err.ssd_prefix_saves == 0u64
+
+        // 2. Silent-span TCP client disconnect cancellation (`poll_client_alive` every 16 silent decode steps)!
+        //    `/v1/completions` does NOT emit `reasoning_delta` frames over TCP while the model thinks inside `<think>...`,
+        //    so closing the client socket immediately verifies `poll_client_alive` aborts within <= 18 steps (out of 512)
+        //    with `0` SSD prefix saves!
+        let silent_steps_run: u32 = 0u32
+        let c_disc = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { e => { std.sys.Net.close_quiet(move listener); fail e } }
+        let pl_disc = "{\"prompt\":\"<think>\",\"stream\":true,\"max_tokens\":512}"
+        let wr_disc = "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${pl_disc.len()}\r\n\r\n${pl_disc}"
+        std.sys.Net.send(c_disc, std.bytes.of_str(wr_disc)) catch { e => { std.sys.Net.close_quiet(move c_disc); std.sys.Net.close_quiet(move listener); fail e } }
+        let p_disc = std.sys.Net.accept(listener) catch { e => { std.sys.Net.close_quiet(move c_disc); std.sys.Net.close_quiet(move listener); fail e } }
+        // Client disconnects right away!
+        std.sys.Net.close_quiet(move c_disc)
+        serve_single_tcp_connection_with(move p_disc, mut st_err, true) { cmd =>
+            match cmd {
+                .IsAvailable { .. } => .Avail { ok: true },
+                .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 98i32, stats: LiveStepTelemetry.zero() } }, // 'a'
+                .Decode { .. } => {
+                    silent_steps_run += 1u32
+                    .Decode { res: LiveDecodeResult { ok: true, tokens: [98i32], stats: LiveStepTelemetry.zero() } }
+                },
+                .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+                .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+                .ResetSession { .. } => .Reset { code: 0i32 },
+                .PhysFootprint => .Footprint { bytes: 0u64 },
+                .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+                .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+            }
+        } catch { e => { std.sys.Net.close_quiet(move listener); fail e } }
+        std.sys.Net.close_quiet(move listener)
+        assert silent_steps_run <= 18u32
+        assert st_err.client_disconnects >= 1u64 && st_err.ssd_prefix_saves == 0u64
+    }
+
+    // 3. `>32-bit` `max_tokens` (`4294967297` = `2^32 + 1`, and huge `>u64`) clamped cleanly (NEVER wrapped to `1`!),
+    //    empty `messages: []` rejected with HTTP 400, and Ollama `options.num_ctx` & `keep_alive: 0` honored!
+    let r_big_mt = dispatch_http_request_with(
+        mut st_err,
+        make_test_http_req(
+            .Post,
+            "/v1/chat/completions",
+            "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"enable_thinking\":false,\"max_tokens\":4294967297}",
+            [],
+            true,
+        ),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { .. } => .Avail { ok: true },
+            .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 79i32, stats: LiveStepTelemetry.zero() } }, // 'O'
+            .Decode { req, .. } => {
+                let nxt: Vec<i32> = if req.last_token == 79i32 { [75i32] } else { [] } // 'K'
+                .Decode { res: LiveDecodeResult { ok: true, tokens: nxt, stats: LiveStepTelemetry.zero() } }
+            },
+            .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+            .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+            .ResetSession { .. } => .Reset { code: 0i32 },
+            .PhysFootprint => .Footprint { bytes: 0u64 },
+                .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+                .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+        }
+    }
+    assert r_big_mt.status == 200u16 && std.text.from_utf8_lossy(r_big_mt.body).contains("\"content\":\"OK\"")
+
+    let r_huge_mt = dispatch_http_request_with(
+        mut st_ctx,
+        make_test_http_req(.Post, "/v1/responses", "{\"input\":\"hi\",\"max_output_tokens\":99999999999999999999999}", [], true),
+    ) { _ => .Avail { ok: true } }
+    // `st_ctx` has live engine attached with `max_context: 12`, so overlong prompt triggers 400 (not JSON parse error on >u64!)
+    assert r_huge_mt.status == 400u16 && std.text.from_utf8_lossy(r_huge_mt.body).contains("context_length_exceeded")
+
+    // Empty `messages: []` rejected with HTTP 400 on both OpenAI and Anthropic (even with `"system"` present)!
+    assert dispatch_http_request(mut st_err, make_test_http_req(.Post, "/v1/chat/completions", "{\"messages\":[]}", [], true)).status == 400u16
+    assert dispatch_http_request(mut st_err, make_test_http_req(.Post, "/v1/messages", "{\"system\":\"Be helpful\",\"messages\":[]}", [], true)).status == 400u16
+
+    // Ollama `options.num_ctx` clamps context window, and `keep_alive: 0` unloads model immediately!
+    let r_num_ctx = dispatch_http_request_with(
+        mut st_err,
+        make_test_http_req(.Post, "/api/chat", "{\"messages\":[{\"role\":\"user\",\"content\":\"hello world\"}],\"options\":{\"num_ctx\":8}}", [], true),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { .. } => .Avail { ok: true },
+            _ => .Reset { code: 0i32 },
+        }
+    }
+    assert r_num_ctx.status == 400u16
+
+    let st_ol = HttpServerState.new(HttpServerConfig { model_id: "qwen3:8b" })
+    let r_unl = dispatch_http_request(mut st_ol, make_test_http_req(.Post, "/api/chat", "{\"model\":\"qwen3:8b\",\"messages\":[],\"keep_alive\":0}", [], true))
+    assert r_unl.status == 200u16 && std.text.from_utf8_lossy(r_unl.body).contains("\"done_reason\":\"unload\"")
+    assert st_ol.server_state == "unloaded"
+}
+
+test "wave18c-p5: .MuseGlimmer exact Jinja template, 6 new chat templates (GLM-4/5, Kimi K2/K3, Hy4.1, Ling-3.3, MiMo, MiniCPM), burst cap 16, boot-nonce IDs, /v1/responses + /v1/messages & peer_is_loopback" {
+    // 1. Live silicon parity: `LIVE_SPECDEC_MAX_BURST_TOKENS == 16u32` and exact `Muse-Glimmer-1.5` Jinja template!
+    assert LIVE_SPECDEC_MAX_BURST_TOKENS == 16u32
+
+    let memo = RenderMemoCache.new(16u32)
+    assert detect_chat_template_family("muse_glimmer", "Muse-Glimmer-1.5") == .MuseGlimmer
+    let muse_msgs: Vec<ChatMessage> = [ChatMessage { role: "user", content: "Solve 2+2" }]
+
+    let muse_low = memo.render_incremental(.MuseGlimmer, muse_msgs, [], ChatRenderOptions { enable_thinking: true, reasoning_effort: .Low }).prompt
+    let muse_med = memo.render_incremental(.MuseGlimmer, muse_msgs, [], ChatRenderOptions { enable_thinking: true, reasoning_effort: .Medium }).prompt
+    let muse_hi = memo.render_incremental(.MuseGlimmer, muse_msgs, [], ChatRenderOptions { enable_thinking: true, reasoning_effort: .High }).prompt
+    let muse_xhi = memo.render_incremental(.MuseGlimmer, muse_msgs, [], ChatRenderOptions { enable_thinking: true, reasoning_effort: .XHigh }).prompt
+    let muse_off = memo.render_incremental(.MuseGlimmer, muse_msgs, [], ChatRenderOptions { enable_thinking: false, reasoning_effort: .None }).prompt
+
+    assert muse_low == "<|start|>system<|message|>Reasoning strength: 8<|eot|><|start|>user<|message|>Solve 2+2<|eot|><|start|>assistant to=self<|message|>"
+    assert muse_med == "<|start|>system<|message|>Reasoning strength: 32<|eot|><|start|>user<|message|>Solve 2+2<|eot|><|start|>assistant to=self<|message|>"
+    assert muse_hi == "<|start|>system<|message|>Reasoning strength: 256<|eot|><|start|>user<|message|>Solve 2+2<|eot|><|start|>assistant to=self<|message|>"
+    assert muse_xhi == "<|start|>system<|message|>Reasoning strength: 512<|eot|><|start|>user<|message|>Solve 2+2<|eot|><|start|>assistant to=self<|message|>"
+    assert muse_off == "<|start|>user<|message|>Solve 2+2<|eot|><|start|>assistant to=user<|message|>"
+
+    // 2. All 6 newly added frontier chat template families (`GLM-4/5`, `Kimi K2/K3`, `Hy4.1`, `Ling-3.3`, `MiMo`, `MiniCPM`)!
+    assert detect_chat_template_family("glm4", "zai-org/GLM-4.7") == .Glm4
+    assert detect_chat_template_family("kimi_k2", "moonshotai/Kimi-K2.5") == .KimiK2
+    assert detect_chat_template_family("hunyuan_v4", "tencent/Hunyuan-4.1") == .Hy41
+    assert detect_chat_template_family("bailing_moe", "inclusionAI/Ling-3.3") == .Ling33
+    assert detect_chat_template_family("mimo", "XiaomiMiMo/MiMo-7B-RL") == .MiMo
+    assert detect_chat_template_family("minicpm", "openbmb/MiniCPM4-8B") == .MiniCpm
+    // Verify `inkling` never collides with `Ling33`!
+    assert detect_chat_template_family("inkling", "google/inkling-2") == .Inkling2
+
+    let sample_tool: Vec<ToolDefSpec> = [ToolDefSpec { name: "ping", description: "Ping", properties: [], property_order: [], required: [] }]
+    let glm_p = memo.render_incremental(.Glm4, muse_msgs, sample_tool, ChatRenderOptions { enable_thinking: true }).prompt
+    assert glm_p.starts_with("[gMASK]<sop><|system|>\n# Tools\n\n<tools>\n") && glm_p.contains("<|user|>\nSolve 2+2<|assistant|><think>")
+
+    let kimi_p = memo.render_incremental(.KimiK2, muse_msgs, sample_tool, ChatRenderOptions { enable_thinking: true }).prompt
+    assert kimi_p.starts_with("<|im_system|>tool_declare<|im_middle|>") && kimi_p.contains("<|im_user|>user<|im_middle|>Solve 2+2<|im_end|><|im_assistant|>assistant<|im_middle|>◁think▷\n")
+
+    let hy_p = memo.render_incremental(.Hy41, muse_msgs, sample_tool, ChatRenderOptions { enable_thinking: true }).prompt
+    assert hy_p.starts_with("<｜hy_begin▁of▁sentence｜><｜hy_System｜><tools>\n") && hy_p.contains("<｜hy_User｜>Solve 2+2<｜hy_Assistant｜><think:opensource>")
+
+    let ling_p = memo.render_incremental(.Ling33, muse_msgs, sample_tool, ChatRenderOptions { enable_thinking: true }).prompt
+    assert ling_p.starts_with("<role>SYSTEM</role><tools>\n") && ling_p.contains("<role>HUMAN</role>Solve 2+2<|role_end|><role>ASSISTANT</role><think>\n")
+
+    let mimo_p = memo.render_incremental(.MiMo, muse_msgs, [], ChatRenderOptions { enable_thinking: true }).prompt
+    assert mimo_p.contains("<|im_start|>user\nSolve 2+2<|im_end|>\n<|im_start|>assistant\n<think>\n")
+
+    let cpm_msgs: Vec<ChatMessage> = [
+        ChatMessage { role: "user", content: "hi" },
+        ChatMessage { role: "assistant", content: "", tool_calls: [ParsedToolCall { id: "c1", name: "ping", arguments_json: "{}" }] },
+        ChatMessage { role: "tool", content: "pong" },
+    ]
+    let cpm_p = memo.render_incremental(.MiniCpm, cpm_msgs, [], ChatRenderOptions { enable_thinking: false }).prompt
+    assert cpm_p.contains("<|im_start|>tool\npong<|im_end|>\n")
+
+    // 3. Boot-nonce ID collision immunity across server restarts (`HttpServerState.new`)!
+    let st_a = HttpServerState.new(HttpServerConfig { model_id: "Qwen/Qwen3-8B", model_arch: "qwen3", prefix_cache_mode: "off", allow_stub_placeholders: true })
+    let st_b = HttpServerState.new(HttpServerConfig { model_id: "Qwen/Qwen3-8B", model_arch: "qwen3", prefix_cache_mode: "off", allow_stub_placeholders: true })
+    assert st_a.boot_nonce != st_b.boot_nonce && st_a.boot_nonce_hex != st_b.boot_nonce_hex
+    let ra_1 = dispatch_http_request(mut st_a, make_test_http_req(.Post, "/v1/responses", "{\"input\":\"hi\"}", [], true))
+    let rb_1 = dispatch_http_request(mut st_b, make_test_http_req(.Post, "/v1/responses", "{\"input\":\"hi\"}", [], true))
+    let ida = json_str_or_empty(std.json.Cursor.new(ra_1.body), "id")
+    let idb = json_str_or_empty(std.json.Cursor.new(rb_1.body), "id")
+    assert ida.starts_with("resp_") && idb.starts_with("resp_") && ida != idb
+
+    // 4. `/v1/responses`: top-level string `"input": "..."` (no `"messages"`), reasoning-only SSE (`vis_len == 0`),
+    //    `function_call` items, `response.incomplete` on `max_output_tokens`, and rich `GET` / `previous_response_id` chaining!
+    st_a.attach_live_engine(1850u64)
+    let saw_str_input_in_prompt = false
+    let think_only_ids = ascii_mock_token_ids("pure thought step")
+    let r_ro_sse = dispatch_http_request_with(
+        mut st_a,
+        make_test_http_req(
+            .Post,
+            "/v1/responses",
+            "{\"input\":\"Hello Direct String Input\",\"stream\":true,\"max_output_tokens\":${think_only_ids.len()}}",
+            [],
+            true,
+        ),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { .. } => .Avail { ok: true },
+            .Prefill { prompt_ids, .. } => {
+                let p_s = decode_bytes_fallback_all(prompt_ids)
+                if p_s.contains("Hello Direct String Input") {
+                    saw_str_input_in_prompt = true
+                }
+                .Prefill { res: LivePrefillResult { ok: true, first_token: think_only_ids[0], stats: LiveStepTelemetry.zero() } }
+            },
+            .Decode { .. } => .Decode {
+                res: LiveDecodeResult { ok: true, tokens: think_only_ids.slice(1u64, think_only_ids.len()), stats: LiveStepTelemetry.zero() },
+            },
+            .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+            .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+            .ResetSession { .. } => .Reset { code: 0i32 },
+            .PhysFootprint => .Footprint { bytes: 0u64 },
+                .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+                .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+        }
+    }
+    let ro_sse_s = std.text.from_utf8_lossy(r_ro_sse.body)
+    assert r_ro_sse.status == 200u16 && r_ro_sse.is_sse && saw_str_input_in_prompt
+    // Reasoning-only turn (`vis_len == 0`) MUST emit `response.reasoning_summary_text.delta` + `response.incomplete`, and NO empty `"message"` item!
+    assert ro_sse_s.contains("event: response.reasoning_summary_text.delta")
+    assert ro_sse_s.contains("pure thought step")
+    assert ro_sse_s.contains("event: response.incomplete")
+    assert !ro_sse_s.contains("event: response.output_text.delta")
+
+    // Non-streaming `/v1/responses` with reasoning + tool call -> `GET /v1/responses/{id}` + `previous_response_id` chaining!
+    let resp_fc_ids = ascii_mock_token_ids("plan_r</think><tool_call>{\"name\":\"ping\",\"arguments\":{\"k\":9}}</tool_call>")
+    let ping_tools = "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"ping\",\"description\":\"p\",\"parameters\":{\"type\":\"object\",\"properties\":{\"k\":{\"type\":\"integer\"}}}}}]"
+    let r_resp_fc = dispatch_http_request_with(
+        mut st_a,
+        make_test_http_req(.Post, "/v1/responses", "{\"input\":\"call ping\",${ping_tools},\"store\":true,\"max_output_tokens\":256}", [], true),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { .. } => .Avail { ok: true },
+            .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: resp_fc_ids[0], stats: LiveStepTelemetry.zero() } },
+            .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: resp_fc_ids.slice(1u64, resp_fc_ids.len()), stats: LiveStepTelemetry.zero() } },
+            .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+            .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+            .ResetSession { .. } => .Reset { code: 0i32 },
+            .PhysFootprint => .Footprint { bytes: 0u64 },
+                .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+                .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+        }
+    }
+    let fc_body = std.text.from_utf8_lossy(r_resp_fc.body)
+    assert r_resp_fc.status == 200u16
+    assert fc_body.contains("\"type\":\"reasoning\"") && fc_body.contains("plan_r")
+    assert fc_body.contains("\"type\":\"function_call\"") && fc_body.contains("\"name\":\"ping\"")
+    let fc_resp_id = json_str_or_empty(std.json.Cursor.new(r_resp_fc.body), "id")
+
+    let r_get_fc = dispatch_http_request(mut st_a, make_test_http_req(.Get, "/v1/responses/${fc_resp_id}", "", [], true))
+    let get_fc_s = std.text.from_utf8_lossy(r_get_fc.body)
+    assert r_get_fc.status == 200u16 && get_fc_s.contains("\"type\":\"reasoning\"") && get_fc_s.contains("\"type\":\"function_call\"")
+
+    let chained_prompt = ""
+    let r_chain_fc = dispatch_http_request_with(
+        mut st_a,
+        make_test_http_req(
+            .Post,
+            "/v1/responses",
+            "{\"previous_response_id\":${std.json.encode(fc_resp_id)},\"input\":[{\"type\":\"function_call_output\",\"call_id\":\"call_1\",\"output\":\"PONG_9\"}],\"preserve_thinking\":true,\"max_output_tokens\":16}",
+            [],
+            true,
+        ),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { .. } => .Avail { ok: true },
+            .Prefill { prompt_ids, .. } => {
+                chained_prompt = decode_bytes_fallback_all(prompt_ids)
+                .Prefill { res: LivePrefillResult { ok: true, first_token: 80i32, stats: LiveStepTelemetry.zero() } }
+            },
+            .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: [], stats: LiveStepTelemetry.zero() } },
+            .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+            .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+            .ResetSession { .. } => .Reset { code: 0i32 },
+            .PhysFootprint => .Footprint { bytes: 0u64 },
+                .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+                .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+        }
+    }
+    assert r_chain_fc.status == 200u16 && chained_prompt.contains("plan_r") && chained_prompt.contains("ping") && chained_prompt.contains("PONG_9")
+
+    // 5. `/v1/messages` `signature_delta`, matched `stop_sequence`, `output_config.effort`, `message_delta` usage,
+    //    exact `count_tokens`, `include_stop_str_in_output`, `HEAD /v1/models/{id}`, & `peer_is_loopback`!
+    let anth_stream_ids = ascii_mock_token_ids("think_sig</think>HelloENDtail")
+    let r_anth_sig = dispatch_http_request_with(
+        mut st_a,
+        make_test_http_req(
+            .Post,
+            "/v1/messages",
+            "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"output_config\":{\"effort\":\"high\"},\"stop_sequences\":[\"END\"],\"stream\":true,\"max_tokens\":64}",
+            [],
+            true,
+        ),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { .. } => .Avail { ok: true },
+            .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: anth_stream_ids[0], stats: LiveStepTelemetry.zero() } },
+            .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: anth_stream_ids.slice(1u64, anth_stream_ids.len()), stats: LiveStepTelemetry.zero() } },
+            .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+            .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+            .ResetSession { .. } => .Reset { code: 0i32 },
+            .PhysFootprint => .Footprint { bytes: 0u64 },
+                .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+                .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+        }
+    }
+    let anth_sig_s = std.text.from_utf8_lossy(r_anth_sig.body)
+    assert r_anth_sig.status == 200u16 && r_anth_sig.is_sse
+    assert anth_sig_s.contains("\"type\":\"signature_delta\",\"signature\":\"sig_")
+    assert anth_sig_s.contains("\"stop_reason\":\"stop_sequence\",\"stop_sequence\":\"END\"")
+    assert anth_sig_s.contains("\"input_tokens\":") && !anth_sig_s.contains("tail")
+
+    // `include_stop_str_in_output: true` preserves matched `"END"` in visible reply!
+    let inc_stop_ids = ascii_mock_token_ids("HelloENDtail")
+    let r_inc_stop = dispatch_http_request_with(
+        mut st_a,
+        make_test_http_req(
+            .Post,
+            "/v1/chat/completions",
+            "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"enable_thinking\":false,\"stop\":[\"END\"],\"include_stop_str_in_output\":true,\"max_tokens\":64}",
+            [],
+            true,
+        ),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { .. } => .Avail { ok: true },
+            .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: inc_stop_ids[0], stats: LiveStepTelemetry.zero() } },
+            .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: inc_stop_ids.slice(1u64, inc_stop_ids.len()), stats: LiveStepTelemetry.zero() } },
+            .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+            .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+            .ResetSession { .. } => .Reset { code: 0i32 },
+            .PhysFootprint => .Footprint { bytes: 0u64 },
+                .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+                .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+        }
+    }
+    assert r_inc_stop.status == 200u16 && std.text.from_utf8_lossy(r_inc_stop.body).contains("\"content\":\"HelloEND\"")
+
+    // `HEAD /v1/models/{id}` returns 200 with empty body (and 404 for unknown model)!
+    let r_head_ok = dispatch_http_request(mut st_a, make_test_http_req(.Head, "/v1/models/Qwen/Qwen3-8B", "", [], true))
+    assert r_head_ok.status == 200u16 && r_head_ok.body.is_empty()
+    let r_head_404 = dispatch_http_request(mut st_a, make_test_http_req(.Head, "/v1/models/missing-model", "", [], true))
+    assert r_head_404.status == 404u16 && r_head_404.body.is_empty()
+
+    // `resolve_server_bind_socket_addr`, `socket_addr_is_loopback`, `parse_linux_proc_net_tcp_peer_addr`,
+    // and `serve_single_tcp_connection_peer_addr` (rejects non-loopback peer on `0.0.0.0` bind!)
+    assert socket_addr_is_loopback(resolve_server_bind_socket_addr("localhost", 8080u16))
+    assert socket_addr_is_loopback(resolve_server_bind_socket_addr("127.0.0.1", 8080u16))
+    assert socket_addr_is_loopback(resolve_server_bind_socket_addr("::1", 8080u16))
+    assert !socket_addr_is_loopback(resolve_server_bind_socket_addr("0.0.0.0", 8080u16))
+    assert !socket_addr_is_loopback(resolve_server_bind_socket_addr("::", 8080u16))
+
+    let proc_tcp4 = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 00000000:1F90 0100007F:C350 01 00000000:00000000 00:00000000 00000000  1000        0 424242 1 0000000000000000 20 4 30 10 -1\n   1: 00000000:1F90 370200C0:C351 01 00000000:00000000 00:00000000 00000000  1000        0 999999 1 0000000000000000 20 4 30 10 -1\n"
+    let .Some(pa_loop) = parse_linux_proc_net_tcp_peer_addr(proc_tcp4, 424242u64, false) else { assert false; return }
+    let .Some(pa_ext) = parse_linux_proc_net_tcp_peer_addr(proc_tcp4, 999999u64, false) else { assert false; return }
+    assert socket_addr_is_loopback(pa_loop) && !socket_addr_is_loopback(pa_ext)
+
+    let proc_tcp6 = "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 00000000000000000000000000000000:1F90 00000000000000000000000001000000:D431 01 00000000:00000000 00:00000000 00000000  1000        0 777777 1 0000000000000000 20 4 30 10 -1\n"
+    let .Some(pa6_loop) = parse_linux_proc_net_tcp_peer_addr(proc_tcp6, 777777u64, true) else { assert false; return }
+    assert socket_addr_is_loopback(pa6_loop)
+
+    let st_bind = HttpServerState.new(HttpServerConfig {
+        host: "0.0.0.0",
+        allow_non_loopback: false,
+        model_id: "bind-guard",
+    })
+    provide { std.sys.Net.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        let port = std.sys.Net.local_port(listener) catch { e => { std.sys.Net.close_quiet(move listener); fail e } }
+
+        // Peer addr `192.0.2.55` (`pa_ext`) rejected with HTTP 403 even on `host: "0.0.0.0"` when `allow_non_loopback == false`!
+        let c_ext = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { e => { std.sys.Net.close_quiet(move listener); fail e } }
+        std.sys.Net.send(c_ext, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n") catch { e => { std.sys.Net.close_quiet(move c_ext); std.sys.Net.close_quiet(move listener); fail e } }
+        let p_ext = std.sys.Net.accept(listener) catch { e => { std.sys.Net.close_quiet(move c_ext); std.sys.Net.close_quiet(move listener); fail e } }
+        serve_single_tcp_connection_peer_addr(
+            move p_ext,
+            mut st_bind,
+            pa_ext,
+            |_| .Avail { ok: false },
+            |_| .Unavailable,
+        ) catch { e => { std.sys.Net.close_quiet(move c_ext); std.sys.Net.close_quiet(move listener); fail e } }
+        let b_ext = recv_all_loopback(c_ext) catch { e => { std.sys.Net.close_quiet(move c_ext); std.sys.Net.close_quiet(move listener); fail e } }
+        std.sys.Net.close_quiet(move c_ext)
+        assert std.text.from_utf8_lossy(b_ext).starts_with("HTTP/1.1 403 Forbidden\r\n")
+
+        // Peer addr `127.0.0.1` (`pa_loop`) allowed (`200 OK`)!
+        let c_lo = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { e => { std.sys.Net.close_quiet(move listener); fail e } }
+        std.sys.Net.send(c_lo, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n") catch { e => { std.sys.Net.close_quiet(move c_lo); std.sys.Net.close_quiet(move listener); fail e } }
+        let p_lo = std.sys.Net.accept(listener) catch { e => { std.sys.Net.close_quiet(move c_lo); std.sys.Net.close_quiet(move listener); fail e } }
+        serve_single_tcp_connection_peer_addr(
+            move p_lo,
+            mut st_bind,
+            pa_loop,
+            |_| .Avail { ok: false },
+            |_| .Unavailable,
+        ) catch { e => { std.sys.Net.close_quiet(move c_lo); std.sys.Net.close_quiet(move listener); fail e } }
+        let b_lo = recv_all_loopback(c_lo) catch { e => { std.sys.Net.close_quiet(move c_lo); std.sys.Net.close_quiet(move listener); fail e } }
+        std.sys.Net.close_quiet(move c_lo)
+        std.sys.Net.close_quiet(move listener)
+        assert std.text.from_utf8_lossy(b_lo).starts_with("HTTP/1.1 200 OK\r\n")
+    }
+}
+test "issue65_no_placeholder_responses: default HttpServerConfig disables all 7 synthetic placeholder HTTP-200 fallbacks (501/503/400/500)" {
+    let default_cfg = HttpServerConfig {}
+    assert !default_cfg.allow_stub_placeholders
+
+    let st_no_eng = HttpServerState.new(HttpServerConfig {
+        model_id: "prod-no-engine",
+        model_arch: "qwen3",
+        max_context: 16u32,
+        has_embedder: true,
+        has_reranker: true,
+    })
+    assert !st_no_eng.config.allow_stub_placeholders
+
+    // (1) `/v1/chat/completions` with `logprobs: true` -> HTTP 501 Not Implemented (both no-engine & live without EvalLogits)!
+    let r_chat_lp_noeng = dispatch_http_request(
+        mut st_no_eng,
+        make_test_http_req(.Post, "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"logprobs\":true}", [], true),
+    )
+    let b_chat_lp_noeng = std.text.from_utf8_lossy(r_chat_lp_noeng.body)
+    assert r_chat_lp_noeng.status == 501u16 && r_chat_lp_noeng.reason == "Not Implemented"
+    assert b_chat_lp_noeng.contains("\"not_implemented\"") && !b_chat_lp_noeng.contains("-0.12") && !b_chat_lp_noeng.contains("-0.1")
+
+    let st_live = HttpServerState.new(HttpServerConfig {
+        model_id: "prod-live-no-logits",
+        model_arch: "qwen3",
+        max_context: 12u32,
+        has_embedder: true,
+        has_reranker: true,
+        prefix_cache_mode: "off",
+    })
+    st_live.attach_live_engine(6501u64)
+
+    let r_chat_lp_live = dispatch_http_request_with(
+        mut st_live,
+        make_test_http_req(.Post, "/v1/chat/completions", "{\"prompt\":\"hi\",\"logprobs\":true,\"max_tokens\":2}", [], true),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { .. } => .Avail { ok: true },
+            .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 65i32, stats: LiveStepTelemetry.zero() } },
+            .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+            .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: [], stats: LiveStepTelemetry.zero() } },
+            _ => .Reset { code: 0i32 },
+        }
+    }
+    let b_chat_lp_live = std.text.from_utf8_lossy(r_chat_lp_live.body)
+    assert r_chat_lp_live.status == 501u16 && b_chat_lp_live.contains("\"not_implemented\"") && !b_chat_lp_live.contains("-0.12")
+
+    // (2) `/v1/completions` with `logprobs` -> HTTP 501 Not Implemented (both no-engine & live without EvalLogits)!
+    let r_comp_lp_noeng = dispatch_http_request(
+        mut st_no_eng,
+        make_test_http_req(.Post, "/v1/completions", "{\"prompt\":\"hi\",\"logprobs\":2}", [], true),
+    )
+    assert r_comp_lp_noeng.status == 501u16 && !std.text.from_utf8_lossy(r_comp_lp_noeng.body).contains("-0.1")
+
+    let r_comp_lp_live = dispatch_http_request_with(
+        mut st_live,
+        make_test_http_req(.Post, "/v1/completions", "{\"prompt\":\"hi\",\"logprobs\":2,\"max_tokens\":2}", [], true),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { .. } => .Avail { ok: true },
+            .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 65i32, stats: LiveStepTelemetry.zero() } },
+            .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+            .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: [], stats: LiveStepTelemetry.zero() } },
+            _ => .Reset { code: 0i32 },
+        }
+    }
+    assert r_comp_lp_live.status == 501u16 && !std.text.from_utf8_lossy(r_comp_lp_live.body).contains("-0.1")
+
+    // (3) `/v1/rerank` without live rerank runner or EvalLogits -> HTTP 501 Not Implemented (never 0.95 or lexical stub)!
+    let r_rr_noeng = dispatch_http_request(
+        mut st_no_eng,
+        make_test_http_req(.Post, "/v1/rerank", "{\"query\":\"q\",\"documents\":[\"d1\",\"d2\"]}", [], true),
+    )
+    let b_rr_noeng = std.text.from_utf8_lossy(r_rr_noeng.body)
+    assert r_rr_noeng.status == 501u16 && b_rr_noeng.contains("\"not_implemented\"")
+    assert !b_rr_noeng.contains("0.95") && !b_rr_noeng.contains("\"lexical\"")
+
+    let r_rr_nolg = dispatch_http_request_with(
+        mut st_live,
+        make_test_http_req(.Post, "/v1/rerank", "{\"query\":\"q\",\"documents\":[\"d1\",\"d2\"]}", [], true),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { .. } => .Avail { ok: true },
+            .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 65i32, stats: LiveStepTelemetry.zero() } },
+            .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+            _ => .Reset { code: 0i32 },
+        }
+    }
+    assert r_rr_nolg.status == 501u16
+
+    // (4) `/v1/embeddings` when `on_media(.RunEmbed)` returns `.Unavailable` -> HTTP 501 Not Implemented (never 4-float hash)!
+    let r_emb_501 = dispatch_http_request(
+        mut st_no_eng,
+        make_test_http_req(.Post, "/v1/embeddings", "{\"input\":\"hello world\"}", [], true),
+    )
+    let b_emb_501 = std.text.from_utf8_lossy(r_emb_501.body)
+    assert r_emb_501.status == 501u16 && b_emb_501.contains("\"not_implemented\"")
+    assert !b_emb_501.contains("\"object\":\"embedding\"")
+
+    // Real `on_media(.RunEmbed)` `.OkJson` and `.Error` remain 100% intact!
+    let r_emb_ok = dispatch_http_request_full(
+        mut st_no_eng,
+        make_test_http_req(.Post, "/v1/embeddings", "{\"input\":\"hello\"}", [], true),
+        |_| .Avail { ok: false },
+        |mcmd| match mcmd {
+            .RunEmbed { .. } => .OkJson { json: "{\"object\":\"list\",\"data\":[{\"object\":\"embedding\",\"index\":0,\"embedding\":[0.25,-0.75]}]}" },
+            _ => .Unavailable,
+        },
+    )
+    assert r_emb_ok.status == 200u16 && std.text.from_utf8_lossy(r_emb_ok.body).contains("0.25,-0.75")
+
+    // (5) `/api/embed` and `/api/embeddings` -> try `on_media(.RunEmbed)` first; `.Unavailable` -> HTTP 501 `{"error":...}` (never `[0.6, 0.8, 0, 0]`)!
+    let r_oll_emb1 = dispatch_http_request(
+        mut st_no_eng,
+        make_test_http_req(.Post, "/api/embed", "{\"input\":[\"a\",\"b\"]}", [], true),
+    )
+    let b_oll_emb1 = std.text.from_utf8_lossy(r_oll_emb1.body)
+    assert r_oll_emb1.status == 501u16 && b_oll_emb1.contains("\"error\":") && !b_oll_emb1.contains("0.6") && !b_oll_emb1.contains("0.8")
+
+    let r_oll_emb2 = dispatch_http_request(
+        mut st_no_eng,
+        make_test_http_req(.Post, "/api/embeddings", "{\"prompt\":\"a\"}", [], true),
+    )
+    let b_oll_emb2 = std.text.from_utf8_lossy(r_oll_emb2.body)
+    assert r_oll_emb2.status == 501u16 && b_oll_emb2.contains("\"error\":") && !b_oll_emb2.contains("0.6")
+
+    let r_oll_emb_real = dispatch_http_request_full(
+        mut st_no_eng,
+        make_test_http_req(.Post, "/api/embed", "{\"input\":\"real\"}", [], true),
+        |_| .Avail { ok: false },
+        |mcmd| match mcmd {
+            .RunEmbed { .. } => .OkJson { json: "{\"model\":\"prod\",\"embeddings\":[[0.11,0.99]]}" },
+            _ => .Unavailable,
+        },
+    )
+    assert r_oll_emb_real.status == 200u16 && std.text.from_utf8_lossy(r_oll_emb_real.body).contains("0.11,0.99")
+
+    // (6) `/v1/probes/next-token` and `/v1/probes/choice` -> HTTP 501 Not Implemented without live EvalLogits!
+    let r_p_nt = dispatch_http_request(
+        mut st_no_eng,
+        make_test_http_req(.Post, "/v1/probes/next-token", "{\"prompt\":\"hi\"}", [], true),
+    )
+    assert r_p_nt.status == 501u16 && !std.text.from_utf8_lossy(r_p_nt.body).contains("\"probe.next_token\"")
+
+    let r_p_ch = dispatch_http_request(
+        mut st_no_eng,
+        make_test_http_req(.Post, "/v1/probes/choice", "{\"prompt\":\"hi\",\"choices\":[\"a\",\"b\"]}", [], true),
+    )
+    assert r_p_ch.status == 501u16 && !std.text.from_utf8_lossy(r_p_ch.body).contains("\"probe.choice\"")
+
+    // (7) Missing engine across ALL 6 chat/completion doors (both non-stream & stream) -> HTTP 503 `engine_unavailable` (NEVER HTTP 200 `"ok"`)!
+    let no_eng_doors: Vec<(str, str)> = [
+        ("/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"),
+        ("/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true}"),
+        ("/v1/responses", "{\"input\":\"hi\"}"),
+        ("/v1/responses", "{\"input\":\"hi\",\"stream\":true}"),
+        ("/v1/completions", "{\"prompt\":\"hi\"}"),
+        ("/v1/completions", "{\"prompt\":\"hi\",\"stream\":true}"),
+        ("/v1/messages", "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"),
+        ("/v1/messages", "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true}"),
+        ("/api/chat", "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"),
+        ("/api/chat", "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true}"),
+        ("/api/generate", "{\"prompt\":\"hi\"}"),
+        ("/api/generate", "{\"prompt\":\"hi\",\"stream\":true}"),
+    ]
+    for (d_path, d_body) in no_eng_doors {
+        let r_d = dispatch_http_request(mut st_no_eng, make_test_http_req(.Post, d_path, d_body, [], true))
+        let b_d = std.text.from_utf8_lossy(r_d.body)
+        assert r_d.status == 503u16
+        assert b_d.contains("no inference engine loaded")
+        assert !b_d.contains("\"content\":\"ok\"") && !b_d.contains("\"response\":\"ok\"") && !b_d.contains("\"text\":\"ok\"")
+    }
+
+    // Live engine overlong prompt (> 12 tokens) -> HTTP 400 `context_length_exceeded`, and failed prefill -> HTTP 500 `prefill_failed`!
+    let r_live_400 = dispatch_http_request_with(
+        mut st_live,
+        make_test_http_req(.Post, "/v1/messages", "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":4}", [], true),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { .. } => .Avail { ok: true },
+            _ => .Reset { code: 0i32 },
+        }
+    }
+    assert r_live_400.status == 400u16 && std.text.from_utf8_lossy(r_live_400.body).contains("context_length_exceeded")
+
+    let r_live_500 = dispatch_http_request_with(
+        mut st_live,
+        make_test_http_req(.Post, "/v1/completions", "{\"prompt\":\"hi\",\"max_tokens\":4}", [], true),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { .. } => .Avail { ok: true },
+            .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: false, first_token: -1i32, stats: LiveStepTelemetry.zero() } },
+            _ => .Reset { code: 0i32 },
+        }
+    }
+    let b_live_500 = std.text.from_utf8_lossy(r_live_500.body)
+    assert r_live_500.status == 500u16 && b_live_500.contains("prefill_failed") && !b_live_500.contains("\"ok\"")
 }

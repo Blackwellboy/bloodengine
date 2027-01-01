@@ -234,6 +234,11 @@ pub fn auto_detect_reasoning_syntax_opt(arch: str, model_id: str) -> Option<Reas
     if a.contains("minimax") || m.contains("minimax") {
         return .Some(.MinimaxThink)
     }
+    if a.contains("bailing") || a.contains("ling3") || a.contains("ling_") || a == "ling"
+        || m.contains("bailing") || m.contains("ling-3") || m.contains("ling3") || m.contains("ring-")
+    {
+        return .Some(.Qwen3Think)
+    }
     if a.contains("step3") || a.contains("step_3") || m.contains("step-3") || m.contains("step3") {
         return .Some(.Step3Think)
     }
@@ -304,16 +309,16 @@ pub fn parse_reasoning_parser_stamp(stamp: str) -> Option<ReasoningSyntax> {
     match n {
         "none" | "off" | "disabled" | "false" | "plain" | "mistral" | "gemma" => .Some(.Disabled),
         "glm_think_block" | "glm4_moe" | "glm5" | "glm_5" | "glm" | "glm_think" => .Some(.GlmThink),
-        "qwen3" | "qwen3_think" | "qwen35" | "qwen3_5" | "qwen4" | "qwq" => .Some(.Qwen3Think),
+        "qwen3" | "qwen3_think" | "qwen35" | "qwen3_5" | "qwen4" | "qwq" | "ling" | "ling3" | "ling_3" | "ling33" | "bailing" => .Some(.Qwen3Think),
         "deepseek" | "deepseek_r1" | "deepseek_think" | "think_xml" | "xml_think" => .Some(.DeepSeekThink),
         "minicpm5" | "minicpm_5" | "minicpm_o_5" | "minicpmo" | "minicpm_o" | "minicpm-o" => .Some(.MiniCPM5),
-        "kimi" | "kimi_think" | "kimi_k2" => .Some(.KimiThink),
+        "kimi" | "kimi_think" | "kimi_k2" | "kimi_k3" => .Some(.KimiThink),
         "gemma4" | "gemma4_thought" | "gemma_4" => .Some(.Gemma4Thought),
         "harmony" | "gpt_oss" | "harmony_channels" => .Some(.HarmonyChannels),
         "muse" | "muse_glimmer" | "glimmer" => .Some(.MuseGlimmer),
         "seed" | "seed_oss" | "seed_think" => .Some(.SeedThink),
         "ernie" | "ernie_think" => .Some(.ErnieThink),
-        "hunyuan" | "hunyuan_think" => .Some(.HunYuanThink),
+        "hunyuan" | "hunyuan_think" | "hy4" | "hy_4" | "hy41" => .Some(.HunYuanThink),
         "minimax_m3" | "minimaxm3" => .Some(.MiniMaxM3),
         "minimax" | "minimax_think" => .Some(.MinimaxThink),
         "inkling" | "inkling_channels" => .Some(.InklingChannels),
@@ -672,6 +677,7 @@ pub struct StreamingReasoningParser {
     pub trigger_nibble_lut: NibbleStopLut,
     pub holdback: Vec<u8>,
     pub pending_think_ws: Vec<u8>,
+    pub pre_think_ws_buf: Vec<u8>,
     pub saw_non_ws_reasoning: bool,
     pub suppressed_empty_stamps: u32,
     pub reasoning_tokens_emitted: u32,
@@ -684,6 +690,8 @@ pub struct StreamingReasoningParser {
     pub consumes_recipient_headers: bool,
     pub started_implicit_open: bool,
     pub last_emitted_reasoning_byte: u8,
+    pub in_reasoning_code_fence: bool = false,
+    pub reasoning_backtick_run: u32 = 0u32,
     pub provisional_reasoning_buf: Vec<u8>,
     pub provisional_reasoning_cleared: bool,
     pub inkling_state: InklingChannelState,
@@ -861,6 +869,7 @@ pub fn StreamingReasoningParser.new(
         trigger_nibble_lut: lut,
         holdback: Vec.with_capacity(256),
         pending_think_ws: Vec.with_capacity(64),
+        pre_think_ws_buf: Vec.with_capacity(64),
         saw_non_ws_reasoning: false,
         suppressed_empty_stamps: 0u32,
         reasoning_tokens_emitted: 0u32,
@@ -873,6 +882,8 @@ pub fn StreamingReasoningParser.new(
         consumes_recipient_headers: syntax == .MuseGlimmer,
         started_implicit_open: implicit_open,
         last_emitted_reasoning_byte: 0u8,
+        in_reasoning_code_fence: false,
+        reasoning_backtick_run: 0u32,
         provisional_reasoning_buf: Vec.with_capacity(256),
         provisional_reasoning_cleared: false,
         inkling_state: init_inkling,
@@ -893,6 +904,17 @@ pub fn StreamingReasoningParser.set_leading_thinking_only(
 }
 
 @inline
+priv fn flush_pre_think_ws_if_any(
+    mut parser: StreamingReasoningParser,
+    mut out_visible: Vec<u8>,
+) {
+    if !parser.pre_think_ws_buf.is_empty() {
+        push_slice_bytes(mut out_visible, parser.pre_think_ws_buf)
+        parser.pre_think_ws_buf.clear()
+    }
+}
+
+@inline
 priv fn emit_visible_tracking_non_ws(
     mut parser: StreamingReasoningParser,
     slice: [u8],
@@ -902,16 +924,51 @@ priv fn emit_visible_tracking_non_ws(
         return
     }
     if !parser.saw_visible_non_ws {
+        let has_non_ws = false
         let i: u64 = 0u64
         while i < slice.len() {
             if !is_ascii_ws(slice[i]) {
-                parser.saw_visible_non_ws = true
+                has_non_ws = true
                 break
             }
             i += 1u64
         }
+        // Hold leading ASCII whitespace in `.PreThink` so `" \n<think>..."` skips leading
+        // whitespace before `<think>` without emitting an empty/whitespace visible chunk first,
+        // while non-thinking `"  hello"` flushes its leading whitespace intact once `'h'` arrives!
+        if !has_non_ws
+            && parser.state == .PreThink
+            && parser.syntax != .Disabled
+            && parser.active_visible_tool_close.is_empty()
+            && (parser.pre_think_ws_buf.len() + slice.len()) <= 64u64
+        {
+            push_slice_bytes(mut parser.pre_think_ws_buf, slice)
+            return
+        }
+        flush_pre_think_ws_if_any(mut parser, mut out_visible)
+        if has_non_ws {
+            parser.saw_visible_non_ws = true
+        }
     }
     push_slice_bytes(mut out_visible, slice)
+}
+
+@inline
+priv fn update_reasoning_fence_tracker(mut parser: StreamingReasoningParser, slice: [u8]) {
+    let i: u64 = 0u64
+    while i < slice.len() {
+        let b = slice[i]
+        parser.last_emitted_reasoning_byte = b
+        if b == 96u8 {
+            parser.reasoning_backtick_run += 1u32
+            if parser.reasoning_backtick_run == 3u32 {
+                parser.in_reasoning_code_fence = !parser.in_reasoning_code_fence
+            }
+        } else {
+            parser.reasoning_backtick_run = 0u32
+        }
+        i += 1u64
+    }
 }
 
 /// Record exactly one generated reasoning token step (avoids arbitrary byte-slice overcounting!).
@@ -932,7 +989,7 @@ priv fn emit_reasoning_slice(
     if slice.is_empty() {
         return
     }
-    parser.last_emitted_reasoning_byte = slice[slice.len() - 1u64]
+    update_reasoning_fence_tracker(mut parser, slice)
     let suppress_all = parser.effort == .None || parser.thinking_mode == .Disabled
     if !parser.saw_non_ws_reasoning {
         let i: u64 = 0u64
@@ -1575,21 +1632,21 @@ pub fn StreamingReasoningParser.feed_bytes_into(
                 }
 
                 if best_kind == 1u8 {
+                    flush_pre_think_ws_if_any(mut parser, mut out_visible)
                     emit_visible_tracking_non_ws(mut parser, parser.holdback[0u64..best_pos], mut out_visible)
                     parser.matched_stop = parser.stop_strs[best_sidx].clone()
                     parser.state = .StoppedBySequence
                     parser.holdback.clear()
                 } else if best_kind == 2u8 {
                     let end_pos = best_pos + best_len
+                    flush_pre_think_ws_if_any(mut parser, mut out_visible)
                     emit_visible_tracking_non_ws(mut parser, parser.holdback[0u64..end_pos], mut out_visible)
                     shift_left_in_place(mut parser.holdback, end_pos)
                     parser.active_visible_tool_close = parser.visible_tool_close_tags[vt_idx].clone()
                     keep_looping = true
                 } else if best_kind == 3u8 {
-                    // Leading-thinking-only guard: if non-whitespace visible bytes precede `open_tag`
-                    // inside the same chunk, emit everything through `open_tag` as literal visible text!
                     let has_non_ws_before = false
-                    if parser.leading_thinking_only && best_pos > 0u64 {
+                    if best_pos > 0u64 {
                         let scan_ws: u64 = 0u64
                         while scan_ws < best_pos {
                             if !is_ascii_ws(parser.holdback[scan_ws]) {
@@ -1599,7 +1656,9 @@ pub fn StreamingReasoningParser.feed_bytes_into(
                             scan_ws += 1u64
                         }
                     }
-                    if has_non_ws_before {
+                    // Leading-thinking-only guard: if non-whitespace visible bytes precede `open_tag`
+                    // inside the same chunk, emit everything through `open_tag` as literal visible text!
+                    if parser.leading_thinking_only && has_non_ws_before {
                         let end_pos = best_pos + best_len
                         emit_visible_tracking_non_ws(mut parser, parser.holdback[0u64..end_pos], mut out_visible)
                         shift_left_in_place(mut parser.holdback, end_pos)
@@ -1614,10 +1673,17 @@ pub fn StreamingReasoningParser.feed_bytes_into(
                             }
                         }
                     } else {
-                        emit_visible_tracking_non_ws(mut parser, parser.holdback[0u64..best_pos], mut out_visible)
+                        if parser.state == .PreThink && !parser.saw_visible_non_ws && !has_non_ws_before {
+                            // Skip leading ASCII whitespace before opening `<think>`!
+                            parser.pre_think_ws_buf.clear()
+                        } else {
+                            emit_visible_tracking_non_ws(mut parser, parser.holdback[0u64..best_pos], mut out_visible)
+                        }
                         shift_left_in_place(mut parser.holdback, best_pos + best_len)
                         parser.pending_think_ws.clear()
                         parser.saw_non_ws_reasoning = false
+                        parser.in_reasoning_code_fence = false
+                        parser.reasoning_backtick_run = 0u32
                         parser.state = .InReasoning
                         keep_looping = true
                     }
@@ -1688,64 +1754,81 @@ pub fn StreamingReasoningParser.feed_bytes_into(
 
                 if use_alt {
                     if c2 is .Some((pos2, consume)) {
-                        emit_reasoning_slice(mut parser, parser.holdback[0u64..pos2], mut out_reasoning)
-                        if !parser.saw_non_ws_reasoning {
-                            parser.suppressed_empty_stamps += 1u32
+                        if pos2 > 0u64 {
+                            emit_reasoning_slice(mut parser, parser.holdback[0u64..pos2], mut out_reasoning)
+                            shift_left_in_place(mut parser.holdback, pos2)
                         }
-                        parser.pending_think_ws.clear()
-                        parser.provisional_reasoning_buf.clear()
-                        shift_left_in_place(mut parser.holdback, pos2 + consume)
-                        parser.state = .PostThink
-                        keep_looping = true
+                        if parser.in_reasoning_code_fence {
+                            emit_reasoning_slice(mut parser, parser.holdback[0u64..consume], mut out_reasoning)
+                            shift_left_in_place(mut parser.holdback, consume)
+                            keep_looping = true
+                        } else {
+                            if !parser.saw_non_ws_reasoning {
+                                parser.suppressed_empty_stamps += 1u32
+                            }
+                            parser.pending_think_ws.clear()
+                            parser.provisional_reasoning_buf.clear()
+                            parser.in_reasoning_code_fence = false
+                            parser.reasoning_backtick_run = 0u32
+                            shift_left_in_place(mut parser.holdback, consume)
+                            parser.state = .PostThink
+                            keep_looping = true
+                        }
                     }
                 } else if c1 is .Some((pos1, len1)) {
+                    // Emit any preceding reasoning bytes first so triple-backtick ``` fence state
+                    // and inline backtick run (`reasoning_backtick_run`) are exact at index 0!
+                    if pos1 > 0u64 {
+                        emit_reasoning_slice(mut parser, parser.holdback[0u64..pos1], mut out_reasoning)
+                        shift_left_in_place(mut parser.holdback, pos1)
+                    }
+
                     // Check `could_grow_into_longer_spelling` first (e.g. HunYuan `</think` vs `</think:opensource>`).
-                    if could_grow_into_longer_spelling(parser.holdback, pos1, len1, parser.close_tags) {
-                        if pos1 > 0u64 {
-                            let safe = valid_utf8_prefix_len(parser.holdback[0u64..pos1])
-                            if safe > 0u64 {
-                                emit_reasoning_slice(mut parser, parser.holdback[0u64..safe], mut out_reasoning)
-                                shift_left_in_place(mut parser.holdback, safe)
-                            }
-                        }
+                    if could_grow_into_longer_spelling(parser.holdback, 0u64, len1, parser.close_tags) {
                         break
                     }
 
-                    // Backtick-quoted `` `</think>` `` streaming lookbehind!
-                    let prev_is_bt = if pos1 > 0u64 {
-                        parser.holdback[pos1 - 1u64] == 96u8
-                    } else {
-                        parser.last_emitted_reasoning_byte == 96u8
+                    // Triple-backtick ``` fenced code-block immunity: literal `</think>` inside an open
+                    // fenced code block in `.InReasoning` NEVER terminates reasoning prematurely!
+                    if parser.in_reasoning_code_fence {
+                        emit_reasoning_slice(mut parser, parser.holdback[0u64..len1], mut out_reasoning)
+                        shift_left_in_place(mut parser.holdback, len1)
+                        keep_looping = true
+                        continue
                     }
-                    if prev_is_bt {
-                        let after_pos = pos1 + len1
-                        if after_pos == parser.holdback.len() {
-                            // Need 1 more byte to confirm whether closing `` ` `` follows!
-                            if pos1 > 0u64 {
-                                let safe = valid_utf8_prefix_len(parser.holdback[0u64..pos1])
-                                if safe > 0u64 {
-                                    emit_reasoning_slice(mut parser, parser.holdback[0u64..safe], mut out_reasoning)
-                                    shift_left_in_place(mut parser.holdback, safe)
-                                }
-                            }
+
+                    // Inline single/double backtick-quoted `` `</think>` `` / `` ``</think>`` `` streaming lookbehind!
+                    let bt_run = parser.reasoning_backtick_run
+                    if bt_run == 1u32 || bt_run == 2u32 {
+                        let need_bt = bt_run.to_u64()
+                        if parser.holdback.len() < len1 + need_bt {
                             break
                         }
-                        if parser.holdback[after_pos] == 96u8 {
-                            // Inline backtick-quoted `` `</think>` `` -> emit literally as reasoning and stay `.InReasoning`!
-                            emit_reasoning_slice(mut parser, parser.holdback[0u64..(after_pos + 1u64)], mut out_reasoning)
-                            shift_left_in_place(mut parser.holdback, after_pos + 1u64)
+                        let all_bt = true
+                        let bi: u64 = 0u64
+                        while bi < need_bt {
+                            if parser.holdback[len1 + bi] != 96u8 {
+                                all_bt = false
+                                break
+                            }
+                            bi += 1u64
+                        }
+                        if all_bt {
+                            emit_reasoning_slice(mut parser, parser.holdback[0u64..(len1 + need_bt)], mut out_reasoning)
+                            shift_left_in_place(mut parser.holdback, len1 + need_bt)
                             keep_looping = true
                             continue
                         }
                     }
 
-                    emit_reasoning_slice(mut parser, parser.holdback[0u64..pos1], mut out_reasoning)
                     if !parser.saw_non_ws_reasoning {
                         parser.suppressed_empty_stamps += 1u32
                     }
                     parser.pending_think_ws.clear()
                     parser.provisional_reasoning_buf.clear()
-                    shift_left_in_place(mut parser.holdback, pos1 + len1)
+                    parser.in_reasoning_code_fence = false
+                    parser.reasoning_backtick_run = 0u32
+                    shift_left_in_place(mut parser.holdback, len1)
                     parser.state = .PostThink
                     keep_looping = true
                 } else {
@@ -1762,9 +1845,14 @@ pub fn StreamingReasoningParser.feed_bytes_into(
                         0u64
                     }
                     let hb = if hb1 > hb2 { hb1 } else { hb2 }
-                    // Also hold a single trailing backtick `` ` `` at end of holdback so lookbehind stays exact!
+                    // Hold up to 2 trailing backticks at end of holdback so inline & triple-backtick
+                    // transitions stay chunk-size invariant across 1-byte boundaries!
                     if hb == 0u64 && !parser.holdback.is_empty() && parser.holdback[parser.holdback.len() - 1u64] == 96u8 {
-                        hb = 1u64
+                        if parser.holdback.len() >= 2u64 && parser.holdback[parser.holdback.len() - 2u64] == 96u8 {
+                            hb = 2u64
+                        } else {
+                            hb = 1u64
+                        }
                     }
                     let safe_raw = parser.holdback.len() - hb
                     let safe_utf8 = valid_utf8_prefix_len(parser.holdback[0u64..safe_raw])
@@ -1873,18 +1961,38 @@ pub fn StreamingReasoningParser.finish_with_native_eos_promotion(
     let r_buf: Vec<u8> = []
     let v_buf: Vec<u8> = []
 
+    if parser.state != .InReasoning && !parser.pre_think_ws_buf.is_empty() {
+        push_slice_bytes(mut v_buf, parser.pre_think_ws_buf)
+        parser.pre_think_ws_buf.clear()
+    }
+
     // If held-back close tag was waiting for a backtick lookbehind or `could_grow_into_longer_spelling`,
-    // resolve any exact close tag sitting in `holdback` right at EOS first!
+    // resolve any exact close tag sitting in `holdback` right at EOS first (respecting open ``` code fences!).
     if parser.state == .InReasoning && !parser.holdback.is_empty() && !parser.consumes_recipient_headers && parser.syntax != .InklingChannels {
-        if find_earliest_in_list(parser.holdback, parser.close_tags) is .Some((cp, clen)) {
-            emit_reasoning_slice(mut parser, parser.holdback[0u64..cp], mut r_buf)
-            if !parser.saw_non_ws_reasoning {
-                parser.suppressed_empty_stamps += 1u32
+        let scanning_close = true
+        while scanning_close && parser.state == .InReasoning && !parser.holdback.is_empty() {
+            scanning_close = false
+            if find_earliest_in_list(parser.holdback, parser.close_tags) is .Some((cp, clen)) {
+                if cp > 0u64 {
+                    emit_reasoning_slice(mut parser, parser.holdback[0u64..cp], mut r_buf)
+                    shift_left_in_place(mut parser.holdback, cp)
+                }
+                if parser.in_reasoning_code_fence {
+                    emit_reasoning_slice(mut parser, parser.holdback[0u64..clen], mut r_buf)
+                    shift_left_in_place(mut parser.holdback, clen)
+                    scanning_close = true
+                } else {
+                    if !parser.saw_non_ws_reasoning {
+                        parser.suppressed_empty_stamps += 1u32
+                    }
+                    parser.pending_think_ws.clear()
+                    parser.provisional_reasoning_buf.clear()
+                    parser.in_reasoning_code_fence = false
+                    parser.reasoning_backtick_run = 0u32
+                    shift_left_in_place(mut parser.holdback, clen)
+                    parser.state = .PostThink
+                }
             }
-            parser.pending_think_ws.clear()
-            parser.provisional_reasoning_buf.clear()
-            shift_left_in_place(mut parser.holdback, cp + clen)
-            parser.state = .PostThink
         }
     }
 
@@ -1968,16 +2076,36 @@ pub fn StreamingReasoningParser.finish_with_stop_reason(
     let r_buf: Vec<u8> = []
     let v_buf: Vec<u8> = []
 
+    if parser.state != .InReasoning && !parser.pre_think_ws_buf.is_empty() {
+        push_slice_bytes(mut v_buf, parser.pre_think_ws_buf)
+        parser.pre_think_ws_buf.clear()
+    }
+
     if parser.state == .InReasoning && !parser.holdback.is_empty() && !parser.consumes_recipient_headers && parser.syntax != .InklingChannels {
-        if find_earliest_in_list(parser.holdback, parser.close_tags) is .Some((cp, clen)) {
-            emit_reasoning_slice(mut parser, parser.holdback[0u64..cp], mut r_buf)
-            if !parser.saw_non_ws_reasoning {
-                parser.suppressed_empty_stamps += 1u32
+        let scanning_close = true
+        while scanning_close && parser.state == .InReasoning && !parser.holdback.is_empty() {
+            scanning_close = false
+            if find_earliest_in_list(parser.holdback, parser.close_tags) is .Some((cp, clen)) {
+                if cp > 0u64 {
+                    emit_reasoning_slice(mut parser, parser.holdback[0u64..cp], mut r_buf)
+                    shift_left_in_place(mut parser.holdback, cp)
+                }
+                if parser.in_reasoning_code_fence {
+                    emit_reasoning_slice(mut parser, parser.holdback[0u64..clen], mut r_buf)
+                    shift_left_in_place(mut parser.holdback, clen)
+                    scanning_close = true
+                } else {
+                    if !parser.saw_non_ws_reasoning {
+                        parser.suppressed_empty_stamps += 1u32
+                    }
+                    parser.pending_think_ws.clear()
+                    parser.provisional_reasoning_buf.clear()
+                    parser.in_reasoning_code_fence = false
+                    parser.reasoning_backtick_run = 0u32
+                    shift_left_in_place(mut parser.holdback, clen)
+                    parser.state = .PostThink
+                }
             }
-            parser.pending_think_ws.clear()
-            parser.provisional_reasoning_buf.clear()
-            shift_left_in_place(mut parser.holdback, cp + clen)
-            parser.state = .PostThink
         }
     }
 
@@ -2144,6 +2272,8 @@ pub fn strip_gemma4_history_thoughts_in_messages(messages: [ChatMessage]) -> Vec
                 tool_calls: clone_msg_tool_calls(m.tool_calls),
                 tool_call_id: m.tool_call_id.clone(),
                 name: m.name.clone(),
+                redacted_thinking: "",
+                media_count: m.media_count,
             })
         } else {
             out.push(ChatMessage {
@@ -2154,6 +2284,8 @@ pub fn strip_gemma4_history_thoughts_in_messages(messages: [ChatMessage]) -> Vec
                 tool_calls: clone_msg_tool_calls(m.tool_calls),
                 tool_call_id: m.tool_call_id.clone(),
                 name: m.name.clone(),
+                redacted_thinking: m.redacted_thinking.clone(),
+                media_count: m.media_count,
             })
         }
     }
@@ -3440,10 +3572,13 @@ priv fn is_bare_tool_ident(s: str) -> bool {
 }
 
 priv fn matches_declared_tool_list(name: str, allowed_names: [str], schemas: [ToolSchemaDef]) -> bool {
-    for a in allowed_names {
-        if std.text.eq_ignore_ascii_case(a, name) {
-            return true
+    if !allowed_names.is_empty() {
+        for a in allowed_names {
+            if std.text.eq_ignore_ascii_case(a, name) {
+                return true
+            }
         }
+        return false
     }
     for sc in schemas {
         if std.text.eq_ignore_ascii_case(sc.name, name) {
@@ -4363,10 +4498,13 @@ pub enum ActiveToolBlockKind {
 /// - Qwen3.6/3.8 doubled-wrapper XML recovery (`unbalanced_fallback = "outer"`)
 /// - Zero-allocation plain-text fast path (`feed_bytes_fast` under `@budget(max_heap_allocs: 0)`!)
 pub struct StreamingToolParser {
+    pub enabled: bool = true,
     pub parallel_tool_calls: bool,
     pub strip_only: bool,
+    pub enforce_allowlist: bool = false,
     pub unbalanced_fallback: str,
     pub active_kind: ActiveToolBlockKind,
+    pub active_raw_open_tag: Vec<u8>,
     pub capped_after_first: bool,
     pub emitted_calls: u32,
     pub rejected_calls: u32,
@@ -4489,10 +4627,13 @@ pub fn StreamingToolParser.new(parallel_tool_calls: bool) -> StreamingToolParser
     ]
 
     StreamingToolParser {
+        enabled: true,
         parallel_tool_calls: parallel_tool_calls,
         strip_only: false,
+        enforce_allowlist: false,
         unbalanced_fallback: "outer",
         active_kind: .None,
+        active_raw_open_tag: Vec.with_capacity(64),
         capped_after_first: false,
         emitted_calls: 0u32,
         rejected_calls: 0u32,
@@ -4527,7 +4668,18 @@ pub fn StreamingToolParser.set_allowed_tool_names(mut parser: StreamingToolParse
     }
 }
 
-/// Enable `strip_only` mode (strips tool markup cleanly without emitting calls, e.g. `tool_choice="none"`).
+/// Enable or disable tool-call extraction completely (`false` when `tools` is empty or `tool_choice == "none"`
+/// so prose quoting `<tool_call>` or `[TOOL_CALLS]` is preserved verbatim!).
+pub fn StreamingToolParser.set_enabled(mut parser: StreamingToolParser, enabled: bool) {
+    parser.enabled = enabled
+}
+
+/// Enforce strict rejection of tool names not listed in `allowed_tool_names` when `allowed_tool_names` is non-empty.
+pub fn StreamingToolParser.set_enforce_allowlist(mut parser: StreamingToolParser, enforce: bool) {
+    parser.enforce_allowlist = enforce
+}
+
+/// Enable `strip_only` mode (strips tool markup cleanly without emitting calls).
 pub fn StreamingToolParser.set_strip_only(mut parser: StreamingToolParser, strip_only: bool) {
     parser.strip_only = strip_only
 }
@@ -4646,6 +4798,13 @@ pub fn StreamingToolParser.feed_bytes_fast(
     chunk: [u8],
     mut out_visible: Vec<u8>,
 ) -> bool {
+    if !parser.enabled {
+        if !parser.holdback.is_empty() || valid_utf8_prefix_len(chunk) != chunk.len() {
+            return false
+        }
+        push_slice_bytes(mut out_visible, chunk)
+        return true
+    }
     if parser.active_kind != .None || !parser.holdback.is_empty() {
         return false
     }
@@ -5491,6 +5650,20 @@ pub fn StreamingToolParser.feed_bytes(
 
     push_slice_bytes(mut parser.holdback, chunk)
 
+    if !parser.enabled {
+        let safe_utf8 = valid_utf8_prefix_len(parser.holdback)
+        if safe_utf8 > 0u64 {
+            push_slice_bytes(mut vis_buf, parser.holdback[0u64..safe_utf8])
+            shift_left_in_place(mut parser.holdback, safe_utf8)
+        }
+        return ToolParseDelta {
+            visible_delta: bytes_to_str_lossless(vis_buf),
+            tool_calls: calls,
+            rejected_count: 0u32,
+            suppressed_parallel_count: 0u32,
+        }
+    }
+
     let keep_looping = true
     while keep_looping && !parser.holdback.is_empty() {
         keep_looping = false
@@ -5498,6 +5671,7 @@ pub fn StreamingToolParser.feed_bytes(
         if parser.active_kind == .None {
             let best_pos = std.u64.MAX
             let best_len: u64 = 0u64
+            let best_open_idx: u64 = 0u64
             let is_strip = false
             let best_kind: ActiveToolBlockKind = .None
             let best_special_mode: u8 = 0u8 // 0 = standard tag, 1 = plain harmony `to=<name><|...`, 2 = Step-3.7 bare `fn({...})`
@@ -5516,6 +5690,7 @@ pub fn StreamingToolParser.feed_bytes(
                     if !blocked && (pos < best_pos || (pos == best_pos && parser.open_tags[oi].len() > best_len)) {
                         best_pos = pos
                         best_len = parser.open_tags[oi].len()
+                        best_open_idx = oi
                         best_kind = parser.open_kinds[oi]
                         is_strip = false
                         best_special_mode = 0u8
@@ -5617,12 +5792,15 @@ pub fn StreamingToolParser.feed_bytes(
                     // so `.HarmonyCommentary` receives the full `to=<name><|...` body!
                     shift_left_in_place(mut parser.holdback, plain_harmony_to_off)
                     parser.active_kind = .HarmonyCommentary
+                    parser.active_raw_open_tag.clear()
                     parser.block_buf.clear()
                     parser.block_scan_cursor = 0u64
                 } else {
                     shift_left_in_place(mut parser.holdback, best_pos + best_len)
                     if !is_strip {
                         parser.active_kind = best_kind
+                        parser.active_raw_open_tag.clear()
+                        push_slice_bytes(mut parser.active_raw_open_tag, parser.open_tags[best_open_idx])
                         parser.block_buf.clear()
                         parser.block_scan_cursor = 0u64
                     }
@@ -5681,6 +5859,7 @@ pub fn StreamingToolParser.feed_bytes(
             if find_close_for_active(parser.active_kind, parser.block_buf, start_scan) is .Some((cpos, clen)) {
                 let kind = parser.active_kind
                 parser.active_kind = .None
+                parser.active_raw_open_tag.clear()
                 let payload = parser.block_buf.slice(0u64, cpos)
                 let rem_start = cpos + clen
                 if rem_start < parser.block_buf.len() {
@@ -5716,13 +5895,17 @@ pub fn StreamingToolParser.feed(mut parser: StreamingToolParser, chunk: str) -> 
     parser.feed_bytes(raw)
 }
 
-/// Finalize `StreamingToolParser` at EOS:
-/// - Unclosed `<|python_tag|>`, Harmony, Mistral, and Inkling blocks terminate naturally at EOS.
-/// - Qwen3.6/3.8 doubled-wrapper XML recovery (`unbalanced_fallback == "outer"`): if a doubled
-///   `<tool_call><tool_call>...</tool_call>` left an unclosed outer wrapper at EOS while a valid
-///   closed inner block is present, recovers the inner call cleanly instead of rejecting!
-/// - Other unclosed XML blocks are rejected cleanly without fabricating `{}`.
-pub fn StreamingToolParser.finish(mut parser: StreamingToolParser) -> ToolParseDelta {
+/// Finalize `StreamingToolParser` with optional `max_tokens` (`finish_reason == "length"`) recovery:
+/// - When `hit_max_tokens == true` and an incomplete tool block was cut off mid-stream, returns the
+///   raw unclosed tool block (`open_tag + block_buf`) verbatim as `visible_delta` plain text rather
+///   than emitting a broken/truncated tool call or dropping the tail!
+/// - When `hit_max_tokens == false` (EOS): `<|python_tag|>`, Harmony, Mistral, and Inkling blocks
+///   terminate naturally at EOS; Qwen3.6/3.8 doubled-wrapper XML recovers closed inner calls; other
+///   unclosed XML blocks are rejected cleanly without fabricating `{}`.
+pub fn StreamingToolParser.finish_with_truncation_mode(
+    mut parser: StreamingToolParser,
+    hit_max_tokens: bool,
+) -> ToolParseDelta {
     let vis_buf: Vec<u8> = []
     let calls: Vec<ParsedToolCall> = []
     let rej_before = parser.rejected_calls
@@ -5730,38 +5913,61 @@ pub fn StreamingToolParser.finish(mut parser: StreamingToolParser) -> ToolParseD
     let sup_before = parser.suppressed_parallel_calls
     let rej_list_before = parser.rejections.len()
 
+    if !parser.enabled {
+        if !parser.holdback.is_empty() {
+            let safe = valid_utf8_prefix_len(parser.holdback)
+            push_slice_bytes(mut vis_buf, parser.holdback[0u64..safe])
+            parser.holdback.clear()
+        }
+        return ToolParseDelta {
+            visible_delta: bytes_to_str_lossless(vis_buf),
+            tool_calls: calls,
+            rejected_count: 0u32,
+            suppressed_parallel_count: 0u32,
+        }
+    }
+
     if parser.active_kind != .None {
         push_slice_bytes(mut parser.block_buf, parser.holdback)
         parser.holdback.clear()
         let kind = parser.active_kind
         parser.active_kind = .None
-        if kind == .Llama3PythonTag || kind == .HarmonyCommentary || kind == .MistralCalls || kind == .InklingJson {
-            let payload = parser.block_buf.slice(0u64, parser.block_buf.len())
+        if hit_max_tokens {
+            if !parser.strip_only && (!parser.capped_after_first || parser.parallel_tool_calls) {
+                push_slice_bytes(mut vis_buf, parser.active_raw_open_tag)
+                let safe = valid_utf8_prefix_len(parser.block_buf)
+                push_slice_bytes(mut vis_buf, parser.block_buf[0u64..safe])
+            }
+            parser.active_raw_open_tag.clear()
             parser.block_buf.clear()
-            dispatch_completed_block(mut parser, kind, payload, mut calls)
-        } else if kind == .StandardXmlJson && parser.unbalanced_fallback == "outer" {
-            // Qwen3.6/3.8 doubled-wrapper recovery (`<tool_call><tool_call>...inner...</tool_call>`)
-            // + closed inner `</function>` inside unclosed outer `<tool_call>` recovery!
-            let body_s = bytes_to_str_lossless(parser.block_buf)
-            parser.block_buf.clear()
-            if body_s.contains("</tool_call>") {
-                let raw_inner = body_s.trim()
-                let cleaned = strip_repeated_open_tags(raw_inner)
-                if opt_find(cleaned, "</tool_call>") is .Some(end_inner) {
-                    let recovered: [u8] = cleaned[0u64..end_inner]
-                    dispatch_completed_block(mut parser, .StandardXmlJson, recovered, mut calls)
+        } else {
+            parser.active_raw_open_tag.clear()
+            if kind == .Llama3PythonTag || kind == .HarmonyCommentary || kind == .MistralCalls || kind == .InklingJson {
+                let payload = parser.block_buf.slice(0u64, parser.block_buf.len())
+                parser.block_buf.clear()
+                dispatch_completed_block(mut parser, kind, payload, mut calls)
+            } else if kind == .StandardXmlJson && parser.unbalanced_fallback == "outer" {
+                let body_s = bytes_to_str_lossless(parser.block_buf)
+                parser.block_buf.clear()
+                if body_s.contains("</tool_call>") {
+                    let raw_inner = body_s.trim()
+                    let cleaned = strip_repeated_open_tags(raw_inner)
+                    if opt_find(cleaned, "</tool_call>") is .Some(end_inner) {
+                        let recovered: [u8] = cleaned[0u64..end_inner]
+                        dispatch_completed_block(mut parser, .StandardXmlJson, recovered, mut calls)
+                    } else {
+                        emit_parsed_batch(mut parser, [], 1u32, mut calls)
+                    }
+                } else if body_s.trim().starts_with("<function") && body_s.trim().ends_with("</function>") {
+                    let recovered_fn: [u8] = body_s.trim()
+                    dispatch_completed_block(mut parser, .StandardXmlJson, recovered_fn, mut calls)
                 } else {
                     emit_parsed_batch(mut parser, [], 1u32, mut calls)
                 }
-            } else if body_s.trim().starts_with("<function") && body_s.trim().ends_with("</function>") {
-                let recovered_fn: [u8] = body_s.trim()
-                dispatch_completed_block(mut parser, .StandardXmlJson, recovered_fn, mut calls)
             } else {
+                parser.block_buf.clear()
                 emit_parsed_batch(mut parser, [], 1u32, mut calls)
             }
-        } else {
-            parser.block_buf.clear()
-            emit_parsed_batch(mut parser, [], 1u32, mut calls)
         }
     } else if !parser.holdback.is_empty() {
         let safe = valid_utf8_prefix_len(parser.holdback)
@@ -5778,6 +5984,10 @@ pub fn StreamingToolParser.finish(mut parser: StreamingToolParser) -> ToolParseD
         undeclared_rejected_count: parser.undeclared_rejected_calls - und_before,
         rejected_tool_names: collect_new_undeclared_names(parser, rej_list_before),
     }
+}
+
+pub fn StreamingToolParser.finish(mut parser: StreamingToolParser) -> ToolParseDelta {
+    parser.finish_with_truncation_mode(false)
 }
 
 /// Combined streaming output frame from `StreamingTurnPipeline`.
@@ -5873,15 +6083,66 @@ pub fn StreamingTurnPipeline.feed(
     }
 }
 
+/// Mutually exclusive turn termination mode for `StreamingTurnPipeline.finish_turn`.
+@derive(Copy, Eq, Show)
+pub enum TurnTerminationMode {
+    NaturalStop,
+    NativeEos,
+    HitMaxTokens,
+}
+
+pub fn StreamingTurnPipeline.finish_turn(
+    mut pipe: StreamingTurnPipeline,
+    mode: TurnTerminationMode,
+) -> TurnStreamEvent {
+    let hit_max_tokens = mode == .HitMaxTokens
+    let r = match mode {
+        .HitMaxTokens => pipe.reasoning.finish_with_stop_reason("length"),
+        .NativeEos => pipe.reasoning.finish_with_native_eos_promotion(true),
+        .NaturalStop => pipe.reasoning.finish_with_native_eos_promotion(false),
+    }
+    let calls: Vec<ParsedToolCall> = []
+    let vis = ""
+    if !r.visible_delta.is_empty() {
+        let t1 = pipe.tools.feed(r.visible_delta)
+        vis.push(t1.visible_delta)
+        for c in move t1.tool_calls {
+            calls.push(move c)
+        }
+    }
+    let t2 = pipe.tools.finish_with_truncation_mode(hit_max_tokens)
+    vis.push(t2.visible_delta)
+    for c in move t2.tool_calls {
+        calls.push(move c)
+    }
+    TurnStreamEvent {
+        reasoning_delta: r.reasoning_delta,
+        visible_delta: vis,
+        tool_calls: calls,
+        stopped_by_sequence: r.stopped_by_sequence,
+        matched_stop: r.matched_stop,
+        budget_exhausted: r.budget_exhausted,
+        unclosed_reasoning: r.unclosed_reasoning,
+    }
+}
+
+pub fn StreamingTurnPipeline.finish_with_native_eos_promotion(
+    mut pipe: StreamingTurnPipeline,
+    native_eos: bool,
+) -> TurnStreamEvent {
+    pipe.finish_turn(if native_eos { .NativeEos } else { .NaturalStop })
+}
+
 /// Finalize `StreamingTurnPipeline` parameterized by `finish_reason` (`"stop"` vs `"length"`):
 /// - On `"stop"`, recovers unclosed `<think>` (including blank-think-into-tool-call XML!) into
 ///   `StreamingToolParser` so valid tool calls and visible answers are never lost on missing `</think>`!
-/// - On `"length"`, preserves genuinely truncated reasoning inside `reasoning_delta` (`visible_delta: ""`),
-///   while still recovering blank-think-into-permissive-XML tool calls!
+/// - On `"length"`, preserves genuinely truncated reasoning inside `reasoning_delta` (`visible_delta: ""`)
+///   and returns cut-off incomplete tool blocks as plain text!
 pub fn StreamingTurnPipeline.finish_with_stop_reason(
     mut pipe: StreamingTurnPipeline,
     finish_reason: str,
 ) -> TurnStreamEvent {
+    let hit_max = finish_reason == "length"
     let r = pipe.reasoning.finish_with_stop_reason(finish_reason)
     let calls: Vec<ParsedToolCall> = []
     let vis = ""
@@ -5892,7 +6153,7 @@ pub fn StreamingTurnPipeline.finish_with_stop_reason(
             calls.push(move c)
         }
     }
-    let t2 = pipe.tools.finish()
+    let t2 = pipe.tools.finish_with_truncation_mode(hit_max)
     vis.push(t2.visible_delta)
     for c in move t2.tool_calls {
         calls.push(move c)
@@ -5909,7 +6170,7 @@ pub fn StreamingTurnPipeline.finish_with_stop_reason(
 }
 
 pub fn StreamingTurnPipeline.finish(mut pipe: StreamingTurnPipeline) -> TurnStreamEvent {
-    pipe.finish_with_stop_reason("stop")
+    pipe.finish_turn(.NaturalStop)
 }
 
 // ============================================================================

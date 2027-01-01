@@ -695,6 +695,26 @@ pub fn format_anthropic_message_delta(stop_reason: str, output_tokens: u32) -> s
     format_anthropic_sse_event("message_delta", body)
 }
 
+/// Complete Anthropic `message_delta` SSE event carrying matched `stop_sequence` (when stopped by
+/// a user stop sequence) and full input/cache/output token accounting!
+pub fn format_anthropic_message_delta_full(
+    stop_reason: str,
+    stop_sequence: Option<str>,
+    usage: AnthropicUsage,
+) -> str {
+    let body = "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":"
+    body.push(std.json.encode(stop_reason))
+    body.push(",\"stop_sequence\":")
+    match stop_sequence {
+        .Some(seq) if !seq.is_empty() => body.push(std.json.encode(seq)),
+        _ => body.push("null"),
+    }
+    body.push("},\"usage\":")
+    body.push(std.json.encode(usage))
+    body.push("}")
+    format_anthropic_sse_event("message_delta", body)
+}
+
 pub fn format_anthropic_message_stop() -> str {
     format_anthropic_sse_event("message_stop", "{\"type\":\"message_stop\"}")
 }
@@ -849,6 +869,22 @@ pub fn ResponsesStreamState.emit_reasoning_summary_delta(
     format_anthropic_sse_event("response.reasoning_summary_text.delta", body)
 }
 
+pub fn ResponsesStreamState.emit_reasoning_summary_done(
+    mut st: ResponsesStreamState,
+    output_index: u32,
+    summary_index: u32,
+    item_id: str,
+    text: str,
+) -> str {
+    let seq = responses_take_seq(mut st)
+    let body = "{\"type\":\"response.reasoning_summary_text.done\",\"sequence_number\":${seq},\"output_index\":${output_index},\"summary_index\":${summary_index},\"item_id\":"
+    body.push(std.json.encode(item_id))
+    body.push(",\"text\":")
+    body.push(std.json.encode(text))
+    body.push("}")
+    format_anthropic_sse_event("response.reasoning_summary_text.done", body)
+}
+
 pub fn ResponsesStreamState.emit_output_text_delta(
     mut st: ResponsesStreamState,
     output_index: u32,
@@ -883,6 +919,25 @@ pub fn ResponsesStreamState.emit_function_call_args_delta(
     format_anthropic_sse_event("response.function_call_arguments.delta", body)
 }
 
+pub fn ResponsesStreamState.emit_function_call_args_done(
+    mut st: ResponsesStreamState,
+    spec: ResponsesItemSpec,
+) -> str {
+    let seq = responses_take_seq(mut st)
+    let body = "{\"type\":\"response.function_call_arguments.done\",\"sequence_number\":${seq},\"output_index\":${spec.output_index},\"item_id\":"
+    body.push(std.json.encode(spec.item_id))
+    body.push(",\"call_id\":")
+    body.push(std.json.encode(spec.call_id))
+    if !spec.name.is_empty() {
+        body.push(",\"name\":")
+        body.push(std.json.encode(spec.name))
+    }
+    body.push(",\"arguments\":")
+    body.push(std.json.encode(spec.final_payload))
+    body.push("}")
+    format_anthropic_sse_event("response.function_call_arguments.done", body)
+}
+
 pub fn ResponsesStreamState.emit_output_item_done(mut st: ResponsesStreamState, spec: ResponsesItemSpec) -> str {
     let seq = responses_take_seq(mut st)
     let body = "{\"type\":\"response.output_item.done\",\"sequence_number\":${seq},\"output_index\":${spec.output_index},\"item\":{\"id\":"
@@ -902,6 +957,11 @@ pub fn ResponsesStreamState.emit_output_item_done(mut st: ResponsesStreamState, 
     if !spec.final_payload.is_empty() {
         if spec.item_type == "function_call" {
             body.push(",\"arguments\":")
+            body.push(std.json.encode(spec.final_payload))
+        } else if spec.item_type == "reasoning" {
+            body.push(",\"summary\":[{\"type\":\"summary_text\",\"text\":")
+            body.push(std.json.encode(spec.final_payload))
+            body.push("}],\"text\":")
             body.push(std.json.encode(spec.final_payload))
         } else {
             body.push(",\"text\":")
@@ -950,37 +1010,52 @@ pub fn ResponsesStreamState.emit_incomplete(
 @derive(Eq, Show)
 pub enum TypedApiError {
     InvalidRequest { param: str, message: str },
+    ContextLengthExceeded { prompt_tokens: u32, max_context: u32 },
     PromptTooLong { prompt_tokens: u32, max_context: u32 },
     ToolChoiceViolation { message: str },
     RequestCancelled { message: str },
     EmptyToolTask { message: str },
     Overloaded { message: str },
+    EngineUnavailable { message: str },
+    NotImplemented { message: str },
+    PrefillFailed { message: str },
+    InternalError { message: str },
 }
 
 pub fn TypedApiError.http_status(err: TypedApiError) -> u16 {
     match err {
-        .InvalidRequest { .. } => 400u16,
+        .InvalidRequest { .. } | .ContextLengthExceeded { .. } => 400u16,
         .PromptTooLong { .. } => 413u16,
         .ToolChoiceViolation { .. } => 422u16,
         .RequestCancelled { .. } => 499u16,
-        .EmptyToolTask { .. } | .Overloaded { .. } => 503u16,
+        .PrefillFailed { .. } | .InternalError { .. } => 500u16,
+        .NotImplemented { .. } => 501u16,
+        .EmptyToolTask { .. } | .Overloaded { .. } | .EngineUnavailable { .. } => 503u16,
     }
 }
 
 pub fn TypedApiError.error_code(err: TypedApiError) -> str {
     match err {
         .InvalidRequest { .. } => "invalid_request_error",
+        .ContextLengthExceeded { .. } => "context_length_exceeded",
         .PromptTooLong { .. } => "prompt_too_long",
         .ToolChoiceViolation { .. } => "tool_choice_violation",
         .RequestCancelled { .. } => "request_cancelled",
         .EmptyToolTask { .. } => "empty_tool_task",
         .Overloaded { .. } => "overloaded_error",
+        .EngineUnavailable { .. } => "engine_unavailable",
+        .NotImplemented { .. } => "not_implemented",
+        .PrefillFailed { .. } => "prefill_failed",
+        .InternalError { .. } => "engine_error",
     }
 }
 
 pub fn TypedApiError.message_text(err: TypedApiError) -> str {
     match err {
         .InvalidRequest { message, .. } => message.clone(),
+        .ContextLengthExceeded { prompt_tokens, max_context } => {
+            "prompt token count ${prompt_tokens} exceeds maximum context length ${max_context} (context_length_exceeded)"
+        },
         .PromptTooLong { prompt_tokens, max_context } => {
             "prompt length ${prompt_tokens} exceeds max_context ${max_context}"
         },
@@ -988,15 +1063,25 @@ pub fn TypedApiError.message_text(err: TypedApiError) -> str {
         .RequestCancelled { message } => message.clone(),
         .EmptyToolTask { message } => message.clone(),
         .Overloaded { message } => message.clone(),
+        .EngineUnavailable { message } => message.clone(),
+        .NotImplemented { message } => message.clone(),
+        .PrefillFailed { message } => message.clone(),
+        .InternalError { message } => message.clone(),
     }
 }
 
 /// Format a `TypedApiError` in the exact native wire envelope of `door` (`OpenAi`, `Anthropic`, `Responses`, `Ollama`).
 pub fn format_error_envelope(door: ErrorDoor, err: TypedApiError) -> str {
     let code = err.error_code()
+    let err_type = match err {
+        .ContextLengthExceeded { .. } => "invalid_request_error",
+        .PrefillFailed { .. } | .InternalError { .. } => "internal_server_error",
+        _ => code.clone(),
+    }
     let msg = err.message_text()
     let param = match err {
         .InvalidRequest { param, .. } => param.clone(),
+        .ContextLengthExceeded { .. } => "messages",
         _ => "",
     }
     match door {
@@ -1004,7 +1089,7 @@ pub fn format_error_envelope(door: ErrorDoor, err: TypedApiError) -> str {
             let out = "{\"error\":{\"message\":"
             out.push(std.json.encode(msg))
             out.push(",\"type\":")
-            out.push(std.json.encode(code))
+            out.push(std.json.encode(err_type))
             out.push(",\"param\":")
             if param.is_empty() {
                 out.push("null")
@@ -1018,6 +1103,8 @@ pub fn format_error_envelope(door: ErrorDoor, err: TypedApiError) -> str {
         }
         .Anthropic => {
             let out = "{\"type\":\"error\",\"error\":{\"type\":"
+            out.push(std.json.encode(err_type))
+            out.push(",\"code\":")
             out.push(std.json.encode(code))
             out.push(",\"message\":")
             out.push(std.json.encode(msg))
@@ -1026,7 +1113,7 @@ pub fn format_error_envelope(door: ErrorDoor, err: TypedApiError) -> str {
         }
         .Responses => {
             let out = "{\"type\":\"error\",\"error\":{\"type\":"
-            out.push(std.json.encode(code))
+            out.push(std.json.encode(err_type))
             out.push(",\"code\":")
             out.push(std.json.encode(code))
             out.push(",\"message\":")

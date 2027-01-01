@@ -18,6 +18,10 @@ pub enum ChatTemplateFamily {
     Glm4,
     KimiK2,
     MiniCpmO,
+    Hy41,
+    Ling33,
+    MiMo,
+    MiniCpm,
 }
 
 /// Auto-detect chat template family from `model_type` / `arch` and `model_id`.
@@ -39,15 +43,32 @@ pub fn detect_chat_template_family(arch: str, model_id: str) -> ChatTemplateFami
     if a.contains("muse") || m.contains("glimmer") { return .MuseGlimmer }
     if a.contains("ernie") || m.contains("ernie") { return .Ernie55 }
     if a.contains("lfm") || m.contains("lfm2") || m.contains("lfm3") { return .Lfm23 }
+    // Check `inkling` strictly before `ling` so `inkling` never collides with `Ling33`!
     if a.contains("inkling") || m.contains("inkling") { return .Inkling2 }
     if a.contains("glm") || m.contains("glm") || a.contains("chatglm") || m.contains("chatglm") { return .Glm4 }
     if a.contains("kimi") || m.contains("kimi") || m.contains("moonshot") { return .KimiK2 }
-    if a.contains("minicpm") || m.contains("minicpm") { return .MiniCpmO }
+    if a.contains("hunyuan") || a.contains("hy4") || a.contains("hy_v")
+        || m.contains("hunyuan") || m.contains("hy-4") || m.contains("hy4")
+    {
+        return .Hy41
+    }
+    if a.contains("bailing") || a.contains("ling3") || a.contains("ling_") || a == "ling"
+        || m.contains("bailing") || m.contains("ling-3") || m.contains("ling3") || m.contains("ring-")
+    {
+        return .Ling33
+    }
+    if a.contains("mimo") || m.contains("mimo") { return .MiMo }
+    if a.contains("minicpmo") || a.contains("minicpm_o") || a.contains("minicpm-o")
+        || m.contains("minicpm-o") || m.contains("minicpm_o") || m.contains("minicpmo")
+    {
+        return .MiniCpmO
+    }
+    if a.contains("minicpm") || m.contains("minicpm") { return .MiniCpm }
     if a.contains("llama") || m.contains("llama-3") || m.contains("llama3") { return .Llama3 }
     .ChatMlQwen
 }
 
-/// Multimodal content part preserved across strict-alternation `system`/`developer` folding (`vmlx#415`).
+/// Multimodal content part preserved across strict-alternation `system`/`developer` folding.
 @derive(Eq, Show)
 pub enum ChatContentPart {
     Text { text: str },
@@ -66,9 +87,11 @@ pub struct ChatMessage {
     pub tool_calls: Vec<ParsedToolCall> = [],
     pub tool_call_id: str = "",
     pub name: str = "",
+    pub redacted_thinking: str = "",
+    pub media_count: u32 = 0u32,
 }
 
-/// Single JSON Schema tool parameter preserving declared property order (`vmlx-swift#809`).
+/// Single JSON Schema tool parameter preserving declared property order.
 @derive(Eq, Show)
 pub struct ToolPropertySpec {
     pub name: str,
@@ -77,7 +100,7 @@ pub struct ToolPropertySpec {
     pub raw_schema_json: str = "",
 }
 
-/// Tool schema definition with explicit `_vmlx_tool_property_order` (`property_order`) preservation
+/// Tool schema definition with explicit `property_order` preservation
 /// so tool definitions never reorder keys and break KV prefix cache hits!
 @derive(Eq, Show)
 pub struct ToolDefSpec {
@@ -89,8 +112,8 @@ pub struct ToolDefSpec {
     pub raw_parameters_json: str = "",
 }
 
-/// Chat rendering knobs including `applying_utility_thinking_off` (`osaurus#3980`) and
-/// DeepSeek `drop_thinking_with_context_count` (`APPLE-MACOS-5NQ`).
+/// Chat rendering knobs including `applying_utility_thinking_off`, `preserve_thinking`, and
+/// `drop_thinking_with_context_count`.
 @derive(Copy, Eq, Show)
 pub struct ChatRenderOptions {
     pub add_generation_prompt: bool = true,
@@ -99,9 +122,10 @@ pub struct ChatRenderOptions {
     pub utility_task: bool = false,
     pub drop_thinking_with_context_count: u32 = 1u32,
     pub adaptive_thinking: bool = false,
+    pub preserve_thinking: bool = false,
 }
 
-/// Deterministically disable reasoning/thinking for internal utility calls (`osaurus#3980`)
+/// Deterministically disable reasoning/thinking for internal utility calls
 /// (e.g. title generation, classification, routing) so utility calls never burn thinking tokens!
 pub fn ChatRenderOptions.applying_utility_thinking_off(opts: ChatRenderOptions) -> ChatRenderOptions {
     ChatRenderOptions {
@@ -111,6 +135,7 @@ pub fn ChatRenderOptions.applying_utility_thinking_off(opts: ChatRenderOptions) 
         utility_task: true,
         drop_thinking_with_context_count: 0u32,
         adaptive_thinking: false,
+        preserve_thinking: false,
     }
 }
 
@@ -118,7 +143,7 @@ priv fn is_strict_alternation_family(family: ChatTemplateFamily) -> bool {
     family == .Gemma34 || family == .Gemma3 || family == .MistralStrict
 }
 
-/// Strict-alternation `system`/`developer` message folding (`vmlx#415`):
+/// Strict-alternation `system`/`developer` message folding:
 /// - Normalizes `developer` -> `system` on non-Harmony/non-DeepSeek families
 /// - On `DeepSeekV4`, folds `developer` (and mid-conversation `system`) instructions into the next `user` turn
 /// - On strict-alternation families (`Gemma34`, `Gemma3`, `MistralStrict`), folds leading/interleaved
@@ -228,6 +253,10 @@ pub fn fold_strict_alternation_messages(
             if !msg.reasoning_content.is_empty() {
                 out[last_idx].reasoning_content.push(msg.reasoning_content)
             }
+            if !msg.redacted_thinking.is_empty() {
+                out[last_idx].redacted_thinking.push(msg.redacted_thinking)
+            }
+            out[last_idx].media_count += msg.media_count
         } else {
             out.push(ChatMessage {
                 role: norm_role,
@@ -237,6 +266,8 @@ pub fn fold_strict_alternation_messages(
                 tool_calls: clone_parsed_tool_calls(msg.tool_calls),
                 tool_call_id: msg.tool_call_id.clone(),
                 name: msg.name.clone(),
+                redacted_thinking: msg.redacted_thinking.clone(),
+                media_count: msg.media_count,
             })
         }
     }
@@ -389,6 +420,34 @@ priv fn deepseek_effort_level_num(effort: ReasoningEffort, enable_thinking: bool
     }
 }
 
+priv fn muse_glimmer_reasoning_strength(
+    effort: ReasoningEffort,
+    enable_thinking: bool,
+    utility_task: bool,
+) -> u32 {
+    if !enable_thinking || utility_task {
+        return 0u32
+    }
+    match effort {
+        .None => 0u32,
+        .Low => 8u32,
+        .Medium => 32u32,
+        .High => 256u32,
+        .XHigh => 512u32,
+    }
+}
+
+priv fn count_parts_media(parts: [ChatContentPart]) -> u32 {
+    let cnt: u32 = 0u32
+    for pt in parts {
+        match pt {
+            .Image { .. } | .Audio { .. } | .Video { .. } => { cnt += 1u32 },
+            .Text { .. } => {},
+        }
+    }
+    cnt
+}
+
 priv fn render_preamble(
     family: ChatTemplateFamily,
     tools_json: str,
@@ -460,7 +519,7 @@ priv fn render_preamble(
                 out.push("<|end_message|>")
             }
         },
-        .ChatMlQwen | .MiniMaxM3 | .MiniCpmO => {
+        .ChatMlQwen | .MiniMaxM3 | .MiniCpmO | .MiMo | .MiniCpm => {
             if !tools_json.is_empty() {
                 out.push("<|im_start|>system\n<tools>\n")
                 out.push(tools_json)
@@ -468,10 +527,24 @@ priv fn render_preamble(
             }
         },
         .MuseGlimmer => {
-            if !tools_json.is_empty() {
-                out.push("to=system<|message|>Tools: ")
-                out.push(tools_json)
-                out.push("<|eom|>")
+            let strength = muse_glimmer_reasoning_strength(
+                opts.reasoning_effort,
+                opts.enable_thinking,
+                opts.utility_task,
+            )
+            if strength > 0u32 || !tools_json.is_empty() {
+                out.push("<|start|>system<|message|>")
+                if strength > 0u32 {
+                    out.push("Reasoning strength: ${strength}")
+                    if !tools_json.is_empty() {
+                        out.push("\n\nTools: ")
+                        out.push(tools_json)
+                    }
+                } else {
+                    out.push("Tools: ")
+                    out.push(tools_json)
+                }
+                out.push("<|eot|>")
             }
         },
         .Ernie55 => {
@@ -484,9 +557,9 @@ priv fn render_preamble(
         .Glm4 => {
             out.push("[gMASK]<sop>")
             if !tools_json.is_empty() {
-                out.push("<|system|>\n# Available Tools\n")
+                out.push("<|system|>\n# Tools\n\n<tools>\n")
                 out.push(tools_json)
-                out.push("\n")
+                out.push("\n</tools>")
             }
         },
         .KimiK2 => {
@@ -494,6 +567,21 @@ priv fn render_preamble(
                 out.push("<|im_system|>tool_declare<|im_middle|>")
                 out.push(tools_json)
                 out.push("<|im_end|>")
+            }
+        },
+        .Hy41 => {
+            out.push("<｜hy_begin▁of▁sentence｜>")
+            if !tools_json.is_empty() {
+                out.push("<｜hy_System｜><tools>\n")
+                out.push(tools_json)
+                out.push("\n</tools>\n")
+            }
+        },
+        .Ling33 => {
+            if !tools_json.is_empty() {
+                out.push("<role>SYSTEM</role><tools>\n")
+                out.push(tools_json)
+                out.push("\n</tools><|role_end|>")
             }
         },
     }
@@ -608,7 +696,7 @@ priv fn render_single_turn(
     }
     let out = ""
     match family {
-        .ChatMlQwen => {
+        .ChatMlQwen | .MiMo => {
             if msg.role == "tool" {
                 out.push("<|im_start|>user\n<tool_response>\n")
                 out.push(body)
@@ -645,6 +733,38 @@ priv fn render_single_turn(
                 out.push("<|im_start|>tool\n<tool_response>\n")
                 out.push(body)
                 out.push("\n</tool_response><|im_end|>\n")
+            } else {
+                out.push("<|im_start|>")
+                out.push(msg.role)
+                out.push("\n")
+                if !think_text.is_empty() && msg.role == "assistant" {
+                    out.push("<think>\n")
+                    out.push(think_text)
+                    out.push("\n</think>\n")
+                }
+                out.push(body)
+                if msg.role == "assistant" && !msg.tool_calls.is_empty() {
+                    if !body.is_empty() { out.push("\n") }
+                    let ci: u64 = 0u64
+                    while ci < msg.tool_calls.len() {
+                        if ci > 0u64 { out.push("\n") }
+                        let tc = msg.tool_calls[ci]
+                        out.push("<tool_call>\n{\"name\": ")
+                        out.push(std.json.encode(tc.name))
+                        out.push(", \"arguments\": ")
+                        out.push(safe_tool_args_json(tc.arguments_json))
+                        out.push("}\n</tool_call>")
+                        ci += 1u64
+                    }
+                }
+                out.push("<|im_end|>\n")
+            }
+        },
+        .MiniCpm => {
+            if msg.role == "tool" {
+                out.push("<|im_start|>tool\n")
+                out.push(body)
+                out.push("<|im_end|>\n")
             } else {
                 out.push("<|im_start|>")
                 out.push(msg.role)
@@ -913,35 +1033,40 @@ priv fn render_single_turn(
         },
         .MuseGlimmer => {
             if msg.role == "tool" {
-                out.push("from=functions.")
+                out.push("<|start|>tool from=functions.")
                 out.push(eff_tool_name)
                 out.push("<|message|>")
                 out.push(body)
-                out.push("<|eom|>")
+                out.push("<|eot|>")
             } else if msg.role == "assistant" {
+                out.push("<|start|>assistant ")
+                let wrote_chan = false
                 if !think_text.is_empty() {
                     out.push("to=self<|message|>")
                     out.push(think_text)
-                    out.push("<|eom|>")
+                    wrote_chan = true
                 }
                 if !body.is_empty() || msg.tool_calls.is_empty() {
+                    if wrote_chan { out.push("<|eom|> ") }
                     out.push("to=user<|message|>")
                     out.push(body)
-                    out.push("<|eom|>")
+                    wrote_chan = true
                 }
                 for tc in msg.tool_calls {
+                    if wrote_chan { out.push("<|eom|> ") }
                     out.push("to=functions.")
                     out.push(tc.name)
                     out.push("<|message|>")
                     out.push(safe_tool_args_json(tc.arguments_json))
-                    out.push("<|eom|>")
+                    wrote_chan = true
                 }
+                out.push("<|eot|>")
             } else {
-                out.push("to=")
+                out.push("<|start|>")
                 out.push(msg.role)
                 out.push("<|message|>")
                 out.push(body)
-                out.push("<|eom|>")
+                out.push("<|eot|>")
             }
         },
         .Ernie55 => {
@@ -1112,6 +1237,76 @@ priv fn render_single_turn(
                 out.push("<|im_end|>")
             }
         },
+        .Hy41 => {
+            if msg.role == "system" {
+                out.push("<｜hy_System｜>")
+                out.push(body)
+                out.push("\n")
+            } else if msg.role == "tool" {
+                out.push("<｜hy_User｜><tool_response>\n")
+                out.push(body)
+                out.push("\n</tool_response>")
+            } else if msg.role == "assistant" {
+                out.push("<｜hy_Assistant｜>")
+                if !think_text.is_empty() {
+                    out.push("<think:opensource>")
+                    out.push(think_text)
+                    out.push("</think:opensource>")
+                }
+                out.push(body)
+                if !msg.tool_calls.is_empty() {
+                    for tc in msg.tool_calls {
+                        out.push("<tool_calls:opensource>{\"name\":")
+                        out.push(std.json.encode(tc.name))
+                        out.push(",\"arguments\":")
+                        out.push(safe_tool_args_json(tc.arguments_json))
+                        out.push("}</tool_calls:opensource>")
+                    }
+                }
+                out.push("<｜hy_place▁holder▁no▁2｜>")
+            } else {
+                out.push("<｜hy_User｜>")
+                out.push(body)
+            }
+        },
+        .Ling33 => {
+            if msg.role == "system" {
+                out.push("<role>SYSTEM</role>")
+                out.push(body)
+                out.push("<|role_end|>")
+            } else if msg.role == "tool" {
+                out.push("<role>OBSERVATION</role>")
+                out.push(body)
+                out.push("<|role_end|>")
+            } else if msg.role == "assistant" {
+                out.push("<role>ASSISTANT</role>")
+                if !think_text.is_empty() {
+                    out.push("<think>\n")
+                    out.push(think_text)
+                    out.push("\n</think>\n")
+                }
+                out.push(body)
+                if !msg.tool_calls.is_empty() {
+                    if !body.is_empty() { out.push("\n") }
+                    let ci: u64 = 0u64
+                    while ci < msg.tool_calls.len() {
+                        if ci > 0u64 { out.push("\n") }
+                        let tc = msg.tool_calls[ci]
+                        out.push("<tool_call>\n{\"name\": ")
+                        out.push(std.json.encode(tc.name))
+                        out.push(", \"arguments\": ")
+                        out.push(safe_tool_args_json(tc.arguments_json))
+                        out.push("}\n</tool_call>")
+                        ci += 1u64
+                    }
+                }
+                out.push("<|role_end|>")
+            } else {
+                out.push("<role>HUMAN</role>")
+                out.push(body)
+                out.push("<|role_end|>")
+            }
+        },
     }
     out
 }
@@ -1122,7 +1317,7 @@ priv fn render_generation_suffix(family: ChatTemplateFamily, opts: ChatRenderOpt
     }
     let eff_think = opts.enable_thinking && !opts.utility_task && opts.reasoning_effort != .None
     match family {
-        .ChatMlQwen | .MiniCpmO => {
+        .ChatMlQwen | .MiniCpmO | .MiMo | .MiniCpm => {
             let base = "<|im_start|>assistant\n"
             let strip_off = base.len().to_u32()
             if eff_think {
@@ -1174,7 +1369,14 @@ priv fn render_generation_suffix(family: ChatTemplateFamily, opts: ChatRenderOpt
             (base, strip_off)
         },
         .MuseGlimmer => {
-            if eff_think { ("to=self<|message|>", 0u32) } else { ("to=user<|message|>", 0u32) }
+            let base = "<|start|>assistant "
+            let strip_off = base.len().to_u32()
+            if eff_think {
+                base.push("to=self<|message|>")
+            } else {
+                base.push("to=user<|message|>")
+            }
+            (base, strip_off)
         },
         .Ernie55 => {
             let base = "<ernie:assistant>"
@@ -1193,7 +1395,7 @@ priv fn render_generation_suffix(family: ChatTemplateFamily, opts: ChatRenderOpt
             let base = "<|assistant|>"
             let strip_off = base.len().to_u32()
             if eff_think {
-                base.push("<think>\n")
+                base.push("<think>")
             } else if opts.utility_task {
                 base.push("<think>\n\n</think>\n")
             }
@@ -1206,6 +1408,26 @@ priv fn render_generation_suffix(family: ChatTemplateFamily, opts: ChatRenderOpt
                 base.push("◁think▷\n")
             } else if opts.utility_task {
                 base.push("◁think▷\n\n◁/think▷\n")
+            }
+            (base, strip_off)
+        },
+        .Hy41 => {
+            let base = "<｜hy_Assistant｜>"
+            let strip_off = base.len().to_u32()
+            if eff_think {
+                base.push("<think:opensource>")
+            } else if opts.utility_task {
+                base.push("<think:opensource>\n\n</think:opensource>\n")
+            }
+            (base, strip_off)
+        },
+        .Ling33 => {
+            let base = "<role>ASSISTANT</role>"
+            let strip_off = base.len().to_u32()
+            if eff_think {
+                base.push("<think>\n")
+            } else if opts.utility_task {
+                base.push("<think>\n\n</think>\n")
             }
             (base, strip_off)
         },
@@ -1255,6 +1477,9 @@ pub struct RenderedChatPrompt {
     pub newly_rendered_turns: u32,
     pub thinking_strip_offset: u32,
     pub boundaries: bloodengine.runtime.CanonicalChatCacheBoundaries,
+    pub turn_end_offsets: Vec<u32> = [],
+    pub turn_roles: Vec<str> = [],
+    pub turn_cumulative_media_counts: Vec<u32> = [],
 }
 
 /// Bounded `O(new_turn)` incremental chat template memo cache backed by cumulative SHA-256 + FNV-1a
@@ -1325,6 +1550,11 @@ priv fn digest_turn_into(
         sha.update(std.bytes.of_str(msg.name))
         fnv = fnv1a_extend(fnv, std.bytes.of_str(msg.name))
     }
+    if !msg.redacted_thinking.is_empty() {
+        sha.update(std.bytes.of_str("REDACT:"))
+        sha.update(std.bytes.of_str(msg.redacted_thinking))
+        fnv = fnv1a_extend(fnv, std.bytes.of_str(msg.redacted_thinking))
+    }
     for tc in msg.tool_calls {
         sha.update(std.bytes.of_str("TC:"))
         sha.update(std.bytes.of_str(tc.id))
@@ -1342,9 +1572,60 @@ priv fn digest_turn_into(
     }
 }
 
+priv fn compute_keep_thinking_flags(folded: [ChatMessage], eff_opts: ChatRenderOptions) -> Vec<bool> {
+    let total_turns = folded.len()
+    let keep_flags: Vec<bool> = Vec.filled(total_turns, false)
+    if eff_opts.preserve_thinking {
+        let idx: u64 = 0u64
+        while idx < total_turns {
+            if folded[idx].role == "assistant" {
+                keep_flags[idx] = true
+            }
+            idx += 1u64
+        }
+    } else if eff_opts.drop_thinking_with_context_count > 0u32 {
+        let rem = eff_opts.drop_thinking_with_context_count
+        let idx = total_turns
+        while idx > 0u64 && rem > 0u32 {
+            idx -= 1u64
+            if folded[idx].role == "assistant" {
+                keep_flags[idx] = true
+                rem -= 1u32
+            }
+        }
+    }
+    keep_flags
+}
+
+/// Deterministically render the exact post-turn conversation prefix (`preamble + folded turns`,
+/// WITHOUT trailing `generation_suffix`) so completed turns saved under `post_reply_key_hex` match
+/// Turn `k+1`'s `pre_final_user_key_hex` byte-for-byte!
+pub fn render_completed_conversation_prefix(
+    family: ChatTemplateFamily,
+    messages: [ChatMessage],
+    tools: [ToolDefSpec],
+    opts: ChatRenderOptions,
+) -> str {
+    let eff_opts = if opts.utility_task {
+        opts.applying_utility_thinking_off()
+    } else {
+        opts
+    }
+    let folded = fold_strict_alternation_messages(family, messages)
+    let tools_json = serialize_tools_preserving_order(tools)
+    let out = render_preamble(family, tools_json, eff_opts)
+    let keep_flags = compute_keep_thinking_flags(folded, eff_opts)
+    let i: u64 = 0u64
+    while i < folded.len() {
+        out.push(render_single_turn(family, folded[i], keep_flags[i]))
+        i += 1u64
+    }
+    out
+}
+
 /// Incrementally render `messages` in `O(new_turn)` using cumulative SHA-256 + FNV-1a prefix memo,
-/// honoring strict alternation (`vmlx#415`), `_vmlx_tool_property_order` (`vmlx-swift#809`),
-/// DeepSeek `drop_thinking_with_context_count` (`APPLE-MACOS-5NQ`), and `CanonicalChatCacheBoundaries`!
+/// honoring strict alternation, declared tool property order, thinking-strip prefix immunity, and
+/// `CanonicalChatCacheBoundaries`!
 pub fn RenderMemoCache.render_incremental(
     mut cache: RenderMemoCache,
     family: ChatTemplateFamily,
@@ -1361,20 +1642,8 @@ pub fn RenderMemoCache.render_incremental(
     let tools_json = serialize_tools_preserving_order(tools)
     let preamble = render_preamble(family, tools_json, eff_opts)
 
-    // Determine which assistant turns keep historical thinking (`APPLE-MACOS-5NQ`)
     let total_turns = folded.len()
-    let keep_flags: Vec<bool> = Vec.filled(total_turns, false)
-    if eff_opts.drop_thinking_with_context_count > 0u32 {
-        let rem = eff_opts.drop_thinking_with_context_count
-        let idx = total_turns
-        while idx > 0u64 && rem > 0u32 {
-            idx -= 1u64
-            if folded[idx].role == "assistant" {
-                keep_flags[idx] = true
-                rem -= 1u32
-            }
-        }
-    }
+    let keep_flags = compute_keep_thinking_flags(folded, eff_opts)
 
     // Compute cumulative per-turn SHA-256 & FNV-1a digests
     let sha = std.crypto.Sha256.new()
@@ -1504,6 +1773,22 @@ pub fn RenderMemoCache.render_incremental(
     let stable_anchor = if stable_end >= 1024u32 { stable_end } else { 0u32 }
     let boundaries = bloodengine.runtime.CanonicalChatCacheBoundaries.compute(turn_ends, stable_anchor, 8u32)
 
+    let roles: Vec<str> = Vec.with_capacity(total_turns)
+    let cum_media: Vec<u32> = Vec.with_capacity(total_turns)
+    let running_media: u32 = 0u32
+    let ri: u64 = 0u64
+    while ri < total_turns {
+        roles.push(folded[ri].role.clone())
+        let m_cnt = if folded[ri].media_count > 0u32 {
+            folded[ri].media_count
+        } else {
+            count_parts_media(folded[ri].parts)
+        }
+        running_media += m_cnt
+        cum_media.push(running_media)
+        ri += 1u64
+    }
+
     RenderedChatPrompt {
         prompt: rendered,
         prefix_sha256_hex: sha256_hex_32(final_sha),
@@ -1512,6 +1797,9 @@ pub fn RenderMemoCache.render_incremental(
         newly_rendered_turns: (total_turns - matched_turns).to_u32(),
         thinking_strip_offset: thinking_strip_off,
         boundaries: boundaries,
+        turn_end_offsets: turn_ends,
+        turn_roles: roles,
+        turn_cumulative_media_counts: cum_media,
     }
 }
 
