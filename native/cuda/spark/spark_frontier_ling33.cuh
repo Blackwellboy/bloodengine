@@ -2228,6 +2228,8 @@ struct Ling33Runtime {
     const int32_t*  bb_graph_ids_ptr[kL33MaxGraphM + 1u][3][kStateVariants]{};
     uint32_t        bb_graph_hits[kL33MaxGraphM + 1u][3][kStateVariants]{};
     bool            bb_graph_ready[kL33MaxGraphM + 1u][3][kStateVariants]{};
+    uint8_t         bb_graph_cert_head[kL33MaxGraphM + 1u][3][kStateVariants]{};
+    uint32_t        graph_scratch_rows = kL33MaxGraphM;
 
     cudaGraph_t     dsp_graphs[kDspMaxGraphK + 1u]{};
     cudaGraphExec_t dsp_execs[kDspMaxGraphK + 1u]{};
@@ -2250,8 +2252,9 @@ struct Ling33Runtime {
                     if (bb_graphs[m][lg][sn]) { cudaGraphDestroy(bb_graphs[m][lg][sn]);    bb_graphs[m][lg][sn] = nullptr; }
                     bb_graph_launches[m][lg][sn] = 0u;
                     bb_graph_ids_ptr[m][lg][sn]  = nullptr;
-                    bb_graph_hits[m][lg][sn]     = 0u;
-                    bb_graph_ready[m][lg][sn]    = false;
+                    bb_graph_hits[m][lg][sn]      = 0u;
+                    bb_graph_ready[m][lg][sn]     = false;
+                    bb_graph_cert_head[m][lg][sn] = 0u;
                 }
             }
         }
@@ -2437,6 +2440,8 @@ struct Ling33Runtime {
         const size_t need_lg = static_cast<size_t>(std::max<uint32_t>(mg, e->alloc_m_rows)) *
                                std::max<uint32_t>(moe_num_experts, dsp_num_experts);
         if (need_lg > e->moe_grp_logits_cap) {
+            destroy_bb_graphs();
+            destroy_dsp_graphs();
             if (e->d_moe_grp_logits) cudaFree(e->d_moe_grp_logits);
             if (cudaMalloc(&e->d_moe_grp_logits, need_lg * sizeof(float)) != cudaSuccess) {
                 e->d_moe_grp_logits = nullptr;
@@ -2565,6 +2570,8 @@ struct Ling33Runtime {
 
         const size_t need_lg = static_cast<size_t>(std::max<uint32_t>(M, e->alloc_m_rows)) * moe_num_experts;
         if (need_lg > e->moe_grp_logits_cap) {
+            destroy_bb_graphs();
+            destroy_dsp_graphs();
             if (e->d_moe_grp_logits) cudaFree(e->d_moe_grp_logits);
             if (cudaMalloc(&e->d_moe_grp_logits, need_lg * sizeof(float)) != cudaSuccess) {
                 e->d_moe_grp_logits = nullptr;
@@ -5182,6 +5189,17 @@ struct Ling33Runtime {
     {
         using namespace bloodengine::spark::ling33_rt;
         if (!e || !loaded || !d_ids || M == 0u) return false;
+        if (M > graph_scratch_rows) {
+            destroy_bb_graphs();
+            destroy_dsp_graphs();
+            destroy_dsp_commit_graphs();
+            if (e->graph_ready) {
+                cudaGraphExecDestroy(e->decode_exec);
+                cudaGraphDestroy(e->decode_graph);
+                e->graph_ready = false;
+            }
+            graph_scratch_rows = M;
+        }
         ensure_l33_cert_head(e);
 
         // A miss reuses the verified taps, convolution rings and partial index block.
@@ -5231,13 +5249,16 @@ struct Ling33Runtime {
         if (graph_allowed) {
             const int lg   = all_rows_argmax ? 2 : (compute_logits ? 1 : 0);
             const int snap = (second_bank ? 2 : 0) + (rec_snap ? 1 : 0);
+            const uint8_t cur_ch = (lg > 0 && e->cert_head_ready) ? 1u : 0u;
             constexpr uint32_t min_hits = 1u;
-            if (bb_graph_ready[M][lg][snap] && bb_graph_ids_ptr[M][lg][snap] != d_ids) {
+            if (bb_graph_ready[M][lg][snap] &&
+                (bb_graph_ids_ptr[M][lg][snap] != d_ids || bb_graph_cert_head[M][lg][snap] != cur_ch)) {
                 cudaGraphExecDestroy(bb_execs[M][lg][snap]); bb_execs[M][lg][snap] = nullptr;
                 cudaGraphDestroy(bb_graphs[M][lg][snap]);    bb_graphs[M][lg][snap] = nullptr;
-                bb_graph_ready[M][lg][snap]   = false;
-                bb_graph_hits[M][lg][snap]    = 0u;
-                bb_graph_ids_ptr[M][lg][snap] = nullptr;
+                bb_graph_ready[M][lg][snap]     = false;
+                bb_graph_hits[M][lg][snap]      = 0u;
+                bb_graph_ids_ptr[M][lg][snap]   = nullptr;
+                bb_graph_cert_head[M][lg][snap] = 0u;
             }
             if (!bb_graph_ready[M][lg][snap] && bb_graph_hits[M][lg][snap] < min_hits) {
                 if (!prealloc_bb_graph_scratch(e)) {
@@ -5264,8 +5285,9 @@ struct Ling33Runtime {
                         if (cap_ok && cudaGraphInstantiate(&bb_execs[M][lg][snap], g, nullptr, nullptr, 0) == cudaSuccess) {
                             bb_graphs[M][lg][snap]         = g;
                             bb_graph_launches[M][lg][snap] = e->cur_launches - l0;
-                            bb_graph_ids_ptr[M][lg][snap]  = d_ids;
-                            bb_graph_ready[M][lg][snap]    = true;
+                            bb_graph_ids_ptr[M][lg][snap]   = d_ids;
+                            bb_graph_cert_head[M][lg][snap] = cur_ch;
+                            bb_graph_ready[M][lg][snap]     = true;
                         } else {
                             cudaGraphDestroy(g);
                         }

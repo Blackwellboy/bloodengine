@@ -3538,6 +3538,7 @@ struct Ds41Runtime {
         cudaGraphExec_t execs[3]{nullptr, nullptr, nullptr};
         uint32_t        num_segs = 0;
     };
+    uint32_t graph_scratch_rows = 16u;
 
     /* Native 3-Layer DSpark Speculative Drafter Layer & Graph Key */
     struct DsparkLayer {
@@ -8908,6 +8909,15 @@ struct Ds41Runtime {
         using namespace bloodengine::spark::ds41_rt;
 
         if (!loaded || !e || !d_ids || M == 0u) return false;
+        if (M > graph_scratch_rows) {
+            destroy_graphs();
+            if (e->graph_ready) {
+                cudaGraphExecDestroy(e->decode_exec);
+                cudaGraphDestroy(e->decode_graph);
+                e->graph_ready = false;
+            }
+            graph_scratch_rows = M;
+        }
         if (!ensure_scratch(M)) return false;
 
         uint32_t eff_start_pos = start_pos;
@@ -9033,6 +9043,7 @@ struct Ds41Runtime {
                 if (!ensure_jmoe_scratch(M)) return false;
                 const size_t need_mk = static_cast<size_t>(M) * top_k;
                 if (need_mk > moe_cap_ids) {
+                    destroy_graphs();
                     if (moe_sc.d_top_ids) cudaFree(moe_sc.d_top_ids);
                     if (moe_sc.d_top_w)   cudaFree(moe_sc.d_top_w);
                     cudaMalloc(&moe_sc.d_top_ids, need_mk * sizeof(int32_t));
@@ -9111,7 +9122,8 @@ struct Ds41Runtime {
         bool ran_graph = false;
         graph_replayed = false;
         if (want_graph) {
-            const Ds41GraphKey gkey{M, compute_logits ? 1u : 0u, num_segs, index_graph_key(M, meta)};
+            const uint32_t lg_key = !compute_logits ? 0u : (e->cert_head_ready ? 2u : 1u);
+            const Ds41GraphKey gkey{M, lg_key, num_segs, index_graph_key(M, meta)};
             auto it = graphs.find(gkey);
             if (it != graphs.end() && it->second.num_segs == num_segs) {
                 /* Fast Replay Path! */

@@ -56,7 +56,8 @@ void cudaGraphExecDestroy(Graph*) {}
 void cudaGraphDestroy(Graph* g) { delete g; }
 struct be_engine {
     struct { unsigned use_cuda_graph=1; } opts;
-    bool prof_enabled=false, roce=false;
+    bool prof_enabled=false, roce=false, graph_ready=false, cert_head_ready=false;
+    Graph *decode_exec=nullptr, *decode_graph=nullptr;
     int stream=0, cur_launches=0;
 };
 uint64_t l33_host_avail_bytes() { return 0; }
@@ -104,6 +105,7 @@ struct Model {
     bool strata_enabled=false, strata_prefill_dirty=false;
     std::vector<uint32_t> strata_prefill_hist;
     void ensure_l33_cert_head(be_engine*) {}
+    void destroy_dsp_graphs() {}
     float kda_lower_bound=-5;
     uint8_t* d_rec_snap=nullptr;
     size_t rec_snap_bytes=0;
