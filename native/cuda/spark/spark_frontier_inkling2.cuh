@@ -663,6 +663,9 @@ struct Inkling2Runtime {
 
     bool ensure_scratch(uint32_t M) {
         if (M <= scratch_m_cap) return true;
+        /* Recorded steps point to these buffers, and to the expert buffers that grow with the same M. */
+        destroy_graphs();
+        scratch_m_cap = 0u; /* a failed allocation below must not leave the old size behind */
         const uint32_t m_need = std::max<uint32_t>(M, kMaxGraphM);
         auto rf = [](float*& p, size_t elems) -> bool {
             if (p) { cudaFree(p); p = nullptr; }
