@@ -1719,7 +1719,7 @@ priv fn run_native_generate(args: Vec<str>) -> u8 needs {
 
 priv fn dispatch_metal_v2_serve_cmd(
     cmd: bloodengine.serve.LiveEngineCmd,
-) -> bloodengine.serve.LiveEngineReply needs { bloodengine.metal.MetalV2Sys } {
+) -> bloodengine.serve.LiveEngineReply needs { bloodengine.metal.MetalSys, bloodengine.metal.MetalV2Sys } {
     match cmd {
         .IsAvailable { engine_handle } => {
             .Avail { ok: engine_handle != 0u64 && bloodengine.metal.is_metal_v2_loaded() }
@@ -1756,6 +1756,86 @@ priv fn dispatch_metal_v2_serve_cmd(
         },
         .Decode { engine_handle, session_id, req } => {
             let h = bloodengine.metal.MetalEngineV2Handle.from_raw(engine_handle)
+            if req.want_logprobs || req.top_logprobs_k > 0u32 {
+                let sp = bloodengine.metal.BeSampleParams {
+                    struct_size: bloodengine.metal.BE_SAMPLE_PARAMS_STRUCT_SIZE,
+                    abi_version: bloodengine.metal.BLOODENGINE_ABI_V2,
+                    session_id: if session_id == 0u64 { 1u64 } else { session_id },
+                    rng_seed: req.rng_seed,
+                    temperature: req.temperature,
+                    top_p: req.top_p,
+                    top_k: req.top_k,
+                    min_p: req.min_p,
+                    repetition_penalty: req.repetition_penalty,
+                    frequency_penalty: req.frequency_penalty,
+                    presence_penalty: req.presence_penalty,
+                    fsm_bitmask_words: 0u32,
+                    fsm_bitmask_ptr: 0u64,
+                }
+                let top_k_req = if req.top_logprobs_k > bloodengine.metal.BE_TOP_LOGPROBS_MAX {
+                    bloodengine.metal.BE_TOP_LOGPROBS_MAX
+                } else {
+                    req.top_logprobs_k
+                }
+                let top_buf = [bloodengine.metal.BeTopLogprob.empty(); 20]
+                return match try h.decode_next_logprobs(session_id, req.last_token, sp, top_k_req, mut top_buf) {
+                    .Ok(.Some(out)) => {
+                        let tops: Vec<bloodengine.serve.LiveDecodeTopLogprob> = Vec.with_capacity(out.top_count.to_u64())
+                        let ti: u32 = 0u32
+                        while ti < out.top_count && ti < 20u32 {
+                            let te = top_buf[ti.to_u64()]
+                            tops.push(bloodengine.serve.LiveDecodeTopLogprob {
+                                token_id: te.token_id,
+                                logprob: te.logprob,
+                            })
+                            ti += 1u32
+                        }
+                        .Decode {
+                            res: bloodengine.serve.LiveDecodeResult {
+                                ok: true,
+                                tokens: [out.next_token],
+                                stats: bloodengine.serve.LiveStepTelemetry {
+                                    emitted_count: out.stats.emitted_count,
+                                    specdec_accepted: out.stats.specdec_accepted,
+                                    prefix_hit_tokens: out.stats.prefix_hit_tokens,
+                                    status_code: out.stats.status_code,
+                                    ttft_or_step_us: out.stats.ttft_or_step_us,
+                                    phys_footprint_bytes: out.stats.phys_footprint_bytes,
+                                    kv_bytes_resident: out.stats.kv_bytes_resident,
+                                    ssd_read_bytes: out.stats.ssd_read_bytes,
+                                    ssd_write_bytes: out.stats.ssd_write_bytes,
+                                    total_tokens_in_ctx: out.stats.total_tokens_in_ctx,
+                                },
+                                has_fused_logprobs: true,
+                                chosen_logprob: out.chosen_logprob,
+                                top_logprobs: tops,
+                            },
+                        }
+                    },
+                    .Ok(.None) => {
+                        let unsup = bloodengine.serve.LiveStepTelemetry.zero()
+                        unsup.status_code = bloodengine.metal.BE_ERR_UNSUPPORTED
+                        .Decode {
+                            res: bloodengine.serve.LiveDecodeResult {
+                                ok: false,
+                                tokens: [],
+                                stats: unsup,
+                            },
+                        }
+                    },
+                    .Err(_) => {
+                        let err_st = bloodengine.serve.LiveStepTelemetry.zero()
+                        err_st.status_code = -6i32
+                        .Decode {
+                            res: bloodengine.serve.LiveDecodeResult {
+                                ok: false,
+                                tokens: [],
+                                stats: err_st,
+                            },
+                        }
+                    },
+                }
+            }
             let cap = if req.max_out_tokens == 0u32 {
                 1u32
             } else if req.max_out_tokens > 32u32 {
@@ -1914,39 +1994,95 @@ priv fn dispatch_metal_v2_serve_cmd(
                 },
             }
         },
-        .DecodeBatch { engine_handle, session_ids, last_tokens } => {
+        .DecodeBatch { engine_handle, session_ids, last_tokens, slot_params } => {
             let h = bloodengine.metal.MetalEngineV2Handle.from_raw(engine_handle)
             let n = session_ids.len()
             let out_toks: Vec<i32> = Vec.filled(n, 0i32)
-            match try h.decode_batch_v2(session_ids, last_tokens, mut out_toks) {
-                .Ok(.Some(st)) => .DecodeBatch {
-                    res: bloodengine.serve.LiveDecodeBatchResult {
-                        supported: true,
-                        ok: true,
-                        tokens: out_toks,
-                        stats: bloodengine.serve.LiveStepTelemetry {
-                            emitted_count: st.emitted_count,
-                            specdec_accepted: st.specdec_accepted,
-                            prefix_hit_tokens: st.prefix_hit_tokens,
-                            status_code: st.status_code,
-                            ttft_or_step_us: st.ttft_or_step_us,
-                            phys_footprint_bytes: st.phys_footprint_bytes,
-                            kv_bytes_resident: st.kv_bytes_resident,
-                            ssd_read_bytes: st.ssd_read_bytes,
-                            ssd_write_bytes: st.ssd_write_bytes,
-                            total_tokens_in_ctx: st.total_tokens_in_ctx,
+            if !slot_params.is_empty() && slot_params.len() == n {
+                let c_params: Vec<bloodengine.metal.BeSampleParams> = Vec.with_capacity(n)
+                let pi: u64 = 0u64
+                while pi < n {
+                    let sp = slot_params[pi]
+                    c_params.push(bloodengine.metal.BeSampleParams {
+                        struct_size: bloodengine.metal.BE_SAMPLE_PARAMS_STRUCT_SIZE,
+                        abi_version: bloodengine.metal.BLOODENGINE_ABI_V2,
+                        session_id: if sp.session_id == 0u64 { session_ids[pi] } else { sp.session_id },
+                        rng_seed: sp.rng_seed,
+                        temperature: sp.temperature,
+                        top_p: sp.top_p,
+                        top_k: sp.top_k,
+                        min_p: sp.min_p,
+                        repetition_penalty: sp.repetition_penalty,
+                        frequency_penalty: sp.frequency_penalty,
+                        presence_penalty: sp.presence_penalty,
+                        fsm_bitmask_words: 0u32,
+                        fsm_bitmask_ptr: 0u64,
+                    })
+                    pi += 1u64
+                }
+                match try h.decode_batch_sampled_v2(session_ids, last_tokens, c_params, mut out_toks) {
+                    .Ok(.Some(st)) => .DecodeBatch {
+                        res: bloodengine.serve.LiveDecodeBatchResult {
+                            supported: true,
+                            ok: true,
+                            tokens: out_toks,
+                            stats: bloodengine.serve.LiveStepTelemetry {
+                                emitted_count: st.emitted_count,
+                                specdec_accepted: st.specdec_accepted,
+                                prefix_hit_tokens: st.prefix_hit_tokens,
+                                status_code: st.status_code,
+                                ttft_or_step_us: st.ttft_or_step_us,
+                                phys_footprint_bytes: st.phys_footprint_bytes,
+                                kv_bytes_resident: st.kv_bytes_resident,
+                                ssd_read_bytes: st.ssd_read_bytes,
+                                ssd_write_bytes: st.ssd_write_bytes,
+                                total_tokens_in_ctx: st.total_tokens_in_ctx,
+                            },
+                            sampled_supported: true,
                         },
                     },
-                },
-                .Ok(.None) => .DecodeBatch { res: bloodengine.serve.LiveDecodeBatchResult.unsupported() },
-                .Err(_) => .DecodeBatch {
-                    res: bloodengine.serve.LiveDecodeBatchResult {
-                        supported: true,
-                        ok: false,
-                        tokens: [],
-                        stats: bloodengine.serve.LiveStepTelemetry.zero(),
+                    .Ok(.None) => .DecodeBatch { res: bloodengine.serve.LiveDecodeBatchResult.unsupported() },
+                    .Err(_) => .DecodeBatch {
+                        res: bloodengine.serve.LiveDecodeBatchResult {
+                            supported: true,
+                            ok: false,
+                            tokens: [],
+                            stats: bloodengine.serve.LiveStepTelemetry.zero(),
+                            sampled_supported: true,
+                        },
                     },
-                },
+                }
+            } else {
+                match try h.decode_batch_v2(session_ids, last_tokens, mut out_toks) {
+                    .Ok(.Some(st)) => .DecodeBatch {
+                        res: bloodengine.serve.LiveDecodeBatchResult {
+                            supported: true,
+                            ok: true,
+                            tokens: out_toks,
+                            stats: bloodengine.serve.LiveStepTelemetry {
+                                emitted_count: st.emitted_count,
+                                specdec_accepted: st.specdec_accepted,
+                                prefix_hit_tokens: st.prefix_hit_tokens,
+                                status_code: st.status_code,
+                                ttft_or_step_us: st.ttft_or_step_us,
+                                phys_footprint_bytes: st.phys_footprint_bytes,
+                                kv_bytes_resident: st.kv_bytes_resident,
+                                ssd_read_bytes: st.ssd_read_bytes,
+                                ssd_write_bytes: st.ssd_write_bytes,
+                                total_tokens_in_ctx: st.total_tokens_in_ctx,
+                            },
+                        },
+                    },
+                    .Ok(.None) => .DecodeBatch { res: bloodengine.serve.LiveDecodeBatchResult.unsupported() },
+                    .Err(_) => .DecodeBatch {
+                        res: bloodengine.serve.LiveDecodeBatchResult {
+                            supported: true,
+                            ok: false,
+                            tokens: [],
+                            stats: bloodengine.serve.LiveStepTelemetry.zero(),
+                        },
+                    },
+                }
             }
         },
     }
@@ -2862,6 +2998,7 @@ priv fn run_serve_command(args: Vec<str>) -> u8 needs {
                 let nap = bloodengine.metal.acquire_live_app_nap_lease("bloodengine serve live")
                 let fp = bloodengine.metal.query_phys_footprint_bytes()
                 state.attach_live_engine(handle.raw)
+                state.config.prefer_fused_decode_logprobs = true
                 // The engine may keep fewer chats apart than the server can connect; the rest wait their turn.
                 let engine_places = handle.batch_slots()
                 if engine_places > 0u32 {

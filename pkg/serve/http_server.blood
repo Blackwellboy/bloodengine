@@ -185,13 +185,30 @@ pub fn LiveLogitsResult.unsupported() -> LiveLogitsResult {
     }
 }
 
-/// Result of a single-crossing multi-slot batched decode across optional C ABI v2 `be_engine_v2_decode_batch_v2`.
+/// Per-slot GPU sampling parameters for single-crossing mixed greedy + sampled `DecodeBatch`
+/// (`be_engine_v2_decode_batch_sampled_v2`).
+@derive(Copy, Eq, Show)
+pub struct LiveBatchSlotSampleParams {
+    pub session_id: u64,
+    pub rng_seed: u64,
+    pub temperature: f32,
+    pub top_p: f32,
+    pub top_k: u32,
+    pub min_p: f32 = 0.0f32,
+    pub repetition_penalty: f32 = 1.0f32,
+    pub frequency_penalty: f32 = 0.0f32,
+    pub presence_penalty: f32 = 0.0f32,
+}
+
+/// Result of a single-crossing multi-slot batched decode across optional C ABI v2 `be_engine_v2_decode_batch_v2`
+/// or per-slot sampled `be_engine_v2_decode_batch_sampled_v2`.
 @derive(Eq, Show)
 pub struct LiveDecodeBatchResult {
     pub supported: bool,
     pub ok: bool,
     pub tokens: Vec<i32>,
     pub stats: LiveStepTelemetry,
+    pub sampled_supported: bool = false,
 }
 
 pub fn LiveDecodeBatchResult.unsupported() -> LiveDecodeBatchResult {
@@ -200,6 +217,7 @@ pub fn LiveDecodeBatchResult.unsupported() -> LiveDecodeBatchResult {
         ok: false,
         tokens: [],
         stats: LiveStepTelemetry.zero(),
+        sampled_supported: false,
     }
 }
 
@@ -216,7 +234,12 @@ pub enum LiveEngineCmd {
     ResetSession { engine_handle: u64, session_id: u64 },
     PhysFootprint,
     EvalLogits { engine_handle: u64, session_id: u64, token_id: i32, vocab_cap: u32 },
-    DecodeBatch { engine_handle: u64, session_ids: Vec<u64>, last_tokens: Vec<i32> },
+    DecodeBatch {
+        engine_handle: u64,
+        session_ids: Vec<u64>,
+        last_tokens: Vec<i32>,
+        slot_params: Vec<LiveBatchSlotSampleParams>,
+    },
 }
 
 /// Reply envelope returned by a `LiveEngineCmd -> LiveEngineReply` native engine bridge closure.
@@ -249,6 +272,15 @@ pub service LiveInferenceEngine default LiveInferenceEngine.Disabled {
     }
     fn decode_batch(engine_handle: u64, session_ids: [u64], last_tokens: [i32]) -> LiveDecodeBatchResult {
         let _ = (engine_handle, session_ids, last_tokens)
+        LiveDecodeBatchResult.unsupported()
+    }
+    fn decode_batch_sampled(
+        engine_handle: u64,
+        session_ids: [u64],
+        last_tokens: [i32],
+        slot_params: [LiveBatchSlotSampleParams],
+    ) -> LiveDecodeBatchResult {
+        let _ = (engine_handle, session_ids, last_tokens, slot_params)
         LiveDecodeBatchResult.unsupported()
     }
     fn decode_next_logprobs(engine_handle: u64, session_id: u64, req: LiveDecodeStepRequest) -> LiveDecodeResult {
@@ -3836,6 +3868,27 @@ priv fn should_prefer_eval_logits(parsed: ParsedInferenceRequest) -> bool {
         || !vs.logit_bias.is_empty()
 }
 
+/// True when a streaming batch slot requires CPU-only `EvalLogits` sampling
+/// (JSON schema FSM, logprobs, logit_bias, penalties, DRY/XTC/TFS/typical_p).
+/// Slots using only `temperature` / `top_p` / `top_k` / `min_p` / `seed` can run directly on GPU
+/// inside single-crossing per-slot sampled `DecodeBatch`.
+priv fn batch_slot_requires_cpu_eval_logits(parsed: ParsedInferenceRequest) -> bool {
+    let vs = parsed.validated_sampling
+    parsed.compiled_schema.is_some()
+        || parsed.logprobs
+        || parsed.top_logprobs > 0u32
+        || parsed.completion_logprobs > 0u32
+        || parsed.best_of > parsed.n
+        || vs.dry_multiplier > 0.0f32
+        || vs.xtc_probability > 0.0
+        || vs.tfs_z < 1.0
+        || vs.typical_p < 1.0
+        || vs.presence_penalty != 0.0f32
+        || vs.frequency_penalty != 0.0f32
+        || vs.repetition_penalty != 1.0f32
+        || !vs.logit_bias.is_empty()
+}
+
 /// True when the request's logprob/sampling requirements can be satisfied directly on GPU via
 /// C ABI v2 `be_engine_v2_decode_next_logprobs` (`top_logprobs <= 20`, no CPU-only samplers or FSM).
 priv fn can_use_fused_decode_logprobs(parsed: ParsedInferenceRequest, want_top_k: u32) -> bool {
@@ -5785,6 +5838,7 @@ priv fn execute_live_turn_seeded_with(
                 break
             } else {
                 try_fused_logprobs = false
+                try_logits_hook = should_prefer_eval_logits(parsed)
             }
         }
         if !used_logits_step && try_logits_hook {
@@ -8819,8 +8873,12 @@ priv fn service_bridge_cmd(cmd: LiveEngineCmd) -> LiveEngineReply needs { LiveIn
         .EvalLogits { engine_handle, session_id, token_id, vocab_cap } => {
             .Logits { res: LiveInferenceEngine.eval_logits(engine_handle, session_id, token_id, vocab_cap) }
         },
-        .DecodeBatch { engine_handle, session_ids, last_tokens } => {
-            .DecodeBatch { res: LiveInferenceEngine.decode_batch(engine_handle, session_ids, last_tokens) }
+        .DecodeBatch { engine_handle, session_ids, last_tokens, slot_params } => {
+            if !slot_params.is_empty() {
+                .DecodeBatch { res: LiveInferenceEngine.decode_batch_sampled(engine_handle, session_ids, last_tokens, slot_params) }
+            } else {
+                .DecodeBatch { res: LiveInferenceEngine.decode_batch(engine_handle, session_ids, last_tokens) }
+            }
         },
     }
 }
@@ -12505,31 +12563,76 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
         work += decode_peers.len().to_u32()
 
         let batch_live_indices: Vec<u64> = []
-        let batch_sids: Vec<u64> = []
-        let batch_last_toks: Vec<i32> = []
+        let greedy_live_indices: Vec<u64> = []
+        let greedy_sids: Vec<u64> = []
+        let greedy_last_toks: Vec<i32> = []
+        let all_live_indices: Vec<u64> = []
+        let all_sids: Vec<u64> = []
+        let all_last_toks: Vec<i32> = []
+        let all_slot_params: Vec<LiveBatchSlotSampleParams> = []
+        let any_non_greedy = false
+
         for didx in decode_peers {
             if didx < srv.peers.len() && !srv.peers[didx].stream_opt.is_empty() {
                 let rt = srv.peers[didx].stream_opt[0]
-                // The shared step is greedy: a chat with temperature takes its own step, which is told about it.
-                let greedy = rt.parsed.temperature <= 0.0 || rt.parsed.top_k == 1u32
-                if rt.use_live_engine && !rt.try_logits_hook && greedy && rt.has_first_tok && !rt.stopped_early && rt.emitted_tokens < rt.eff_max_tokens {
-                    batch_live_indices.push(didx)
-                    batch_sids.push(rt.session_id)
-                    batch_last_toks.push(rt.last_tok)
+                if rt.use_live_engine && rt.has_first_tok && !rt.stopped_early && rt.emitted_tokens < rt.eff_max_tokens {
+                    let greedy = rt.parsed.temperature <= 0.0 || rt.parsed.top_k == 1u32
+                    if !rt.try_logits_hook && greedy {
+                        greedy_live_indices.push(didx)
+                        greedy_sids.push(rt.session_id)
+                        greedy_last_toks.push(rt.last_tok)
+                    }
+                    if !batch_slot_requires_cpu_eval_logits(rt.parsed) {
+                        if !greedy || rt.parsed.validated_sampling.min_p > 0.0 {
+                            any_non_greedy = true
+                        }
+                        all_live_indices.push(didx)
+                        all_sids.push(rt.session_id)
+                        all_last_toks.push(rt.last_tok)
+                        all_slot_params.push(LiveBatchSlotSampleParams {
+                            session_id: rt.session_id,
+                            rng_seed: rt.parsed.seed + rt.step_idx,
+                            temperature: rt.parsed.temperature,
+                            top_p: rt.parsed.top_p,
+                            top_k: rt.parsed.top_k,
+                            min_p: rt.parsed.validated_sampling.min_p.to_f32(),
+                            repetition_penalty: rt.parsed.repetition_penalty.to_f32(),
+                            frequency_penalty: rt.parsed.frequency_penalty.to_f32(),
+                            presence_penalty: rt.parsed.presence_penalty.to_f32(),
+                        })
+                    }
                 }
             }
         }
 
         let used_single_crossing = false
         let batched_out_tokens: Vec<i32> = []
-        if batch_live_indices.len() >= 2u64 {
+        if any_non_greedy && all_live_indices.len() >= 2u64 {
             match on_engine(.DecodeBatch {
                 engine_handle: state.engine_handle,
-                session_ids: batch_sids,
-                last_tokens: batch_last_toks,
+                session_ids: all_sids,
+                last_tokens: all_last_toks,
+                slot_params: all_slot_params,
             }) {
-                .DecodeBatch { res } if res.supported && res.ok && res.tokens.len() == batch_live_indices.len() => {
+                .DecodeBatch { res } if res.supported && res.ok && res.sampled_supported && res.tokens.len() == all_live_indices.len() => {
                     used_single_crossing = true
+                    batch_live_indices = all_live_indices
+                    batched_out_tokens = res.tokens
+                    srv.single_crossing_batch_steps += 1u64
+                },
+                _ => {},
+            }
+        }
+        if !used_single_crossing && greedy_live_indices.len() >= 2u64 {
+            match on_engine(.DecodeBatch {
+                engine_handle: state.engine_handle,
+                session_ids: greedy_sids,
+                last_tokens: greedy_last_toks,
+                slot_params: [],
+            }) {
+                .DecodeBatch { res } if res.supported && res.ok && res.tokens.len() == greedy_live_indices.len() => {
+                    used_single_crossing = true
+                    batch_live_indices = greedy_live_indices
                     batched_out_tokens = res.tokens
                     srv.single_crossing_batch_steps += 1u64
                 },

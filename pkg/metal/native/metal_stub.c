@@ -190,6 +190,8 @@ typedef int32_t  (*fn_be_v2_reset_session)(be_engine_v2_t *, uint64_t);
 typedef uint64_t (*fn_be_v2_phys_footprint)(void);
 typedef int32_t  (*fn_be_v2_eval_logits)(be_engine_v2_t *, uint64_t, int32_t, float *, uint32_t, uint32_t *, be_session_step_out_v2_t *);
 typedef int32_t  (*fn_be_v2_decode_batch_v2)(be_engine_v2_t *, uint32_t, const uint64_t *, const int32_t *, int32_t *, be_session_step_out_v2_t *);
+typedef int32_t  (*fn_be_v2_decode_batch_sampled_v2)(
+    be_engine_v2_t *, uint32_t, const uint64_t *, const int32_t *, const BeSampleParams *, int32_t *, be_session_step_out_v2_t *);
 typedef uint32_t (*fn_be_v2_batch_slots)(be_engine_v2_t *);
 typedef BeStatus (*fn_be_v2_decode_next_logprobs)(
     BeEngineV2 *, int32_t, const BeSampleParams *, uint32_t, int32_t *, float *, BeTopLogprob *, uint32_t *);
@@ -223,6 +225,7 @@ typedef struct BeStubApi {
     fn_be_v2_phys_footprint v2_phys_footprint;
     fn_be_v2_eval_logits v2_eval_logits;
     fn_be_v2_decode_batch_v2 v2_decode_batch_v2;
+    fn_be_v2_decode_batch_sampled_v2 v2_decode_batch_sampled_v2;
     fn_be_v2_batch_slots v2_batch_slots;
     fn_be_v2_decode_next_logprobs v2_decode_next_logprobs;
     /* Mode 2: Spark v1 adapter */
@@ -251,6 +254,7 @@ typedef struct BeStubHandleSlot {
     fn_be_v2_reset_session v2_reset_session;
     fn_be_v2_eval_logits v2_eval_logits;
     fn_be_v2_decode_batch_v2 v2_decode_batch_v2;
+    fn_be_v2_decode_batch_sampled_v2 v2_decode_batch_sampled_v2;
     fn_be_v2_batch_slots v2_batch_slots;
     fn_be_v2_decode_next_logprobs v2_decode_next_logprobs;
     /* Mode 2 state */
@@ -635,6 +639,7 @@ static int32_t try_bind_stub_lib_locked(const char *path) {
 
     int is_blackwell = contains_icase(path, "blackwell");
     int is_spark = contains_icase(path, "spark");
+    int is_metal = contains_icase(path, "metal");
 
     /* Mode 1: Direct C ABI v2 */
     fn_be_v2_abi_version p_abi = NULL;
@@ -655,12 +660,16 @@ static int32_t try_bind_stub_lib_locked(const char *path) {
         memset(&next_api, 0, sizeof(next_api));
         next_api.lib_handle = h;
         next_api.mode = BE_STUB_MODE_V2;
-        next_api.backend_kind = is_blackwell ? BE_BACKEND_CUDA_BLACKWELL : BE_BACKEND_CUDA_SPARK;
+        next_api.backend_kind = is_blackwell
+            ? BE_BACKEND_CUDA_BLACKWELL
+            : ((is_metal && !is_spark) ? BE_BACKEND_METAL : BE_BACKEND_CUDA_SPARK);
         snprintf(next_api.loaded_path, sizeof(next_api.loaded_path), "%s", path);
         if (is_blackwell) {
             snprintf(next_api.backend_label, sizeof(next_api.backend_label), "%s", "CUDA Blackwell V2");
         } else if (is_spark) {
             snprintf(next_api.backend_label, sizeof(next_api.backend_label), "%s", "CUDA Spark V2");
+        } else if (is_metal) {
+            snprintf(next_api.backend_label, sizeof(next_api.backend_label), "%s", "Metal V2");
         } else {
             snprintf(next_api.backend_label, sizeof(next_api.backend_label), "%s", "Native Engine V2");
         }
@@ -678,6 +687,7 @@ static int32_t try_bind_stub_lib_locked(const char *path) {
         BE_LOAD_SYM(next_api.v2_phys_footprint, h, "be_process_phys_footprint_bytes");
         BE_LOAD_SYM(next_api.v2_eval_logits, h, "be_engine_v2_eval_logits");
         BE_LOAD_SYM(next_api.v2_decode_batch_v2, h, "be_engine_v2_decode_batch_v2");
+        BE_LOAD_SYM(next_api.v2_decode_batch_sampled_v2, h, "be_engine_v2_decode_batch_sampled_v2");
         BE_LOAD_SYM(next_api.v2_batch_slots, h, "be_engine_v2_batch_slots");
         BE_LOAD_SYM(next_api.v2_decode_next_logprobs, h, "be_engine_v2_decode_next_logprobs");
         g_stub_api = next_api;
@@ -977,6 +987,7 @@ uint64_t be_metal_v2_create(
         slot->v2_reset_session = api.v2_reset_session;
         slot->v2_eval_logits = api.v2_eval_logits;
         slot->v2_decode_batch_v2 = api.v2_decode_batch_v2;
+        slot->v2_decode_batch_sampled_v2 = api.v2_decode_batch_sampled_v2;
         slot->v2_batch_slots = api.v2_batch_slots;
         slot->v2_decode_next_logprobs = api.v2_decode_next_logprobs;
     } else if (api.mode == BE_STUB_MODE_V1_ADAPTER) {
@@ -1588,6 +1599,67 @@ int32_t be_metal_v2_decode_batch_v2(
     return rc;
 }
 
+int32_t be_metal_v2_decode_batch_sampled_v2(
+    uint64_t handle,
+    uint32_t slot_count,
+    const uint64_t *session_ids,
+    const int32_t *last_tokens,
+    const BeSampleParams *slot_params,
+    int32_t *out_tokens,
+    be_session_step_out_v2_t *out_stats
+) {
+    if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
+    if (slot_count == 0u || slot_count > 64u || !session_ids || !last_tokens ||
+        !slot_params || !out_tokens) {
+        if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+        return BE_ERR_INVALID_ARG;
+    }
+
+    for (uint32_t i = 0u; i < slot_count; i++) {
+        uint32_t hdr_size = 0u;
+        uint32_t hdr_ver = 0u;
+        const uint8_t *raw = (const uint8_t *)&slot_params[i];
+        memcpy(&hdr_size, raw, sizeof(hdr_size));
+        memcpy(&hdr_ver, raw + sizeof(hdr_size), sizeof(hdr_ver));
+        if ((hdr_size != 0u || hdr_ver != 0u) &&
+            (hdr_size != (uint32_t)sizeof(BeSampleParams) || hdr_ver != BLOODENGINE_ABI_VERSION_V2)) {
+            if (out_stats) out_stats->status_code = BE_ERR_ABI_MISMATCH;
+            return BE_ERR_ABI_MISMATCH;
+        }
+    }
+
+    BeStubHandleSlot *slot = acquire_slot(handle);
+    if (!slot) {
+        if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+        return BE_ERR_INVALID_ARG;
+    }
+
+    int32_t rc = BE_ERR_UNSUPPORTED;
+    if (slot->mode == BE_STUB_MODE_V2 && slot->v2_decode_batch_sampled_v2) {
+        BeSampleParams local_params[64];
+        for (uint32_t i = 0u; i < slot_count; i++) {
+            local_params[i] = slot_params[i];
+            if (local_params[i].struct_size == 0u && local_params[i].abi_version == 0u) {
+                local_params[i].struct_size = (uint32_t)sizeof(BeSampleParams);
+                local_params[i].abi_version = BLOODENGINE_ABI_VERSION_V2;
+            }
+            if (local_params[i].session_id == 0ULL) {
+                local_params[i].session_id = (session_ids[i] != 0ULL) ? session_ids[i] : 1ULL;
+            }
+        }
+        rc = slot->v2_decode_batch_sampled_v2(
+            slot->v2_eng, slot_count, session_ids, last_tokens, local_params, out_tokens, out_stats);
+        if (out_stats && out_stats->phys_footprint_bytes == 0ULL) {
+            out_stats->phys_footprint_bytes = be_metal_phys_footprint_bytes();
+        }
+    } else if (out_stats) {
+        out_stats->status_code = BE_ERR_UNSUPPORTED;
+    }
+
+    release_slot(slot);
+    return rc;
+}
+
 uint32_t be_metal_v2_batch_slots(uint64_t handle) {
     BeStubHandleSlot *slot = acquire_slot(handle);
     if (!slot) return 0u;
@@ -1826,6 +1898,20 @@ int32_t be_metal_v2_decode_batch_v2(
     be_session_step_out_v2_t *out_stats
 ) {
     (void)handle; (void)slot_count; (void)session_ids; (void)last_tokens; (void)out_tokens;
+    if (out_stats) { memset(out_stats, 0, sizeof(*out_stats)); out_stats->status_code = BE_ERR_UNSUPPORTED; }
+    return BE_ERR_UNSUPPORTED;
+}
+
+int32_t be_metal_v2_decode_batch_sampled_v2(
+    uint64_t handle,
+    uint32_t slot_count,
+    const uint64_t *session_ids,
+    const int32_t *last_tokens,
+    const BeSampleParams *slot_params,
+    int32_t *out_tokens,
+    be_session_step_out_v2_t *out_stats
+) {
+    (void)handle; (void)slot_count; (void)session_ids; (void)last_tokens; (void)slot_params; (void)out_tokens;
     if (out_stats) { memset(out_stats, 0, sizeof(*out_stats)); out_stats->status_code = BE_ERR_UNSUPPORTED; }
     return BE_ERR_UNSUPPORTED;
 }

@@ -2010,6 +2010,8 @@ typedef int32_t  (*fn_be_v2_reset_session)(be_engine_v2_t *, uint64_t);
 typedef uint64_t (*fn_be_v2_phys_footprint)(void);
 typedef int32_t  (*fn_be_v2_eval_logits)(be_engine_v2_t *, uint64_t, int32_t, float *, uint32_t, uint32_t *, be_session_step_out_v2_t *);
 typedef int32_t  (*fn_be_v2_decode_batch_v2)(be_engine_v2_t *, uint32_t, const uint64_t *, const int32_t *, int32_t *, be_session_step_out_v2_t *);
+typedef int32_t  (*fn_be_v2_decode_batch_sampled_v2)(
+    be_engine_v2_t *, uint32_t, const uint64_t *, const int32_t *, const BeSampleParams *, int32_t *, be_session_step_out_v2_t *);
 typedef uint32_t (*fn_be_v2_batch_slots)(be_engine_v2_t *);
 typedef BeStatus (*fn_be_v2_decode_next_logprobs)(
     BeEngineV2 *, int32_t, const BeSampleParams *, uint32_t, int32_t *, float *, BeTopLogprob *, uint32_t *);
@@ -2037,6 +2039,7 @@ typedef struct BeMetalV2Api {
     fn_be_v2_phys_footprint phys_footprint;
     fn_be_v2_eval_logits eval_logits;
     fn_be_v2_decode_batch_v2 decode_batch_v2;
+    fn_be_v2_decode_batch_sampled_v2 decode_batch_sampled_v2;
     fn_be_v2_batch_slots batch_slots;
     fn_be_v2_decode_next_logprobs decode_next_logprobs;
 } BeMetalV2Api;
@@ -2088,6 +2091,8 @@ static int32_t try_bind_v2_dylib_locked(const char *path) {
     g_v2_api.phys_footprint = (fn_be_v2_phys_footprint)dlsym(h, "be_process_phys_footprint_bytes");
     g_v2_api.eval_logits = (fn_be_v2_eval_logits)dlsym(h, "be_engine_v2_eval_logits");
     g_v2_api.decode_batch_v2 = (fn_be_v2_decode_batch_v2)dlsym(h, "be_engine_v2_decode_batch_v2");
+    g_v2_api.decode_batch_sampled_v2 =
+        (fn_be_v2_decode_batch_sampled_v2)dlsym(h, "be_engine_v2_decode_batch_sampled_v2");
     g_v2_api.batch_slots = (fn_be_v2_batch_slots)dlsym(h, "be_engine_v2_batch_slots");
     g_v2_api.decode_next_logprobs =
         (fn_be_v2_decode_next_logprobs)dlsym(h, "be_engine_v2_decode_next_logprobs");
@@ -2514,6 +2519,68 @@ int32_t be_metal_v2_decode_batch_v2(
     }
 
     int32_t rc = fn(eng, slot_count, session_ids, last_tokens, out_tokens, out_stats);
+    if (out_stats && out_stats->phys_footprint_bytes == 0ULL) {
+        out_stats->phys_footprint_bytes = be_metal_phys_footprint_bytes();
+    }
+    return rc;
+}
+
+int32_t be_metal_v2_decode_batch_sampled_v2(
+    uint64_t handle,
+    uint32_t slot_count,
+    const uint64_t *session_ids,
+    const int32_t *last_tokens,
+    const BeSampleParams *slot_params,
+    int32_t *out_tokens,
+    be_session_step_out_v2_t *out_stats
+) {
+    if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
+    if (slot_count == 0u || slot_count > 64u || !session_ids || !last_tokens ||
+        !slot_params || !out_tokens) {
+        if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+        return BE_ERR_INVALID_ARG;
+    }
+
+    for (uint32_t i = 0u; i < slot_count; i++) {
+        uint32_t hdr_size = 0u;
+        uint32_t hdr_ver = 0u;
+        const uint8_t *raw = (const uint8_t *)&slot_params[i];
+        memcpy(&hdr_size, raw, sizeof(hdr_size));
+        memcpy(&hdr_ver, raw + sizeof(hdr_size), sizeof(hdr_ver));
+        if ((hdr_size != 0u || hdr_ver != 0u) &&
+            (hdr_size != (uint32_t)sizeof(BeSampleParams) || hdr_ver != BLOODENGINE_ABI_VERSION_V2)) {
+            if (out_stats) out_stats->status_code = BE_ERR_ABI_MISMATCH;
+            return BE_ERR_ABI_MISMATCH;
+        }
+    }
+
+    pthread_mutex_lock(&g_v2_lock);
+    be_engine_v2_t *eng = lookup_v2_handle_locked(handle);
+    fn_be_v2_decode_batch_sampled_v2 fn = g_v2_api.decode_batch_sampled_v2;
+    pthread_mutex_unlock(&g_v2_lock);
+
+    if (!eng) {
+        if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+        return BE_ERR_INVALID_ARG;
+    }
+    if (!fn) {
+        if (out_stats) out_stats->status_code = BE_ERR_UNSUPPORTED;
+        return BE_ERR_UNSUPPORTED;
+    }
+
+    BeSampleParams local_params[64];
+    for (uint32_t i = 0u; i < slot_count; i++) {
+        local_params[i] = slot_params[i];
+        if (local_params[i].struct_size == 0u && local_params[i].abi_version == 0u) {
+            local_params[i].struct_size = (uint32_t)sizeof(BeSampleParams);
+            local_params[i].abi_version = BLOODENGINE_ABI_VERSION_V2;
+        }
+        if (local_params[i].session_id == 0ULL) {
+            local_params[i].session_id = (session_ids[i] != 0ULL) ? session_ids[i] : 1ULL;
+        }
+    }
+
+    int32_t rc = fn(eng, slot_count, session_ids, last_tokens, local_params, out_tokens, out_stats);
     if (out_stats && out_stats->phys_footprint_bytes == 0ULL) {
         out_stats->phys_footprint_bytes = be_metal_phys_footprint_bytes();
     }

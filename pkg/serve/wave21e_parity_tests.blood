@@ -1382,7 +1382,10 @@ priv fn w21e_three_chats(temperature: str) -> (u32, u32) needs { std.sys.Net } f
                 if req.temperature > 0.0 { warm += 1u32 }
                 .Decode { res: LiveDecodeResult { ok: true, tokens: [3i32], stats: LiveStepTelemetry.zero() } }
             },
-            .DecodeBatch { last_tokens, .. } => {
+            .DecodeBatch { last_tokens, slot_params, .. } => {
+                if !slot_params.is_empty() {
+                    return .DecodeBatch { res: LiveDecodeBatchResult.unsupported() }
+                }
                 shared += 1u32
                 .DecodeBatch { res: LiveDecodeBatchResult { supported: true, ok: true, tokens: Vec.filled(last_tokens.len(), 3i32), stats: LiveStepTelemetry.zero() } }
             },
@@ -1407,4 +1410,331 @@ test "chats with temperature do not take the shared greedy step" {
         assert shared_warm == 0u32
         assert warm >= 15u32
     }
+}
+
+test "w24b_mixed_greedy_and_sampled_chats_batch_into_single_sampled_step" {
+    provide { std.sys.Net.Live } {
+        let tok_json: [u8] = "{\"model\":{\"type\":\"BPE\",\"unk_token\":\"<unk>\",\"ignore_merges\":false,\"vocab\":{\"<unk>\":0,\"hi\":1,\"A\":2,\"B\":3,\"C\":4},\"merges\":[]},\"added_tokens\":[{\"id\":99,\"content\":\"<|im_end|>\",\"special\":true}],\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false},\"decoder\":{\"type\":\"ByteLevel\"}}"
+        let .Ok(tok) = parse_tokenizer_json(tok_json) else { assert false; return }
+        let st = HttpServerState.new(HttpServerConfig {
+            host: "127.0.0.1",
+            port: 0u16,
+            model_id: "w24b-sampled-batch",
+            model_arch: "qwen3",
+            prefix_cache_mode: "off",
+            max_batch_slots: 16u32,
+        })
+        st.attach_tokenizer(move tok)
+        st.attach_live_engine(2402u64)
+        let srv = ConcurrentBatchServerLoop.bind(st.config)?
+        let client_fds = Vec.new_linear<std.os.Fd>()
+
+        // Admit 3 concurrent chats: 1 greedy (T=0) + 2 distinct sampled chats (T>0, top_p, top_k, min_p, seed).
+        let bodies: [str; 3] = [
+            "{\"model\":\"w24b-sampled-batch\",\"prompt\":\"hi\",\"enable_thinking\":false,\"stream\":true,\"max_tokens\":8,\"temperature\":0.0,\"seed\":101}",
+            "{\"model\":\"w24b-sampled-batch\",\"prompt\":\"hi\",\"enable_thinking\":false,\"stream\":true,\"max_tokens\":8,\"temperature\":0.7,\"top_p\":0.9,\"top_k\":40,\"min_p\":0.05,\"seed\":202}",
+            "{\"model\":\"w24b-sampled-batch\",\"prompt\":\"hi\",\"enable_thinking\":false,\"stream\":true,\"max_tokens\":8,\"temperature\":1.1,\"top_p\":0.95,\"top_k\":0,\"min_p\":0.02,\"seed\":303}",
+        ]
+        for body in bodies {
+            let c = std.sys.Net.connect(std.sys.SocketAddr.localhost(srv.bound_port), .None) catch {
+                e => {
+                    client_fds.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+                    srv.close()
+                    fail e
+                }
+            }
+            let wire = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n${body}"
+            let _ = try std.sys.Net.send(c, std.bytes.of_str(wire))
+            std.Vec.push_linear(mut client_fds, move c)
+        }
+
+        let sampled_batch_calls: u32 = 0u32
+        let greedy_batch_calls: u32 = 0u32
+        let lone_decode_while_batched: u32 = 0u32
+        let live_prefilled: u32 = 0u32
+        let saw_all_three_together = false
+        let saw_distinct_params = false
+        let resets: u32 = 0u32
+        let spins: u32 = 0u32
+        while spins < 800u32 && (resets < 3u32 || srv.active_batch_slots() > 0u32) {
+            let _ = srv.poll_and_step(mut st, |cmd| match cmd {
+                .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2402u64 },
+                .Prefill { .. } => {
+                    live_prefilled += 1u32
+                    .Prefill { res: LivePrefillResult { ok: true, first_token: 2i32, stats: LiveStepTelemetry.zero() } }
+                },
+                .Decode { .. } => {
+                    if live_prefilled >= 2u32 {
+                        lone_decode_while_batched += 1u32
+                    }
+                    .Decode { res: LiveDecodeResult { ok: true, tokens: [3i32], stats: LiveStepTelemetry.zero() } }
+                },
+                .DecodeBatch { last_tokens, slot_params, .. } => {
+                    if !slot_params.is_empty() {
+                        sampled_batch_calls += 1u32
+                        if slot_params.len() == 3u64 {
+                            saw_all_three_together = true
+                            let saw_g = false
+                            let saw_s1 = false
+                            let saw_s2 = false
+                            for sp in slot_params {
+                                if sp.temperature <= 0.0f32 && sp.rng_seed >= 101u64 && sp.rng_seed < 120u64 {
+                                    saw_g = true
+                                }
+                                if sp.temperature > 0.65f32 && sp.temperature < 0.75f32
+                                    && sp.top_p > 0.85f32 && sp.top_p < 0.95f32
+                                    && sp.top_k == 40u32
+                                    && sp.min_p > 0.04f32 && sp.min_p < 0.06f32
+                                    && sp.rng_seed >= 202u64 && sp.rng_seed < 220u64
+                                {
+                                    saw_s1 = true
+                                }
+                                if sp.temperature > 1.05f32 && sp.temperature < 1.15f32
+                                    && sp.top_p > 0.94f32 && sp.top_p < 0.96f32
+                                    && sp.top_k == 0u32
+                                    && sp.min_p > 0.015f32 && sp.min_p < 0.025f32
+                                    && sp.rng_seed >= 303u64 && sp.rng_seed < 320u64
+                                {
+                                    saw_s2 = true
+                                }
+                            }
+                            if saw_g && saw_s1 && saw_s2 {
+                                saw_distinct_params = true
+                            }
+                        }
+                        let outs: Vec<i32> = Vec.with_capacity(last_tokens.len())
+                        for sp in slot_params {
+                            outs.push(if sp.temperature <= 0.0f32 { 3i32 } else { 4i32 })
+                        }
+                        return .DecodeBatch {
+                            res: LiveDecodeBatchResult {
+                                supported: true,
+                                ok: true,
+                                tokens: outs,
+                                stats: LiveStepTelemetry.zero(),
+                                sampled_supported: true,
+                            },
+                        }
+                    }
+                    greedy_batch_calls += 1u32
+                    .DecodeBatch { res: LiveDecodeBatchResult { supported: true, ok: true, tokens: Vec.filled(last_tokens.len(), 3i32), stats: LiveStepTelemetry.zero() } }
+                },
+                .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+                .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+                .ResetSession { .. } => {
+                    if live_prefilled > 0u32 { live_prefilled -= 1u32 }
+                    resets += 1u32
+                    .Reset { code: 0i32 }
+                },
+                .PhysFootprint => .Footprint { bytes: 0u64 },
+                .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+            }, |_| .Unavailable)
+            spins += 1u32
+        }
+        client_fds.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+        srv.close()
+
+        assert resets == 3u32
+        assert sampled_batch_calls >= 1u32
+        assert saw_all_three_together
+        assert saw_distinct_params
+        assert greedy_batch_calls == 0u32
+        assert lone_decode_while_batched == 0u32
+    }
+}
+
+test "w24b_sampled_batch_unsupported_falls_back_to_pr89_greedy_batch_plus_warm_decode" {
+    provide { std.sys.Net.Live } {
+        let tok_json: [u8] = "{\"model\":{\"type\":\"BPE\",\"unk_token\":\"<unk>\",\"ignore_merges\":false,\"vocab\":{\"<unk>\":0,\"hi\":1,\"A\":2,\"B\":3},\"merges\":[]},\"added_tokens\":[{\"id\":99,\"content\":\"<|im_end|>\",\"special\":true}],\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false},\"decoder\":{\"type\":\"ByteLevel\"}}"
+        let .Ok(tok) = parse_tokenizer_json(tok_json) else { assert false; return }
+        let st = HttpServerState.new(HttpServerConfig {
+            host: "127.0.0.1",
+            port: 0u16,
+            model_id: "w24b-fallback-batch",
+            model_arch: "qwen3",
+            prefix_cache_mode: "off",
+            max_batch_slots: 16u32,
+        })
+        st.attach_tokenizer(move tok)
+        st.attach_live_engine(2403u64)
+        let srv = ConcurrentBatchServerLoop.bind(st.config)?
+        let client_fds = Vec.new_linear<std.os.Fd>()
+
+        // 2 greedy chats + 1 warm T>0 chat: when sampled batch returns unsupported,
+        // the 2 greedy chats MUST still share greedy DecodeBatch while the warm chat uses per-slot Decode!
+        let bodies: [str; 3] = [
+            "{\"model\":\"w24b-fallback-batch\",\"prompt\":\"hi\",\"enable_thinking\":false,\"stream\":true,\"max_tokens\":6,\"temperature\":0.0}",
+            "{\"model\":\"w24b-fallback-batch\",\"prompt\":\"hi\",\"enable_thinking\":false,\"stream\":true,\"max_tokens\":6,\"temperature\":0.0}",
+            "{\"model\":\"w24b-fallback-batch\",\"prompt\":\"hi\",\"enable_thinking\":false,\"stream\":true,\"max_tokens\":6,\"temperature\":0.7,\"top_p\":0.9}",
+        ]
+        for body in bodies {
+            let c = std.sys.Net.connect(std.sys.SocketAddr.localhost(srv.bound_port), .None) catch {
+                e => {
+                    client_fds.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+                    srv.close()
+                    fail e
+                }
+            }
+            let wire = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n${body}"
+            let _ = try std.sys.Net.send(c, std.bytes.of_str(wire))
+            std.Vec.push_linear(mut client_fds, move c)
+        }
+
+        let sampled_attempts: u32 = 0u32
+        let greedy_batch_calls: u32 = 0u32
+        let max_greedy_batch: u64 = 0u64
+        let warm_decode_calls: u32 = 0u32
+        let resets: u32 = 0u32
+        let spins: u32 = 0u32
+        while spins < 800u32 && (resets < 3u32 || srv.active_batch_slots() > 0u32) {
+            let _ = srv.poll_and_step(mut st, |cmd| match cmd {
+                .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2403u64 },
+                .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 2i32, stats: LiveStepTelemetry.zero() } },
+                .Decode { req, .. } => {
+                    if req.temperature > 0.0f32 { warm_decode_calls += 1u32 }
+                    .Decode { res: LiveDecodeResult { ok: true, tokens: [3i32], stats: LiveStepTelemetry.zero() } }
+                },
+                .DecodeBatch { last_tokens, slot_params, .. } => {
+                    if !slot_params.is_empty() {
+                        sampled_attempts += 1u32
+                        return .DecodeBatch { res: LiveDecodeBatchResult.unsupported() }
+                    }
+                    greedy_batch_calls += 1u32
+                    if last_tokens.len() > max_greedy_batch { max_greedy_batch = last_tokens.len() }
+                    .DecodeBatch { res: LiveDecodeBatchResult { supported: true, ok: true, tokens: Vec.filled(last_tokens.len(), 3i32), stats: LiveStepTelemetry.zero() } }
+                },
+                .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+                .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+                .ResetSession { .. } => { resets += 1u32; .Reset { code: 0i32 } },
+                .PhysFootprint => .Footprint { bytes: 0u64 },
+                .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+            }, |_| .Unavailable)
+            spins += 1u32
+        }
+        client_fds.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+        srv.close()
+
+        assert resets == 3u32
+        assert sampled_attempts >= 1u32
+        assert greedy_batch_calls >= 1u32
+        assert max_greedy_batch == 2u64
+        assert warm_decode_calls >= 5u32
+    }
+}
+
+test "w24b_metal_fused_decode_next_logprobs_streams_sse_without_eval_logits_and_falls_back" {
+    let tok_json = "{\"version\":\"1.0\",\"model\":{\"type\":\"BPE\",\"vocab\":{\"<eos>\":0,\"Hi\":1,\"!\":2,\"A\":3,\"B\":4},\"merges\":[]},\"added_tokens\":[{\"id\":0,\"content\":\"<eos>\",\"special\":true}]}"
+    let .Ok(tok) = parse_tokenizer_json(std.bytes.of_str(tok_json)) else { assert false; return }
+    let st = HttpServerState.new(HttpServerConfig {
+        model_id: "metal-w24b-model",
+        metal_backend_name: "Apple M5 Max",
+        kv_precision: "Q8_0",
+        prefix_cache_mode: "off",
+        prefer_fused_decode_logprobs: true,
+    })
+    st.attach_tokenizer(move tok)
+    st.attach_live_engine(2404u64)
+
+    let eval_calls: u32 = 0u32
+    let fused_calls: u32 = 0u32
+    let saw_top_k: u32 = 0u32
+    let saw_min_p = false
+    let req = make_test_http_req(
+        .Post,
+        "/v1/chat/completions",
+        "{\"model\":\"metal-w24b-model\",\"prompt\":\"AB\",\"temperature\":0.6,\"top_p\":0.9,\"top_k\":40,\"min_p\":0.05,\"max_tokens\":2,\"stream\":true,\"logprobs\":true,\"top_logprobs\":3}",
+        [],
+        true,
+    )
+    let resp = dispatch_http_request_with(mut st, req) { cmd =>
+        match cmd {
+            .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2404u64 },
+            .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 1i32, stats: LiveStepTelemetry.zero() } },
+            .Decode { req, .. } => {
+                if req.want_logprobs {
+                    fused_calls += 1u32
+                    saw_top_k = req.top_logprobs_k
+                    if req.min_p > 0.04f32 && req.min_p < 0.06f32 { saw_min_p = true }
+                    let tok_id = if fused_calls == 1u32 { 1i32 } else { 2i32 }
+                    let lp = if fused_calls == 1u32 { -0.125f32 } else { -0.25f32 }
+                    return .Decode {
+                        res: LiveDecodeResult {
+                            ok: true,
+                            tokens: [tok_id],
+                            stats: LiveStepTelemetry.zero(),
+                            has_fused_logprobs: true,
+                            chosen_logprob: lp,
+                            top_logprobs: [
+                                LiveDecodeTopLogprob { token_id: 1i32, logprob: -0.125f32 },
+                                LiveDecodeTopLogprob { token_id: 2i32, logprob: -1.75f32 },
+                                LiveDecodeTopLogprob { token_id: 3i32, logprob: -3.25f32 },
+                            ],
+                        },
+                    }
+                }
+                .Decode { res: LiveDecodeResult { ok: false, tokens: [], stats: LiveStepTelemetry.zero() } }
+            },
+            .EvalLogits { .. } => {
+                eval_calls += 1u32
+                .Logits { res: LiveLogitsResult.unsupported() }
+            },
+            .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+            .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+            .ResetSession { .. } => .Reset { code: 0i32 },
+            .PhysFootprint => .Footprint { bytes: 0u64 },
+            .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+        }
+    }
+    let body = std.text.from_utf8_lossy(resp.body)
+    assert resp.status == 200u16 && resp.is_sse
+    assert eval_calls == 0u32
+    assert fused_calls == 2u32 && saw_top_k == 3u32 && saw_min_p
+    assert body.contains("\"content\":\"Hi\"") && body.contains("\"content\":\"!\"")
+    assert body.contains("\"logprobs\":{\"content\":[") && body.contains("\"top_logprobs\":[")
+    assert body.contains("-0.125") && body.contains("-0.25")
+    assert body.contains("data: [DONE]")
+
+    // Verify graceful SSE fallback to EvalLogits when fused DecodeNextLogprobs returns BE_ERR_UNSUPPORTED (-10).
+    let fb_eval_calls: u32 = 0u32
+    let req_fb = make_test_http_req(
+        .Post,
+        "/v1/chat/completions",
+        "{\"model\":\"metal-w24b-model\",\"prompt\":\"AB\",\"temperature\":0.0,\"max_tokens\":2,\"stream\":true,\"logprobs\":true,\"top_logprobs\":2}",
+        [],
+        true,
+    )
+    let resp_fb = dispatch_http_request_with(mut st, req_fb) { cmd =>
+        match cmd {
+            .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2404u64 },
+            .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 1i32, stats: LiveStepTelemetry.zero() } },
+            .Decode { .. } => {
+                let unsup = LiveStepTelemetry.zero()
+                unsup.status_code = -10i32
+                .Decode { res: LiveDecodeResult { ok: false, tokens: [], stats: unsup } }
+            },
+            .EvalLogits { .. } => {
+                fb_eval_calls += 1u32
+                let lg: Vec<f32> = Vec.filled(5u64, -10.0f32)
+                if fb_eval_calls == 1u32 {
+                    lg[1] = 4.0f32
+                    lg[2] = 2.0f32
+                } else {
+                    lg[2] = 5.0f32
+                    lg[1] = 1.0f32
+                }
+                .Logits { res: LiveLogitsResult { supported: true, ok: true, logits: lg, stats: LiveStepTelemetry.zero() } }
+            },
+            .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+            .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+            .ResetSession { .. } => .Reset { code: 0i32 },
+            .PhysFootprint => .Footprint { bytes: 0u64 },
+            .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+        }
+    }
+    let fb_body = std.text.from_utf8_lossy(resp_fb.body)
+    assert resp_fb.status == 200u16 && resp_fb.is_sse
+    assert fb_eval_calls == 2u32
+    assert fb_body.contains("\"content\":\"Hi\"") && fb_body.contains("\"content\":\"!\"")
+    assert fb_body.contains("\"logprobs\":{\"content\":[") && fb_body.contains("\"top_logprobs\":[")
+    assert fb_body.contains("data: [DONE]")
 }

@@ -30,6 +30,7 @@
 #include "metal_nax_int8.h"
 #include "metal_cleanroom_speedups.h"
 #include "metal_longctx_tq4.h"
+#include "metal_certified_sampler.h"
 #include <dirent.h>
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -8362,17 +8363,19 @@ static bool mtl_load_image_rgb(const std::string& path, std::vector<uint8_t>& ou
  * Wave 13C-2 / 13F: Live C ABI v2 Engine Bridge (Single-Source CLI + Shared Library!)
  * ============================================================================ */
 enum BeV2Op : uint32_t {
-    BE_V2_OP_NONE         = 0u,
-    BE_V2_OP_PREFILL      = 1u,
-    BE_V2_OP_DECODE       = 2u,
-    BE_V2_OP_SAVE_PFX     = 3u,
-    BE_V2_OP_LOAD_PFX     = 4u,
-    BE_V2_OP_RESET        = 5u,
-    BE_V2_OP_SUBMIT_STEP  = 6u,
-    BE_V2_OP_AWAIT_STEP   = 7u,
-    BE_V2_OP_SHUTDOWN     = 8u,
-    BE_V2_OP_EVAL_LOGITS  = 9u,
-    BE_V2_OP_DECODE_BATCH = 10u,
+    BE_V2_OP_NONE                 = 0u,
+    BE_V2_OP_PREFILL              = 1u,
+    BE_V2_OP_DECODE               = 2u,
+    BE_V2_OP_SAVE_PFX             = 3u,
+    BE_V2_OP_LOAD_PFX             = 4u,
+    BE_V2_OP_RESET                = 5u,
+    BE_V2_OP_SUBMIT_STEP          = 6u,
+    BE_V2_OP_AWAIT_STEP           = 7u,
+    BE_V2_OP_SHUTDOWN             = 8u,
+    BE_V2_OP_EVAL_LOGITS          = 9u,
+    BE_V2_OP_DECODE_BATCH         = 10u,
+    BE_V2_OP_DECODE_LOGPROBS      = 11u,
+    BE_V2_OP_DECODE_BATCH_SAMPLED = 12u,
 };
 
 struct BeV2ServiceBridge {
@@ -8383,6 +8386,8 @@ struct BeV2ServiceBridge {
 
     bool ready = false;
     int32_t init_rc = 0;
+    std::atomic<uint32_t> reported_batch_slots{1u};
+    std::atomic<bool> supports_cert_sampler_ops{false};
 
     BeV2Op op = BE_V2_OP_NONE;
     bool req_pending = false;
@@ -8409,10 +8414,18 @@ struct BeV2ServiceBridge {
     uint32_t batch_slot_count = 0u;
     const uint64_t* batch_session_ids = nullptr;
     const int32_t* batch_last_tokens = nullptr;
+    const BeSampleParams* batch_slot_params = nullptr;
     int32_t* batch_out_tokens = nullptr;
+    BeSampleParams logprobs_params{};
+    bool has_logprobs_params = false;
+    uint32_t top_logprobs_k = 0u;
+    BeTopLogprob* out_top_logprobs = nullptr;
 
     /* Response outputs */
     int32_t out_first_token = -1;
+    int32_t out_next_token = -1;
+    float out_chosen_logprob = -1000.0f;
+    uint32_t out_top_count = 0u;
     uint32_t out_restored_tokens = 0u;
     uint32_t out_vocab_len = 0u;
     be_session_step_out_v2_t out_stats{};
@@ -29478,6 +29491,19 @@ kernel void be_m5_qmm_nax_64x64(
                 }
             };
 
+            BeMetalCertifiedSampler v2_cert_sampler;
+            auto v2_ensure_cert_sampler = [&]() -> bool {
+                if (v2_cert_sampler.ready) return true;
+                return v2_cert_sampler.init(dev, &aot_cache);
+            };
+            bool v2_has_single_slot_state = false;
+            for (const auto& ly : layers) {
+                if (ly.use_loopcd) { v2_has_single_slot_state = true; break; }
+            }
+            const uint32_t v2_eff_batch_slots = v2_has_single_slot_state ? 1u : std::max<uint32_t>(1u, max_batch);
+            v2_bridge->reported_batch_slots.store(v2_eff_batch_slots, std::memory_order_release);
+            v2_bridge->supports_cert_sampler_ops.store(true, std::memory_order_release);
+
             {
                 std::lock_guard<std::mutex> lk(v2_bridge->mu);
                 v2_bridge->init_rc = 0;
@@ -30236,6 +30262,248 @@ kernel void be_m5_qmm_nax_64x64(
                                     if (sl == 0u) {
                                         if (v2_sess_tokens.size() == (size_t)v2_sess_pos) v2_sess_tokens.push_back(tok_v);
                                         v2_sess_pos = cur_pos;
+                                    }
+                                    v2_logits_row_map.clear();
+                                    v2_logits_row_map[sid] = 0u;
+                                    total_ctx += cur_pos;
+                                }
+                            }
+                            if (rc == BE_OK) {
+                                double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+                                memset(&v2_bridge->out_stats, 0, sizeof(v2_bridge->out_stats));
+                                v2_bridge->out_stats.emitted_count = sc;
+                                v2_bridge->out_stats.status_code = BE_OK;
+                                v2_bridge->out_stats.ttft_or_step_us = us;
+                                v2_bridge->out_stats.phys_footprint_bytes = be_metal_phys_footprint_u64();
+                                v2_bridge->out_stats.kv_bytes_resident = kv_bytes;
+                                v2_bridge->out_stats.total_tokens_in_ctx = total_ctx;
+                            }
+                        }
+                    } else if (cur_op == BE_V2_OP_DECODE_LOGPROBS) {
+                        const uint64_t sid = v2_bridge->session_id;
+                        const int32_t tok_in = v2_bridge->last_token;
+                        const uint32_t want_k = v2_bridge->top_logprobs_k;
+                        v2_bridge->out_next_token = -1;
+                        v2_bridge->out_chosen_logprob = -1000.0f;
+                        v2_bridge->out_top_count = 0u;
+
+                        if (tok_in < 0 || (uint32_t)tok_in >= V || want_k > BE_TOP_LOGPROBS_MAX ||
+                            (want_k > 0u && !v2_bridge->out_top_logprobs)) {
+                            rc = BE_ERR_INVALID_ARG;
+                        } else if (v2_bridge->has_logprobs_params) {
+                            const BeSampleParams& lp = v2_bridge->logprobs_params;
+                            const float eff_rep = (lp.repetition_penalty == 0.0f) ? 1.0f : lp.repetition_penalty;
+                            if (fabsf(eff_rep - 1.0f) > 1e-6f ||
+                                fabsf(lp.frequency_penalty) > 1e-6f ||
+                                fabsf(lp.presence_penalty) > 1e-6f) {
+                                rc = BE_ERR_UNSUPPORTED;
+                            }
+                        }
+                        if (rc == BE_OK && !v2_ensure_cert_sampler()) {
+                            rc = BE_ERR_COMPILE_FAILED;
+                        }
+                        if (rc == BE_OK) {
+                            uint32_t sl = 0u;
+                            uint32_t cur_pos = v2_sess_pos;
+                            auto sit = v2_sessions.find(sid);
+                            if (sit != v2_sessions.end()) {
+                                sl = sit->second.slot_id;
+                                cur_pos = sit->second.pos;
+                            }
+                            if (cur_pos + 1u >= max_seq) {
+                                rc = BE_ERR_INVALID_ARG;
+                            } else {
+                                const uint64_t tok_pos = (uint64_t)cur_pos;
+                                int32_t tok_v = tok_in;
+                                (void)step_multi(&tok_v, 1u, cur_pos, false, nullptr, true,
+                                                 nullptr, nil, 0, nil, 0, false, false, false, false,
+                                                 nullptr, nullptr, nullptr, sl);
+                                if (sl == 0u) {
+                                    if (v2_sess_tokens.size() == (size_t)v2_sess_pos) v2_sess_tokens.push_back(tok_v);
+                                    v2_sess_pos += 1u;
+                                    cur_pos = v2_sess_pos;
+                                    v2_df_ready = false;
+                                } else {
+                                    cur_pos += 1u;
+                                }
+                                if (sit != v2_sessions.end()) {
+                                    sit->second.pos = cur_pos;
+                                    sit->second.tokens.push_back(tok_v);
+                                    sit->second.just_prefilled = false;
+                                } else if (sl == 0u) {
+                                    v2_active_sess = sid;
+                                    v2_slot_owner[0] = sid;
+                                    v2_sessions[sid] = V2SlotState{ 0u, cur_pos, v2_sess_tokens, -1, false };
+                                }
+                                v2_logits_row_map.clear();
+                                v2_logits_row_map[sid] = 0u;
+
+                                int32_t next_tok = -1;
+                                float chosen_lp = -1000.0f;
+                                uint32_t top_cnt = 0u;
+                                const BeSampleParams* p_ptr = v2_bridge->has_logprobs_params ? &v2_bridge->logprobs_params : nullptr;
+                                if (!v2_cert_sampler.sample_with_logprobs(
+                                        queue, b_log, 0u, p_ptr, V, want_k, tok_pos,
+                                        &next_tok, &chosen_lp, v2_bridge->out_top_logprobs, &top_cnt)) {
+                                    rc = BE_ERR_DISPATCH_FAILED;
+                                } else {
+                                    v2_bridge->out_next_token = next_tok;
+                                    v2_bridge->out_chosen_logprob = chosen_lp;
+                                    v2_bridge->out_top_count = top_cnt;
+                                    double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+                                    memset(&v2_bridge->out_stats, 0, sizeof(v2_bridge->out_stats));
+                                    v2_bridge->out_stats.emitted_count = 1u;
+                                    v2_bridge->out_stats.status_code = BE_OK;
+                                    v2_bridge->out_stats.ttft_or_step_us = us;
+                                    v2_bridge->out_stats.phys_footprint_bytes = be_metal_phys_footprint_u64();
+                                    v2_bridge->out_stats.kv_bytes_resident = kv_bytes;
+                                    v2_bridge->out_stats.total_tokens_in_ctx = cur_pos;
+                                }
+                            }
+                        }
+                    } else if (cur_op == BE_V2_OP_DECODE_BATCH_SAMPLED) {
+                        const uint32_t sc = v2_bridge->batch_slot_count;
+                        if (sc == 0u || sc > 64u || !v2_bridge->batch_session_ids ||
+                            !v2_bridge->batch_last_tokens || !v2_bridge->batch_slot_params ||
+                            !v2_bridge->batch_out_tokens) {
+                            rc = BE_ERR_INVALID_ARG;
+                        } else {
+                            uint32_t total_ctx = 0u;
+                            bool any_needs_cert = false;
+                            for (uint32_t i = 0u; i < sc; ++i) {
+                                const int32_t tv = v2_bridge->batch_last_tokens[i];
+                                if (tv < 0 || (uint32_t)tv >= V) {
+                                    rc = BE_ERR_INVALID_ARG;
+                                    break;
+                                }
+                                const BeSampleParams& sp = v2_bridge->batch_slot_params[i];
+                                const float eff_rep = (sp.repetition_penalty == 0.0f) ? 1.0f : sp.repetition_penalty;
+                                if (fabsf(eff_rep - 1.0f) > 1e-6f ||
+                                    fabsf(sp.frequency_penalty) > 1e-6f ||
+                                    fabsf(sp.presence_penalty) > 1e-6f) {
+                                    rc = BE_ERR_UNSUPPORTED;
+                                    break;
+                                }
+                                const bool greedy_i = (sp.temperature <= 0.0f || sp.top_k == 1u);
+                                const bool has_fsm_i = (sp.fsm_bitmask_words > 0u && sp.fsm_bitmask_ptr != 0ULL);
+                                if (!greedy_i || has_fsm_i) any_needs_cert = true;
+                            }
+                            if (rc == BE_OK && any_needs_cert && !v2_ensure_cert_sampler()) {
+                                rc = BE_ERR_COMPILE_FAILED;
+                            }
+                            bool can_ragged = (rc == BE_OK && sc > 1u && max_batch >= sc && sc <= 32u);
+                            if (can_ragged) {
+                                for (uint32_t i = 0u; i < sc; ++i) {
+                                    auto it = v2_sessions.find(v2_bridge->batch_session_ids[i]);
+                                    if (it == v2_sessions.end() || it->second.slot_id >= max_batch || it->second.pos + 1u >= max_seq) {
+                                        can_ragged = false;
+                                        break;
+                                    }
+                                    for (uint32_t j = 0u; j < i; ++j) {
+                                        if (v2_bridge->batch_session_ids[j] == v2_bridge->batch_session_ids[i]) {
+                                            can_ragged = false;
+                                            break;
+                                        }
+                                    }
+                                    if (!can_ragged) break;
+                                }
+                            }
+                            if (rc == BE_OK) {
+                                v2_logits_row_map.clear();
+                            }
+                            if (rc == BE_OK && can_ragged) {
+                                BeBatchRaggedMetaHost bm{};
+                                bm.is_batch = 1u;
+                                bm.B = sc;
+                                bm.slot_stride = max_seq;
+                                for (uint32_t i = 0u; i < sc; ++i) {
+                                    const auto& st = v2_sessions[v2_bridge->batch_session_ids[i]];
+                                    bm.slot_id[i] = st.slot_id;
+                                    bm.pos[i] = st.pos;
+                                }
+                                /* One batched GPU forward pass producing [sc, V] FP32 logits in b_log
+                                 * and exact greedy argmax tokens in batch_out_tokens[0..sc-1]. */
+                                (void)step_multi(v2_bridge->batch_last_tokens, sc, 0u, true, v2_bridge->batch_out_tokens, true,
+                                                 nullptr, nil, 0, nil, 0, false, false, false, false,
+                                                 nullptr, nullptr, &bm, 0u);
+                                for (uint32_t i = 0u; i < sc; ++i) {
+                                    const uint64_t sid = v2_bridge->batch_session_ids[i];
+                                    const BeSampleParams& sp = v2_bridge->batch_slot_params[i];
+                                    const bool greedy_i = (sp.temperature <= 0.0f || sp.top_k == 1u);
+                                    const bool has_fsm_i = (sp.fsm_bitmask_words > 0u && sp.fsm_bitmask_ptr != 0ULL);
+                                    if (!greedy_i || has_fsm_i) {
+                                        BeSampleParams sp_eff = sp;
+                                        if (sp_eff.session_id == 0ULL) {
+                                            sp_eff.session_id = (sid != 0ULL) ? sid : 1ULL;
+                                        }
+                                        int32_t sampled_tok = -1;
+                                        const NSUInteger row_off = (NSUInteger)((size_t)i * (size_t)V * sizeof(float));
+                                        if (!v2_cert_sampler.sample_with_logprobs(
+                                                queue, b_log, row_off, &sp_eff, V, 0u, (uint64_t)bm.pos[i],
+                                                &sampled_tok, nullptr, nullptr, nullptr)) {
+                                            rc = BE_ERR_DISPATCH_FAILED;
+                                            break;
+                                        }
+                                        v2_bridge->batch_out_tokens[i] = sampled_tok;
+                                    }
+                                }
+                                for (uint32_t i = 0u; i < sc; ++i) {
+                                    uint64_t sid = v2_bridge->batch_session_ids[i];
+                                    auto& st = v2_sessions[sid];
+                                    st.tokens.push_back(v2_bridge->batch_last_tokens[i]);
+                                    st.pos += 1u;
+                                    st.just_prefilled = false;
+                                    if (st.slot_id == 0u) {
+                                        v2_sess_pos = st.pos;
+                                        v2_sess_tokens = st.tokens;
+                                        v2_df_ready = false;
+                                    }
+                                    v2_logits_row_map[sid] = i;
+                                    total_ctx += st.pos;
+                                }
+                            } else if (rc == BE_OK) {
+                                for (uint32_t i = 0u; i < sc; ++i) {
+                                    uint64_t sid = v2_bridge->batch_session_ids[i];
+                                    int32_t tok_v = v2_bridge->batch_last_tokens[i];
+                                    auto sit = v2_sessions.find(sid);
+                                    uint32_t sl = (sit != v2_sessions.end()) ? sit->second.slot_id : 0u;
+                                    uint32_t cur_pos = (sit != v2_sessions.end()) ? sit->second.pos : v2_sess_pos;
+                                    if (tok_v < 0 || (uint32_t)tok_v >= V || cur_pos + 1u >= max_seq) {
+                                        rc = BE_ERR_INVALID_ARG;
+                                        break;
+                                    }
+                                    const uint64_t tok_pos = (uint64_t)cur_pos;
+                                    int32_t nt = step_multi(&tok_v, 1u, cur_pos, false, nullptr, true,
+                                                            nullptr, nil, 0, nil, 0, false, false, false, false,
+                                                            nullptr, nullptr, nullptr, sl);
+                                    const BeSampleParams& sp = v2_bridge->batch_slot_params[i];
+                                    const bool greedy_i = (sp.temperature <= 0.0f || sp.top_k == 1u);
+                                    const bool has_fsm_i = (sp.fsm_bitmask_words > 0u && sp.fsm_bitmask_ptr != 0ULL);
+                                    if (!greedy_i || has_fsm_i) {
+                                        BeSampleParams sp_eff = sp;
+                                        if (sp_eff.session_id == 0ULL) {
+                                            sp_eff.session_id = (sid != 0ULL) ? sid : 1ULL;
+                                        }
+                                        int32_t sampled_tok = -1;
+                                        if (!v2_cert_sampler.sample_with_logprobs(
+                                                queue, b_log, 0u, &sp_eff, V, 0u, tok_pos,
+                                                &sampled_tok, nullptr, nullptr, nullptr)) {
+                                            rc = BE_ERR_DISPATCH_FAILED;
+                                            break;
+                                        }
+                                        nt = sampled_tok;
+                                    }
+                                    v2_bridge->batch_out_tokens[i] = nt;
+                                    cur_pos += 1u;
+                                    if (sit != v2_sessions.end()) {
+                                        sit->second.tokens.push_back(tok_v);
+                                        sit->second.pos = cur_pos;
+                                        sit->second.just_prefilled = false;
+                                    }
+                                    if (sl == 0u) {
+                                        if (v2_sess_tokens.size() == (size_t)v2_sess_pos) v2_sess_tokens.push_back(tok_v);
+                                        v2_sess_pos = cur_pos;
+                                        v2_df_ready = false;
                                     }
                                     v2_logits_row_map.clear();
                                     v2_logits_row_map[sid] = 0u;
@@ -32839,6 +33107,88 @@ BE_V2_EXPORT int32_t be_engine_v2_eval_logits(
     return rc;
 }
 
+BE_V2_EXPORT uint32_t be_engine_v2_batch_slots(be_engine_v2_t *engine) {
+    if (!engine) return 0u;
+    return engine->bridge.reported_batch_slots.load(std::memory_order_acquire);
+}
+
+static int32_t be_metal_validate_sample_params_v2(const BeSampleParams* params) {
+    if (!params) return BE_OK;
+    uint32_t hdr_size = 0u;
+    uint32_t hdr_ver = 0u;
+    const auto* raw = reinterpret_cast<const uint8_t*>(params);
+    memcpy(&hdr_size, raw, sizeof(hdr_size));
+    memcpy(&hdr_ver, raw + sizeof(hdr_size), sizeof(hdr_ver));
+    if ((hdr_size != 0u || hdr_ver != 0u) &&
+        (hdr_size != (uint32_t)sizeof(BeSampleParams) || hdr_ver != BLOODENGINE_ABI_VERSION_V2)) {
+        return BE_ERR_ABI_MISMATCH;
+    }
+    if (!std::isfinite(params->temperature) || params->temperature < 0.0f) return BE_ERR_INVALID_ARG;
+    const float eff_top_p = (params->top_p == 0.0f) ? 1.0f : params->top_p;
+    if (!std::isfinite(eff_top_p) || eff_top_p <= 0.0f || eff_top_p > 1.0f) return BE_ERR_INVALID_ARG;
+    if (!std::isfinite(params->min_p) || params->min_p < 0.0f || params->min_p > 1.0f) return BE_ERR_INVALID_ARG;
+    const float eff_rep = (params->repetition_penalty == 0.0f) ? 1.0f : params->repetition_penalty;
+    if (!std::isfinite(eff_rep) || eff_rep < 0.0f) return BE_ERR_INVALID_ARG;
+    if (!std::isfinite(params->frequency_penalty) || !std::isfinite(params->presence_penalty)) return BE_ERR_INVALID_ARG;
+    if (params->fsm_bitmask_words > 0u && params->fsm_bitmask_ptr == 0ULL) return BE_ERR_INVALID_ARG;
+    if (params->fsm_bitmask_words > BE_M_CERT_MAX_FSM_WORDS) return BE_ERR_INVALID_ARG;
+    return BE_OK;
+}
+
+BE_V2_EXPORT BeStatus be_engine_v2_decode_next_logprobs(
+    BeEngineV2*           engine,
+    int32_t               token_id,
+    const BeSampleParams* params,
+    uint32_t              top_logprobs_k,
+    int32_t*              out_next_token,
+    float*                out_chosen_logprob,
+    BeTopLogprob*         out_top_logprobs,
+    uint32_t*             out_top_count)
+{
+    if (out_next_token)     *out_next_token     = -1;
+    if (out_chosen_logprob) *out_chosen_logprob = -1000.0f;
+    if (out_top_count)      *out_top_count      = 0u;
+
+    if (!engine || !out_next_token || token_id < 0 || top_logprobs_k > BE_TOP_LOGPROBS_MAX ||
+        (top_logprobs_k > 0u && !out_top_logprobs)) {
+        return BE_ERR_INVALID_ARG;
+    }
+    const int32_t vrc = be_metal_validate_sample_params_v2(params);
+    if (vrc != BE_OK) return vrc;
+    if (!engine->bridge.supports_cert_sampler_ops.load(std::memory_order_acquire)) {
+        return BE_ERR_UNSUPPORTED;
+    }
+
+    BeSampleParams local_p{};
+    bool has_p = false;
+    uint64_t sid = 1ULL;
+    if (params != nullptr) {
+        local_p = *params;
+        if (local_p.struct_size == 0u && local_p.abi_version == 0u) {
+            local_p.struct_size = (uint32_t)sizeof(BeSampleParams);
+            local_p.abi_version = BLOODENGINE_ABI_VERSION_V2;
+        }
+        if (local_p.session_id == 0ULL) local_p.session_id = 1ULL;
+        sid = local_p.session_id;
+        has_p = true;
+    }
+
+    std::lock_guard<std::mutex> clk(engine->call_mu);
+    engine->bridge.session_id = sid;
+    engine->bridge.last_token = token_id;
+    engine->bridge.logprobs_params = local_p;
+    engine->bridge.has_logprobs_params = has_p;
+    engine->bridge.top_logprobs_k = top_logprobs_k;
+    engine->bridge.out_top_logprobs = out_top_logprobs;
+    int32_t rc = be_v2_dispatch_sync(engine, BE_V2_OP_DECODE_LOGPROBS);
+    if (rc == BE_OK) {
+        *out_next_token = engine->bridge.out_next_token;
+        if (out_chosen_logprob) *out_chosen_logprob = engine->bridge.out_chosen_logprob;
+        if (out_top_count) *out_top_count = engine->bridge.out_top_count;
+    }
+    return rc;
+}
+
 BE_V2_EXPORT int32_t be_engine_v2_decode_batch_v2(
     be_engine_v2_t *engine,
     uint32_t slot_count,
@@ -32856,6 +33206,37 @@ BE_V2_EXPORT int32_t be_engine_v2_decode_batch_v2(
     engine->bridge.batch_last_tokens = last_tokens;
     engine->bridge.batch_out_tokens = out_tokens;
     int32_t rc = be_v2_dispatch_sync(engine, BE_V2_OP_DECODE_BATCH);
+    if (rc == BE_OK && out_stats) *out_stats = engine->bridge.out_stats;
+    return rc;
+}
+
+BE_V2_EXPORT int32_t be_engine_v2_decode_batch_sampled_v2(
+    be_engine_v2_t *engine,
+    uint32_t slot_count,
+    const uint64_t *session_ids,
+    const int32_t *last_tokens,
+    const BeSampleParams *slot_params,
+    int32_t *out_tokens,
+    be_session_step_out_v2_t *out_stats)
+{
+    if (!engine || slot_count == 0u || slot_count > 64u || !session_ids || !last_tokens ||
+        !slot_params || !out_tokens) {
+        return BE_ERR_INVALID_ARG;
+    }
+    for (uint32_t i = 0u; i < slot_count; ++i) {
+        const int32_t vrc = be_metal_validate_sample_params_v2(&slot_params[i]);
+        if (vrc != BE_OK) return vrc;
+    }
+    if (!engine->bridge.supports_cert_sampler_ops.load(std::memory_order_acquire)) {
+        return BE_ERR_UNSUPPORTED;
+    }
+    std::lock_guard<std::mutex> clk(engine->call_mu);
+    engine->bridge.batch_slot_count = slot_count;
+    engine->bridge.batch_session_ids = session_ids;
+    engine->bridge.batch_last_tokens = last_tokens;
+    engine->bridge.batch_slot_params = slot_params;
+    engine->bridge.batch_out_tokens = out_tokens;
+    int32_t rc = be_v2_dispatch_sync(engine, BE_V2_OP_DECODE_BATCH_SAMPLED);
     if (rc == BE_OK && out_stats) *out_stats = engine->bridge.out_stats;
     return rc;
 }

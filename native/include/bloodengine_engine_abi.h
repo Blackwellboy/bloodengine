@@ -518,6 +518,22 @@ int32_t be_engine_v2_decode_batch_v2(
 );
 
 /*
+ * Single-crossing batched multi-slot decode step with per-slot GPU sampling parameters
+ * (`slot_count` in 1..64). Greedy slots (`temperature <= 0.0f || top_k == 1u`) use exact
+ * GPU argmax, while non-greedy slots sample on GPU using `slot_params[s]` in the same
+ * batched forward pass. Callers fall back cleanly on BE_ERR_UNSUPPORTED.
+ */
+int32_t be_engine_v2_decode_batch_sampled_v2(
+    be_engine_v2_t *engine,
+    uint32_t slot_count,
+    const uint64_t *session_ids,
+    const int32_t *last_tokens,
+    const BeSampleParams *slot_params,
+    int32_t *out_tokens,
+    be_session_step_out_v2_t *out_stats
+);
+
+/*
  * How many chats the loaded engine keeps apart at once. A server must not start more replies than this.
  */
 uint32_t be_engine_v2_batch_slots(be_engine_v2_t *engine);
@@ -540,6 +556,16 @@ int32_t be_metal_v2_decode_batch_v2(
     uint32_t slot_count,
     const uint64_t *session_ids,
     const int32_t *last_tokens,
+    int32_t *out_tokens,
+    be_session_step_out_v2_t *out_stats
+);
+
+int32_t be_metal_v2_decode_batch_sampled_v2(
+    uint64_t handle,
+    uint32_t slot_count,
+    const uint64_t *session_ids,
+    const int32_t *last_tokens,
+    const BeSampleParams *slot_params,
     int32_t *out_tokens,
     be_session_step_out_v2_t *out_stats
 );

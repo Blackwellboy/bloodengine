@@ -507,3 +507,99 @@ test "w23d_metal_sample_params_and_decode_next_logprobs_abi" {
         assert bad_hdr_res is .Err(.Internal { code: -3i32 })
     }
 }
+
+test "w24b_decode_batch_sampled_v2_and_batch_slots_abi" {
+    provide { MetalV2Sys } {
+        let null_h = MetalEngineV2Handle.from_raw(0u64)
+        assert null_h.batch_slots() == 0u32
+
+        let sids: [u64; 2] = [1u64, 2u64]
+        let toks: [i32; 2] = [10i32, 20i32]
+        let p0 = BeSampleParams.defaults(1u64)
+        let p1 = BeSampleParams {
+            struct_size: BE_SAMPLE_PARAMS_STRUCT_SIZE,
+            abi_version: BLOODENGINE_ABI_V2,
+            session_id: 2u64,
+            rng_seed: 777u64,
+            temperature: 0.7f32,
+            top_p: 0.9f32,
+            top_k: 40u32,
+            min_p: 0.05f32,
+            repetition_penalty: 1.0f32,
+            frequency_penalty: 0.0f32,
+            presence_penalty: 0.0f32,
+            fsm_bitmask_words: 0u32,
+            fsm_bitmask_ptr: 0u64,
+        }
+        let params: [BeSampleParams; 2] = [p0, p1]
+        let out_toks = [0i32; 2]
+        let stats = BeSessionStepOutV2.zero()
+
+        // Null handle fails closed with InvalidArg / BE_ERR_UNSUPPORTED.
+        let rc_null = MetalV2Sys.v2_decode_batch_sampled_v2(
+            0u64,
+            2u32,
+            sids,
+            toks,
+            params,
+            mut out_toks,
+            mut stats,
+        )
+        assert rc_null == -2i32 || rc_null == BE_ERR_UNSUPPORTED
+
+        let null_res = try null_h.decode_batch_sampled_v2(sids, toks, params, mut out_toks)
+        assert null_res is .Err(.InvalidArg)
+
+        // Bad ABI header in slot 1 fails closed before touching engine handle.
+        let bad_p = BeSampleParams {
+            struct_size: 16u32,
+            abi_version: 99u32,
+            session_id: 2u64,
+            rng_seed: 0u64,
+            temperature: 0.7f32,
+            top_p: 0.9f32,
+            top_k: 40u32,
+            min_p: 0.05f32,
+            repetition_penalty: 1.0f32,
+            frequency_penalty: 0.0f32,
+            presence_penalty: 0.0f32,
+            fsm_bitmask_words: 0u32,
+            fsm_bitmask_ptr: 0u64,
+        }
+        let bad_params: [BeSampleParams; 2] = [p0, bad_p]
+        let rc_abi = MetalV2Sys.v2_decode_batch_sampled_v2(
+            0u64,
+            2u32,
+            sids,
+            toks,
+            bad_params,
+            mut out_toks,
+            mut stats,
+        )
+        assert rc_abi == -3i32 || rc_abi == BE_ERR_UNSUPPORTED
+
+        let fake_h = MetalEngineV2Handle.from_raw(1u64)
+        let bad_hdr_res = try fake_h.decode_batch_sampled_v2(sids, toks, bad_params, mut out_toks)
+        assert bad_hdr_res is .Err(.Internal { code: -3i32 })
+
+        // Negative temperature rejected cleanly before FFI dispatch.
+        let bad_temp = BeSampleParams {
+            struct_size: BE_SAMPLE_PARAMS_STRUCT_SIZE,
+            abi_version: BLOODENGINE_ABI_V2,
+            session_id: 2u64,
+            rng_seed: 0u64,
+            temperature: -0.25f32,
+            top_p: 0.9f32,
+            top_k: 0u32,
+            min_p: 0.0f32,
+            repetition_penalty: 1.0f32,
+            frequency_penalty: 0.0f32,
+            presence_penalty: 0.0f32,
+            fsm_bitmask_words: 0u32,
+            fsm_bitmask_ptr: 0u64,
+        }
+        let bad_temp_params: [BeSampleParams; 2] = [p0, bad_temp]
+        let bad_temp_res = try fake_h.decode_batch_sampled_v2(sids, toks, bad_temp_params, mut out_toks)
+        assert bad_temp_res is .Err(.InvalidArg)
+    }
+}
