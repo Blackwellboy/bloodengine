@@ -7504,55 +7504,84 @@ extern "C" int32_t be_engine_generate(
     /* RAII recurrent state snapshot shared by DFlash2 and N-gram SpecDec (rolls back ShortConv & GDN on draft rejection). */
     struct RecurrentStateGuard {
         bool has_rec = false;
+        bool has_rec_layers = false;
+        bool ok = true;
         uint8_t* d_snap = nullptr;
         ~RecurrentStateGuard() { if (d_snap) cudaFree(d_snap); }
         void init(const be_engine* eng) {
+            has_rec = false;
+            has_rec_layers = false;
+            ok = true;
             size_t rec_bytes = 0;
             for (const auto& L : eng->layers) {
                 if (L.kind == LAYER_SHORTCONV && L.d_sc_state && L.sc_k > 1u) {
                     has_rec = true;
+                    has_rec_layers = true;
                     rec_bytes += static_cast<size_t>(eng->info.hidden_size) * (L.sc_k - 1u) * 4;
                 } else if (L.kind == LAYER_GDN && L.d_gdn_ssm_st) {
                     has_rec = true;
+                    has_rec_layers = true;
                     uint32_t cdim = L.gdn_hk * L.gdn_dk * 2u + L.gdn_hv * L.gdn_dv;
                     if (L.d_gdn_conv_st && L.gdn_conv_k > 1u) rec_bytes += static_cast<size_t>(cdim) * (L.gdn_conv_k - 1u) * 4;
                     rec_bytes += static_cast<size_t>(L.gdn_hv) * L.gdn_dk * L.gdn_dv * 4;
                 }
             }
             if (has_rec && rec_bytes > 0) {
-                if (cudaMalloc(&d_snap, rec_bytes) != cudaSuccess) {
+                if (cudaMalloc(&d_snap, rec_bytes) != cudaSuccess || !d_snap) {
                     d_snap = nullptr;
                     has_rec = false;
+                    ok = false;
                 }
             }
         }
         bool copy(be_engine* eng, bool to_snap) const {
-            if (!d_snap) return true;
-            bool ok = true;
+            if (!d_snap) return !has_rec;
+            bool copied = true;
             size_t off = 0;
             for (auto& L : eng->layers) {
                 if (L.kind == LAYER_SHORTCONV && L.d_sc_state && L.sc_k > 1u) {
                     size_t nb = static_cast<size_t>(eng->info.hidden_size) * (L.sc_k - 1u) * 4;
-                    if (to_snap) ok &= cudaMemcpyAsync(d_snap + off, L.d_sc_state, nb, cudaMemcpyDeviceToDevice, eng->stream) == cudaSuccess;
-                    else         ok &= cudaMemcpyAsync(L.d_sc_state, d_snap + off, nb, cudaMemcpyDeviceToDevice, eng->stream) == cudaSuccess;
+                    if (to_snap) copied &= cudaMemcpyAsync(d_snap + off, L.d_sc_state, nb, cudaMemcpyDeviceToDevice, eng->stream) == cudaSuccess;
+                    else         copied &= cudaMemcpyAsync(L.d_sc_state, d_snap + off, nb, cudaMemcpyDeviceToDevice, eng->stream) == cudaSuccess;
                     off += nb;
                 } else if (L.kind == LAYER_GDN && L.d_gdn_ssm_st) {
                     uint32_t cdim = L.gdn_hk * L.gdn_dk * 2u + L.gdn_hv * L.gdn_dv;
                     if (L.d_gdn_conv_st && L.gdn_conv_k > 1u) {
                         size_t nb = static_cast<size_t>(cdim) * (L.gdn_conv_k - 1u) * 4;
-                        if (to_snap) ok &= cudaMemcpyAsync(d_snap + off, L.d_gdn_conv_st, nb, cudaMemcpyDeviceToDevice, eng->stream) == cudaSuccess;
-                        else         ok &= cudaMemcpyAsync(L.d_gdn_conv_st, d_snap + off, nb, cudaMemcpyDeviceToDevice, eng->stream) == cudaSuccess;
+                        if (to_snap) copied &= cudaMemcpyAsync(d_snap + off, L.d_gdn_conv_st, nb, cudaMemcpyDeviceToDevice, eng->stream) == cudaSuccess;
+                        else         copied &= cudaMemcpyAsync(L.d_gdn_conv_st, d_snap + off, nb, cudaMemcpyDeviceToDevice, eng->stream) == cudaSuccess;
                         off += nb;
                     }
                     size_t sb = static_cast<size_t>(L.gdn_hv) * L.gdn_dk * L.gdn_dv * 4;
-                    if (to_snap) ok &= cudaMemcpyAsync(d_snap + off, L.d_gdn_ssm_st, sb, cudaMemcpyDeviceToDevice, eng->stream) == cudaSuccess;
-                    else         ok &= cudaMemcpyAsync(L.d_gdn_ssm_st, d_snap + off, sb, cudaMemcpyDeviceToDevice, eng->stream) == cudaSuccess;
+                    if (to_snap) copied &= cudaMemcpyAsync(d_snap + off, L.d_gdn_ssm_st, sb, cudaMemcpyDeviceToDevice, eng->stream) == cudaSuccess;
+                    else         copied &= cudaMemcpyAsync(L.d_gdn_ssm_st, d_snap + off, sb, cudaMemcpyDeviceToDevice, eng->stream) == cudaSuccess;
                     off += sb;
                 }
             }
-            return ok;
+            return copied;
         }
     };
+
+    RecurrentStateGuard rec_guard;
+    bool rec_spec_ok = true;
+    const bool want_local_spec = !(can_graph && e->graph_ready) &&
+        (use_df2 || (enable_ngram_spec != 0u && e->frontier_kind == 0u));
+    if (want_local_spec) {
+        rec_guard.init(e);
+        rec_spec_ok = rec_guard.ok;
+        if (!rec_spec_ok) {
+            fprintf(stderr, "Spark: warning: not enough memory for recurrent rollback snapshot; disabling speculation\n");
+        }
+        if (rec_guard.has_rec_layers && e->roce && e->opts.tp_world_size > 1u) {
+            const uint64_t vote[8] = {rec_spec_ok ? 1ULL : 0ULL};
+            int agree = 0;
+            if (be_roce_agree_ctrl_64b(e->roce, vote, &agree) != BE_OK) {
+                *out_len = 0;
+                return BE_ERR_COMM_FAILED;
+            }
+            if (!agree) rec_spec_ok = false;
+        }
+    }
 
     e->prof_reset_phase();
     uint32_t dec_steps = 0;
@@ -7574,11 +7603,9 @@ extern "C" int32_t be_engine_generate(
             out_tokens[gen++] = next_tok;
             ++pos;
         }
-    } else if (use_df2) {
+    } else if (use_df2 && rec_spec_ok) {
         /* Live 5-Layer DFlash2 Block-Diffusion + Prompt-Lookup Hybrid Speculative Decoding
          * with 0-ULP Full-Vocab Target Verification (`--spec 0` == `--spec 1`) & Recurrent State Rollback! */
-        RecurrentStateGuard rec_guard;
-        rec_guard.init(e);
         std::vector<int32_t> draft;
         while (gen < max_new_tokens && pos + 1u < e->opts.max_seq_len) {
             if (e->is_eos(next_tok, eos_token_id)) break;
@@ -7798,6 +7825,7 @@ extern "C" int32_t be_engine_generate(
                     if (!put_tokens(e, verify_in.data(), W)) return BE_ERR_DISPATCH_FAILED;
                     if (!e->hy41_rt->forward_rows(e, e->d_tok_in, verify_in.data(), W, pos, nullptr, false)) return BE_ERR_COMM_FAILED;
                     run_lm_head_argmax(e, e->d_x, W);
+                    if (e->roce_fault) return BE_ERR_COMM_FAILED;
                     int32_t preds[17]{};
                     if (!get_tokens(e, preds, W)) return BE_ERR_DISPATCH_FAILED;
                     ++dec_steps;
@@ -7851,6 +7879,7 @@ extern "C" int32_t be_engine_generate(
                     k_eng_rmsnorm_rows<<<W, 256, 0, e->stream>>>(
                         e->d_x, e->d_final_norm, e->d_norm, W, e->info.hidden_size, e->rms_eps, 0u);
                     run_lm_head_argmax(e, e->d_norm, W);
+                    if (e->roce_fault) return BE_ERR_COMM_FAILED;
                     int32_t preds[17]{};
                     if (!get_tokens(e, preds, W)) return BE_ERR_DISPATCH_FAILED;
                     ++dec_steps;
@@ -7973,6 +8002,7 @@ extern "C" int32_t be_engine_generate(
                     k_eng_rmsnorm_rows<<<W, 256, 0, e->stream>>>(
                         e->d_x, e->d_final_norm, e->d_norm, W, e->info.hidden_size, e->rms_eps, 0u);
                     run_lm_head_argmax(e, e->d_norm, W);
+                    if (e->roce_fault) return BE_ERR_COMM_FAILED;
                     int32_t preds[17]{};
                     if (!get_tokens(e, preds, W)) return BE_ERR_DISPATCH_FAILED;
                     ++dec_steps;
@@ -8011,12 +8041,10 @@ extern "C" int32_t be_engine_generate(
                 }
             }
         }
-    } else if (enable_ngram_spec && e->frontier_kind == 0u) {
+    } else if (enable_ngram_spec && e->frontier_kind == 0u && rec_spec_ok) {
         /* Rule-0 Adaptive O(1) Ring-Hash Self-Speculative Decoding with Single-Pass Shared-X LM-Head Verify & Recurrent Rollback! */
         uint32_t draft_depth = 5, consec_zero = 0;
         std::vector<int32_t> verify_in;
-        RecurrentStateGuard rec_guard;
-        rec_guard.init(e);
 
         auto failed_copy = [&]() -> int32_t {
             e->prof_in_verify = false;
