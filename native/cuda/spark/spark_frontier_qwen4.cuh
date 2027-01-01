@@ -5328,9 +5328,10 @@ struct Qwen4Runtime {
 
         cudaMemcpyAsync(&out_draft_tok, e->d_argmax, sizeof(int32_t), cudaMemcpyDeviceToHost, e->stream);
         cudaStreamSynchronize(e->stream);
+        if (!check_roce_synced(e, "qwen4_mtp_propose_sync")) return false;
         mtp.last_anchor = anchor_tok;
         mtp.last_pos    = mtp_pos;
-        return !e->roce_fault;
+        return true;
     }
 
     /* Snapshot / Restore ALL recurrent state (PLE hist + PLE conv_st + 30x GDN conv_st/ssm_st + QSA indexer pool + MTP cursor) */
@@ -5514,8 +5515,9 @@ struct Qwen4Runtime {
             if (!forward_rows(e, e->d_tok_in, &anchor_tok, 1u, pos, nullptr, true)) return false;
             if (cudaMemcpyAsync(&out_toks[0], e->d_argmax, sizeof(int32_t), cudaMemcpyDeviceToHost, e->stream) != cudaSuccess) return false;
             if (cudaStreamSynchronize(e->stream) != cudaSuccess) return false;
+            if (!check_roce_synced(e, "qwen4_mtp_ar_sync")) return false;
             out_count = 1u;
-            return !e->roce_fault;
+            return true;
         }
 
         if (!snapshot_state(e)) return false;
@@ -5537,7 +5539,7 @@ struct Qwen4Runtime {
         int32_t preds[2] = { 0, 0 };
         if (cudaMemcpyAsync(preds, e->d_argmax, 2u * sizeof(int32_t), cudaMemcpyDeviceToHost, e->stream) != cudaSuccess) return false;
         if (cudaStreamSynchronize(e->stream) != cudaSuccess) return false;
-        if (e->roce_fault) return false;
+        if (!check_roce_synced(e, "qwen4_mtp_verify_sync")) return false;
 
         if (preds[0] == draft_tok) {
             out_toks[0]  = draft_tok;

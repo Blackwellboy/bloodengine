@@ -5729,6 +5729,7 @@ struct Ling33Runtime {
             cudaMemcpyAsync(h_dsp_conf_pin, d_dsp_confs, static_cast<size_t>(n_slots) * sizeof(float), cudaMemcpyDeviceToHost, e->stream);
         }
         cudaStreamSynchronize(e->stream);
+        if (!check_roce_synced(e, "l33_dspark_propose_sync")) return false;
 
         for (uint32_t s = 0u; s < n_slots; ++s) {
             if (s > 0u && dsp_has_conf && dsp_conf_thresh > 0.0f && h_dsp_conf_pin && h_dsp_conf_pin[s] < dsp_conf_thresh) {

@@ -11931,6 +11931,7 @@ extern "C" int32_t be_engine_generate(
                 if (!e->qwen4_rt->generate_mtp_spec(e, next_tok, pos, emitted, n_emit, accepted)) {
                     return e->roce_fault ? BE_ERR_COMM_FAILED : BE_ERR_DISPATCH_FAILED;
                 }
+                if (!check_roce_synced(e, "qwen4_mtp_sync")) return BE_ERR_COMM_FAILED;
                 ++dec_steps;
                 st.spec_draft_tokens += 1u;
                 if (accepted) st.spec_accepted_tokens += 1u;
@@ -11965,6 +11966,7 @@ extern "C" int32_t be_engine_generate(
                     if (e->roce_fault) return BE_ERR_COMM_FAILED;
                     int32_t preds[17]{};
                     if (!get_tokens(e, preds, W)) return BE_ERR_DISPATCH_FAILED;
+                    if (!check_roce_synced(e, "hy41_verify_sync")) return BE_ERR_COMM_FAILED;
                     ++dec_steps;
                     uint32_t acc = 0u;
                     int32_t bonus = preds[0];
@@ -11984,9 +11986,11 @@ extern "C" int32_t be_engine_generate(
                     pos += acc + 1u;
                     next_tok = bonus;
                 } else {
+                    if (!check_roce_synced(e, "hy41_propose_sync")) return BE_ERR_COMM_FAILED;
                     if (!put_tokens(e, &next_tok, 1u)) return BE_ERR_DISPATCH_FAILED;
                     if (!e->hy41_rt->forward_rows(e, e->d_tok_in, &next_tok, 1u, pos, nullptr, true)) return BE_ERR_COMM_FAILED;
                     if (!get_tokens(e, &next_tok, 1u)) return BE_ERR_DISPATCH_FAILED;
+                    if (!check_roce_synced(e, "hy41_ar_sync")) return BE_ERR_COMM_FAILED;
                     ++dec_steps;
                     out_tokens[gen++] = next_tok;
                     history.push_back(next_tok);
@@ -12021,6 +12025,7 @@ extern "C" int32_t be_engine_generate(
                     if (e->roce_fault) return BE_ERR_COMM_FAILED;
                     int32_t preds[17]{};
                     if (!get_tokens(e, preds, W)) return BE_ERR_DISPATCH_FAILED;
+                    if (!check_roce_synced(e, "l33_verify_sync")) return BE_ERR_COMM_FAILED;
                     ++dec_steps;
                     uint32_t acc = 0u;
                     int32_t bonus = preds[0];
@@ -12047,11 +12052,12 @@ extern "C" int32_t be_engine_generate(
                     pos += acc + 1u;
                     next_tok = bonus;
                 } else {
-                    if (e->roce_fault) return BE_ERR_COMM_FAILED;
+                    if (!check_roce_synced(e, "l33_propose_sync")) return BE_ERR_COMM_FAILED;
                     if (!put_tokens(e, &next_tok, 1u)) return BE_ERR_DISPATCH_FAILED;
                     if (!e->ling33_rt->forward_rows(e, e->d_tok_in, &next_tok, 1u, pos, nullptr, true)) return BE_ERR_COMM_FAILED;
                     e->ling33_rt->dspark_commit_taps(e, pos, 1u);
                     if (!get_tokens(e, &next_tok, 1u)) return BE_ERR_DISPATCH_FAILED;
+                    if (!check_roce_synced(e, "l33_ar_sync")) return BE_ERR_COMM_FAILED;
                     ++dec_steps;
                     out_tokens[gen++] = next_tok;
                     history.push_back(next_tok);
@@ -12068,6 +12074,7 @@ extern "C" int32_t be_engine_generate(
                 const uint32_t max_em = std::min(max_new_tokens - gen, e->opts.max_seq_len - 1u - pos);
                 if (!e->ds41_rt->dspark_step(e, next_tok, pos, max_em, eos_token_id, emitted, n_emit, n_draft, n_acc, bonus))
                     return BE_ERR_COMM_FAILED;
+                if (!check_roce_synced(e, "ds41_step_sync")) return BE_ERR_COMM_FAILED;
                 ++dec_steps;
                 st.spec_draft_tokens += n_draft;
                 st.spec_accepted_tokens += n_acc;
@@ -12101,6 +12108,7 @@ extern "C" int32_t be_engine_generate(
                     st.spec_draft_tokens += static_cast<uint32_t>(draft.size());
                     if (!e->glm54_rt->verify_and_commit(e, next_tok, pos, draft, eos_token_id, max_new_tokens - gen, emitted, n_emit, acc, bonus))
                         return BE_ERR_COMM_FAILED;
+                    if (!check_roce_synced(e, "glm54_verify_sync")) return BE_ERR_COMM_FAILED;
                     ++dec_steps;
                     st.spec_accepted_tokens += acc;
                     for (uint32_t j = 0u; j < n_emit && gen < max_new_tokens; ++j) {
@@ -12110,10 +12118,12 @@ extern "C" int32_t be_engine_generate(
                     pos += acc + 1u;
                     next_tok = bonus;
                 } else {
+                    if (!check_roce_synced(e, "glm54_propose_sync")) return BE_ERR_COMM_FAILED;
                     if (!put_tokens(e, &next_tok, 1u)) return BE_ERR_DISPATCH_FAILED;
                     if (!e->glm54_rt->forward_rows(e, e->d_tok_in, &next_tok, 1u, pos, nullptr, true)) return BE_ERR_COMM_FAILED;
                     e->glm54_rt->commit_taps(e, pos, 1u);
                     if (!get_tokens(e, &next_tok, 1u)) return BE_ERR_DISPATCH_FAILED;
+                    if (!check_roce_synced(e, "glm54_ar_sync")) return BE_ERR_COMM_FAILED;
                     ++dec_steps;
                     out_tokens[gen++] = next_tok;
                     history.push_back(next_tok);
@@ -12151,6 +12161,7 @@ extern "C" int32_t be_engine_generate(
                     if (e->roce_fault) return BE_ERR_COMM_FAILED;
                     int32_t preds[17]{};
                     if (!get_tokens(e, preds, W)) return BE_ERR_DISPATCH_FAILED;
+                    if (!check_roce_synced(e, "k31_verify_sync")) return BE_ERR_COMM_FAILED;
                     ++dec_steps;
                     uint32_t acc = 0u;
                     int32_t bonus = preds[0];
@@ -12177,11 +12188,12 @@ extern "C" int32_t be_engine_generate(
                     pos += acc + 1u;
                     next_tok = bonus;
                 } else {
-                    if (e->roce_fault) return BE_ERR_COMM_FAILED;
+                    if (!check_roce_synced(e, "k31_propose_sync")) return BE_ERR_COMM_FAILED;
                     if (!put_tokens(e, &next_tok, 1u)) return BE_ERR_DISPATCH_FAILED;
                     if (!e->kimi31_rt->forward_rows(e, e->d_tok_in, &next_tok, 1u, pos, nullptr, true)) return BE_ERR_COMM_FAILED;
                     e->kimi31_rt->dflash_commit_taps(e, pos, 1u);
                     if (!get_tokens(e, &next_tok, 1u)) return BE_ERR_DISPATCH_FAILED;
+                    if (!check_roce_synced(e, "k31_ar_sync")) return BE_ERR_COMM_FAILED;
                     ++dec_steps;
                     out_tokens[gen++] = next_tok;
                     history.push_back(next_tok);
@@ -13280,6 +13292,7 @@ extern "C" int32_t be_engine_decode_step_greedy(
             if (!e->qwen4_rt->generate_mtp_spec(e, cur_token, pos, emitted, n_emit, accepted)) {
                 return e->roce_fault ? BE_ERR_COMM_FAILED : BE_ERR_DISPATCH_FAILED;
             }
+            if (!check_roce_synced(e, "qwen4_step_sync")) return BE_ERR_COMM_FAILED;
             if (n_emit > max_b) n_emit = max_b;
             if (n_emit > 0u) {
                 for (uint32_t k = 0u; k < n_emit; ++k) {
@@ -13309,6 +13322,7 @@ extern "C" int32_t be_engine_decode_step_greedy(
                 if (e->roce_fault) return BE_ERR_COMM_FAILED;
                 int32_t preds[17]{};
                 if (!get_tokens(e, preds, W)) return BE_ERR_DISPATCH_FAILED;
+                if (!check_roce_synced(e, "hy41_step_verify_sync")) return BE_ERR_COMM_FAILED;
                 uint32_t acc = 0u;
                 uint32_t n_emit = 0u;
                 for (uint32_t j = 0u; j <= kd; ++j) {
@@ -13332,6 +13346,7 @@ extern "C" int32_t be_engine_decode_step_greedy(
             if (!e->hy41_rt->forward_rows(e, e->d_tok_in, &cur_token, 1u, pos, nullptr, true)) return BE_ERR_COMM_FAILED;
             int32_t next_tok = 0;
             if (!get_tokens(e, &next_tok, 1u)) return BE_ERR_DISPATCH_FAILED;
+            if (!check_roce_synced(e, "hy41_step_ar_sync")) return BE_ERR_COMM_FAILED;
             e->step_history.push_back(next_tok);
             out_tokens[0] = next_tok;
             *out_count = 1u;
@@ -13362,6 +13377,7 @@ extern "C" int32_t be_engine_decode_step_greedy(
                 if (e->roce_fault) return BE_ERR_COMM_FAILED;
                 int32_t preds[17]{};
                 if (!get_tokens(e, preds, W)) return BE_ERR_DISPATCH_FAILED;
+                if (!check_roce_synced(e, "l33_step_verify_sync")) return BE_ERR_COMM_FAILED;
                 uint32_t acc = 0u;
                 uint32_t n_emit = 0u;
                 for (uint32_t j = 0u; j <= kd; ++j) {
@@ -13396,6 +13412,7 @@ extern "C" int32_t be_engine_decode_step_greedy(
             e->ling33_rt->dspark_commit_taps(e, pos, 1u);
             int32_t next_tok = 0;
             if (!get_tokens(e, &next_tok, 1u)) return BE_ERR_DISPATCH_FAILED;
+            if (!check_roce_synced(e, "l33_step_ar_sync")) return BE_ERR_COMM_FAILED;
             e->step_history.push_back(next_tok);
             out_tokens[0] = next_tok;
             *out_count = 1u;
@@ -13407,6 +13424,7 @@ extern "C" int32_t be_engine_decode_step_greedy(
             if (!e->ds41_rt->dspark_step(e, cur_token, pos, budget, -1, emitted, n_emit, n_draft, n_acc, bonus)) {
                 return BE_ERR_COMM_FAILED;
             }
+            if (!check_roce_synced(e, "ds41_step_sync")) return BE_ERR_COMM_FAILED;
             if (n_emit > max_b) n_emit = max_b;
             if (n_emit > 0u) {
                 for (uint32_t k = 0u; k < n_emit; ++k) {
@@ -13438,6 +13456,7 @@ extern "C" int32_t be_engine_decode_step_greedy(
                 if (!e->glm54_rt->verify_and_commit(e, cur_token, pos, draft, -1, budget, emitted, n_emit, acc, bonus)) {
                     return BE_ERR_COMM_FAILED;
                 }
+                if (!check_roce_synced(e, "glm54_step_sync")) return BE_ERR_COMM_FAILED;
                 if (n_emit > max_b) n_emit = max_b;
                 for (uint32_t j = 0u; j < n_emit; ++j) {
                     out_tokens[j] = emitted[j];
@@ -13453,6 +13472,7 @@ extern "C" int32_t be_engine_decode_step_greedy(
             e->glm54_rt->commit_taps(e, pos, 1u);
             int32_t next_tok = 0;
             if (!get_tokens(e, &next_tok, 1u)) return BE_ERR_DISPATCH_FAILED;
+            if (!check_roce_synced(e, "glm54_step_ar_sync")) return BE_ERR_COMM_FAILED;
             e->step_history.push_back(next_tok);
             out_tokens[0] = next_tok;
             *out_count = 1u;
@@ -13486,6 +13506,7 @@ extern "C" int32_t be_engine_decode_step_greedy(
                 if (e->roce_fault) return BE_ERR_COMM_FAILED;
                 int32_t preds[17]{};
                 if (!get_tokens(e, preds, W)) return BE_ERR_DISPATCH_FAILED;
+                if (!check_roce_synced(e, "k31_step_verify_sync")) return BE_ERR_COMM_FAILED;
                 uint32_t acc = 0u;
                 uint32_t n_emit = 0u;
                 for (uint32_t j = 0u; j <= kd; ++j) {
@@ -13520,6 +13541,7 @@ extern "C" int32_t be_engine_decode_step_greedy(
             e->kimi31_rt->dflash_commit_taps(e, pos, 1u);
             int32_t next_tok = 0;
             if (!get_tokens(e, &next_tok, 1u)) return BE_ERR_DISPATCH_FAILED;
+            if (!check_roce_synced(e, "k31_step_ar_sync")) return BE_ERR_COMM_FAILED;
             e->step_history.push_back(next_tok);
             out_tokens[0] = next_tok;
             *out_count = 1u;
