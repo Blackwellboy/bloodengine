@@ -4550,11 +4550,30 @@ struct MetalExl3Engine {
     id<MTLComputePipelineState> c_nax_bm128[17][3]     = {};
     id<MTLComputePipelineState> c_nax_sorted_m32[17][3]= {};
     id<MTLComputePipelineState> c_nax_sorted_m64[17][3]= {};
+    uint32_t prewarmed_dense_mask_[17] = {};
     bool has_nax_ = false;
     BeMetalAotLibraryCache *aot_cache_ = nullptr;
     std::unique_ptr<BeMetalAotLibraryCache> owned_aot_;
 
     bool has_nax() const { return has_nax_ && lib_nax != nil; }
+
+    /* Pre-specialize dense EXL3 pipelines for a model's (bits2, variant) at load time
+     * so short-prompt TTFT never pays cold function-constant PSO compilation latency. */
+    void prewarm_dense(uint32_t b2, uint32_t var) {
+        if (b2 < 2u || b2 > 16u || var >= 3u) return;
+        const uint32_t bit = 1u << var;
+        if ((prewarmed_dense_mask_[b2] & bit) != 0u) return;
+        prewarmed_dense_mask_[b2] |= bit;
+        (void)get_fused_fwht_m1(b2, var);
+        (void)get_fused_fwht_m8(b2, var);
+        (void)get_fused_fgu_m1(b2, var);
+        (void)get_m3_h8x8(b2, var);
+        if (has_nax()) {
+            (void)get_nax_bm64(b2, var);
+            (void)get_nax_bm128(b2, var);
+            (void)get_nax_i8(b2, var);
+        }
+    }
 
     id<MTLComputePipelineState> mk_fc_lib(id<MTLLibrary> L, const char *nm, uint32_t b2, uint32_t var) {
         if (!dev || !L) return nil;

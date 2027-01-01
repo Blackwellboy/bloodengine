@@ -699,6 +699,29 @@ kernel void be_m5_deq_gguf_row_i8(
                 }
             }
         }
+    } else if (FC_DEQ_KIND == 19u && p.bits == 41u) {
+        /* GGUF Q1_0 (18 B / 128 weights): 2 B fp16 d + 16 B sign bits -> 119 TOPS M5 NAX! */
+        uint bpr = p.K >> 7u;
+        device const uint8_t *row_b = w + ulong(gn) * bpr * 18ul;
+        float am = 0.0f;
+        for (uint b = lane; b < bpr; b += 32u) {
+            am = max(am, fabs(gf_fp16(uint16_t(gf_rd_u16(row_b + ulong(b) * 18ul, 0u)))));
+        }
+        am = simd_max(am);
+        float inv = (am > 0.0f) ? (127.0f / am) : 0.0f;
+        if (lane == 0u) w_sc[lr] = (am > 0.0f) ? (am * (1.0f / 127.0f)) : 0.0f;
+        device char4 *d4 = (device char4 *)dst;
+        uint b_off = 2u + (lane >> 1u);
+        uint nsh = (lane & 1u) * 4u;
+        for (uint b = 0u; b < bpr; ++b) {
+            device const uint8_t *bp = row_b + ulong(b) * 18ul;
+            float sc = gf_fp16(uint16_t(gf_rd_u16(bp, 0u))) * inv;
+            int8_t pos = int8_t(clamp(int(rint(sc)), -127, 127));
+            int8_t neg = int8_t(clamp(int(rint(-sc)), -127, 127));
+            uint nib = (uint(bp[b_off]) >> nsh) & 15u;
+            d4[b * 32u + lane] = char4((nib & 1u) ? pos : neg, (nib & 2u) ? pos : neg,
+                                       (nib & 4u) ? pos : neg, (nib & 8u) ? pos : neg);
+        }
     } else if (FC_DEQ_KIND == 6u) {
         /* GGUF Q5_0 (22 B / 32 weights) */
         uint bpr = p.K >> 5u;
@@ -2299,6 +2322,54 @@ kernel void be_m_gemv_gguf_q5k_fast(
     }
 }
 
+/* 2g3d. Vectorized 4-Row/SG GGUF Q1_0 (gt=41, 18 B / 128 weights) Decode GEMV (64t, 8 rows/TG, 4x x reuse, GOLD!) */
+kernel void be_m_gemv_gguf_q1_0_fast(
+    device const uint8_t *w [[buffer(0)]],
+    device const float *x [[buffer(1)]],
+    device float *y [[buffer(2)]],
+    constant GfGemvP &p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    uint r0 = (tgid.x * 2u + sg) * 4u, m = tgid.y;
+    if (r0 >= p.N || m >= p.M) return;
+    uint last = min(3u, p.N - 1u - r0);
+    uint bpr = p.K >> 7u;
+    ulong row_bytes = ulong(bpr) * 18ul;
+    device const uint8_t *rb0 = w + ulong(r0) * row_bytes;
+    device const uint8_t *rb1 = w + ulong(r0 + min(1u, last)) * row_bytes;
+    device const uint8_t *rb2 = w + ulong(r0 + min(2u, last)) * row_bytes;
+    device const uint8_t *rb3 = w + ulong(r0 + last) * row_bytes;
+    device const float4 *x4 = (device const float4 *)(x + ulong(m) * p.K);
+    uint b_off = 2u + (lane >> 1u);
+    uint nsh = (lane & 1u) * 4u;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (uint b = 0u; b < bpr; ++b) {
+        float4 xv = x4[b * 32u + lane];
+        #define GF_Q1_0_ROW(RB, ACC) do { \
+            device const uint8_t *bp = (RB) + ulong(b) * 18ul; \
+            float d = gf_fp16(uint16_t(gf_rd_u16(bp, 0u))); \
+            uint nib = (uint(bp[b_off]) >> nsh) & 15u; \
+            float dp = (select(-xv.x, xv.x, (nib & 1u) != 0u) + select(-xv.y, xv.y, (nib & 2u) != 0u)) \
+                     + (select(-xv.z, xv.z, (nib & 4u) != 0u) + select(-xv.w, xv.w, (nib & 8u) != 0u)); \
+            (ACC) = fma(d, dp, (ACC)); \
+        } while (0)
+        GF_Q1_0_ROW(rb0, a0);
+        GF_Q1_0_ROW(rb1, a1);
+        GF_Q1_0_ROW(rb2, a2);
+        GF_Q1_0_ROW(rb3, a3);
+        #undef GF_Q1_0_ROW
+    }
+    a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2); a3 = simd_sum(a3);
+    if (lane == 0u) {
+        y[ulong(m) * p.N + r0] = a0;
+        if (last >= 1u) y[ulong(m) * p.N + r0 + 1u] = a1;
+        if (last >= 2u) y[ulong(m) * p.N + r0 + 2u] = a2;
+        if (last >= 3u) y[ulong(m) * p.N + r0 + 3u] = a3;
+    }
+}
+
 /* 2g4. Single-Weight-Walk BM=16 GGUF IQ4_XS Verify (0 B alloca, 0-ULP == M=1 GEMV!) */
 kernel void be_m_gguf_verify16_iq4xs(
     device const uint8_t *w [[buffer(0)]],
@@ -2438,6 +2509,45 @@ kernel void be_m_qmm_gguf_q4k_bm8(
     GF_Q4K_BM8_ST(0u, a0); GF_Q4K_BM8_ST(1u, a1); GF_Q4K_BM8_ST(2u, a2); GF_Q4K_BM8_ST(3u, a3);
     GF_Q4K_BM8_ST(4u, a4); GF_Q4K_BM8_ST(5u, a5); GF_Q4K_BM8_ST(6u, a6); GF_Q4K_BM8_ST(7u, a7);
     #undef GF_Q4K_BM8_ST
+}
+
+/* 2h2. GGUF Q1_0 (gt=41) M=2..16 BM=8 Single-Weight-Walk Verify GEMM (0 B alloca, 0-ULP == M=1 GEMV!) */
+kernel void be_m_qmm_gguf_q1_0_bm8(
+    device const uint8_t *w [[buffer(0)]],
+    device const float *x [[buffer(1)]],
+    device float *y [[buffer(2)]],
+    constant GfGemvP &p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    uint row = tgid.x * 4u + sg, m0 = tgid.y * 8u;
+    if (row >= p.N || m0 >= p.M) return;
+    uint bpr = p.K >> 7u, m_max = p.M - 1u;
+    device const uint8_t *rb = w + ulong(row) * bpr * 18ul;
+    uint b_off = 2u + (lane >> 1u);
+    uint nsh = (lane & 1u) * 4u;
+    uint l4 = lane * 4u;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+    for (uint b = 0u; b < bpr; ++b) {
+        device const uint8_t *bp = rb + ulong(b) * 18ul;
+        float d = gf_fp16(uint16_t(gf_rd_u16(bp, 0u)));
+        uint nib = (uint(bp[b_off]) >> nsh) & 15u;
+        uint kb = b * 128u + l4;
+        #define GF_Q1_0_BM8_R(R, A) do { \
+            float4 xv = *(device const float4 *)(x + ulong(min(m0 + (R), m_max)) * p.K + kb); \
+            float dp = (select(-xv.x, xv.x, (nib & 1u) != 0u) + select(-xv.y, xv.y, (nib & 2u) != 0u)) \
+                     + (select(-xv.z, xv.z, (nib & 4u) != 0u) + select(-xv.w, xv.w, (nib & 8u) != 0u)); \
+            (A) = fma(d, dp, (A)); \
+        } while (0)
+        GF_Q1_0_BM8_R(0u, a0); GF_Q1_0_BM8_R(1u, a1); GF_Q1_0_BM8_R(2u, a2); GF_Q1_0_BM8_R(3u, a3);
+        GF_Q1_0_BM8_R(4u, a4); GF_Q1_0_BM8_R(5u, a5); GF_Q1_0_BM8_R(6u, a6); GF_Q1_0_BM8_R(7u, a7);
+        #undef GF_Q1_0_BM8_R
+    }
+    #define GF_Q1_0_BM8_ST(R, A) do { float t = simd_sum(A); if (lane == 0u && m0 + (R) < p.M) y[ulong(m0 + (R)) * p.N + row] = t; } while (0)
+    GF_Q1_0_BM8_ST(0u, a0); GF_Q1_0_BM8_ST(1u, a1); GF_Q1_0_BM8_ST(2u, a2); GF_Q1_0_BM8_ST(3u, a3);
+    GF_Q1_0_BM8_ST(4u, a4); GF_Q1_0_BM8_ST(5u, a5); GF_Q1_0_BM8_ST(6u, a6); GF_Q1_0_BM8_ST(7u, a7);
+    #undef GF_Q1_0_BM8_ST
 }
 
 /* 2i. Roofline Vectorized M=1 Fused Gate+Up+Act for Q4_K, IQ4_NL/Q4_0, and NVFP4/MXFP4 (16B loads, 0B alloca!) */
@@ -2796,6 +2906,44 @@ kernel void be_m_fgu_gguf_q6k_fast(
         GF_FGU_Q6K(rbg, ag);
         GF_FGU_Q6K(rbu, au);
         #undef GF_FGU_Q6K
+    }
+    ag = simd_sum(ag); au = simd_sum(au);
+    if (lane == 0u) act[ulong(m) * p.N + row] = gf_act_mul(ag, au, p.ak);
+}
+
+kernel void be_m_fgu_gguf_q1_0_fast(
+    device const uint8_t *wg [[buffer(0)]],
+    device const uint8_t *wu [[buffer(1)]],
+    device const float *x [[buffer(2)]],
+    device float *act [[buffer(3)]],
+    constant GfGemvP &p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    uint row = tgid.x * 4u + sg, m = tgid.y;
+    if (row >= p.N || m >= p.M) return;
+    uint bpr = p.K >> 7u;
+    ulong row_bytes = ulong(bpr) * 18ul;
+    device const uint8_t *rbg = wg + ulong(row) * row_bytes;
+    device const uint8_t *rbu = wu + ulong(row) * row_bytes;
+    device const float4 *x4 = (device const float4 *)(x + ulong(m) * p.K);
+    uint b_off = 2u + (lane >> 1u);
+    uint nsh = (lane & 1u) * 4u;
+    float ag = 0.0f, au = 0.0f;
+    for (uint b = 0u; b < bpr; ++b) {
+        float4 xv = x4[b * 32u + lane];
+        #define GF_FGU_Q1_0(RB, ACC) do { \
+            device const uint8_t *bp = (RB) + ulong(b) * 18ul; \
+            float d = gf_fp16(uint16_t(gf_rd_u16(bp, 0u))); \
+            uint nib = (uint(bp[b_off]) >> nsh) & 15u; \
+            float dp = (select(-xv.x, xv.x, (nib & 1u) != 0u) + select(-xv.y, xv.y, (nib & 2u) != 0u)) \
+                     + (select(-xv.z, xv.z, (nib & 4u) != 0u) + select(-xv.w, xv.w, (nib & 8u) != 0u)); \
+            (ACC) = fma(d, dp, (ACC)); \
+        } while (0)
+        GF_FGU_Q1_0(rbg, ag);
+        GF_FGU_Q1_0(rbu, au);
+        #undef GF_FGU_Q1_0
     }
     ag = simd_sum(ag); au = simd_sum(au);
     if (lane == 0u) act[ulong(m) * p.N + row] = gf_act_mul(ag, au, p.ak);
@@ -5457,6 +5605,18 @@ __attribute__((always_inline)) inline void gf_deq16_gguf_ext_to_tg(
         dw[1] = half4(clamp(float4(gf_e2m1_nib4_to_half4(as_type<uint>(*(device const packed_uchar4 *)(bp + 5u))  >> sh)) * sc, -65504.0f, 65504.0f));
         dw[2] = half4(clamp(float4(gf_e2m1_nib4_to_half4(as_type<uint>(*(device const packed_uchar4 *)(bp + 9u))  >> sh)) * sc, -65504.0f, 65504.0f));
         dw[3] = half4(clamp(float4(gf_e2m1_nib4_to_half4(as_type<uint>(*(device const packed_uchar4 *)(bp + 13u)) >> sh)) * sc, -65504.0f, 65504.0f));
+    } else if (gt == 41u) {
+        /* GGUF Q1_0 (18 B / 128 weights, branchless +/- d) */
+        uint bpr = K >> 7u, b = k0 >> 7u;
+        device const uint8_t *bp = w + (ulong(gr) * bpr + b) * 18ul;
+        half dh = as_type<half>(uint16_t(gf_rd_u16(bp, 0u)));
+        half ndh = -dh;
+        uint byte_off = 2u + (((k0 & 127u) + h16 * 16u) >> 3u);
+        uint b0 = bp[byte_off], b1 = bp[byte_off + 1u];
+        dw[0] = half4((b0 & 1u) ? dh : ndh, (b0 & 2u) ? dh : ndh, (b0 & 4u) ? dh : ndh, (b0 & 8u) ? dh : ndh);
+        dw[1] = half4((b0 & 16u) ? dh : ndh, (b0 & 32u) ? dh : ndh, (b0 & 64u) ? dh : ndh, (b0 & 128u) ? dh : ndh);
+        dw[2] = half4((b1 & 1u) ? dh : ndh, (b1 & 2u) ? dh : ndh, (b1 & 4u) ? dh : ndh, (b1 & 8u) ? dh : ndh);
+        dw[3] = half4((b1 & 16u) ? dh : ndh, (b1 & 32u) ? dh : ndh, (b1 & 64u) ? dh : ndh, (b1 & 128u) ? dh : ndh);
     } else {
         dw[0] = half4(0.0h); dw[1] = half4(0.0h); dw[2] = half4(0.0h); dw[3] = half4(0.0h);
     }
@@ -6550,6 +6710,17 @@ __attribute__((always_inline)) inline void gf_deq16_gguf_row_to_tg(
         dw[1] = half4(clamp(float4(gf_e2m1_nib4_to_half4(as_type<uint>(*(device const packed_uchar4 *)(bp + 5u))  >> sh)) * sc, -65504.0f, 65504.0f));
         dw[2] = half4(clamp(float4(gf_e2m1_nib4_to_half4(as_type<uint>(*(device const packed_uchar4 *)(bp + 9u))  >> sh)) * sc, -65504.0f, 65504.0f));
         dw[3] = half4(clamp(float4(gf_e2m1_nib4_to_half4(as_type<uint>(*(device const packed_uchar4 *)(bp + 13u)) >> sh)) * sc, -65504.0f, 65504.0f));
+    } else if (gt == 41u) {
+        /* GGUF Q1_0 (18 B / 128 weights) */
+        device const uint8_t *bp = row_ptr + ulong(k0 >> 7u) * 18ul;
+        half dh = as_type<half>(uint16_t(gf_rd_u16(bp, 0u)));
+        half ndh = -dh;
+        uint byte_off = 2u + (((k0 & 127u) + h16 * 16u) >> 3u);
+        uint b0 = bp[byte_off], b1 = bp[byte_off + 1u];
+        dw[0] = half4((b0 & 1u) ? dh : ndh, (b0 & 2u) ? dh : ndh, (b0 & 4u) ? dh : ndh, (b0 & 8u) ? dh : ndh);
+        dw[1] = half4((b0 & 16u) ? dh : ndh, (b0 & 32u) ? dh : ndh, (b0 & 64u) ? dh : ndh, (b0 & 128u) ? dh : ndh);
+        dw[2] = half4((b1 & 1u) ? dh : ndh, (b1 & 2u) ? dh : ndh, (b1 & 4u) ? dh : ndh, (b1 & 8u) ? dh : ndh);
+        dw[3] = half4((b1 & 16u) ? dh : ndh, (b1 & 32u) ? dh : ndh, (b1 & 64u) ? dh : ndh, (b1 & 128u) ? dh : ndh);
     } else {
         dw[0] = half4(0.0h); dw[1] = half4(0.0h); dw[2] = half4(0.0h); dw[3] = half4(0.0h);
     }
@@ -7166,6 +7337,17 @@ __attribute__((always_inline)) inline void gf_nax_deq16_gguf_row_to_tg(
         dw[1] = half4(clamp(float4(gf_nax_e2m1_nib4_to_half4(as_type<uint>(*(device const packed_uchar4 *)(bp + 5u))  >> sh)) * sc, -65504.0f, 65504.0f));
         dw[2] = half4(clamp(float4(gf_nax_e2m1_nib4_to_half4(as_type<uint>(*(device const packed_uchar4 *)(bp + 9u))  >> sh)) * sc, -65504.0f, 65504.0f));
         dw[3] = half4(clamp(float4(gf_nax_e2m1_nib4_to_half4(as_type<uint>(*(device const packed_uchar4 *)(bp + 13u)) >> sh)) * sc, -65504.0f, 65504.0f));
+    } else if (gt == 41u) {
+        /* GGUF Q1_0 (18 B / 128 weights) */
+        device const uint8_t *bp = row_ptr + ulong(k0 >> 7u) * 18ul;
+        half dh = as_type<half>(uint16_t(gf_nax_rd_u16(bp, 0u)));
+        half ndh = -dh;
+        uint byte_off = 2u + (((k0 & 127u) + h16 * 16u) >> 3u);
+        uint b0 = bp[byte_off], b1 = bp[byte_off + 1u];
+        dw[0] = half4((b0 & 1u) ? dh : ndh, (b0 & 2u) ? dh : ndh, (b0 & 4u) ? dh : ndh, (b0 & 8u) ? dh : ndh);
+        dw[1] = half4((b0 & 16u) ? dh : ndh, (b0 & 32u) ? dh : ndh, (b0 & 64u) ? dh : ndh, (b0 & 128u) ? dh : ndh);
+        dw[2] = half4((b1 & 1u) ? dh : ndh, (b1 & 2u) ? dh : ndh, (b1 & 4u) ? dh : ndh, (b1 & 8u) ? dh : ndh);
+        dw[3] = half4((b1 & 16u) ? dh : ndh, (b1 & 32u) ? dh : ndh, (b1 & 64u) ? dh : ndh, (b1 & 128u) ? dh : ndh);
     } else {
         dw[0] = half4(0.0h); dw[1] = half4(0.0h); dw[2] = half4(0.0h); dw[3] = half4(0.0h);
     }
@@ -7402,6 +7584,7 @@ static inline uint32_t be_gguf_row_bytes(uint32_t gt, uint32_t K) {
         case 34u: return (K >> 8u) * 54u;   /* TQ1_0 */
         case 35u: return (K >> 8u) * 66u;   /* TQ2_0 */
         case 39u: return (K >> 5u) * 17u;   /* MXFP4 */
+        case 41u: return (K >> 7u) * 18u;   /* Q1_0 */
         default:  return 0u;
     }
 }
@@ -7430,6 +7613,7 @@ static inline const char *be_gguf_gt_name(uint32_t gt) {
         case 34u: return "TQ1_0";
         case 35u: return "TQ2_0";
         case 39u: return "MXFP4";
+        case 41u: return "Q1_0";
         default:  return "UNKNOWN";
     }
 }
@@ -7468,8 +7652,8 @@ struct MetalGgufFp4Engine {
     id<MTLComputePipelineState> p_moe_mxfp8_dn = nil;
     id<MTLComputePipelineState> p_moe_gguf_gu = nil;
     id<MTLComputePipelineState> p_moe_gguf_dn = nil;
-    id<MTLComputePipelineState> p_moe_gguf_gu_fc[40] = {nil};
-    id<MTLComputePipelineState> p_moe_gguf_dn_fc[40] = {nil};
+    id<MTLComputePipelineState> p_moe_gguf_gu_fc[44] = {nil};
+    id<MTLComputePipelineState> p_moe_gguf_dn_fc[44] = {nil};
     id<MTLComputePipelineState> p_sc_prefill_par = nil;
     id<MTLComputePipelineState> p_sc_save_st = nil;
     id<MTLComputePipelineState> p_m3_q4k_sg32 = nil;
@@ -7523,12 +7707,15 @@ struct MetalGgufFp4Engine {
     id<MTLComputePipelineState> p_fgu_q3k_fast = nil;
     id<MTLComputePipelineState> p_fgu_q5k_fast = nil;
     id<MTLComputePipelineState> p_fgu_q6k_fast = nil;
+    id<MTLComputePipelineState> p_gemv_q1_0_fast = nil;
+    id<MTLComputePipelineState> p_qmm_q1_0_bm8 = nil;
+    id<MTLComputePipelineState> p_fgu_q1_0_fast = nil;
     id<MTLComputePipelineState> p_m3_gguf_ext_h8x8 = nil;
-    /* Grouped-3D GGUF MoE Prefill PSOs (indexed by canonical ggml_type 0..39; 0 = generic fallback) */
-    id<MTLComputePipelineState> p_m3_moe_gu_gguf[40] = {nil};
-    id<MTLComputePipelineState> p_m3_moe_dn_gguf[40] = {nil};
-    id<MTLComputePipelineState> p_m5_moe_gu_gguf[40] = {nil};
-    id<MTLComputePipelineState> p_m5_moe_dn_gguf[40] = {nil};
+    /* Grouped-3D GGUF MoE Prefill PSOs (indexed by canonical ggml_type 0..43; 0 = generic fallback) */
+    id<MTLComputePipelineState> p_m3_moe_gu_gguf[44] = {nil};
+    id<MTLComputePipelineState> p_m3_moe_dn_gguf[44] = {nil};
+    id<MTLComputePipelineState> p_m5_moe_gu_gguf[44] = {nil};
+    id<MTLComputePipelineState> p_m5_moe_dn_gguf[44] = {nil};
     id<MTLComputePipelineState> p_moe_gguf_unsort_comb = nil;
 
     id<MTLComputePipelineState> mk_fc_lib(id<MTLLibrary> L, const char *nm, uint32_t kind) {
@@ -7550,36 +7737,36 @@ struct MetalGgufFp4Engine {
     }
 
     id<MTLComputePipelineState> get_m_moe_gguf_gu(uint32_t gt) {
-        uint32_t idx = (gt < 40u) ? gt : 0u;
+        uint32_t idx = (gt < 44u) ? gt : 0u;
         if (idx == 0u) return p_moe_gguf_gu;
         if (!p_moe_gguf_gu_fc[idx]) p_moe_gguf_gu_fc[idx] = mk_fc_lib(lib_base_, "be_m_moe_gguf_gu", idx);
         return p_moe_gguf_gu_fc[idx] ? p_moe_gguf_gu_fc[idx] : p_moe_gguf_gu;
     }
     id<MTLComputePipelineState> get_m_moe_gguf_dn(uint32_t gt) {
-        uint32_t idx = (gt < 40u) ? gt : 0u;
+        uint32_t idx = (gt < 44u) ? gt : 0u;
         if (idx == 0u) return p_moe_gguf_dn;
         if (!p_moe_gguf_dn_fc[idx]) p_moe_gguf_dn_fc[idx] = mk_fc_lib(lib_base_, "be_m_moe_gguf_dn", idx);
         return p_moe_gguf_dn_fc[idx] ? p_moe_gguf_dn_fc[idx] : p_moe_gguf_dn;
     }
     id<MTLComputePipelineState> get_m3_moe_gu_gguf(uint32_t gt) {
-        uint32_t idx = (gt < 40u) ? gt : 0u;
+        uint32_t idx = (gt < 44u) ? gt : 0u;
         if (!p_m3_moe_gu_gguf[idx]) p_m3_moe_gu_gguf[idx] = mk_fc_lib(lib_base_, "be_m3_moe_gu_gguf_h8x8", idx);
         return p_m3_moe_gu_gguf[idx] ? p_m3_moe_gu_gguf[idx] : p_m3_moe_gu_gguf[0];
     }
     id<MTLComputePipelineState> get_m3_moe_dn_gguf(uint32_t gt) {
-        uint32_t idx = (gt < 40u) ? gt : 0u;
+        uint32_t idx = (gt < 44u) ? gt : 0u;
         if (!p_m3_moe_dn_gguf[idx]) p_m3_moe_dn_gguf[idx] = mk_fc_lib(lib_base_, "be_m3_moe_dn_gguf_h8x8", idx);
         return p_m3_moe_dn_gguf[idx] ? p_m3_moe_dn_gguf[idx] : p_m3_moe_dn_gguf[0];
     }
     id<MTLComputePipelineState> get_m5_moe_gu_gguf(uint32_t gt) {
         if (!lib_nax_) return nil;
-        uint32_t idx = (gt < 40u) ? gt : 0u;
+        uint32_t idx = (gt < 44u) ? gt : 0u;
         if (!p_m5_moe_gu_gguf[idx]) p_m5_moe_gu_gguf[idx] = mk_fc_lib(lib_nax_, "be_m5_moe_gu_gguf_bm64_nax", idx);
         return p_m5_moe_gu_gguf[idx] ? p_m5_moe_gu_gguf[idx] : p_m5_moe_gu_gguf[0];
     }
     id<MTLComputePipelineState> get_m5_moe_dn_gguf(uint32_t gt) {
         if (!lib_nax_) return nil;
-        uint32_t idx = (gt < 40u) ? gt : 0u;
+        uint32_t idx = (gt < 44u) ? gt : 0u;
         if (!p_m5_moe_dn_gguf[idx]) p_m5_moe_dn_gguf[idx] = mk_fc_lib(lib_nax_, "be_m5_moe_dn_gguf_bm64_nax", idx);
         return p_m5_moe_dn_gguf[idx] ? p_m5_moe_dn_gguf[idx] : p_m5_moe_dn_gguf[0];
     }
@@ -7707,6 +7894,9 @@ struct MetalGgufFp4Engine {
         p_fgu_q3k_fast     = mk("be_m_fgu_gguf_q3k_fast");
         p_fgu_q5k_fast     = mk("be_m_fgu_gguf_q5k_fast");
         p_fgu_q6k_fast     = mk("be_m_fgu_gguf_q6k_fast");
+        p_gemv_q1_0_fast   = mk("be_m_gemv_gguf_q1_0_fast");
+        p_qmm_q1_0_bm8     = mk("be_m_qmm_gguf_q1_0_bm8");
+        p_fgu_q1_0_fast    = mk("be_m_fgu_gguf_q1_0_fast");
         p_m3_gguf_ext_h8x8 = mk("be_m3_qmm_gguf_ext_h8x8_32x64");
         p_moe_gguf_unsort_comb = mk("be_m_moe_gguf_unsort_combine");
 
@@ -8016,6 +8206,12 @@ static inline double be_gf_host_deq_elem(uint32_t gt, const uint8_t *row, uint32
         uint32_t q = (l < 16u) ? (qb & 15u) : (qb >> 4u);
         return double(d) * kE2M1[q];
     }
+    if (gt == 41u) {
+        const uint8_t *bp = row + size_t(k >> 7u) * 18u;
+        double d = be_gf_host_fp16_to_f32(be_gf_host_rd_u16(bp, 0u));
+        uint32_t r = k & 127u;
+        return (((bp[2u + (r >> 3u)] >> (r & 7u)) & 1u) != 0u) ? d : -d;
+    }
     return 0.0;
 }
 
@@ -8035,7 +8231,8 @@ static inline void be_gf_host_fill_gguf_tensor(uint32_t gt, uint32_t rows, uint3
     };
 
     const bool is32 = (gt == 2u || gt == 3u || gt == 6u || gt == 7u || gt == 8u || gt == 20u || gt == 39u);
-    const uint32_t bpr = is32 ? (K >> 5u) : (K >> 8u);
+    const bool is128 = (gt == 41u);
+    const uint32_t bpr = is32 ? (K >> 5u) : (is128 ? (K >> 7u) : (K >> 8u));
     const uint32_t bsz = bsz_row / bpr;
     for (uint32_t r = 0; r < rows; ++r) {
         for (uint32_t b = 0; b < bpr; ++b) {
@@ -8069,6 +8266,7 @@ static inline void be_gf_host_fill_gguf_tensor(uint32_t gt, uint32_t rows, uint3
             else if (gt == 34u) { be_gf_host_wr_u16(bp, 52u, rand_sc(0.02f, 0.06f)); }
             else if (gt == 35u) { be_gf_host_wr_u16(bp, 64u, rand_sc(0.02f, 0.06f)); }
             else if (gt == 39u) { bp[0] = static_cast<uint8_t>(120u + (nxt() % 7u)); }
+            else if (gt == 41u) { be_gf_host_wr_u16(bp, 0u, rand_sc(0.02f, 0.06f)); }
         }
     }
 }
@@ -8196,6 +8394,7 @@ static inline bool be_m_gguf_moe_selftest(id<MTLDevice> dev, id<MTLCommandQueue>
         {34u, 0u}, /* TQ1_0  + SiLU  */
         {35u, 0u}, /* TQ2_0  + SiLU  */
         {39u, 0u}, /* MXFP4  + SiLU  */
+        {41u, 0u}, /* Q1_0   + SiLU  */
     };
 
     bool all_ok = true;
