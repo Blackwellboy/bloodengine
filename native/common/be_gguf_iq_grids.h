@@ -640,11 +640,13 @@ static inline bool be_gguf_ext_geom(uint32_t gtype, uint32_t* out_qk, uint32_t* 
     }
 }
 
-/* JANGT v1 (v2_halfbits, L=12, FWHT-128) rate & pinned normalization parameters */
+/* JANGT v1/v2 (v2_halfbits, L=12, FWHT-128) rate & pinned normalization parameters.
+ * Supports all fractional bitrates from 1.00..4.00 bpw in 0.25-bit steps (b4 = 4..16). */
 struct BeJangtParams {
-    uint32_t b2;
+    uint32_t b2;   /* 2..8 for integer half-bit rates (1.0..4.0), or 100+b4 for quarter-bit rates (1.25..3.75) */
     uint32_t mul;
     float mu0, mu1, inv_sd0, inv_sd1;
+    uint32_t b4;   /* Quarter-bits per weight in [4..16] -> rate = b4 * 0.25 bpw */
 };
 
 static inline float be_u32_bits_as_f32(uint32_t u) {
@@ -653,35 +655,90 @@ static inline float be_u32_bits_as_f32(uint32_t u) {
     return f;
 }
 
-static inline uint32_t be_jangt_words_for_rate(uint32_t K, uint32_t b2) {
+static inline uint32_t be_jangt_step_off_b4(uint32_t t, uint32_t b4) {
+    uint32_t grp  = t >> 2u;
+    uint32_t ph   = t & 3u;
+    uint32_t base = (b4 >> 2u) << 1u;
+    uint32_t rem  = b4 & 3u;
+    uint32_t lo   = ph * base;
+    if (rem == 2u && ph >= 2u) lo += 2u;
+    else if (rem == 3u && ph >= 1u) lo += (ph >= 2u) ? 4u : 2u;
+    return grp * (b4 << 1u) + lo;
+}
+
+static inline uint32_t be_jangt_words_for_rate_b4(uint32_t K, uint32_t b4) {
+    if (K < 2u || b4 < 4u || b4 > 16u) return 0u;
     uint32_t t_last = (K / 2u) - 1u;
-    uint32_t off_last = t_last * b2 - ((b2 & 1u) * (t_last & 1u));
+    uint32_t off_last = be_jangt_step_off_b4(t_last, b4);
     return ((off_last + 12u + 31u) / 32u) + 1u;
 }
 
+static inline uint32_t be_jangt_words_for_rate(uint32_t K, uint32_t b2) {
+    uint32_t b4 = (b2 >= 100u) ? (b2 - 100u) : (b2 << 1u);
+    return be_jangt_words_for_rate_b4(K, b4);
+}
+
 static inline bool be_jangt_resolve_rate(uint32_t K, uint32_t W, BeJangtParams* out) {
-    uint32_t b2 = 0;
-    for (uint32_t cand = 2u; cand <= 6u; ++cand) {
-        if (be_jangt_words_for_rate(K, cand) == W) { b2 = cand; break; }
+    uint32_t b4 = 0u;
+    for (uint32_t cand = 4u; cand <= 16u; ++cand) {
+        if (be_jangt_words_for_rate_b4(K, cand) == W) { b4 = cand; break; }
     }
-    if (b2 == 0) return false;
-    out->b2 = b2;
-    if (b2 == 2u) {
-        out->mul = 590428815u;
-        out->mu0 = be_u32_bits_as_f32(975997952u); out->mu1 = be_u32_bits_as_f32(973625856u);
-        out->inv_sd0 = be_u32_bits_as_f32(1066498029u); out->inv_sd1 = be_u32_bits_as_f32(1066470590u);
-    } else if (b2 == 3u) {
-        out->mul = 2124823417u;
-        out->mu0 = be_u32_bits_as_f32(3104522240u); out->mu1 = be_u32_bits_as_f32(972209152u);
-        out->inv_sd0 = be_u32_bits_as_f32(1066498020u); out->inv_sd1 = be_u32_bits_as_f32(1066437080u);
-    } else if (b2 == 4u || b2 == 5u) {
-        out->mul = 636231159u;
-        out->mu0 = be_u32_bits_as_f32(3137594880u); out->mu1 = be_u32_bits_as_f32(3158043328u);
-        out->inv_sd0 = be_u32_bits_as_f32(1066498050u); out->inv_sd1 = be_u32_bits_as_f32(1066506414u);
-    } else {
-        out->mul = 668265263u;
-        out->mu0 = be_u32_bits_as_f32(3089367040u); out->mu1 = be_u32_bits_as_f32(983143936u);
-        out->inv_sd0 = be_u32_bits_as_f32(1066498020u); out->inv_sd1 = be_u32_bits_as_f32(1066489146u);
+    if (b4 == 0u) return false;
+    out->b4 = b4;
+    out->b2 = ((b4 & 1u) == 0u) ? (b4 >> 1u) : (100u + b4);
+    switch (b4) {
+        case 4u: /* 1.00 bpw */
+            out->mul = 590428815u;
+            out->mu0 = be_u32_bits_as_f32(975997952u); out->mu1 = be_u32_bits_as_f32(973625856u);
+            out->inv_sd0 = be_u32_bits_as_f32(1066498029u); out->inv_sd1 = be_u32_bits_as_f32(1066470590u);
+            break;
+        case 5u: /* 1.25 bpw */
+            out->mul = 2627773477u;
+            out->mu0 = be_u32_bits_as_f32(979080192u); out->mu1 = be_u32_bits_as_f32(982254080u);
+            out->inv_sd0 = be_u32_bits_as_f32(1066498025u); out->inv_sd1 = be_u32_bits_as_f32(1066492231u);
+            break;
+        case 6u: /* 1.50 bpw */
+            out->mul = 2124823417u;
+            out->mu0 = be_u32_bits_as_f32(3104522240u); out->mu1 = be_u32_bits_as_f32(972209152u);
+            out->inv_sd0 = be_u32_bits_as_f32(1066498020u); out->inv_sd1 = be_u32_bits_as_f32(1066437080u);
+            break;
+        case 7u: /* 1.75 bpw */
+            out->mul = 3780855697u;
+            out->mu0 = be_u32_bits_as_f32(3110920192u); out->mu1 = be_u32_bits_as_f32(998750272u);
+            out->inv_sd0 = be_u32_bits_as_f32(1066498021u); out->inv_sd1 = be_u32_bits_as_f32(1066500558u);
+            break;
+        case 8u: /* 2.00 bpw */
+        case 10u: /* 2.50 bpw */
+            out->mul = 636231159u;
+            out->mu0 = be_u32_bits_as_f32(3137594880u); out->mu1 = be_u32_bits_as_f32(3158043328u);
+            out->inv_sd0 = be_u32_bits_as_f32(1066498050u); out->inv_sd1 = be_u32_bits_as_f32(1066506414u);
+            break;
+        case 9u: /* 2.25 bpw */
+            out->mul = 1786522739u;
+            out->mu0 = be_u32_bits_as_f32(984541696u); out->mu1 = be_u32_bits_as_f32(966607872u);
+            out->inv_sd0 = be_u32_bits_as_f32(1066498031u); out->inv_sd1 = be_u32_bits_as_f32(1066488494u);
+            break;
+        case 11u: /* 2.75 bpw */
+            out->mul = 2360047039u;
+            out->mu0 = be_u32_bits_as_f32(968607744u); out->mu1 = be_u32_bits_as_f32(970989568u);
+            out->inv_sd0 = be_u32_bits_as_f32(1066498021u); out->inv_sd1 = be_u32_bits_as_f32(1066490711u);
+            break;
+        case 12u: /* 3.00 bpw */
+            out->mul = 668265263u;
+            out->mu0 = be_u32_bits_as_f32(3089367040u); out->mu1 = be_u32_bits_as_f32(983143936u);
+            out->inv_sd0 = be_u32_bits_as_f32(1066498020u); out->inv_sd1 = be_u32_bits_as_f32(1066489146u);
+            break;
+        case 13u: /* 3.25 bpw */
+        case 14u: /* 3.50 bpw */
+            out->mul = 2738685841u;
+            out->mu0 = be_u32_bits_as_f32(3154195584u); out->mu1 = be_u32_bits_as_f32(965218304u);
+            out->inv_sd0 = be_u32_bits_as_f32(1066498403u); out->inv_sd1 = be_u32_bits_as_f32(1066509017u);
+            break;
+        default: /* 3.75 & 4.00 bpw */
+            out->mul = 2356284575u;
+            out->mu0 = be_u32_bits_as_f32(3120901120u); out->mu1 = be_u32_bits_as_f32(988668416u);
+            out->inv_sd0 = be_u32_bits_as_f32(1066498022u); out->inv_sd1 = be_u32_bits_as_f32(1066635763u);
+            break;
     }
     return true;
 }
@@ -692,6 +749,23 @@ static inline bool be_jangt_resolve_rate(uint32_t K, uint32_t W, BeJangtParams* 
 #else
 #define BE_HD
 #endif
+
+static inline BE_HD float be_fp8_e5m2_to_f32(uint8_t b) {
+    uint32_t s = static_cast<uint32_t>(b & 0x80u) << 24u;
+    uint32_t e = (static_cast<uint32_t>(b) >> 2u) & 0x1Fu;
+    uint32_t m = static_cast<uint32_t>(b) & 0x03u;
+    if (e == 31u) return 0.0f;
+    uint32_t u = 0u;
+    if (e == 0u) {
+        if (m == 0u) { u = s; float f = 0.0f; memcpy(&f, &u, 4); return f; }
+        float mag = static_cast<float>(m) * (1.0f / 65536.0f);
+        return (b & 0x80u) ? -mag : mag;
+    }
+    u = s | ((e + 112u) << 23u) | (m << 21u);
+    float f = 0.0f;
+    memcpy(&f, &u, 4);
+    return f;
+}
 
 static inline BE_HD void be_jangh_cubic_params(uint32_t bits, float* out_alpha, float* out_beta) {
     if (bits == 2u)      { *out_alpha = 0.89300000f; *out_beta = 0.05065000f; }

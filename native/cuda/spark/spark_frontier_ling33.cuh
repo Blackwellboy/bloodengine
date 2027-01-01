@@ -14,7 +14,7 @@
  *                  (ACT_POSTSILU_CLAMP10) for BOTH routed AND shared experts!
  *       * 63 KDA layers ((L & 7) != 7): 64H x 128D, kda_lower_bound=-5.0f, K_conv=4
  *           - TP=1/2/4 head sharding (64/32/16 heads per rank)
- *           - M<=8: k_l33_kda_decode_vsplit (v_splits=4); M>8: k_l33_kda_chunked_wy16
+ *           - M<=16: k_l33_kda_decode_vsplit (v_splits=4); M>16: k_l33_kda_tc_prep/scan or wy16
  *       * 9 CSA-MLA layers ((L & 7) == 7 -> {7,15,23,31,39,47,55,63,71}):
  *           - 64H, q_lora=1536, kv_lora=512, qk_nope=128, qk_rope=64, v_dim=128, scale=1/sqrt(192)
  *           - Absorbed W_KC / W_VC dequantized to BF16 [H_loc, 128, 512] on load across all codecs
@@ -416,15 +416,22 @@ static inline void l33_run_i4_q8(
     float* y, uint32_t M, cudaStream_t stream)
 {
     const dim3 grid((m.N + 15u) >> 4u);
-    if (M == 1u) {
-        bloodengine::spark::ling33::k_l33_i4_g32_gemv_q8<1><<<grid, 256, 0, stream>>>(
-            m.d_w, m.d_s, x_q8, x_sc, y, M, m.N, m.K);
-    } else if (M <= 4u) {
-        bloodengine::spark::ling33::k_l33_i4_g32_gemv_q8<4><<<grid, 256, 0, stream>>>(
-            m.d_w, m.d_s, x_q8, x_sc, y, M, m.N, m.K);
-    } else {
-        bloodengine::spark::ling33::k_l33_i4_g32_gemv_q8<8><<<grid, 256, 0, stream>>>(
-            m.d_w, m.d_s, x_q8, x_sc, y, M, m.N, m.K);
+    const size_t n_g64 = static_cast<size_t>(m.K >> 6u);
+    for (uint32_t m0 = 0u; m0 < M; m0 += 8u) {
+        const uint32_t mc = std::min<uint32_t>(8u, M - m0);
+        const int8_t*  xq = x_q8 + static_cast<size_t>(m0) * m.K;
+        const float*   xs = x_sc + static_cast<size_t>(m0) * n_g64;
+        float*         yo = y    + static_cast<size_t>(m0) * m.N;
+        if (mc == 1u) {
+            bloodengine::spark::ling33::k_l33_i4_g32_gemv_q8<1><<<grid, 256, 0, stream>>>(
+                m.d_w, m.d_s, xq, xs, yo, mc, m.N, m.K);
+        } else if (mc <= 4u) {
+            bloodengine::spark::ling33::k_l33_i4_g32_gemv_q8<4><<<grid, 256, 0, stream>>>(
+                m.d_w, m.d_s, xq, xs, yo, mc, m.N, m.K);
+        } else {
+            bloodengine::spark::ling33::k_l33_i4_g32_gemv_q8<8><<<grid, 256, 0, stream>>>(
+                m.d_w, m.d_s, xq, xs, yo, mc, m.N, m.K);
+        }
     }
 }
 
@@ -997,35 +1004,38 @@ static inline bool l33_load_moe3d_mxfp8_experts(
 
     std::vector<uint8_t> hw(static_cast<size_t>(e_count) * r_count * c_count);
     std::vector<uint8_t> hs(static_cast<size_t>(e_count) * r_count * g_loc);
-    std::vector<uint8_t> exp_w, exp_s;
-    if (c_start != 0u || c_count != k_full) {
-        exp_w.resize(static_cast<size_t>(r_count) * k_full);
-        exp_s.resize(static_cast<size_t>(r_count) * g_full);
-    }
-
+    std::vector<const TensorEntry*> pws(e_count), pss(e_count);
     for (uint32_t ei = 0u; ei < e_count; ++ei) {
         const std::string ep = experts_prefix + "." + std::to_string(e_start + ei) + "." + proj_name;
-        const TensorEntry* pw = ts.get(ep + ".weight");
-        const TensorEntry* ps = ts.get(ep + sfx);
-        if (!pw || !ps) return false;
-        if (c_start == 0u && c_count == k_full) {
-            ts.read_named(ep + ".weight", static_cast<uint64_t>(r_start) * k_full,
-                          hw.data() + static_cast<size_t>(ei) * r_count * c_count,
-                          static_cast<size_t>(r_count) * c_count);
-            ts.read_named(ep + sfx, static_cast<uint64_t>(r_start) * g_full,
-                          hs.data() + static_cast<size_t>(ei) * r_count * g_loc,
-                          static_cast<size_t>(r_count) * g_loc);
-        } else {
-            ts.read_named(ep + ".weight", static_cast<uint64_t>(r_start) * k_full, exp_w.data(), exp_w.size());
-            ts.read_named(ep + sfx, static_cast<uint64_t>(r_start) * g_full, exp_s.data(), exp_s.size());
-            for (uint32_t r = 0u; r < r_count; ++r) {
-                memcpy(hw.data() + (static_cast<size_t>(ei) * r_count + r) * c_count,
-                       exp_w.data() + static_cast<size_t>(r) * k_full + c_start, c_count);
-                memcpy(hs.data() + (static_cast<size_t>(ei) * r_count + r) * g_loc,
-                       exp_s.data() + static_cast<size_t>(r) * g_full + g_off, g_loc);
-            }
-        }
+        pws[ei] = ts.get(ep + ".weight");
+        pss[ei] = ts.get(ep + sfx);
+        if (!pws[ei] || !pss[ei]) return false;
     }
+
+    const bool ok_io = frontier_parallel_experts(e_count, ts.use_dio, [&](uint32_t ei, DioSliceCache& dio, bool use_dio) -> bool {
+        if (c_start == 0u && c_count == k_full) {
+            return frontier_dio_read_entry(dio, use_dio, pws[ei], static_cast<uint64_t>(r_start) * k_full,
+                                           hw.data() + static_cast<size_t>(ei) * r_count * c_count,
+                                           static_cast<size_t>(r_count) * c_count) &&
+                   frontier_dio_read_entry(dio, use_dio, pss[ei], static_cast<uint64_t>(r_start) * g_full,
+                                           hs.data() + static_cast<size_t>(ei) * r_count * g_loc,
+                                           static_cast<size_t>(r_count) * g_loc);
+        }
+        std::vector<uint8_t> exp_w(static_cast<size_t>(r_count) * k_full);
+        std::vector<uint8_t> exp_s(static_cast<size_t>(r_count) * g_full);
+        if (!frontier_dio_read_entry(dio, use_dio, pws[ei], static_cast<uint64_t>(r_start) * k_full, exp_w.data(), exp_w.size()) ||
+            !frontier_dio_read_entry(dio, use_dio, pss[ei], static_cast<uint64_t>(r_start) * g_full, exp_s.data(), exp_s.size())) {
+            return false;
+        }
+        for (uint32_t r = 0u; r < r_count; ++r) {
+            memcpy(hw.data() + (static_cast<size_t>(ei) * r_count + r) * c_count,
+                   exp_w.data() + static_cast<size_t>(r) * k_full + c_start, c_count);
+            memcpy(hs.data() + (static_cast<size_t>(ei) * r_count + r) * g_loc,
+                   exp_s.data() + static_cast<size_t>(r) * g_full + g_off, g_loc);
+        }
+        return true;
+    });
+    if (!ok_io) return false;
 
     void *d_w = nullptr, *d_s = nullptr;
     if (cudaMalloc(&d_w, hw.size()) != cudaSuccess || cudaMalloc(&d_s, hs.size()) != cudaSuccess) {
@@ -1082,50 +1092,53 @@ static inline bool l33_load_moe3d_modelopt_nvfp4_experts(
     std::vector<uint8_t> hw(static_cast<size_t>(e_count) * r_count * k_bytes_loc);
     std::vector<uint8_t> hs(static_cast<size_t>(e_count) * r_count * g_loc);
     std::vector<float>   hgmult(e_count, 1.0f);
-    std::vector<uint8_t> exp_w, exp_s;
-    if (c_byte_off != 0u || k_bytes_loc != k_bytes_full) {
-        exp_w.resize(static_cast<size_t>(r_count) * k_bytes_full);
-        exp_s.resize(static_cast<size_t>(r_count) * g_full);
-    }
-
+    std::vector<const TensorEntry*> pws(e_count), pss(e_count), ps2s(e_count), pgss(e_count);
     for (uint32_t ei = 0u; ei < e_count; ++ei) {
         const std::string ep = experts_prefix + "." + std::to_string(e_start + ei) + "." + proj_name;
-        const TensorEntry* pw = ts.get(ep + ".weight");
-        const TensorEntry* ps = ts.get(ep + ".weight_scale");
-        if (!pw || !ps) return false;
-        if (const TensorEntry* ps2 = ts.get(ep + ".weight_scale_2")) {
-            /* ModelOpt NVFP4: w = decode_e2m1(nib) * decode_e4m3(weight_scale) * weight_scale_2 (DIRECT multiplier!) */
-            std::vector<uint8_t> rs2;
-            if (ts.read_tensor_host(ep + ".weight_scale_2", rs2) && !rs2.empty()) {
-                const float s2 = host_elem_to_f32(rs2.data(), ps2->dtype, 0u);
+        pws[ei]  = ts.get(ep + ".weight");
+        pss[ei]  = ts.get(ep + ".weight_scale");
+        ps2s[ei] = ts.get(ep + ".weight_scale_2");
+        pgss[ei] = ts.get(ep + ".weight_global_scale");
+        if (!pws[ei] || !pss[ei]) return false;
+    }
+
+    const bool ok_io = frontier_parallel_experts(e_count, ts.use_dio, [&](uint32_t ei, DioSliceCache& dio, bool use_dio) -> bool {
+        if (ps2s[ei] && ps2s[ei]->byte_len > 0u) {
+            std::vector<uint8_t> rs2(ps2s[ei]->byte_len);
+            if (frontier_dio_read_entry(dio, use_dio, ps2s[ei], 0ULL, rs2.data(), rs2.size())) {
+                const float s2 = host_elem_to_f32(rs2.data(), ps2s[ei]->dtype, 0u);
                 hgmult[ei] = std::isfinite(s2) ? s2 : 1.0f;
             }
-        } else if (const TensorEntry* pgs = ts.get(ep + ".weight_global_scale")) {
-            std::vector<uint8_t> rgs;
-            if (ts.read_tensor_host(ep + ".weight_global_scale", rgs) && !rgs.empty()) {
-                const float gv = host_elem_to_f32(rgs.data(), pgs->dtype, 0u);
+        } else if (pgss[ei] && pgss[ei]->byte_len > 0u) {
+            std::vector<uint8_t> rgs(pgss[ei]->byte_len);
+            if (frontier_dio_read_entry(dio, use_dio, pgss[ei], 0ULL, rgs.data(), rgs.size())) {
+                const float gv = host_elem_to_f32(rgs.data(), pgss[ei]->dtype, 0u);
                 hgmult[ei] = (gv != 0.0f && std::isfinite(gv)) ? (1.0f / gv) : 1.0f;
             }
         }
-
         if (c_byte_off == 0u && k_bytes_loc == k_bytes_full) {
-            ts.read_named(ep + ".weight", static_cast<uint64_t>(r_start) * k_bytes_full,
-                          hw.data() + static_cast<size_t>(ei) * r_count * k_bytes_loc,
-                          static_cast<size_t>(r_count) * k_bytes_loc);
-            ts.read_named(ep + ".weight_scale", static_cast<uint64_t>(r_start) * g_full,
-                          hs.data() + static_cast<size_t>(ei) * r_count * g_loc,
-                          static_cast<size_t>(r_count) * g_loc);
-        } else {
-            ts.read_named(ep + ".weight", static_cast<uint64_t>(r_start) * k_bytes_full, exp_w.data(), exp_w.size());
-            ts.read_named(ep + ".weight_scale", static_cast<uint64_t>(r_start) * g_full, exp_s.data(), exp_s.size());
-            for (uint32_t r = 0u; r < r_count; ++r) {
-                memcpy(hw.data() + (static_cast<size_t>(ei) * r_count + r) * k_bytes_loc,
-                       exp_w.data() + static_cast<size_t>(r) * k_bytes_full + c_byte_off, k_bytes_loc);
-                memcpy(hs.data() + (static_cast<size_t>(ei) * r_count + r) * g_loc,
-                       exp_s.data() + static_cast<size_t>(r) * g_full + g_off, g_loc);
-            }
+            return frontier_dio_read_entry(dio, use_dio, pws[ei], static_cast<uint64_t>(r_start) * k_bytes_full,
+                                           hw.data() + static_cast<size_t>(ei) * r_count * k_bytes_loc,
+                                           static_cast<size_t>(r_count) * k_bytes_loc) &&
+                   frontier_dio_read_entry(dio, use_dio, pss[ei], static_cast<uint64_t>(r_start) * g_full,
+                                           hs.data() + static_cast<size_t>(ei) * r_count * g_loc,
+                                           static_cast<size_t>(r_count) * g_loc);
         }
-    }
+        std::vector<uint8_t> exp_w(static_cast<size_t>(r_count) * k_bytes_full);
+        std::vector<uint8_t> exp_s(static_cast<size_t>(r_count) * g_full);
+        if (!frontier_dio_read_entry(dio, use_dio, pws[ei], static_cast<uint64_t>(r_start) * k_bytes_full, exp_w.data(), exp_w.size()) ||
+            !frontier_dio_read_entry(dio, use_dio, pss[ei], static_cast<uint64_t>(r_start) * g_full, exp_s.data(), exp_s.size())) {
+            return false;
+        }
+        for (uint32_t r = 0u; r < r_count; ++r) {
+            memcpy(hw.data() + (static_cast<size_t>(ei) * r_count + r) * k_bytes_loc,
+                   exp_w.data() + static_cast<size_t>(r) * k_bytes_full + c_byte_off, k_bytes_loc);
+            memcpy(hs.data() + (static_cast<size_t>(ei) * r_count + r) * g_loc,
+                   exp_s.data() + static_cast<size_t>(r) * g_full + g_off, g_loc);
+        }
+        return true;
+    });
+    if (!ok_io) return false;
 
     void *d_w = nullptr, *d_s = nullptr, *d_g = nullptr;
     if (cudaMalloc(&d_w, hw.size()) != cudaSuccess ||
@@ -1613,26 +1626,81 @@ struct Ling33Runtime {
     bloodengine::spark::moe3d::Moe3DScratch dsp_moe_sc{};
     size_t dsp_cap_rg = 0u, dsp_cap_ru = 0u, dsp_cap_act = 0u, dsp_cap_ar = 0u, dsp_cap_ut = 0u, dsp_cap_ids = 0u;
 
-    /* Dynamic-Slot CUDA Graphs (Backbone AR M=1 & Verify M=2..6 + DSpark Propose K=1..5, TP=1..4 safe!) */
-    static constexpr uint32_t kL33MaxGraphM = 6u;
+    /* Dynamic-Slot CUDA Graphs (Backbone AR M=1 & Verify M=2..16 + DSpark Propose K=1..5, TP=1..4 safe!) */
+    static constexpr uint32_t kL33MaxGraphM = 16u;
     static constexpr uint32_t kDspMaxGraphK = 5u;
-    static constexpr uint32_t kStepSnapMax  = 5u;
+    static constexpr uint32_t kStepSnapMax  = 15u;
     int32_t* d_graph_pos     = nullptr; /* [1] */
     int32_t* d_dsp_pos_dev   = nullptr; /* [1] */
     int32_t* d_dsp_kvlen_dev = nullptr; /* [1] */
-    int32_t* h_l33_pin       = nullptr; /* [16] pinned staging: [0]=bb_pos, [1..4]=dsp scalars, [8..15]=dsp out */
+    int32_t* h_l33_pin       = nullptr; /* [32] pinned staging: [0]=bb_pos, [1..4]=dsp scalars, [8..23]=dsp out */
     float*   h_dsp_conf_pin  = nullptr; /* [16] pinned confidence readback */
+
+    /* Rule-0 Adaptive SpecDec Controller (seeds from dsp_block_size=5; scales freely up to K=15!) */
+    struct AdaptiveCtrl {
+        static constexpr uint32_t kMaxLadder = 15u;
+        double pos_acc[kMaxLadder]{};
+        double pos_obs[kMaxLadder]{};
+        uint32_t cur_depth = 5u;
+        uint32_t consec_zero = 0u;
+
+        void reset(uint32_t seed_k) {
+            for (uint32_t i = 0u; i < kMaxLadder; ++i) { pos_acc[i] = 0.0; pos_obs[i] = 0.0; }
+            cur_depth   = std::clamp<uint32_t>(seed_k, 1u, kMaxLadder);
+            consec_zero = 0u;
+        }
+        uint32_t choose_depth(uint32_t rem_budget, uint32_t fixed_k) const {
+            if (rem_budget <= 1u) return 0u;
+            const uint32_t lim = std::min<uint32_t>(rem_budget - 1u, kMaxLadder);
+            if (fixed_k > 0u) return std::min(fixed_k, lim);
+            return std::min(cur_depth, lim);
+        }
+        void observe(uint32_t K, uint32_t accepted) {
+            constexpr double kDecay = 0.90;
+            for (uint32_t j = 0u; j < K && j < kMaxLadder; ++j) {
+                if (j < accepted) {
+                    pos_acc[j] = pos_acc[j] * kDecay + 1.0;
+                    pos_obs[j] = pos_obs[j] * kDecay + 1.0;
+                } else if (j == accepted) {
+                    pos_acc[j] = pos_acc[j] * kDecay;
+                    pos_obs[j] = pos_obs[j] * kDecay + 1.0;
+                    break;
+                }
+            }
+            if (accepted == K) {
+                consec_zero = 0u;
+                if (cur_depth < kMaxLadder) cur_depth = std::min(kMaxLadder, cur_depth + 2u);
+            } else if (accepted == 0u) {
+                ++consec_zero;
+                if (consec_zero >= 2u && cur_depth > 3u) cur_depth = std::max<uint32_t>(3u, cur_depth - 2u);
+            } else {
+                consec_zero = 0u;
+                if (accepted + 2u < cur_depth && cur_depth > 4u) {
+                    cur_depth = std::max<uint32_t>(4u, accepted + 2u);
+                }
+            }
+        }
+    };
+    AdaptiveCtrl spec_ctrl{};
+
+    uint32_t choose_spec_depth(uint32_t rem_budget, uint32_t fixed_k) const {
+        return dspark_loaded ? spec_ctrl.choose_depth(rem_budget, fixed_k) : 0u;
+    }
+    void observe_spec(uint32_t K, uint32_t accepted) {
+        if (dspark_loaded) spec_ctrl.observe(K, accepted);
+    }
 
     /* Zero-Replay Per-Step KDA/Conv/CSA Snapshot during DSpark Verify (105ms replay -> 1.1ms D2D copy, 0-ULP!) */
     uint8_t* d_step_snap        = nullptr;
     size_t   step_snap_bytes    = 0u;
+    uint32_t step_snap_cap      = 0u;
     bool     step_snap_tried    = false;
     bool     step_snap_armed    = false;
     bool     step_snap_valid    = false;
     bool     step_snap_restored = false;
     uint32_t step_snap_pos      = 0u;
     uint32_t step_snap_M        = 0u;
-    int32_t  step_snap_ids[8]{};
+    int32_t  step_snap_ids[17]{};
 
     cudaGraph_t     bb_graphs[kL33MaxGraphM + 1u][2]{};
     cudaGraphExec_t bb_execs[kL33MaxGraphM + 1u][2]{};
@@ -1673,39 +1741,57 @@ struct Ling33Runtime {
         const size_t ssm_b  = static_cast<size_t>(H_loc) * kKdaHeadDim * kKdaHeadDim * sizeof(float);
         const size_t stg_b  = static_cast<size_t>(kCsaBlockSize) * kCsaIdxDim * sizeof(float);
         auto align256 = [](size_t x) { return (x + 255ULL) & ~255ULL; };
-        size_t need = 0u;
-        for (const auto& L : layers) {
-            if (!L.is_mla) {
-                need += align256(static_cast<size_t>(kStepSnapMax) * conv_b) * 3ULL;
-                need += align256(static_cast<size_t>(kStepSnapMax) * ssm_b);
-            } else if (L.has_indexer) {
-                need += align256(static_cast<size_t>(kStepSnapMax) * stg_b) * 2ULL;
+        auto calc_need = [&](uint32_t cap) -> size_t {
+            size_t tot = 0u;
+            for (const auto& L : layers) {
+                if (!L.is_mla) {
+                    tot += align256(static_cast<size_t>(cap) * conv_b) * 3ULL;
+                    tot += align256(static_cast<size_t>(cap) * ssm_b);
+                } else if (L.has_indexer) {
+                    tot += align256(static_cast<size_t>(cap) * stg_b) * 2ULL;
+                }
+            }
+            return tot;
+        };
+        if (calc_need(1u) == 0u) return false;
+
+        const uint64_t avail = l33_host_avail_bytes();
+        uint32_t chosen_cap = kStepSnapMax;
+        if (avail > 0ULL) {
+            chosen_cap = 0u;
+            for (uint32_t cap = kStepSnapMax; cap >= 1u; --cap) {
+                if (calc_need(cap) + (1536ULL << 20) <= avail) {
+                    chosen_cap = cap;
+                    break;
+                }
+            }
+            if (chosen_cap == 0u) {
+                const size_t need1 = calc_need(1u);
+                fprintf(stderr, "[spark_ling33] skipping per-step KDA snap (need >= %.2f GiB, avail %.2f GiB)\n",
+                        static_cast<double>(need1) / (1024.0 * 1024.0 * 1024.0),
+                        static_cast<double>(avail) / (1024.0 * 1024.0 * 1024.0));
+                return false;
             }
         }
-        if (need == 0u) return false;
-        const uint64_t avail = l33_host_avail_bytes();
-        if (avail > 0ULL && avail < need + (1536ULL << 20)) {
-            fprintf(stderr, "[spark_ling33] skipping per-step KDA snap (need %.2f GiB, avail %.2f GiB)\n",
-                    static_cast<double>(need) / (1024.0 * 1024.0 * 1024.0),
-                    static_cast<double>(avail) / (1024.0 * 1024.0 * 1024.0));
-            return false;
-        }
+        const size_t need = calc_need(chosen_cap);
         if (cudaMalloc(&d_step_snap, need) != cudaSuccess) {
             d_step_snap = nullptr;
+            step_snap_cap = 0u;
             return false;
         }
         step_snap_bytes = need;
+        step_snap_cap   = chosen_cap;
         size_t off = 0u;
         for (auto& L : layers) {
             if (!L.is_mla) {
-                const size_t cb = align256(static_cast<size_t>(kStepSnapMax) * conv_b);
-                const size_t sb = align256(static_cast<size_t>(kStepSnapMax) * ssm_b);
+                const size_t cb = align256(static_cast<size_t>(chosen_cap) * conv_b);
+                const size_t sb = align256(static_cast<size_t>(chosen_cap) * ssm_b);
                 L.d_q_conv_snap = reinterpret_cast<float*>(d_step_snap + off); off += cb;
                 L.d_k_conv_snap = reinterpret_cast<float*>(d_step_snap + off); off += cb;
                 L.d_v_conv_snap = reinterpret_cast<float*>(d_step_snap + off); off += cb;
                 L.d_ssm_snap    = reinterpret_cast<float*>(d_step_snap + off); off += sb;
             } else if (L.has_indexer) {
-                const size_t gb = align256(static_cast<size_t>(kStepSnapMax) * stg_b);
+                const size_t gb = align256(static_cast<size_t>(chosen_cap) * stg_b);
                 L.d_csa_k_snap  = reinterpret_cast<float*>(d_step_snap + off); off += gb;
                 L.d_csa_kg_snap = reinterpret_cast<float*>(d_step_snap + off); off += gb;
             }
@@ -1715,7 +1801,7 @@ struct Ling33Runtime {
 
     void apply_step_snap(be_engine* e, uint32_t step_idx) {
         using namespace bloodengine::spark::ling33;
-        if (!e || !d_step_snap || step_idx >= kStepSnapMax) return;
+        if (!e || !d_step_snap || step_idx >= step_snap_cap) return;
         const size_t conv_el = 3ULL * dim_loc;
         const size_t ssm_el  = static_cast<size_t>(H_loc) * kKdaHeadDim * kKdaHeadDim;
         const size_t stg_el  = static_cast<size_t>(kCsaBlockSize) * kCsaIdxDim;
@@ -2635,6 +2721,7 @@ struct Ling33Runtime {
 
         dspark_loaded = true;
         dsp_kv_len = 0u;
+        spec_ctrl.reset(dsp_block_size);
         tot_bytes += dsp_w_bytes;
         kv_tot    += dsp_kv_bytes;
         fprintf(stderr, "[spark_ling33] loaded native DSpark %uL B=%u swa=%u %uH(loc=%u) %uE-top%u(q%u=%u) markov=%u(pruned=%u) conf=%u i4=%u(lm=%u) (%.2f GiB, pre_avail=%.2f GiB) from %s\n",
@@ -2700,7 +2787,7 @@ struct Ling33Runtime {
 
         /* Allocate backbone CUDA Graph dynamic-pos + pinned staging */
         if (!l33_cuda_malloc(d_graph_pos, 1ULL) ||
-            cudaHostAlloc(&h_l33_pin, 16ULL * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
+            cudaHostAlloc(&h_l33_pin, 32ULL * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
             free_gpu();
             return false;
         }
@@ -3273,7 +3360,7 @@ struct Ling33Runtime {
                 e->prof_mark(be_engine::PB_QKV);
                 const bool kda_direct_fg = (L.kda_f_a_proj.kind == MAT_NONE && L.kda_g_a_proj.kind == MAT_NONE);
                 const bool can_q8_h = (M <= 16u && e->d_xq8 != nullptr && H <= e->xq8_max_k && (H & 63u) == 0u);
-                const bool use_kda_i4 = (M <= 8u && can_q8_h && kda_direct_fg &&
+                const bool use_kda_i4 = (can_q8_h && kda_direct_fg &&
                                          L.kda_q_i4.valid() && L.kda_k_i4.valid() && L.kda_v_i4.valid() && L.kda_g_i4.valid());
                 const bool use_kda_fused8 = (!use_kda_i4 && can_q8_h && kda_direct_fg &&
                                              l33_is_affine8_g64(L.kda_q_proj) && l33_is_affine8_g64(L.kda_k_proj) &&
@@ -3353,7 +3440,7 @@ struct Ling33Runtime {
 
                 e->prof_mark(be_engine::PB_SSM_GDN);
                 const uint32_t c_grid = (dim_loc + 255u) / 256u;
-                const bool do_snap = record_step_snap && (M >= 2u) && (M <= kStepSnapMax + 1u) && (L.d_ssm_snap != nullptr);
+                const bool do_snap = record_step_snap && (M >= 2u) && (M <= step_snap_cap + 1u) && (L.d_ssm_snap != nullptr);
                 k_l33_conv1d_silu_k4_qkv<<<dim3(c_grid, 3u), 256, 0, e->stream>>>(
                     d_kda_q, L.d_q_conv_w, L.d_q_conv_st, L.d_q_conv_b,
                     d_kda_k, L.d_k_conv_w, L.d_k_conv_st, L.d_k_conv_b,
@@ -3364,7 +3451,7 @@ struct Ling33Runtime {
                     do_snap ? L.d_v_conv_snap : nullptr);
                 e->cur_launches++;
 
-                if (M <= 8u) {
+                if (M <= 16u) {
                     k_l33_kda_decode_vsplit<<<dim3(4u, H_loc), 128, 0, e->stream>>>(
                         d_kda_q, d_kda_k, d_kda_v, d_kda_f, d_kda_b,
                         L.d_a_log, L.d_dt_bias, L.d_ssm_st, d_kda_y,
@@ -3396,14 +3483,14 @@ struct Ling33Runtime {
 
                 const bool o_can_fused_q8 = (M <= 16u && e->d_xq8 != nullptr && dim_loc <= e->xq8_max_k &&
                                              (dim_loc & 63u) == 0u &&
-                                             ((M <= 8u && L.kda_o_i4.valid()) || l33_is_affine8_g64(L.kda_o_proj)));
+                                             (L.kda_o_i4.valid() || l33_is_affine8_g64(L.kda_o_proj)));
                 if (o_can_fused_q8) {
                     k_l33_kda_gated_rmsnorm_q8<<<dim3(H_loc, M), 128, 0, e->stream>>>(
                         d_kda_y, d_kda_g, L.d_o_norm, nullptr,
                         e->d_xq8, e->d_xsc, e->d_xsum, M, H_loc, rms_eps, L.o_norm_stride);
                     e->cur_launches++;
                     e->prof_mark(be_engine::PB_QKV);
-                    if (M <= 8u && L.kda_o_i4.valid()) {
+                    if (L.kda_o_i4.valid()) {
                         l33_run_i4_q8(L.kda_o_i4, e->d_xq8, e->d_xsc, e->d_o, M, e->stream);
                     } else {
                         L33Affine8MultiParams mo{};
@@ -3550,7 +3637,7 @@ struct Ling33Runtime {
                 /* CSA 4-token block pooling + optional sparse Top-512 selection */
                 const int32_t* topk_ptr = nullptr;
                 if (L.has_indexer) {
-                    if (!graph_mode && d_start_pos == nullptr && M >= 16u) {
+                    if (!graph_mode && d_start_pos == nullptr && M > 16u) {
                         const uint32_t head_rem = (4u - (start_pos & 3u)) & 3u;
                         const uint32_t h_cnt = std::min(head_rem, M);
                         if (h_cnt > 0u) {
@@ -3582,7 +3669,7 @@ struct Ling33Runtime {
                             e->cur_launches++;
                         }
                     } else {
-                        const bool do_csa_snap = record_step_snap && (M >= 2u) && (M <= kStepSnapMax + 1u) &&
+                        const bool do_csa_snap = record_step_snap && (M >= 2u) && (M <= step_snap_cap + 1u) &&
                                                  (L.d_csa_k_snap != nullptr) && (L.d_csa_kg_snap != nullptr);
                         k_l33_csa_pool_block4_stream<<<1, 128, 0, e->stream>>>(
                             d_csa_wk, d_csa_wkg, L.d_idx_ape, L.d_idx_k_norm_w, L.d_idx_k_norm_b,
@@ -3888,7 +3975,7 @@ struct Ling33Runtime {
         }
 
         const bool rec_snap = (!compute_logits && d_start_pos == nullptr && M >= 2u &&
-                               M <= kStepSnapMax + 1u && d_step_snap != nullptr);
+                               M <= step_snap_cap + 1u && d_step_snap != nullptr);
         auto finish_snap = [&](bool ok) {
             if (ok && rec_snap && step_snap_armed && h_ids != nullptr) {
                 step_snap_pos = start_pos;
@@ -4022,7 +4109,7 @@ struct Ling33Runtime {
                 tp_in = d_dsp_cat_slice;
             }
             l33_invalidate_fp8_x(e);
-            if (n <= 8u && e->d_xq8 != nullptr && cat_loc <= e->xq8_max_k && dsp_target_proj_i4.valid()) {
+            if (n <= 16u && e->d_xq8 != nullptr && cat_loc <= e->xq8_max_k && dsp_target_proj_i4.valid()) {
                 bloodengine::spark::dp4a::launch_dp4a_quant_f32_to_q8_g64(
                     tp_in, nullptr, e->d_xq8, e->d_xsc, e->d_xsum, n, cat_loc, 1e-6f, 0u, 0u, 0u, e->stream, true);
                 l33_run_i4_q8(dsp_target_proj_i4, e->d_xq8, e->d_xsc, d_dsp_ctx, n, e->stream);
@@ -4038,7 +4125,7 @@ struct Ling33Runtime {
             l33_invalidate_fp8_x(e);
 
             /* 3. Append projected target KV into all 3 DSpark SWA-2048 circular rings */
-            const bool can_i4_kva = (n <= 8u && e->d_xq8 != nullptr && H <= e->xq8_max_k &&
+            const bool can_i4_kva = (n <= 16u && e->d_xq8 != nullptr && H <= e->xq8_max_k &&
                                      !dsp_layers.empty() && dsp_layers[0].kv_a_i4.valid());
             if (can_i4_kva) {
                 bloodengine::spark::dp4a::launch_dp4a_quant_f32_to_q8_g64(
@@ -4376,15 +4463,15 @@ struct Ling33Runtime {
         return true;
     }
 
-    bool dspark_propose(be_engine* e, int32_t anchor_tok, uint32_t pos, uint32_t K, std::vector<int32_t>& out_draft) {
+    bool dspark_propose_block(
+        be_engine* e, int32_t anchor_tok, uint32_t pos, uint32_t kv_len,
+        uint32_t n_slots, std::vector<int32_t>& out_draft, bool& out_trimmed)
+    {
         using namespace bloodengine::spark::ling33_rt;
 
-        out_draft.clear();
-        if (!e || !dspark_loaded || K == 0u || dsp_block_size < 2u) return false;
-
-        const uint32_t B = dsp_block_size;       /* 5: [anchor, gMASK, gMASK, gMASK, gMASK] */
-        const uint32_t n_slots = std::min(K, B); /* Slot s in [0..n_slots-1] predicts draft[s] (token pos+1+s)! */
-        const uint32_t kv_len = std::min(pos, dsp_kv_len);
+        out_trimmed = false;
+        const uint32_t B = dsp_block_size; /* 5: [anchor, gMASK, gMASK, gMASK, gMASK] */
+        if (!e || !dspark_loaded || n_slots == 0u || n_slots > B) return false;
 
         const char* ng_env = std::getenv("BE_L33_NO_GRAPH");
         const bool graph_allowed = (e->opts.use_cuda_graph != 0) && !e->prof_enabled &&
@@ -4447,10 +4534,41 @@ struct Ling33Runtime {
         }
         cudaStreamSynchronize(e->stream);
 
-        out_draft.reserve(n_slots);
         for (uint32_t s = 0u; s < n_slots; ++s) {
-            if (s > 0u && dsp_has_conf && dsp_conf_thresh > 0.0f && h_dsp_conf_pin && h_dsp_conf_pin[s] < dsp_conf_thresh) break;
+            if (s > 0u && dsp_has_conf && dsp_conf_thresh > 0.0f && h_dsp_conf_pin && h_dsp_conf_pin[s] < dsp_conf_thresh) {
+                out_trimmed = true;
+                break;
+            }
             out_draft.push_back(h_out[s]);
+        }
+        return true;
+    }
+
+    /* Native DSpark Proposal (Single-block K <= 5 OR Chained Multi-Block K = 6..15 reusing CUDA Graphs!) */
+    bool dspark_propose(be_engine* e, int32_t anchor_tok, uint32_t pos, uint32_t K, std::vector<int32_t>& out_draft) {
+        using namespace bloodengine::spark::ling33_rt;
+
+        out_draft.clear();
+        if (!e || !dspark_loaded || K == 0u || dsp_block_size < 2u) return false;
+
+        const uint32_t eff_K  = std::min<uint32_t>(K, AdaptiveCtrl::kMaxLadder);
+        const uint32_t kv_len = std::min(pos, dsp_kv_len);
+        out_draft.reserve(eff_K);
+
+        int32_t  cur_anchor = anchor_tok;
+        uint32_t cur_pos    = pos;
+        while (out_draft.size() < eff_K) {
+            const uint32_t rem     = eff_K - static_cast<uint32_t>(out_draft.size());
+            const uint32_t n_slots = std::min(rem, dsp_block_size);
+            const size_t   prev_sz = out_draft.size();
+            bool trimmed = false;
+            if (!dspark_propose_block(e, cur_anchor, cur_pos, kv_len, n_slots, out_draft, trimmed)) {
+                return false;
+            }
+            const size_t got = out_draft.size() - prev_sz;
+            if (trimmed || got < n_slots || got == 0u) break;
+            cur_anchor = out_draft.back();
+            cur_pos   += static_cast<uint32_t>(got);
         }
         l33_invalidate_fp8_x(e);
         return !out_draft.empty();
@@ -4460,12 +4578,13 @@ struct Ling33Runtime {
      * Optional Recurrent State Snapshot / Restore (for SpecDec KDA Rollback!)
      * ======================================================================== */
 
-    bool save_recurrent_state(be_engine* e) {
+    bool save_recurrent_state(be_engine* e, uint32_t verify_W = 0u) {
         using namespace bloodengine::spark::ling33;
         if (!e || !loaded) return false;
         step_snap_valid    = false;
         step_snap_restored = false;
-        step_snap_armed    = ensure_step_snap();
+        const bool have_snap = ensure_step_snap();
+        step_snap_armed    = have_snap && (verify_W == 0u || verify_W <= step_snap_cap + 1u);
         if (step_snap_armed) {
             /* Zero-Replay Per-Step Snapshot active: skip 270 MiB pre-verify D2D copy!
              * (d_step_snap[0..W-2] records exact post-step states during verify; fallback d_rec_snap not needed!) */
@@ -4550,12 +4669,13 @@ struct Ling33Runtime {
         dsp_kv_len = 0u;
         last_tap_M = 0u;
         step_snap_armed = step_snap_valid = step_snap_restored = false;
+        if (dspark_loaded) spec_ctrl.reset(dsp_block_size);
     }
 
     void free_gpu() {
         destroy_bb_graphs();
         free_dspark_gpu();
-        if (d_step_snap) { cudaFree(d_step_snap); d_step_snap = nullptr; step_snap_bytes = 0u; step_snap_tried = false; }
+        if (d_step_snap) { cudaFree(d_step_snap); d_step_snap = nullptr; step_snap_bytes = 0u; step_snap_cap = 0u; step_snap_tried = false; }
         step_snap_armed = step_snap_valid = step_snap_restored = false;
         if (d_graph_pos) { cudaFree(d_graph_pos); d_graph_pos = nullptr; }
         if (h_l33_pin)   { cudaFreeHost(h_l33_pin); h_l33_pin = nullptr; }

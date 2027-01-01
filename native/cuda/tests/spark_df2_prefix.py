@@ -9,7 +9,7 @@ from host_loader import build_loader, dense, forward_source, shard
 
 
 def test_df2_prefix_single_and_pool():
-    """Verify BE_DF2_PREFIX=1 keeps DFlash2 active after prefix restore (and default-off keeps legacy behavior)."""
+    """Verify BE_DF2_PREFIX=1 keeps DFlash2 active after prefix restore (without it the drafter starts empty)."""
     src = forward_source().replace(
         "#define be_roce_allreduce_f32(comm,ptr,size,stream) sum(ptr,size)",
         r"""
@@ -130,7 +130,7 @@ static void mock_df2_propose(be_engine* e, int32_t, uint32_t K, std::vector<int3
         const std::string sidecar = std::string(pfx) + ".df2kv";
         init_df2(/*kv_cap=*/32u, /*win=*/24u);
 
-        // 1. Default-off (BE_DF2_PREFIX unset): cold save writes no sidecar; warm restore turns DFlash2 off.
+        // 1. Default-off (BE_DF2_PREFIX unset): cold save writes no sidecar; warm restore starts with an empty drafter.
         unsetenv("BE_DF2_PREFIX");
         g_commit_calls = g_propose_calls = 0;
         assert(be_engine_generate(e, prompt, 24, 6, -1, 1, pfx, tokens, &out_len, &st) == BE_OK);
@@ -139,7 +139,7 @@ static void mock_df2_propose(be_engine* e, int32_t, uint32_t K, std::vector<int3
         clear_df2_kv();
         g_commit_calls = g_propose_calls = 0;
         assert(be_engine_generate(e, prompt, 24, 6, -1, 1, pfx, tokens, &out_len, &st) == BE_OK);
-        assert(st.prefix_hit_tokens == 23 && g_propose_calls == 0);
+        assert(st.prefix_hit_tokens == 23 && g_first_commit_kv_len == 0 && g_propose_calls >= 1);
 
         // 2. BE_DF2_PREFIX=1: cold save writes sidecar; warm restore keeps DFlash2 ON and restores exact KV!
         ::unlink(pfx);
@@ -171,13 +171,40 @@ static void mock_df2_propose(be_engine* e, int32_t, uint32_t K, std::vector<int3
         assert(g_propose_calls >= 1);
         verify_ring_positions(0u, 30u);
 
-        // 3. Integrity fallbacks: wrong drafter weight_bytes -> target prefix hits, DFlash2 cleanly falls back OFF.
+        // That reply saved the longer prompt together with its drafter rows.
+        clear_df2_kv();
+        g_commit_calls = g_propose_calls = 0;
+        assert(be_engine_generate(e, prompt, 30, 6, -1, 1, pfx, tokens, &out_len, &st) == BE_OK);
+        assert(st.prefix_hit_tokens == 29 && g_first_commit_kv_len == 29 && g_propose_calls >= 1);
+        verify_ring_positions(6u, 30u);
+
+        // A drafter that started empty in the middle of the prompt must not be saved as the whole window.
+        clear_df2_kv();
+        g_commit_calls = g_propose_calls = 0;
+        assert(be_engine_generate(e, prompt, 24, 6, -1, 1, pfx, tokens, &out_len, &st) == BE_OK);
+        assert(st.prefix_hit_tokens == 0 && g_first_commit_kv_len == 0 && g_propose_calls >= 1);
+        ::unlink(sidecar.c_str());
+        clear_df2_kv();
+        g_commit_calls = g_propose_calls = 0;
+        assert(be_engine_generate(e, prompt, 30, 6, -1, 1, pfx, tokens, &out_len, &st) == BE_OK);
+        assert(st.prefix_hit_tokens == 23 && g_first_commit_kv_len == 0 && g_propose_calls >= 1);
+        clear_df2_kv();
+        g_commit_calls = g_propose_calls = 0;
+        assert(be_engine_generate(e, prompt, 30, 6, -1, 1, pfx, tokens, &out_len, &st) == BE_OK);
+        assert(st.prefix_hit_tokens == 29 && g_first_commit_kv_len == 0 && g_propose_calls >= 1);
+        ::unlink(pfx);
+        clear_df2_kv();
+        g_commit_calls = g_propose_calls = 0;
+        assert(be_engine_generate(e, prompt, 24, 6, -1, 1, pfx, tokens, &out_len, &st) == BE_OK);
+        assert(st.prefix_hit_tokens == 0 && g_first_commit_kv_len == 0 && g_propose_calls >= 1);
+
+        // 3. Integrity fallbacks: wrong drafter weight_bytes -> target prefix hits, the drafter starts empty.
         const uint64_t saved_wb = e->df2.weight_bytes;
         e->df2.weight_bytes = saved_wb + 1ULL;
         clear_df2_kv();
         g_commit_calls = g_propose_calls = 0;
         assert(be_engine_generate(e, prompt, 24, 6, -1, 1, pfx, tokens, &out_len, &st) == BE_OK);
-        assert(st.prefix_hit_tokens == 23 && g_propose_calls == 0);
+        assert(st.prefix_hit_tokens == 23 && g_first_commit_kv_len == 0 && g_propose_calls >= 1);
         e->df2.weight_bytes = saved_wb;
 
         // Another drafter of the same shape and size is refused too.
@@ -185,10 +212,10 @@ static void mock_df2_propose(be_engine* e, int32_t, uint32_t K, std::vector<int3
         clear_df2_kv();
         g_commit_calls = g_propose_calls = 0;
         assert(be_engine_generate(e, prompt, 24, 6, -1, 1, pfx, tokens, &out_len, &st) == BE_OK);
-        assert(st.prefix_hit_tokens == 23 && g_propose_calls == 0);
+        assert(st.prefix_hit_tokens == 23 && g_first_commit_kv_len == 0 && g_propose_calls >= 1);
         e->df2.checkpoint = 42ULL;
 
-        // Corrupt 1 payload byte in sidecar -> checksum rejects, target prefix still hits, DFlash2 cleanly OFF.
+        // Corrupt 1 payload byte in sidecar -> checksum rejects, target prefix still hits, the drafter starts empty.
         {
             FILE* f = fopen(sidecar.c_str(), "r+b");
             assert(f != nullptr);
@@ -203,14 +230,14 @@ static void mock_df2_propose(be_engine* e, int32_t, uint32_t K, std::vector<int3
         clear_df2_kv();
         g_commit_calls = g_propose_calls = 0;
         assert(be_engine_generate(e, prompt, 24, 6, -1, 1, pfx, tokens, &out_len, &st) == BE_OK);
-        assert(st.prefix_hit_tokens == 23 && g_propose_calls == 0);
+        assert(st.prefix_hit_tokens == 23 && g_first_commit_kv_len == 0 && g_propose_calls >= 1);
 
-        // Missing sidecar -> target prefix hits, DFlash2 cleanly OFF.
+        // Missing sidecar -> target prefix hits, the drafter starts empty.
         ::unlink(sidecar.c_str());
         clear_df2_kv();
         g_commit_calls = g_propose_calls = 0;
         assert(be_engine_generate(e, prompt, 24, 6, -1, 1, pfx, tokens, &out_len, &st) == BE_OK);
-        assert(st.prefix_hit_tokens == 23 && g_propose_calls == 0);
+        assert(st.prefix_hit_tokens == 23 && g_first_commit_kv_len == 0 && g_propose_calls >= 1);
 
         // 4. Ring-wraparound test (prompt=50 > kv_cap=32, sliding_window=24):
         //    Cold prefill wraps around the 32-slot ring; warm restore preserves all 24 window positions [26..49] bit-exact!
@@ -264,6 +291,17 @@ static void mock_df2_propose(be_engine* e, int32_t, uint32_t K, std::vector<int3
         assert(be_engine_generate(e, prompt, 24, 6, -1, 1, nullptr, tokens, &out_len, &st) == BE_OK);
         assert(st.prefix_hit_tokens == 23 && g_first_commit_kv_len == 23 && g_first_propose_kv_len == 24 && g_propose_calls >= 1);
         verify_ring_positions(0u, 24u);
+
+        // A longer chat starts from the saved part, drafter included, and saves both again.
+        clear_df2_kv();
+        g_commit_calls = g_propose_calls = 0;
+        assert(be_engine_generate(e, prompt, 30, 6, -1, 1, nullptr, tokens, &out_len, &st) == BE_OK);
+        assert(st.prefix_hit_tokens == 23 && g_first_commit_kv_len == 23 && g_propose_calls >= 1);
+        clear_df2_kv();
+        g_commit_calls = g_propose_calls = 0;
+        assert(be_engine_generate(e, prompt, 30, 6, -1, 1, nullptr, tokens, &out_len, &st) == BE_OK);
+        assert(st.prefix_hit_tokens == 29 && g_first_commit_kv_len == 29 && g_propose_calls >= 1);
+        verify_ring_positions(6u, 30u);
 
         // 6. A pool with room for the prompt but not for both entries keeps the prompt.
         unsetenv("BE_DF2_PREFIX");

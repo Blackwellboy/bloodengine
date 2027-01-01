@@ -592,12 +592,14 @@ pub struct CliRunConfig {
     pub vision: str,
     pub prefill_chunk: u32,
     pub expert_offload: str,
+    pub expert_offload_pct: u32,
     pub expert_ram_gb: f64,
     pub expert_ssd_dir: str,
     pub expert_lookahead: bool,
     pub prefix_cache: str,
     pub prefix_cache_dir: str,
     pub prefix_cache_gb: f64,
+    pub ram_cache_mb: u32,
     pub prefix_file: str,
     pub engram: str,
     pub engram_dir: str,
@@ -616,9 +618,33 @@ pub struct CliRunConfig {
     pub fabric: str,
     pub direct_io: bool,
     pub cuda_graph: bool,
+    pub metal_aot: bool,
+    pub emulate_no_nax: bool,
+    pub metal_dylib: str,
+    pub backend: str,
     pub fast_pages: str,
     pub profile_ms: bool,
     pub replay: bool,
+    pub host: str,
+    pub api_key: str,
+    pub allowed_origins: Vec<str>,
+    pub allow_non_loopback: bool,
+    pub smoke: bool,
+    pub max_requests: u64,
+    pub prefix_delta_4k: bool,
+    pub engram_dio_align: u32,
+    pub expert_vram_mb: u32,
+    pub verify_tree_width: u32,
+    pub temperature: f64,
+    pub top_p: f64,
+    pub top_k: u32,
+    pub min_p: f64,
+    pub repeat_penalty: f64,
+    pub seed: u64,
+    pub reasoning_budget: u32,
+    pub enable_thinking: bool,
+    pub json_schema_mode: str,
+    pub logprobs_top_k: u32,
 }
 
 priv fn parse_bool_flag(raw: str, fallback: bool) -> bool {
@@ -634,6 +660,12 @@ priv fn parse_u32_or(raw: str, fallback: u32) -> u32 {
         std.Malformed { .. } | std.Overflow { .. } => return fallback,
     }
     if v > 4294967295u64 { fallback } else { v.to_u32() }
+}
+
+priv fn parse_u64_or(raw: str, fallback: u64) -> u64 {
+    std.num.parse_u64(raw) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fallback,
+    }
 }
 
 priv fn parse_f64_or(raw: str, fallback: f64) -> f64 {
@@ -659,6 +691,7 @@ pub fn parse_run_config(args: Vec<str>, is_serve: bool) -> Result<CliRunConfig, 
         .None => 0.0,
     }
     let env_fp = std.sys.Env.var("BE_FAST_PAGES") ?? "auto"
+    let env_metal_dylib = std.sys.Env.var("BLOODENGINE_METAL_DYLIB") ?? ""
 
     let cfg = CliRunConfig {
         model: "",
@@ -671,12 +704,14 @@ pub fn parse_run_config(args: Vec<str>, is_serve: bool) -> Result<CliRunConfig, 
         vision: "auto",
         prefill_chunk: 0u32,
         expert_offload: env_exp_offload,
+        expert_offload_pct: 0u32,
         expert_ram_gb: env_exp_ram,
         expert_ssd_dir: env_exp_ssd,
         expert_lookahead: env_exp_la,
         prefix_cache: "auto",
         prefix_cache_dir: "",
         prefix_cache_gb: 0.0,
+        ram_cache_mb: 0u32,
         prefix_file: "",
         engram: "auto",
         engram_dir: "",
@@ -691,13 +726,37 @@ pub fn parse_run_config(args: Vec<str>, is_serve: bool) -> Result<CliRunConfig, 
         dcp: 1u32,
         rank: 0u32,
         peer: "",
-        port: 29520u32,
+        port: if is_serve { 8080u32 } else { 29520u32 },
         fabric: "auto",
         direct_io: true,
         cuda_graph: true,
+        metal_aot: true,
+        emulate_no_nax: false,
+        metal_dylib: env_metal_dylib,
+        backend: "auto",
         fast_pages: env_fp,
         profile_ms: false,
         replay: false,
+        host: "127.0.0.1",
+        api_key: "",
+        allowed_origins: [],
+        allow_non_loopback: false,
+        smoke: false,
+        max_requests: 0u64,
+        prefix_delta_4k: true,
+        engram_dio_align: 512u32,
+        expert_vram_mb: 0u32,
+        verify_tree_width: 1u32,
+        temperature: 0.0,
+        top_p: 1.0,
+        top_k: 0u32,
+        min_p: 0.0,
+        repeat_penalty: 1.0,
+        seed: 0u64,
+        reasoning_budget: 0u32,
+        enable_thinking: true,
+        json_schema_mode: "off",
+        logprobs_top_k: 0u32,
     }
 
     let pos: Vec<str> = []
@@ -767,10 +826,34 @@ pub fn parse_run_config(args: Vec<str>, is_serve: bool) -> Result<CliRunConfig, 
                 i += 1u64
                 cfg.expert_offload = args[i].clone()
             },
+            "--expert-offload-pct" => {
+                if !has_next { return .Err("missing value for --expert-offload-pct") }
+                i += 1u64
+                let pct = parse_u32_or(args[i], 0u32)
+                cfg.expert_offload_pct = if pct > 100u32 { 100u32 } else { pct }
+            },
             "--expert-ram-gb" => {
                 if !has_next { return .Err("missing value for --expert-ram-gb") }
                 i += 1u64
                 if args[i] != "auto" { cfg.expert_ram_gb = parse_f64_or(args[i], 0.0) }
+            },
+            "--expert-ram-mb" => {
+                if !has_next { return .Err("missing value for --expert-ram-mb") }
+                i += 1u64
+                if args[i] != "auto" { cfg.expert_ram_gb = parse_f64_or(args[i], 0.0) / 1024.0 }
+            },
+            "--expert-vram-mb" => {
+                if !has_next { return .Err("missing value for --expert-vram-mb") }
+                i += 1u64
+                if args[i] != "auto" { cfg.expert_vram_mb = parse_u32_or(args[i], 0u32) }
+            },
+            "--expert-vram-gb" => {
+                if !has_next { return .Err("missing value for --expert-vram-gb") }
+                i += 1u64
+                if args[i] != "auto" {
+                    let gb = parse_f64_or(args[i], 0.0)
+                    cfg.expert_vram_mb = if gb > 0.0 { (gb * 1024.0).to_u32() } else { 0u32 }
+                }
             },
             "--expert-ssd-dir" => {
                 if !has_next { return .Err("missing value for --expert-ssd-dir") }
@@ -797,10 +880,25 @@ pub fn parse_run_config(args: Vec<str>, is_serve: bool) -> Result<CliRunConfig, 
                 i += 1u64
                 if args[i] != "auto" { cfg.prefix_cache_gb = parse_f64_or(args[i], 0.0) }
             },
-            "--ssd-cache-mb" => {
+            "--ram-cache" => {
+                if !has_next { return .Err("missing value for --ram-cache") }
+                i += 1u64
+                cfg.ram_cache_mb = parse_u32_or(args[i], 0u32)
+            },
+            "--ssd-cache-mb" | "--prefix-cache-mb" => {
                 if !has_next { return .Err("missing value for --ssd-cache-mb") }
                 i += 1u64
                 cfg.prefix_cache_gb = parse_f64_or(args[i], 512.0) / 1024.0
+            },
+            "--ram-cache-mb" | "--prefix-ram-mb" => {
+                if !has_next { return .Err("missing value for --ram-cache-mb") }
+                i += 1u64
+                cfg.ram_cache_mb = parse_u32_or(args[i], 0u32)
+            },
+            "--prefix-delta-4k" => {
+                if !has_next { return .Err("missing value for --prefix-delta-4k") }
+                i += 1u64
+                cfg.prefix_delta_4k = parse_bool_flag(args[i], true)
             },
             "--prefix-file" | "--ssd-prefix" => {
                 if !has_next { return .Err("missing value for --prefix-file") }
@@ -815,6 +913,12 @@ pub fn parse_run_config(args: Vec<str>, is_serve: bool) -> Result<CliRunConfig, 
             "--engram-vram" => {
                 cfg.engram = "vram"
             },
+            "--engram-ssd" => {
+                cfg.engram = "ssd"
+            },
+            "--engram-in-ram" => {
+                cfg.engram = "ram"
+            },
             "--engram-dir" => {
                 if !has_next { return .Err("missing value for --engram-dir") }
                 i += 1u64
@@ -824,6 +928,16 @@ pub fn parse_run_config(args: Vec<str>, is_serve: bool) -> Result<CliRunConfig, 
                 if !has_next { return .Err("missing value for --engram-ram-gb") }
                 i += 1u64
                 if args[i] != "auto" { cfg.engram_ram_gb = parse_f64_or(args[i], 0.0) }
+            },
+            "--engram-ram-mb" => {
+                if !has_next { return .Err("missing value for --engram-ram-mb") }
+                i += 1u64
+                if args[i] != "auto" { cfg.engram_ram_gb = parse_f64_or(args[i], 0.0) / 1024.0 }
+            },
+            "--engram-dio-align" => {
+                if !has_next { return .Err("missing value for --engram-dio-align") }
+                i += 1u64
+                cfg.engram_dio_align = parse_u32_or(args[i], 512u32)
             },
             "--ple" => {
                 if !has_next { return .Err("missing value for --ple") }
@@ -852,6 +966,11 @@ pub fn parse_run_config(args: Vec<str>, is_serve: bool) -> Result<CliRunConfig, 
                 if !has_next { return .Err("missing value for --draft-k") }
                 i += 1u64
                 cfg.draft_k = parse_u32_or(args[i], 0u32)
+            },
+            "--verify-tree-width" => {
+                if !has_next { return .Err("missing value for --verify-tree-width") }
+                i += 1u64
+                cfg.verify_tree_width = parse_u32_or(args[i], 1u32)
             },
             "--spec-parity" => {
                 cfg.spec_parity = true
@@ -887,7 +1006,7 @@ pub fn parse_run_config(args: Vec<str>, is_serve: bool) -> Result<CliRunConfig, 
             "--port" => {
                 if !has_next { return .Err("missing value for --port") }
                 i += 1u64
-                cfg.port = parse_u32_or(args[i], 29520u32)
+                cfg.port = parse_u32_or(args[i], if is_serve { 8080u32 } else { 29520u32 })
             },
             "--fabric" => {
                 if !has_next { return .Err("missing value for --fabric") }
@@ -904,6 +1023,29 @@ pub fn parse_run_config(args: Vec<str>, is_serve: bool) -> Result<CliRunConfig, 
                 i += 1u64
                 cfg.cuda_graph = parse_bool_flag(args[i], true)
             },
+            "--metal-aot" => {
+                if !has_next { return .Err("missing value for --metal-aot") }
+                i += 1u64
+                cfg.metal_aot = parse_bool_flag(args[i], true)
+            },
+            "--emulate-no-nax" => {
+                if has_next && !args[i + 1u64].starts_with("--") {
+                    i += 1u64
+                    cfg.emulate_no_nax = parse_bool_flag(args[i], true)
+                } else {
+                    cfg.emulate_no_nax = true
+                }
+            },
+            "--metal-dylib" => {
+                if !has_next { return .Err("missing value for --metal-dylib") }
+                i += 1u64
+                cfg.metal_dylib = args[i].clone()
+            },
+            "--backend" => {
+                if !has_next { return .Err("missing value for --backend") }
+                i += 1u64
+                cfg.backend = args[i].clone()
+            },
             "--fast-pages" => {
                 if !has_next { return .Err("missing value for --fast-pages") }
                 i += 1u64
@@ -914,6 +1056,84 @@ pub fn parse_run_config(args: Vec<str>, is_serve: bool) -> Result<CliRunConfig, 
             },
             "--replay" => {
                 cfg.replay = true
+            },
+            "--host" => {
+                if !has_next { return .Err("missing value for --host") }
+                i += 1u64
+                cfg.host = args[i].clone()
+            },
+            "--api-key" => {
+                if !has_next { return .Err("missing value for --api-key") }
+                i += 1u64
+                cfg.api_key = args[i].clone()
+            },
+            "--allowed-origin" => {
+                if !has_next { return .Err("missing value for --allowed-origin") }
+                i += 1u64
+                cfg.allowed_origins.push(args[i].clone())
+            },
+            "--allow-non-loopback" => {
+                cfg.allow_non_loopback = true
+            },
+            "--smoke" => {
+                cfg.smoke = true
+            },
+            "--max-requests" => {
+                if !has_next { return .Err("missing value for --max-requests") }
+                i += 1u64
+                cfg.max_requests = std.num.parse_u64(args[i]) catch {
+                    std.Malformed { .. } | std.Overflow { .. } => 0u64
+                }
+            },
+            "--temperature" | "--temp" => {
+                if !has_next { return .Err("missing value for --temperature") }
+                i += 1u64
+                cfg.temperature = parse_f64_or(args[i], 0.0)
+            },
+            "--top-p" => {
+                if !has_next { return .Err("missing value for --top-p") }
+                i += 1u64
+                cfg.top_p = parse_f64_or(args[i], 1.0)
+            },
+            "--top-k" => {
+                if !has_next { return .Err("missing value for --top-k") }
+                i += 1u64
+                cfg.top_k = parse_u32_or(args[i], 0u32)
+            },
+            "--min-p" => {
+                if !has_next { return .Err("missing value for --min-p") }
+                i += 1u64
+                cfg.min_p = parse_f64_or(args[i], 0.0)
+            },
+            "--repeat-penalty" => {
+                if !has_next { return .Err("missing value for --repeat-penalty") }
+                i += 1u64
+                cfg.repeat_penalty = parse_f64_or(args[i], 1.0)
+            },
+            "--seed" => {
+                if !has_next { return .Err("missing value for --seed") }
+                i += 1u64
+                cfg.seed = parse_u64_or(args[i], 0u64)
+            },
+            "--reasoning-budget" => {
+                if !has_next { return .Err("missing value for --reasoning-budget") }
+                i += 1u64
+                cfg.reasoning_budget = parse_u32_or(args[i], 0u32)
+            },
+            "--enable-thinking" | "--thinking" => {
+                if !has_next { return .Err("missing value for --enable-thinking") }
+                i += 1u64
+                cfg.enable_thinking = parse_bool_flag(args[i], true)
+            },
+            "--json-schema-mode" | "--json-schema" => {
+                if !has_next { return .Err("missing value for --json-schema-mode") }
+                i += 1u64
+                cfg.json_schema_mode = args[i].clone()
+            },
+            "--logprobs-top-k" | "--logprobs" => {
+                if !has_next { return .Err("missing value for --logprobs-top-k") }
+                i += 1u64
+                cfg.logprobs_top_k = parse_u32_or(args[i], 0u32)
             },
             _ => {
                 return .Err("unknown flag '${a}' (see docs/CLI-FLAGS.md)")
@@ -939,19 +1159,298 @@ pub fn parse_run_config(args: Vec<str>, is_serve: bool) -> Result<CliRunConfig, 
         cfg.weights = pos[4].clone()
     }
     if cfg.model.is_empty() {
-        return .Err("missing required --model <path>")
+        if is_serve {
+            cfg.model = "bloodengine-default"
+        } else {
+            return .Err("missing required --model <path>")
+        }
     }
     .Ok(cfg)
 }
 
 /// Format resolved cross-backend CLI settings for logging or diagnostics.
 pub fn format_run_config_summary(cfg: CliRunConfig) -> str {
-    "model=${cfg.model} kv=${cfg.kv_cache} wt=${cfg.weights} vision=${cfg.vision} expert=${cfg.expert_offload}(la=${cfg.expert_lookahead}) pfx=${cfg.prefix_cache} engram=${cfg.engram} ple=${cfg.ple} spec=${cfg.spec}(k=${cfg.draft_k}) batch=${cfg.max_batch} tp=${cfg.tp} dcp=${cfg.dcp} dio=${cfg.direct_io} graph=${cfg.cuda_graph}"
+    "model=${cfg.model} kv=${cfg.kv_cache} wt=${cfg.weights} vision=${cfg.vision} expert=${cfg.expert_offload}(pct=${cfg.expert_offload_pct},la=${cfg.expert_lookahead}) pfx=${cfg.prefix_cache}(ram=${cfg.ram_cache_mb}MB) engram=${cfg.engram} ple=${cfg.ple} spec=${cfg.spec}(k=${cfg.draft_k}) batch=${cfg.max_batch} tp=${cfg.tp} dcp=${cfg.dcp} dio=${cfg.direct_io} aot=${cfg.metal_aot} no_nax=${cfg.emulate_no_nax} graph=${cfg.cuda_graph}"
+}
+
+/// Map standardized `CliRunConfig` fields into the exact 128 B C ABI v2 `BeRuntimeConfigV2` struct.
+pub fn build_metal_runtime_config(cfg: CliRunConfig) -> bloodengine.metal.BeRuntimeConfigV2 {
+    let kv_mode: u32 = match cfg.kv_cache {
+        "int8" | "q8" | "q8_0" => bloodengine.metal.BE_KV_MODE_INT8,
+        "fp8" => bloodengine.metal.BE_KV_MODE_FP8,
+        "bf16" => bloodengine.metal.BE_KV_MODE_BF16,
+        "tq4" => bloodengine.metal.BE_KV_MODE_TQ4,
+        "fp4" => bloodengine.metal.BE_KV_MODE_FP4,
+        _ => bloodengine.metal.BE_KV_MODE_AUTO,
+    }
+    let exp_mode: u32 = match cfg.expert_offload {
+        "off" => bloodengine.metal.BE_EXPERT_OFFLOAD_OFF,
+        "ram" => bloodengine.metal.BE_EXPERT_OFFLOAD_RAM,
+        "ssd" => bloodengine.metal.BE_EXPERT_OFFLOAD_SSD,
+        _ => bloodengine.metal.BE_EXPERT_OFFLOAD_AUTO,
+    }
+    let pure_ssd = cfg.prefix_cache == "pure-ssd"
+    let pfx_mode: u32 = match cfg.prefix_cache {
+        "off" => bloodengine.metal.BE_PREFIX_CACHE_OFF,
+        "ram" => bloodengine.metal.BE_PREFIX_CACHE_RAM,
+        "ssd" | "pure-ssd" => bloodengine.metal.BE_PREFIX_CACHE_SSD,
+        _ => bloodengine.metal.BE_PREFIX_CACHE_AUTO,
+    }
+    let eng_mode: u32 = match cfg.engram {
+        "off" => bloodengine.metal.BE_ENGRAM_MODE_OFF,
+        "ssd" => bloodengine.metal.BE_ENGRAM_MODE_SSD,
+        "vram" => bloodengine.metal.BE_ENGRAM_MODE_VRAM,
+        _ => bloodengine.metal.BE_ENGRAM_MODE_AUTO,
+    }
+    let ple_mode: u32 = match cfg.ple {
+        "ssd" => bloodengine.metal.BE_PLE_MODE_SSD,
+        "vram" => bloodengine.metal.BE_PLE_MODE_VRAM,
+        _ => bloodengine.metal.BE_PLE_MODE_AUTO,
+    }
+    let spec_mode: u32 = match cfg.spec {
+        "off" => bloodengine.metal.BE_SPEC_MODE_OFF,
+        "dflash2" => bloodengine.metal.BE_SPEC_MODE_DFLASH2,
+        "dfly2" => bloodengine.metal.BE_SPEC_MODE_DFLY2,
+        "dspark" => bloodengine.metal.BE_SPEC_MODE_DSPARK,
+        "mtp" => bloodengine.metal.BE_SPEC_MODE_MTP,
+        "ngram" => bloodengine.metal.BE_SPEC_MODE_NGRAM,
+        "sam" => bloodengine.metal.BE_SPEC_MODE_SAM,
+        _ => bloodengine.metal.BE_SPEC_MODE_AUTO,
+    }
+
+    let flags: u32 = 0u32
+    if cfg.direct_io { flags = flags | bloodengine.metal.BE_CFG_FLAG_DIRECT_IO }
+    if cfg.expert_lookahead { flags = flags | bloodengine.metal.BE_CFG_FLAG_EXPERT_LOOKAHEAD }
+    if cfg.metal_aot { flags = flags | bloodengine.metal.BE_CFG_FLAG_METAL_AOT }
+    if cfg.emulate_no_nax { flags = flags | bloodengine.metal.BE_CFG_FLAG_EMULATE_NO_NAX }
+    if cfg.vision == "on" { flags = flags | bloodengine.metal.BE_CFG_FLAG_VISION_ON }
+    if cfg.spec_parity { flags = flags | bloodengine.metal.BE_CFG_FLAG_SPEC_PARITY }
+    if pure_ssd { flags = flags | bloodengine.metal.BE_CFG_FLAG_PURE_SSD_ZERO_RAM }
+
+    let ssd_mb: u32 = if cfg.prefix_cache_gb > 0.0 {
+        (cfg.prefix_cache_gb * 1024.0).to_u32()
+    } else {
+        0u32
+    }
+    let ram_mb: u32 = if pure_ssd { 0u32 } else { cfg.ram_cache_mb }
+    let max_ctx: u32 = if cfg.max_context == 0u32 { 32768u32 } else { cfg.max_context }
+
+    bloodengine.metal.BeRuntimeConfigV2 {
+        abi_version: bloodengine.metal.BLOODENGINE_ABI_V2,
+        max_context: max_ctx,
+        max_batch: cfg.max_batch,
+        kv_mode: kv_mode,
+        expert_offload_mode: exp_mode,
+        expert_offload_pct: cfg.expert_offload_pct,
+        prefix_cache_mode: pfx_mode,
+        ram_cache_mb: ram_mb,
+        ssd_cache_mb: ssd_mb,
+        engram_mode: eng_mode,
+        ple_mode: ple_mode,
+        spec_mode: spec_mode,
+        draft_k: cfg.draft_k,
+        flags: flags,
+        reserved0: 0u32,
+        reserved1: 0u32,
+        model_dir_ptr: 0u64,
+        draft_dir_ptr: 0u64,
+        prefix_cache_dir_ptr: 0u64,
+        expert_ssd_dir_ptr: 0u64,
+        engram_dir_ptr: 0u64,
+        reserved_ptrs: [0u64; 3],
+    }
+}
+
+priv fn build_metal_v2_paths(cfg: CliRunConfig) -> bloodengine.metal.MetalV2Paths {
+    bloodengine.metal.MetalV2Paths {
+        model_dir: cfg.model.clone(),
+        draft_dir: cfg.draft_dir.clone(),
+        prefix_cache_dir: cfg.prefix_cache_dir.clone(),
+        expert_ssd_dir: cfg.expert_ssd_dir.clone(),
+        engram_dir: cfg.engram_dir.clone(),
+    }
+}
+
+priv fn run_metal_v2_generate(
+    cfg: CliRunConfig,
+    prompt: [i32],
+    max_toks: u32,
+) -> u8 needs {
+    std.sys.Stdio,
+    bloodengine.metal.MetalV2Sys,
+} fails { std.sys.IoError } {
+    let nap = bloodengine.metal.acquire_live_app_nap_lease("bloodengine run metal v2")
+    let rt_cfg = build_metal_runtime_config(cfg)
+    let paths = build_metal_v2_paths(cfg)
+    let handle = match try bloodengine.metal.MetalEngineV2Handle.create(rt_cfg, paths) {
+        .Ok(h) => h,
+        .Err(e) => {
+            let _ = bloodengine.metal.release_live_app_nap_lease(move nap)
+            write_line("Metal V2 engine creation failed: ${e}")?
+            return 1u8
+        },
+    }
+
+    let prefill_res = try handle.prefill_ids(1u64, prompt)
+    let (first_tok, pf_stats) = match prefill_res {
+        .Ok(v) => v,
+        .Err(e) => {
+            handle.destroy()
+            let _ = bloodengine.metal.release_live_app_nap_lease(move nap)
+            write_line("Metal V2 prefill failed: ${e}")?
+            return 1u8
+        },
+    }
+
+    let out_toks: Vec<i32> = Vec.with_capacity(max_toks.to_u64())
+    out_toks.push(first_tok)
+    let last_tok = first_tok
+    let total_spec_acc: u64 = pf_stats.specdec_accepted.to_u64()
+    let total_decode_us: f64 = 0.0
+    let last_kv_bytes = pf_stats.kv_bytes_resident
+    let step_buf: Vec<i32> = Vec.filled(8u64, 0i32)
+    let step_idx: u64 = 0u64
+
+    while out_toks.len() < max_toks.to_u64() && step_idx < (max_toks.to_u64() + 1u64) {
+        let dec_res = try handle.decode_next(
+            1u64,
+            last_tok,
+            0.0f32,
+            1.0f32,
+            0u32,
+            42u64 + step_idx,
+            mut step_buf,
+        )
+        step_idx += 1u64
+        let (emitted, st) = match dec_res {
+            .Ok(v) => v,
+            .Err(e) => {
+                handle.destroy()
+                let _ = bloodengine.metal.release_live_app_nap_lease(move nap)
+                write_line("Metal V2 decode failed: ${e}")?
+                return 1u8
+            },
+        }
+        if emitted == 0u32 {
+            break
+        }
+        total_spec_acc += st.specdec_accepted.to_u64()
+        total_decode_us = total_decode_us + st.ttft_or_step_us
+        if st.kv_bytes_resident > 0u64 { last_kv_bytes = st.kv_bytes_resident }
+        let k: u32 = 0u32
+        while k < emitted && out_toks.len() < max_toks.to_u64() {
+            let tid = step_buf[k.to_u64()]
+            out_toks.push(tid)
+            last_tok = tid
+            k += 1u32
+        }
+    }
+
+    let fp_bytes = bloodengine.metal.query_phys_footprint_bytes()
+    let reset_ok = (try handle.reset_session(1u64)).is_ok()
+    handle.destroy()
+    let nap_tok = bloodengine.metal.release_live_app_nap_lease(move nap)
+
+    write_line("BLOOD_METAL_V2_RUN ${format_run_config_summary(cfg)}")?
+    write_line("BLOOD_METAL_V2_TELEMETRY app_nap_token=${nap_tok} phys_footprint_bytes=${fp_bytes} kv_bytes=${last_kv_bytes} ttft_us=${pf_stats.ttft_or_step_us} decode_us=${total_decode_us} specdec_accepted=${total_spec_acc} generated=${out_toks.len()} reset_ok=${reset_ok}")?
+    let tok_line = "TOKENS="
+    let ti: u64 = 0u64
+    while ti < out_toks.len() {
+        if ti > 0u64 { tok_line.push(",") }
+        tok_line.push("${out_toks[ti]}")
+        ti += 1u64
+    }
+    write_line(tok_line)?
+    0u8
+}
+
+/// Lower a parsed `CliRunConfig` into the C ABI v2 `RawSparkEngineOptsV2` without dropping any flag.
+pub fn build_spark_opts_v2_from_cli(cfg: CliRunConfig) -> bloodengine.cuda.spark.RawSparkEngineOptsV2 {
+    let opts = bloodengine.cuda.spark.RawSparkEngineOptsV2.defaults()
+    opts.seed = cfg.seed
+    opts.ssd_cache_mb = if cfg.prefix_cache == "off" {
+        0u32
+    } else if cfg.prefix_cache_gb > 0.0 {
+        (cfg.prefix_cache_gb * 1024.0).to_u32()
+    } else {
+        512u32
+    }
+    opts.ram_cache_mb = cfg.ram_cache_mb
+    opts.use_direct_io = if cfg.direct_io { 1u32 } else { 0u32 }
+    opts.prefix_delta_4k = if cfg.prefix_delta_4k { 1u32 } else { 0u32 }
+    opts.engram_in_ram = if cfg.engram == "ram" || cfg.engram == "vram" { 1u32 } else { 0u32 }
+    opts.engram_ram_mb = if cfg.engram_ram_gb > 0.0 { (cfg.engram_ram_gb * 1024.0).to_u32() } else { 0u32 }
+    opts.engram_dio_align = cfg.engram_dio_align
+    opts.expert_offload_mode = match cfg.expert_offload {
+        "off" | "vram" => 1u32,
+        "ssd" | "strata_ssd" => 2u32,
+        _ => 0u32,
+    }
+    opts.expert_vram_mb = cfg.expert_vram_mb
+    opts.expert_ram_mb = if cfg.expert_ram_gb > 0.0 { (cfg.expert_ram_gb * 1024.0).to_u32() } else { 0u32 }
+    opts.expert_lookahead = if cfg.expert_lookahead { 1u32 } else { 0u32 }
+    opts.spec_mode = match cfg.spec {
+        "off" | "0" | "none" => 0u32,
+        "dflash2" => 2u32,
+        "dfly2" => 3u32,
+        "dspark" => 4u32,
+        "mtp" => 5u32,
+        "ngram" => 6u32,
+        _ => 1u32,
+    }
+    opts.draft_k_seed = cfg.draft_k
+    opts.verify_tree_width = cfg.verify_tree_width
+    opts.kv_mode = match cfg.kv_cache {
+        "bf16" => 1u32,
+        "int8" | "q8" => 2u32,
+        "q4" | "tq4" | "fp4" => 3u32,
+        _ => 0u32,
+    }
+    opts.weight_mode = if cfg.weights == "bf12" { 1u32 } else { 0u32 }
+    opts.tp_world_size = cfg.tp
+    opts.tp_rank = cfg.rank
+    opts.port = cfg.port
+    opts.max_context = cfg.max_context
+    opts.max_batch_size = cfg.max_batch
+    opts.use_cuda_graph = if cfg.cuda_graph { 1u32 } else { 0u32 }
+    opts.prefill_chunk = cfg.prefill_chunk
+    opts.dcp_size = cfg.dcp
+    opts.temperature = cfg.temperature.to_f32()
+    opts.top_p = cfg.top_p.to_f32()
+    opts.top_k = cfg.top_k
+    opts.min_p = cfg.min_p.to_f32()
+    opts.repeat_penalty = cfg.repeat_penalty.to_f32()
+    opts.reasoning_budget = cfg.reasoning_budget
+    opts.enable_thinking = if cfg.enable_thinking { 1u32 } else { 0u32 }
+    opts.json_schema_mode = match cfg.json_schema_mode {
+        "strict" => 1u32,
+        "tools" => 2u32,
+        _ => 0u32,
+    }
+    opts.logprobs_top_k = cfg.logprobs_top_k
+    opts.load_vision = if cfg.vision == "on" { 1u32 } else { 0u32 }
+    opts.profile_ms = if cfg.profile_ms { 1u32 } else { 0u32 }
+
+    if cfg.prefix_cache != "off" && !cfg.prefix_cache_dir.is_empty() {
+        let _ = opts.set_ssd_cache_dir(cfg.prefix_cache_dir)
+    }
+    if !cfg.peer.is_empty() {
+        let _ = opts.set_peer_addr(cfg.peer)
+    }
+    if !cfg.draft_dir.is_empty() {
+        let _ = opts.set_draft_dir(cfg.draft_dir)
+    }
+    if !cfg.engram_dir.is_empty() {
+        let _ = opts.set_engram_dir(cfg.engram_dir)
+    }
+    opts
 }
 
 priv fn run_native_generate(args: Vec<str>) -> u8 needs {
     std.sys.Env,
     std.sys.Stdio,
+    bloodengine.metal.MetalSys,
+    bloodengine.metal.MetalV2Sys,
     bloodengine.cuda.spark.SparkSys,
 } fails { std.sys.IoError } {
     let cfg = match parse_run_config(args, false) {
@@ -968,14 +1467,30 @@ priv fn run_native_generate(args: Vec<str>) -> u8 needs {
         return 2u8
     }
     let max_toks = if cfg.gen_tokens == 0u32 { 24u32 } else { cfg.gen_tokens }
-    let kv_mode: u32 = match cfg.kv_cache {
-        "bf16" => 1u32,
-        "tq4" => 2u32,
-        _ => 0u32,
+
+    // Auto-detect Apple Silicon Metal C ABI v2 dynamic dylib first when Metal is available or requested
+    let m = bloodengine.metal.probe_device()
+    let want_metal = cfg.backend == "metal" || (cfg.backend == "auto" && (m.available || !cfg.metal_dylib.is_empty()))
+    if want_metal {
+        if bloodengine.metal.load_metal_v2_dylib(cfg.metal_dylib) {
+            return run_metal_v2_generate(cfg, prompt, max_toks)?
+        }
+        if cfg.backend == "metal" {
+            write_line("Error: failed to load libbloodengine_metal.dylib (set --metal-dylib or BLOODENGINE_METAL_DYLIB)")?
+            return 1u8
+        }
     }
-    let wt_mode: u32 = if cfg.weights == "bf12" { 1u32 } else { 0u32 }
+
+    // Fallback to CUDA Spark (GB10) on Linux / DGX Spark via validated Spark C ABI v2 options
+    let raw_opts = build_spark_opts_v2_from_cli(cfg)
+    let validated = bloodengine.cuda.spark.validate_spark_opts_v2(move raw_opts) catch {
+        e => {
+            write_line("Invalid Spark v2 configuration: ${e}")?
+            return 2u8
+        }
+    }
     let out_toks: Vec<i32> = Vec.filled(max_toks.to_u64(), 0i32)
-    let st = bloodengine.cuda.spark.run_generate(cfg.model, prompt, max_toks, kv_mode, wt_mode, mut out_toks) catch {
+    let st = bloodengine.cuda.spark.run_generate_v2(cfg.model, prompt, max_toks, validated.opts, mut out_toks) catch {
         e => {
             write_line("Native engine run failed: ${e}")?
             return 1u8
@@ -994,66 +1509,236 @@ priv fn run_native_generate(args: Vec<str>) -> u8 needs {
     0u8
 }
 
+priv fn dispatch_metal_v2_serve_cmd(
+    cmd: bloodengine.serve.LiveEngineCmd,
+) -> bloodengine.serve.LiveEngineReply needs { bloodengine.metal.MetalV2Sys } {
+    match cmd {
+        .IsAvailable { engine_handle } => {
+            .Avail { ok: engine_handle != 0u64 && bloodengine.metal.is_metal_v2_loaded() }
+        },
+        .Prefill { engine_handle, session_id, prompt_ids } => {
+            let h = bloodengine.metal.MetalEngineV2Handle.from_raw(engine_handle)
+            match try h.prefill_ids(session_id, prompt_ids) {
+                .Ok((first_tok, st)) => .Prefill {
+                    res: bloodengine.serve.LivePrefillResult {
+                        ok: true,
+                        first_token: first_tok,
+                        stats: bloodengine.serve.LiveStepTelemetry {
+                            emitted_count: st.emitted_count,
+                            specdec_accepted: st.specdec_accepted,
+                            prefix_hit_tokens: st.prefix_hit_tokens,
+                            status_code: st.status_code,
+                            ttft_or_step_us: st.ttft_or_step_us,
+                            phys_footprint_bytes: st.phys_footprint_bytes,
+                            kv_bytes_resident: st.kv_bytes_resident,
+                            ssd_read_bytes: st.ssd_read_bytes,
+                            ssd_write_bytes: st.ssd_write_bytes,
+                            total_tokens_in_ctx: st.total_tokens_in_ctx,
+                        },
+                    },
+                },
+                .Err(_) => .Prefill {
+                    res: bloodengine.serve.LivePrefillResult {
+                        ok: false,
+                        first_token: -1i32,
+                        stats: bloodengine.serve.LiveStepTelemetry.zero(),
+                    },
+                },
+            }
+        },
+        .Decode { engine_handle, session_id, req } => {
+            let h = bloodengine.metal.MetalEngineV2Handle.from_raw(engine_handle)
+            let cap = if req.max_out_tokens == 0u32 {
+                1u32
+            } else if req.max_out_tokens > 32u32 {
+                32u32
+            } else {
+                req.max_out_tokens
+            }
+            let buf: Vec<i32> = Vec.filled(cap.to_u64(), 0i32)
+            match try h.decode_next(
+                session_id,
+                req.last_token,
+                req.temperature,
+                req.top_p,
+                req.top_k,
+                req.rng_seed,
+                mut buf,
+            ) {
+                .Ok((emitted, st)) => {
+                    let toks: Vec<i32> = Vec.with_capacity(emitted.to_u64())
+                    let i: u32 = 0u32
+                    while i < emitted {
+                        toks.push(buf[i.to_u64()])
+                        i += 1u32
+                    }
+                    .Decode {
+                        res: bloodengine.serve.LiveDecodeResult {
+                            ok: true,
+                            tokens: toks,
+                            stats: bloodengine.serve.LiveStepTelemetry {
+                                emitted_count: st.emitted_count,
+                                specdec_accepted: st.specdec_accepted,
+                                prefix_hit_tokens: st.prefix_hit_tokens,
+                                status_code: st.status_code,
+                                ttft_or_step_us: st.ttft_or_step_us,
+                                phys_footprint_bytes: st.phys_footprint_bytes,
+                                kv_bytes_resident: st.kv_bytes_resident,
+                                ssd_read_bytes: st.ssd_read_bytes,
+                                ssd_write_bytes: st.ssd_write_bytes,
+                                total_tokens_in_ctx: st.total_tokens_in_ctx,
+                            },
+                        },
+                    }
+                },
+                .Err(_) => .Decode {
+                    res: bloodengine.serve.LiveDecodeResult {
+                        ok: false,
+                        tokens: [],
+                        stats: bloodengine.serve.LiveStepTelemetry.zero(),
+                    },
+                },
+            }
+        },
+        .SavePrefixSsd { engine_handle, session_id, cache_key_hex } => {
+            let h = bloodengine.metal.MetalEngineV2Handle.from_raw(engine_handle)
+            match try h.save_prefix_ssd(session_id, cache_key_hex) {
+                .Ok(st) => .SavePrefix {
+                    stats: bloodengine.serve.LiveStepTelemetry {
+                        emitted_count: st.emitted_count,
+                        specdec_accepted: st.specdec_accepted,
+                        prefix_hit_tokens: st.prefix_hit_tokens,
+                        status_code: st.status_code,
+                        ttft_or_step_us: st.ttft_or_step_us,
+                        phys_footprint_bytes: st.phys_footprint_bytes,
+                        kv_bytes_resident: st.kv_bytes_resident,
+                        ssd_read_bytes: st.ssd_read_bytes,
+                        ssd_write_bytes: st.ssd_write_bytes,
+                        total_tokens_in_ctx: st.total_tokens_in_ctx,
+                    },
+                },
+                .Err(_) => .SavePrefix {
+                    stats: bloodengine.serve.LiveStepTelemetry {
+                        emitted_count: 0u32,
+                        specdec_accepted: 0u32,
+                        prefix_hit_tokens: 0u32,
+                        status_code: -1i32,
+                        ttft_or_step_us: 0.0,
+                        phys_footprint_bytes: 0u64,
+                        kv_bytes_resident: 0u64,
+                        ssd_read_bytes: 0u64,
+                        ssd_write_bytes: 0u64,
+                        total_tokens_in_ctx: 0u64,
+                    },
+                },
+            }
+        },
+        .LoadPrefixSsd { engine_handle, session_id, cache_key_hex } => {
+            let h = bloodengine.metal.MetalEngineV2Handle.from_raw(engine_handle)
+            match try h.load_prefix_ssd(session_id, cache_key_hex) {
+                .Ok((restored, st)) => .LoadPrefix {
+                    res: bloodengine.serve.LivePrefixLoadResult {
+                        hit: restored > 0u32,
+                        restored_tokens: restored,
+                        stats: bloodengine.serve.LiveStepTelemetry {
+                            emitted_count: st.emitted_count,
+                            specdec_accepted: st.specdec_accepted,
+                            prefix_hit_tokens: st.prefix_hit_tokens,
+                            status_code: st.status_code,
+                            ttft_or_step_us: st.ttft_or_step_us,
+                            phys_footprint_bytes: st.phys_footprint_bytes,
+                            kv_bytes_resident: st.kv_bytes_resident,
+                            ssd_read_bytes: st.ssd_read_bytes,
+                            ssd_write_bytes: st.ssd_write_bytes,
+                            total_tokens_in_ctx: st.total_tokens_in_ctx,
+                        },
+                    },
+                },
+                .Err(_) => .LoadPrefix {
+                    res: bloodengine.serve.LivePrefixLoadResult {
+                        hit: false,
+                        restored_tokens: 0u32,
+                        stats: bloodengine.serve.LiveStepTelemetry.zero(),
+                    },
+                },
+            }
+        },
+        .ResetSession { engine_handle, session_id } => {
+            let h = bloodengine.metal.MetalEngineV2Handle.from_raw(engine_handle)
+            match try h.reset_session(session_id) {
+                .Ok(_) => .Reset { code: 0i32 },
+                .Err(_) => .Reset { code: -1i32 },
+            }
+        },
+        .PhysFootprint => .Footprint { bytes: bloodengine.metal.query_phys_footprint_bytes() },
+    }
+}
+
 priv fn run_serve_command(args: Vec<str>) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
     std.sys.Stdio,
     std.sys.Net,
     bloodengine.metal.MetalSys,
+    bloodengine.metal.MetalV2Sys,
 } fails { std.sys.IoError } {
-    let host = "127.0.0.1"
-    let port: u16 = 8080u16
-    let model = "bloodengine-default"
-    let api_key = ""
-    let max_ctx: u32 = 32768u32
-    let smoke = false
-    let i: u64 = 1u64
-    while i < args.len() {
-        let a = args[i]
-        let has_next = (i + 1u64) < args.len()
-        match a {
-            "--host" => {
-                if has_next { i += 1u64; host = args[i].clone() }
-            },
-            "--port" => {
-                if has_next {
-                    i += 1u64
-                    let p = parse_u32_or(args[i], 8080u32)
-                    port = if p > 65535u32 { 8080u16 } else { p.to_u16() }
-                }
-            },
-            "--model" => {
-                if has_next { i += 1u64; model = args[i].clone() }
-            },
-            "--api-key" => {
-                if has_next { i += 1u64; api_key = args[i].clone() }
-            },
-            "--max-context" | "--max-seq" => {
-                if has_next { i += 1u64; max_ctx = parse_u32_or(args[i], 32768u32) }
-            },
-            "--smoke" => {
-                smoke = true
-            },
-            _ => {},
-        }
-        i += 1u64
+    let cfg = match parse_run_config(args, true) {
+        .Ok(c) => c,
+        .Err(e) => {
+            write_line("Error: ${e}")?
+            return 2u8
+        },
+    }
+    let port: u16 = if cfg.port > 65535u32 { 8080u16 } else { cfg.port.to_u16() }
+    let max_ctx: u32 = if cfg.max_context == 0u32 { 32768u32 } else { cfg.max_context }
+    let kv_label: str = match cfg.kv_cache {
+        "fp8" => "FP8_E4M3",
+        "bf16" => "BF16",
+        "tq4" => "TQ4",
+        "fp4" => "FP4",
+        _ => "Q8_0",
+    }
+    let ssd_mb: u32 = if cfg.prefix_cache_gb > 0.0 {
+        (cfg.prefix_cache_gb * 1024.0).to_u32()
+    } else {
+        4096u32
     }
 
     let m = bloodengine.metal.probe_device()
     let backend_name = if m.available { m.name.clone() } else { "CPU/ControlPlane" }
+
+    // Detect model architecture from `<model>/config.json` when available (skip in `--smoke`!)
+    let model_arch = ""
+    if !cfg.smoke && !cfg.model.is_empty() && cfg.model != "bloodengine-default" {
+        let cfg_path = std.path.join(cfg.model, "config.json")
+        if std.sys.Fs.exists(cfg_path) ?? false {
+            let mc_opt: Option<bloodengine.core.ModelConfig> = try bloodengine.formats.read_model_config_file(cfg_path)
+            if mc_opt is .Some(mc) {
+                model_arch = mc.model_type
+            }
+        }
+    }
+
     let state = bloodengine.serve.HttpServerState.new(bloodengine.serve.HttpServerConfig {
-        host: host.clone(),
-        port: if smoke { 0u16 } else { port },
-        api_key: api_key,
-        allowed_origins: [],
-        allow_non_loopback: false,
-        model_id: model.clone(),
+        host: cfg.host.clone(),
+        port: if cfg.smoke { 0u16 } else { port },
+        api_key: cfg.api_key.clone(),
+        allowed_origins: cfg.allowed_origins.clone(),
+        allow_non_loopback: cfg.allow_non_loopback,
+        model_id: cfg.model.clone(),
         max_context: max_ctx,
         has_embedder: true,
         has_reranker: true,
         metal_backend_name: backend_name,
-        kv_precision: "Q8_0",
+        kv_precision: kv_label,
+        prefix_cache_mode: cfg.prefix_cache.clone(),
+        pure_ssd_zero_ram: cfg.prefix_cache == "pure-ssd",
+        ram_cache_mb: if cfg.prefix_cache == "pure-ssd" { 0u32 } else if cfg.ram_cache_mb > 0u32 { cfg.ram_cache_mb } else { 512u32 },
+        ssd_cache_mb: ssd_mb,
+        model_arch: model_arch,
     })
 
-    if smoke {
+    if cfg.smoke {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
         let bound_port = std.sys.Net.local_port(listener) catch {
             e => { std.sys.Net.close_quiet(move listener); fail e }
@@ -1098,12 +1783,50 @@ priv fn run_serve_command(args: Vec<str>) -> u8 needs {
             write_line("FAIL serve --smoke: unexpected loopback /health response")?
             return 1u8
         }
-        write_line("PASS serve --smoke: live loopback TCP HTTP/1.1+SSE 5-door server OK (port=${bound_port}, model=${model})")?
+        write_line("PASS serve --smoke: live loopback TCP HTTP/1.1+SSE 5-door server OK (port=${bound_port}, model=${cfg.model})")?
         return 0u8
     }
 
-    write_line("BloodEngine 5-Door HTTP/1.1+SSE Server listening on http://${host}:${port} (model=${model})")?
-    let _ = bloodengine.serve.run_http_server_loop(mut state, 0u64)?
+    // Attempt to load `<model>/tokenizer.json` if present
+    if !cfg.model.is_empty() && cfg.model != "bloodengine-default" {
+        let tok_path = std.path.join(cfg.model, "tokenizer.json")
+        if std.sys.Fs.exists(tok_path) ?? false {
+            if bloodengine.serve.load_tokenizer_json_file(tok_path) is .Ok(tok) {
+                state.attach_tokenizer(move tok)
+            }
+        }
+    }
+
+    // Attempt live Metal C ABI v2 dylib attachment + real macOS AppNapLease!
+    let want_metal = cfg.backend == "metal" || (cfg.backend == "auto" && (m.available || !cfg.metal_dylib.is_empty()))
+    if want_metal && bloodengine.metal.load_metal_v2_dylib(cfg.metal_dylib) {
+        let rt_cfg = build_metal_runtime_config(cfg)
+        let paths = build_metal_v2_paths(cfg)
+        if (try bloodengine.metal.MetalEngineV2Handle.create(rt_cfg, paths)) is .Ok(handle) {
+            let nap = bloodengine.metal.acquire_live_app_nap_lease("bloodengine serve live")
+            let fp = bloodengine.metal.query_phys_footprint_bytes()
+            state.attach_live_engine(handle.raw)
+            state.last_phys_footprint_bytes = fp
+            let banner_res = try write_line("BloodEngine 5-Door HTTP/1.1+SSE Server (LIVE Metal V2) listening on http://${cfg.host}:${port} (${format_run_config_summary(cfg)} tokenizer=${state.has_tokenizer()} app_nap=${nap.activity_token} phys_footprint=${fp})")
+            if banner_res is .Err(io_err) {
+                handle.destroy()
+                let _ = bloodengine.metal.release_live_app_nap_lease(move nap)
+                fail io_err
+            }
+            let loop_res = try bloodengine.serve.run_http_server_loop_with(mut state, cfg.max_requests) { cmd =>
+                dispatch_metal_v2_serve_cmd(cmd)
+            }
+            handle.destroy()
+            let _ = bloodengine.metal.release_live_app_nap_lease(move nap)
+            match loop_res {
+                .Ok(_) => { return 0u8 },
+                .Err(io_err) => { fail io_err },
+            }
+        }
+    }
+
+    write_line("BloodEngine 5-Door HTTP/1.1+SSE Server listening on http://${cfg.host}:${port} (model=${cfg.model})")?
+    let _ = bloodengine.serve.run_http_server_loop(mut state, cfg.max_requests)?
     0u8
 }
 
@@ -1127,14 +1850,16 @@ priv fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
     write_line("  --vision <auto|on|off>          Multimodal vision tower control")?
     write_line("  --prefill-chunk <auto|N>        SLC/L2-tiled prefill chunk size")?
     write_line("  --expert-offload <mode>         auto|off|ram|ssd (advisory, BE_EXPERT_OFFLOAD)")?
+    write_line("  --expert-offload-pct <0..100>   Target percentage of cold experts offloaded")?
     write_line("  --expert-ram-gb <G>             Host RAM budget for expert cache (BE_EXPERT_RAM_GB)")?
     write_line("  --expert-ssd-dir <dir>          Direct-I/O NVMe directory for cold experts")?
     write_line("  --expert-lookahead <on|off>     Enable LookaheadRouter layer-ahead prefetch")?
-    write_line("  --prefix-cache <mode>           auto|ram|ssd|off")?
+    write_line("  --prefix-cache <mode>           auto|ram|ssd|pure-ssd|off")?
     write_line("  --prefix-cache-dir <dir>        (--ssd-cache-dir) Bounded O(1) oldest-evicting SSD cache")?
     write_line("  --prefix-cache-gb <G>           (--ssd-cache-mb) Disk quota for SSD prefix cache")?
+    write_line("  --ram-cache <mb>                Host RAM prefix cache tier budget in MiB")?
     write_line("  --prefix-file <path>            (--ssd-prefix) Single-session prefix checkpoint file")?
-    write_line("  --engram <mode> (--engram-vram) auto|vram|ram|ssd|off (advisory)")?
+    write_line("  --engram <mode>                 auto|vram|ram|ssd|off (--engram-vram / --engram-ssd)")?
     write_line("  --engram-dir <dir>              Directory containing Engram SSD shards")?
     write_line("  --engram-ram-gb <G>             Chunked LRU RAM cache budget (BE_ENGRAM_RAM_GB)")?
     write_line("  --ple <auto|vram|ssd>           Per-Layer Embeddings placement (--ple-vram)")?
@@ -1146,6 +1871,9 @@ priv fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
     write_line("  --tp <W> --dcp <D> --rank <R>   Multi-node TP/DCP topology + --peer/--port/--fabric")?
     write_line("  --direct-io <on|off> (--dio)    O_DIRECT / F_NOCACHE zero-page-cache I/O")?
     write_line("  --cuda-graph <on|off> (--graph) CUDA Graph capture & replay")?
+    write_line("  --metal-aot <on|off>            Apple Silicon Metal AOT metallib cache (default on)")?
+    write_line("  --emulate-no-nax                Force Metal 3 simdgroup_half8x8 path on M5 hardware")?
+    write_line("  --metal-dylib <path>            Explicit path to libbloodengine_metal.dylib")?
     write_line("  --fast-pages <auto|on|off>      Zero-root GB10 UMA fast-page drain (BE_FAST_PAGES)")?
     write_line("  --profile-ms | --replay         Per-component GPU ms breakdown / replay parity verify")?
 }
@@ -1154,6 +1882,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
     provide {
         std.sys.Host,
         bloodengine.metal.MetalSys,
+        bloodengine.metal.MetalV2Sys,
         bloodengine.metal.MlxCSys,
         bloodengine.cuda.spark.SparkSys,
         bloodengine.cuda.blackwell.BlackwellSys,

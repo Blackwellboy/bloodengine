@@ -34,31 +34,31 @@
 
 ---
 
-## Wave 12B — MFLUX Multi-Family & Multi-Quant (`INT8`/`FP8`/`Block-FP8`/`MXFP4`/`NVFP4`/`NF4`/`Q2..Q8`/`F16`) Metal Diffusion (`native/metal/metal_diffusion.mm`)
+## Wave 12B — MFLUX Multi-Family & Multi-Quant (`INT8`/`FP8`/`Block-FP8`/`MXFP4`/`NVFP4`/`NF4`/`Q2..Q8`/`F16`) Metal Diffusion (`native/metal/metal_diffusion.mm`, `native/metal/metal_diffusion_mflux.h`)
 
-- [ ] **Phase 0 Core Speedups & Multi-Quant:**
-  - Activate 1-pass / row-INT8 M5 NAX GEMM (`119 TOPS`) across `WK_AFFINE`, `WK_FP8`, `WK_FP8_BLK128`, `WK_MXFP4`, `WK_NVFP4`, `WK_NF4` (replacing 2-pass FP16 58 TFLOPS path -> `1.6–2.0×` faster).
-  - Add `HD=256` & `HD=64` M5 NAX FlashAttention (`<= 10 KiB`, `0` alloca, key-valid mask) + `be_diff_rope_half_tab` (`rotate_half`).
-  - Fix `U8` + `.weight_scale` FP8 loader bug (`ideogram-4-mflux-8bit`); fix `weight_kind_str` (`MFLUX-Q2..Q8`); add `--requant q2|q3|q4|q5|q6|q8|int8|fp8|mxfp4|nvfp4`; add native `WK_F16`, FP8 Block-128 (`weight_scale_inv`), `WK_MXFP4`, `WK_NVFP4`, `WK_NF4` (BNB), unfused runtime LoRA (`--lora`), and raised-cosine tiled VAE (encode + decode).
-- [ ] **Multi-Family MFLUX Models (Live M5 Max + Metal 3 Verified):**
-  - Parameterized **FLUX.2** (`klein-4B`, `klein-9B`, `klein-9b-kv` KV-cached edit, `base`, `dev`) + parameterized Qwen3/Mistral/Llama TE.
-  - **`Z-Image` / `Z-Image-Turbo`** (S3-DiT + 16-ch `Flux1VAE` + Qwen3-4B 36L tap `[-2]`, CFG=0 contract).
-  - **`FLUX.1`** (`schnell`/`dev`/`Kontext` + `T5-XXL` + `CLIP-L` + `Flux1VAE`).
-  - **`FLUX.3-Image-Klein`** (5 parallel mode + 28 single + flow-map dual timestep + 4D RoPE + 8-tap Qwen3-4B + `Flux2VAE`).
-  - **`Ideogram 4`** (`HD=256` NAX FA + `U8` FP8 fix + 13-tap Qwen3-8B + interleaved MRoPE + `Flux2VAE`).
-  - **`Qwen-Image` / `Qwen-Image-Edit`** (60 double blocks + centered 3D RoPE + norm-preserving CFG + Qwen2.5-VL TE + `WanVAE3D` `T=1`).
-  - **`ERNIE-Image-Turbo`** (36 single blocks + shared global AdaLN + RMSNorm + GeGLU + `rotate_half` 3D RoPE + Mistral-3B TE + `Flux2VAE`).
-  - Parameterized **`Wan 2.1`** (`1.3B`/`14B`) + `TeaCache` + Dual-Batch CFG.
+- [x] **Phase 0 Core Speedups & Multi-Quant (`42/42` kernels `MaxT=1024`, `0 B` alloca, `0` `-Wall -Wextra -Werror` warnings, 3-backend `--selftest` PASS):**
+  - Activated 119-TOPS row-INT8 M5 NAX GEMM (`be_diff_nax_deq_row_i8` + `be_diff_nax_i8_fullk_64x128`) across `WK_AFFINE`, `WK_FP8`, `WK_FP8_BLK128`, `WK_MXFP4`, `WK_NVFP4`, `WK_NF4` (`1.36–1.70×` faster than 58-TFLOPS FP16 NAX; `7.7–12.9×` faster than Metal 3; `BE_DIFF_NAX_FP16=1` precision toggle retained).
+  - Added `HD=256` Split-2 (`8.38 KiB` TG SRAM, `MaxT=1024`) & `HD=64` (`8.75 KiB`, `rel_bias` + `k_mask`) M5 NAX FlashAttention alongside `HD=128` (`k_mask`) + `be_diff_rope_half_tab` (`rotate_half`, symmetric & duplicated-pair full tables).
+  - Fixed `U8` + `.weight_scale` FP8 loader bug (`host_elem_to_f32("U8")`); fixed `weight_kind_str` (`MFLUX-Q2..Q8`); extended `--requant` to `q2|q3|q4|q5|q6|q8|int8|fp8|fp8_blk128|mxfp4|nvfp4|nf4|f16|bf16`; added native `WK_F16`, `WK_FP8_BLK128`, `WK_MXFP4`, `WK_NVFP4`, `WK_NF4` across Metal 3 and M5 NAX, unfused runtime LoRA (`--lora path[:scale]`), and raised-cosine (`0.5 - 0.5*cos(pi*t)`) 512×512 tiled Encode & Decode on `Flux2VAE`, `Flux1VAE`, and `WanVAE3D`.
+- [x] **Multi-Family MFLUX Models (All 7 Image Families Live M5 Max + Metal 3 Verified at `512×512`, `786432/786432` finite):**
+  - Parameterized **FLUX.2** (`klein-4B`, `klein-9B`, `klein-9b-kv` `--kv-edit`, `base`, `dev`) + parameterized Qwen3/Mistral/Llama TE — live M5 Max `FLUX.2-klein-4B` across all 11 formats (`INT8` `149.9 ms/step`, `Q4` `163.8 ms/step`, `MXFP4` `166.6 ms/step`, `Q8` `167.1 ms/step` [`1.46×` vs NAX-FP16, `9.07×` vs Metal 3], `NVFP4`/`NF4` `167.6 ms/step`, `FP8` `174.4 ms/step`, `BF16` `193.3 ms/step` [`6.49×` vs Metal 3], `F16` `194.5 ms/step`, `--mode edit --kv-edit` `249.7 ms/step` + `vae_enc=288.3 ms`).
+  - **`Z-Image` / `Z-Image-Turbo`** (S3-DiT + 16-ch `Flux1VAE` + Qwen3-4B 36L tap `[-2]`, CFG=0 contract) — live M5 Max `Z-Image-Turbo-mflux-8bit` (`Q8` `263.1 ms/step` [`1.40×` vs NAX-FP16, `10.35×` vs Metal 3], `INT8` `237.9 ms/step`, `Q4` `255.7 ms/step`, `MXFP4` `259.3 ms/step`, `NVFP4` `260.4 ms/step` [`23.11 dB / 0.9894`], `NF4` `260.5 ms/step`, `FP8` `272.1 ms/step`, `1024×1024` cosine tiled VAE `3145728/3145728` finite).
+  - **`FLUX.1`** (`schnell`/`dev`/`Kontext` + `T5-XXL` + `CLIP-L` + `Flux1VAE`) — live M5 Max `FLUX.1-schnell-mflux-8bit` (`Q8` `414.2 ms/step` [`1.52×` vs NAX-FP16, `9.87×` vs Metal 3], `INT8` `370.1 ms/step`, `Q4` `403.7 ms/step`, `MXFP4` `404.3 ms/step`, `FP8` `423.3 ms/step`).
+  - **`FLUX.3-Image-Klein`** (5 parallel mode + 28 single + flow-map dual timestep + 4D RoPE + 8-tap Qwen3-4B + `Flux2VAE`) — live M5 Max `FLUX-3-Image-Klein-mflux-6bit` (`MFLUX-Q6` `226.9 ms/step` [`1.36×` vs NAX-FP16, `8.96×` vs Metal 3; M3 vs FP16 `31.23 dB / 0.9987`]).
+  - **`Ideogram 4`** (`HD=256` NAX FA + `U8` FP8 fix + 13-tap Qwen3-8B + interleaved MRoPE + dual cond/uncond + `Flux2VAE`) — live M5 Max `ideogram-4-mflux-8bit` (`412.2 ms/step` single [`1.53×` vs NAX-FP16, `12.90×` vs Metal 3, `48.50 dB` INT8 vs FP16], `767.2 ms/step` dual cond+uncond CFG `18.37 GB`).
+  - **`Qwen-Image` / `Qwen-Image-Edit`** (60 double blocks + centered 3D RoPE + norm-preserving CFG + Qwen2.5-VL TE + `WanVAE3D` `T=1`) — live M5 Max `Qwen-Image-Edit-mflux-q8` (`453.6 ms/step` [`1.58×` vs NAX-FP16, `8.25×` vs Metal 3], `vae_dec=614.3 ms`, txt2img & edit modes verified).
+  - **`ERNIE-Image-Turbo`** (36 single blocks + shared global AdaLN + RMSNorm + GeGLU exact GELU + `rotate_half` 3D RoPE + Mistral-3B TE + `Flux2VAE`) — live M5 Max `ERNIE-Image-Turbo` (`BF16` `429.4 ms/step` [`7.05×` vs Metal 3 `3028.4 ms/step`], `INT8` `310.7 ms/step` [`1.70×` vs NAX-FP16 Q8], `Q4` `336.6 ms/step`, `NVFP4` `343.3 ms/step`, `Q8` `349.3 ms/step` [`1.51×` vs NAX-FP16]).
+  - Parameterized **`Wan 2.1`** (`1.3B`/`14B`) + `TeaCache` (`--teacache`) + Dual-Batch CFG (`--guidance`).
 
 ---
 
 ## Wave 12C — Core LLM Metal Megakernels, QSA, Tq4/FP8 KV, KDA-WY, Quant Fixes & 16 GB Safety (`native/metal/metal_engine.mm`, `metal_nax_int8.h`, `metal_gguf_fp4.h`, `metal_mla_frontier.h`, `metal_dflash2.h`, `metal_mtp.h`, `be_ssd_cache.h`)
 
-- [ ] **P0 Quant, Arithmetic & Safety Fixes:**
+- [x] **P0 Quant, Arithmetic & Safety Fixes:**
   - Fix FP8 `[128,128]` non-divisible edge-block bug (`metal_engine.mm:5566`, `jangq#99`) + add `F8_E5M2` (`jangq#172`).
   - Extend `JANGT` bitrates (`1.00..4.00 bpw` by `0.25`, `jangq v2.7.0`); load all 5 PLE shard prefixes (`vmlx-swift#874`) + `ngram_embedding.weight_scale` (`vmlx#442`); enforce `K=(wpr*32)/bits`; fix bare `exp()` -> `metal::precise::exp()` in `metal_dflash2.h`; clamp `[-65504, 65504]` on M3 `h8x8`; INT8 NAX group-sum overflow safety (`osaurus-ai/mlx#86`); audit `int32`/`int16` overflows in SDPA/MoE; add `< 1 µs` prompt bounds & `M,N,K>0` dispatch guards + `newBufferWithLength` nil-check/retry (`vmlx-swift#862/#960`).
   - Gate `MTLResidencySet` on `safe_wired_ceiling`, add closed-loop `AdaptivePrefillChunker` (`1.60s` NAX / `0.75s` M3) + `split_submit`, `HostBytes` (`mmap`/`munmap >= 1 MiB`), and `NSProcessInfo` `AppNapGuard`.
-- [ ] **Core Metal Megakernels (M5 NAX + M1–M4 Metal 3):**
+- [x] **Core Metal Megakernels (M5 NAX + M1–M4 Metal 3):**
   - Un-stub `--kv-cache int8|tq4|fp8|bf16`: Native **`Tq4` KV cache** (H32 1-launch inverse `be_m_kv_dequant_tq4_pair` -> Tier-A NAX FA + contiguous `stride=1` `float2` decode w/ `<= 256` split-K cap) + Native **`FP8 E4M3` KV cache**.
   - Head-Dim-Split **`sdpa_nax_bdv`** (`WM=2×WN=2`, `6.25 KiB`, `0 B` alloca) + Metal 3 **`sdpa_q8_mma`** (`simdgroup_half8x8 -> float8x8`, `<= 12.6 KiB`, inline tree-mask) + Fixed-Block 0-ULP **`sdpa_q8_flash`** (`<= 128` splits for 1M ctx, 10M YaRN).
   - **Qwen4 `QSA` Sparse Block Attention (`indexer_budget=2048`)** + Single-Pass Register-Cached **GDN `conv1d+SiLU+QKNorm`** (`0 B` TG, `0` barriers) + In-Kernel GDN `ChunkedNax` Recurrent Checkpoints.

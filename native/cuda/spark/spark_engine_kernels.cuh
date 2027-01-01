@@ -4856,12 +4856,51 @@ static __global__ __launch_bounds__(128, 2) void k_eng_qmm_block_fp8_bm8(
     const float* sr = scales + static_cast<size_t>(row / blk_n) * k_blks;
     const uint8_t* wr = w + static_cast<size_t>(row) * K;
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
-    for (uint32_t c = lane; c < K; c += 32u) {
-        const float wv = fp8_e4m3_to_f32(wr[c]) * __ldg(&sr[c / blk_k]);
-        a0 = fmaf(wv, bm8_xrow(x, m0, 0u, m_max, K)[c], a0); a1 = fmaf(wv, bm8_xrow(x, m0, 1u, m_max, K)[c], a1);
-        a2 = fmaf(wv, bm8_xrow(x, m0, 2u, m_max, K)[c], a2); a3 = fmaf(wv, bm8_xrow(x, m0, 3u, m_max, K)[c], a3);
-        a4 = fmaf(wv, bm8_xrow(x, m0, 4u, m_max, K)[c], a4); a5 = fmaf(wv, bm8_xrow(x, m0, 5u, m_max, K)[c], a5);
-        a6 = fmaf(wv, bm8_xrow(x, m0, 6u, m_max, K)[c], a6); a7 = fmaf(wv, bm8_xrow(x, m0, 7u, m_max, K)[c], a7);
+    if ((K & 15u) == 0u && ((reinterpret_cast<uintptr_t>(wr) & 15u) == 0u)) {
+        const uint32_t k16 = K >> 4u;
+        const uint4* w4 = reinterpret_cast<const uint4*>(wr);
+        for (uint32_t i = lane; i < k16; i += 32u) {
+            const uint4 v = load_u4_l1_noalloc(w4, i);
+            const float sc = __ldg(&sr[(i << 4u) / blk_k]);
+            #pragma unroll 1
+            for (uint32_t u = 0u; u < 8u; ++u) {
+                const float4* x4 = reinterpret_cast<const float4*>(bm8_xrow(x, m0, u, m_max, K));
+                const float4 x0 = x4[i * 4 + 0], x1 = x4[i * 4 + 1], x2 = x4[i * 4 + 2], x3 = x4[i * 4 + 3];
+                float p = 0.0f;
+                p = fmaf(fp8_e4m3_to_f32( v.x        & 0xFFu), x0.x, p);
+                p = fmaf(fp8_e4m3_to_f32((v.x >>  8) & 0xFFu), x0.y, p);
+                p = fmaf(fp8_e4m3_to_f32((v.x >> 16) & 0xFFu), x0.z, p);
+                p = fmaf(fp8_e4m3_to_f32((v.x >> 24) & 0xFFu), x0.w, p);
+                p = fmaf(fp8_e4m3_to_f32( v.y        & 0xFFu), x1.x, p);
+                p = fmaf(fp8_e4m3_to_f32((v.y >>  8) & 0xFFu), x1.y, p);
+                p = fmaf(fp8_e4m3_to_f32((v.y >> 16) & 0xFFu), x1.z, p);
+                p = fmaf(fp8_e4m3_to_f32((v.y >> 24) & 0xFFu), x1.w, p);
+                p = fmaf(fp8_e4m3_to_f32( v.z        & 0xFFu), x2.x, p);
+                p = fmaf(fp8_e4m3_to_f32((v.z >>  8) & 0xFFu), x2.y, p);
+                p = fmaf(fp8_e4m3_to_f32((v.z >> 16) & 0xFFu), x2.z, p);
+                p = fmaf(fp8_e4m3_to_f32((v.z >> 24) & 0xFFu), x2.w, p);
+                p = fmaf(fp8_e4m3_to_f32( v.w        & 0xFFu), x3.x, p);
+                p = fmaf(fp8_e4m3_to_f32((v.w >>  8) & 0xFFu), x3.y, p);
+                p = fmaf(fp8_e4m3_to_f32((v.w >> 16) & 0xFFu), x3.z, p);
+                p = fmaf(fp8_e4m3_to_f32((v.w >> 24) & 0xFFu), x3.w, p);
+                if (u == 0u) a0 = fmaf(p, sc, a0);
+                else if (u == 1u) a1 = fmaf(p, sc, a1);
+                else if (u == 2u) a2 = fmaf(p, sc, a2);
+                else if (u == 3u) a3 = fmaf(p, sc, a3);
+                else if (u == 4u) a4 = fmaf(p, sc, a4);
+                else if (u == 5u) a5 = fmaf(p, sc, a5);
+                else if (u == 6u) a6 = fmaf(p, sc, a6);
+                else a7 = fmaf(p, sc, a7);
+            }
+        }
+    } else {
+        for (uint32_t c = lane; c < K; c += 32u) {
+            const float wv = fp8_e4m3_to_f32(wr[c]) * __ldg(&sr[c / blk_k]);
+            a0 = fmaf(wv, bm8_xrow(x, m0, 0u, m_max, K)[c], a0); a1 = fmaf(wv, bm8_xrow(x, m0, 1u, m_max, K)[c], a1);
+            a2 = fmaf(wv, bm8_xrow(x, m0, 2u, m_max, K)[c], a2); a3 = fmaf(wv, bm8_xrow(x, m0, 3u, m_max, K)[c], a3);
+            a4 = fmaf(wv, bm8_xrow(x, m0, 4u, m_max, K)[c], a4); a5 = fmaf(wv, bm8_xrow(x, m0, 5u, m_max, K)[c], a5);
+            a6 = fmaf(wv, bm8_xrow(x, m0, 6u, m_max, K)[c], a6); a7 = fmaf(wv, bm8_xrow(x, m0, 7u, m_max, K)[c], a7);
+        }
     }
     bm8_store_rows(y, m0, M, N, row, lane, a0, a1, a2, a3, a4, a5, a6, a7);
 }
@@ -4932,16 +4971,43 @@ static __global__ __launch_bounds__(128, 2) void k_eng_qmm_fp4_micro_bm8(
     const uint32_t* wr = w + static_cast<size_t>(row) * wpr;
     const uint8_t* sr = scales + static_cast<size_t>(row) * gpr;
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
-    for (uint32_t wi = lane; wi < wpr; wi += 32u) {
-        const uint32_t word = load_u32_l1_noalloc(wr, wi);
-        const uint32_t c0 = wi << 3u;
-        const float sc = is_nvfp4 ? (fp8_e4m3_to_f32(__ldg(&sr[c0 >> 4u])) * global_mult) : ue8m0_to_f32(__ldg(&sr[c0 >> 5u]));
-        #pragma unroll 1
-        for (uint32_t u = 0u; u < 8u; ++u) {
-            const float4* xu = reinterpret_cast<const float4*>(bm8_xrow(x, m0, u, m_max, K) + c0);
-            const float p = dot_fp4_u32_8(word, xu[0], xu[1], sc);
-            if (u == 0u) a0 += p; else if (u == 1u) a1 += p; else if (u == 2u) a2 += p; else if (u == 3u) a3 += p;
-            else if (u == 4u) a4 += p; else if (u == 5u) a5 += p; else if (u == 6u) a6 += p; else a7 += p;
+    if ((K & 31u) == 0u && ((reinterpret_cast<uintptr_t>(wr) & 15u) == 0u)) {
+        const uint4* w4p = reinterpret_cast<const uint4*>(wr);
+        const uint32_t n4 = K >> 5u;
+        for (uint32_t i4 = lane; i4 < n4; i4 += 32u) {
+            const uint4 v = load_u4_l1_noalloc(w4p, i4);
+            float s0, s1;
+            if (is_nvfp4) {
+                s0 = fp8_e4m3_to_f32(__ldg(&sr[i4 * 2u + 0u])) * global_mult;
+                s1 = fp8_e4m3_to_f32(__ldg(&sr[i4 * 2u + 1u])) * global_mult;
+            } else {
+                s0 = s1 = ue8m0_to_f32(__ldg(&sr[i4]));
+            }
+            #pragma unroll 1
+            for (uint32_t u = 0u; u < 8u; ++u) {
+                const float4* x4 = reinterpret_cast<const float4*>(bm8_xrow(x, m0, u, m_max, K));
+                float cur = (u == 0u) ? a0 : ((u == 1u) ? a1 : ((u == 2u) ? a2 : ((u == 3u) ? a3 :
+                            ((u == 4u) ? a4 : ((u == 5u) ? a5 : ((u == 6u) ? a6 : a7))))));
+                cur += dot_fp4_u32_8(v.x, x4[i4 * 8u + 0u], x4[i4 * 8u + 1u], s0);
+                cur += dot_fp4_u32_8(v.y, x4[i4 * 8u + 2u], x4[i4 * 8u + 3u], s0);
+                cur += dot_fp4_u32_8(v.z, x4[i4 * 8u + 4u], x4[i4 * 8u + 5u], s1);
+                cur += dot_fp4_u32_8(v.w, x4[i4 * 8u + 6u], x4[i4 * 8u + 7u], s1);
+                if (u == 0u) a0 = cur; else if (u == 1u) a1 = cur; else if (u == 2u) a2 = cur; else if (u == 3u) a3 = cur;
+                else if (u == 4u) a4 = cur; else if (u == 5u) a5 = cur; else if (u == 6u) a6 = cur; else a7 = cur;
+            }
+        }
+    } else {
+        for (uint32_t wi = lane; wi < wpr; wi += 32u) {
+            const uint32_t word = load_u32_l1_noalloc(wr, wi);
+            const uint32_t c0 = wi << 3u;
+            const float sc = is_nvfp4 ? (fp8_e4m3_to_f32(__ldg(&sr[c0 >> 4u])) * global_mult) : ue8m0_to_f32(__ldg(&sr[c0 >> 5u]));
+            #pragma unroll 1
+            for (uint32_t u = 0u; u < 8u; ++u) {
+                const float4* xu = reinterpret_cast<const float4*>(bm8_xrow(x, m0, u, m_max, K) + c0);
+                const float p = dot_fp4_u32_8(word, xu[0], xu[1], sc);
+                if (u == 0u) a0 += p; else if (u == 1u) a1 += p; else if (u == 2u) a2 += p; else if (u == 3u) a3 += p;
+                else if (u == 4u) a4 += p; else if (u == 5u) a5 += p; else if (u == 6u) a6 += p; else a7 += p;
+            }
         }
     }
     bm8_store_rows(y, m0, M, N, row, lane, a0, a1, a2, a3, a4, a5, a6, a7);

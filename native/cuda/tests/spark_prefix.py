@@ -11,6 +11,8 @@ from host_loader import build_loader, dense, forward_source, shard
 STUBS = r"""
 // Swap the actual control messages between two CPU processes over local pipes.
 static int32_t peer_vote(const void* msg, int* same) {
+    // Loading also waits for the other Spark. These tests only exchange the votes of a reply.
+    if (!memcmp(msg, "BE_LOAD_READY_V1", 16)) { *same = 1; return BE_OK; }
     if (getenv("FAIL_VOTE")) return BE_ERR_COMM_FAILED;
     unsigned char peer[64];
     if (write(atoi(getenv("SEND")), msg, 64) != 64 ||
@@ -208,9 +210,9 @@ def test(tmp):
     for pool in (True, False):
         check("cold pair", pair(pool, seed=True), [(0,0,1)]*2)
         check("matching pair", pair(pool), [(0,136,1)]*2)
+    short = (tmp/"file0").read_bytes() if (tmp/"file0").exists() else None
     check("extended pair", pair(length=317), [(0,136,1)]*2)
     check("control failure", [r[0] for r in pair(fail=True)], [-7,-7])
-    short = (tmp/"file0").read_bytes() if (tmp/"file0").exists() else None
     (tmp/"file1").unlink(missing_ok=True)
     check("one miss", [r[:2] for r in pair(length=317)], [(0,0)]*2)
     if short:

@@ -58,10 +58,138 @@ pub struct HttpServerConfig {
     pub has_reranker: bool = true,
     pub metal_backend_name: str = "Apple Silicon Metal",
     pub kv_precision: str = "Q8_0",
+    pub prefix_cache_mode: str = "auto",
+    pub pure_ssd_zero_ram: bool = false,
+    pub ram_cache_mb: u32 = 512u32,
+    pub ssd_cache_mb: u32 = 4096u32,
+    pub model_arch: str = "",
+}
+
+/// Step-level telemetry returned by any live native backend implementing `LiveInferenceEngine`.
+@derive(Copy, Eq, Show)
+pub struct LiveStepTelemetry {
+    pub emitted_count: u32,
+    pub specdec_accepted: u32,
+    pub prefix_hit_tokens: u32,
+    pub status_code: i32,
+    pub ttft_or_step_us: f64,
+    pub phys_footprint_bytes: u64,
+    pub kv_bytes_resident: u64,
+    pub ssd_read_bytes: u64,
+    pub ssd_write_bytes: u64,
+    pub total_tokens_in_ctx: u64,
+}
+
+pub fn LiveStepTelemetry.zero() -> LiveStepTelemetry {
+    LiveStepTelemetry {
+        emitted_count: 0u32,
+        specdec_accepted: 0u32,
+        prefix_hit_tokens: 0u32,
+        status_code: 0i32,
+        ttft_or_step_us: 0.0,
+        phys_footprint_bytes: 0u64,
+        kv_bytes_resident: 0u64,
+        ssd_read_bytes: 0u64,
+        ssd_write_bytes: 0u64,
+        total_tokens_in_ctx: 0u64,
+    }
+}
+
+/// Decode parameters grouped into a struct to prevent positional parameter swaps.
+@derive(Copy, Eq, Show)
+pub struct LiveDecodeStepRequest {
+    pub last_token: i32,
+    pub temperature: f32,
+    pub top_p: f32,
+    pub top_k: u32,
+    pub rng_seed: u64,
+    pub max_out_tokens: u32,
+}
+
+/// Result of a live prefill call across C ABI v2.
+@derive(Eq, Show)
+pub struct LivePrefillResult {
+    pub ok: bool,
+    pub first_token: i32,
+    pub stats: LiveStepTelemetry,
+}
+
+/// Result of a live autoregressive or multi-token SpecDec decode call across C ABI v2.
+@derive(Eq, Show)
+pub struct LiveDecodeResult {
+    pub ok: bool,
+    pub tokens: Vec<i32>,
+    pub stats: LiveStepTelemetry,
+}
+
+/// Result of a live SSD prefix cache load call across C ABI v2.
+@derive(Eq, Show)
+pub struct LivePrefixLoadResult {
+    pub hit: bool,
+    pub restored_tokens: u32,
+    pub stats: LiveStepTelemetry,
+}
+
+/// Command envelope for callback-bridged live engine execution (`dispatch_http_request_with` /
+/// `run_http_server_loop_with`), enabling any host package with native FFI authority to wire a
+/// live C ABI v2 GPU engine into `bloodengine.serve` with zero extra package capabilities!
+@derive(Eq, Show)
+pub enum LiveEngineCmd {
+    IsAvailable { engine_handle: u64 },
+    Prefill { engine_handle: u64, session_id: u64, prompt_ids: Vec<i32> },
+    Decode { engine_handle: u64, session_id: u64, req: LiveDecodeStepRequest },
+    SavePrefixSsd { engine_handle: u64, session_id: u64, cache_key_hex: str },
+    LoadPrefixSsd { engine_handle: u64, session_id: u64, cache_key_hex: str },
+    ResetSession { engine_handle: u64, session_id: u64 },
+    PhysFootprint,
+}
+
+/// Reply envelope returned by a `LiveEngineCmd -> LiveEngineReply` native engine bridge closure.
+@derive(Eq, Show)
+pub enum LiveEngineReply {
+    Avail { ok: bool },
+    Prefill { res: LivePrefillResult },
+    Decode { res: LiveDecodeResult },
+    SavePrefix { stats: LiveStepTelemetry },
+    LoadPrefix { res: LivePrefixLoadResult },
+    Reset { code: i32 },
+    Footprint { bytes: u64 },
+}
+
+/// Pure Blood service interface decoupling `bloodengine.serve` from native GPU backends
+/// (implemented by `bloodengine.cli` over `bloodengine.metal.MetalV2Sys` and by unit test mocks).
+pub service LiveInferenceEngine default LiveInferenceEngine.Disabled {
+    fn is_available(engine_handle: u64) -> bool
+    fn prefill_ids(engine_handle: u64, session_id: u64, prompt_ids: [i32]) -> LivePrefillResult
+    fn decode_next(engine_handle: u64, session_id: u64, req: LiveDecodeStepRequest) -> LiveDecodeResult
+    fn save_prefix_ssd(engine_handle: u64, session_id: u64, cache_key_hex: str) -> LiveStepTelemetry
+    fn load_prefix_ssd(engine_handle: u64, session_id: u64, cache_key_hex: str) -> LivePrefixLoadResult
+    fn reset_session(engine_handle: u64, session_id: u64) -> i32
+    fn phys_footprint_bytes() -> u64
+}
+
+/// Default no-op layer preserving fast deterministic `--smoke` and control-plane tests.
+pub layer LiveInferenceEngine.Disabled: LiveInferenceEngine {
+    fn is_available(_engine_handle: u64) -> bool { false }
+    fn prefill_ids(_engine_handle: u64, _session_id: u64, _prompt_ids: [i32]) -> LivePrefillResult {
+        LivePrefillResult { ok: false, first_token: -1i32, stats: LiveStepTelemetry.zero() }
+    }
+    fn decode_next(_engine_handle: u64, _session_id: u64, _req: LiveDecodeStepRequest) -> LiveDecodeResult {
+        LiveDecodeResult { ok: false, tokens: [], stats: LiveStepTelemetry.zero() }
+    }
+    fn save_prefix_ssd(_engine_handle: u64, _session_id: u64, _cache_key_hex: str) -> LiveStepTelemetry {
+        LiveStepTelemetry.zero()
+    }
+    fn load_prefix_ssd(_engine_handle: u64, _session_id: u64, _cache_key_hex: str) -> LivePrefixLoadResult {
+        LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() }
+    }
+    fn reset_session(_engine_handle: u64, _session_id: u64) -> i32 { 0i32 }
+    fn phys_footprint_bytes() -> u64 { 0u64 }
 }
 
 /// Mutable HTTP server runtime state holding live request-lifecycle telemetry, reusable
-/// zero-alloc `SseFramer`, `RenderMemoCache`, and active download queue.
+/// zero-alloc `SseFramer`, `RenderMemoCache`, optional live engine handle & `LoadedTokenizer`,
+/// `TerminalWaitCacheController`, `SsdOldestCachePool`, and active download queue.
 pub struct HttpServerState {
     pub config: HttpServerConfig,
     pub schema_version: u32,
@@ -75,9 +203,32 @@ pub struct HttpServerState {
     pub downloads: Vec<DownloadJobStatus>,
     pub framer: SseFramer,
     pub render_memo: RenderMemoCache,
+    pub engine_handle: u64,
+    pub tokenizers: Vec<LoadedTokenizer>,
+    pub terminal_wait_cache: bloodengine.runtime.TerminalWaitCacheController,
+    pub ssd_cache_pool: bloodengine.runtime.SsdOldestCachePool,
+    pub saved_prefix_keys: Map<str, u64>,
+    pub next_session_id: u64,
+    pub last_phys_footprint_bytes: u64,
+    pub total_ssd_read_bytes: u64,
+    pub total_ssd_write_bytes: u64,
+    pub ssd_prefix_saves: u64,
+    pub ssd_prefix_loads: u64,
+    pub total_specdec_steps: u64,
+    pub total_specdec_accepted: u64,
 }
 
 pub fn HttpServerState.new(move config: HttpServerConfig) -> HttpServerState {
+    let tier_mode: bloodengine.runtime.TerminalWaitTierMode = if config.pure_ssd_zero_ram || config.ram_cache_mb == 0u32 {
+        .PureSsdZeroRamGrowth
+    } else {
+        .RamCacheFastTier { max_ram_cache_bytes: config.ram_cache_mb.to_u64() * 1_048_576u64 }
+    }
+    let ssd_budget = if config.ssd_cache_mb == 0u32 {
+        512u64 * 1_048_576u64
+    } else {
+        config.ssd_cache_mb.to_u64() * 1_048_576u64
+    }
     HttpServerState {
         config: move config,
         schema_version: 2u32,
@@ -91,7 +242,41 @@ pub fn HttpServerState.new(move config: HttpServerConfig) -> HttpServerState {
         downloads: [],
         framer: SseFramer.with_capacity(4096u64),
         render_memo: RenderMemoCache.new(32u32),
+        engine_handle: 0u64,
+        tokenizers: [],
+        terminal_wait_cache: bloodengine.runtime.TerminalWaitCacheController.new(tier_mode, 0u64, 32u32),
+        ssd_cache_pool: bloodengine.runtime.SsdOldestCachePool.new(ssd_budget, 64u32),
+        saved_prefix_keys: Map.new(),
+        next_session_id: 1u64,
+        last_phys_footprint_bytes: 0u64,
+        total_ssd_read_bytes: 0u64,
+        total_ssd_write_bytes: 0u64,
+        ssd_prefix_saves: 0u64,
+        ssd_prefix_loads: 0u64,
+        total_specdec_steps: 0u64,
+        total_specdec_accepted: 0u64,
     }
+}
+
+/// Attach a live C ABI v2 native engine handle to `HttpServerState`.
+pub fn HttpServerState.attach_live_engine(mut state: HttpServerState, engine_handle: u64) {
+    state.engine_handle = engine_handle
+}
+
+/// Attach a parsed HuggingFace `tokenizer.json` runtime to `HttpServerState`.
+pub fn HttpServerState.attach_tokenizer(mut state: HttpServerState, move tok: LoadedTokenizer) {
+    state.tokenizers.clear()
+    state.tokenizers.push(move tok)
+}
+
+/// Returns `true` when a non-zero live native engine handle is attached.
+pub fn HttpServerState.has_live_engine(state: HttpServerState) -> bool {
+    state.engine_handle != 0u64
+}
+
+/// Returns `true` when a `LoadedTokenizer` is attached.
+pub fn HttpServerState.has_tokenizer(state: HttpServerState) -> bool {
+    !state.tokenizers.is_empty()
 }
 
 /// Case-insensitive HTTP header lookup.
@@ -438,7 +623,61 @@ priv fn validate_body_media_ssrf(body: [u8]) -> Result<(), TypedApiError> {
     }
 }
 
-priv fn extract_prompt_preview(body: [u8]) -> Result<(str, str, bool, u32, str, bool, bool), TypedApiError> {
+priv struct ParsedInferenceRequest {
+    model: str,
+    prompt_text: str,
+    messages: Vec<ChatMessage>,
+    stream: bool,
+    est_tokens: u32,
+    max_tokens: u32,
+    temperature: f32,
+    top_p: f32,
+    top_k: u32,
+    seed: u64,
+    stop_sequences: Vec<str>,
+    parallel_tool_calls: bool,
+    enable_thinking: bool,
+    reasoning_effort: ReasoningEffort,
+    tool_choice_mode: str,
+    simulate_empty_tool: bool,
+    simulate_no_tool: bool,
+}
+
+priv fn parse_effort_str(raw: str) -> ReasoningEffort {
+    match std.text.ascii_lower_str(raw.trim()) {
+        "none" | "off" => .None,
+        "low" => .Low,
+        "high" => .High,
+        "xhigh" | "max" => .XHigh,
+        _ => .Medium,
+    }
+}
+
+priv fn extract_message_content_text(mc: std.json.Cursor) -> str {
+    if (mc.opt_str("content") catch { std.json.Bad { .. } => .None }) is .Some(txt) {
+        return txt
+    }
+    let out = ""
+    if (mc.opt_field("content") catch { std.json.Bad { .. } => .None }) is .Some(cc) {
+        let ck = cc.kind() catch { std.json.Bad { .. } => .Null }
+        if ck == .Array {
+            let it = cc
+            while true {
+                let elem = it.next_elem() catch { std.json.Bad { .. } => .None }
+                let .Some(pc) = elem else { break }
+                if (pc.opt_str("text") catch { std.json.Bad { .. } => .None }) is .Some(pt) {
+                    if !pt.is_empty() {
+                        if !out.is_empty() { out.push("\n") }
+                        out.push(pt)
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn extract_inference_request(body: [u8]) -> Result<ParsedInferenceRequest, TypedApiError> {
     if body.is_empty() {
         return .Err(.InvalidRequest { message: "request body is empty", param: "body" })
     }
@@ -465,6 +704,63 @@ priv fn extract_prompt_preview(body: [u8]) -> Result<(str, str, bool, u32, str, 
     let simulate_no_tool_emitted = cur.bool_or("simulate_no_tool_emitted", false) catch {
         std.json.Bad { .. } => false
     }
+
+    let max_toks: u32 = match cur.opt_i64("max_completion_tokens") catch { std.json.Bad { .. } => .None } {
+        .Some(v) if v > 0i64 => v.to_u32(),
+        _ => match cur.opt_i64("max_tokens") catch { std.json.Bad { .. } => .None } {
+            .Some(v) if v > 0i64 => v.to_u32(),
+            _ => match cur.opt_i64("max_output_tokens") catch { std.json.Bad { .. } => .None } {
+                .Some(v) if v > 0i64 => v.to_u32(),
+                _ => 64u32,
+            },
+        },
+    }
+    let temperature: f32 = match cur.opt_f64("temperature") catch { std.json.Bad { .. } => .None } {
+        .Some(t) if t >= 0.0 => t.to_f32(),
+        _ => 0.0f32,
+    }
+    let top_p: f32 = match cur.opt_f64("top_p") catch { std.json.Bad { .. } => .None } {
+        .Some(p) if p > 0.0 && p <= 1.0 => p.to_f32(),
+        _ => 1.0f32,
+    }
+    let top_k: u32 = match cur.opt_i64("top_k") catch { std.json.Bad { .. } => .None } {
+        .Some(tk) if tk > 0i64 => tk.to_u32(),
+        _ => 0u32,
+    }
+    let seed: u64 = match cur.opt_u64("seed") catch { std.json.Bad { .. } => .None } {
+        .Some(sd) => sd,
+        .None => 42u64,
+    }
+    let parallel_tool_calls = cur.bool_or("parallel_tool_calls", true) catch {
+        std.json.Bad { .. } => true
+    }
+    let enable_thinking = cur.bool_or("enable_thinking", true) catch {
+        std.json.Bad { .. } => true
+    }
+    let effort: ReasoningEffort = match cur.opt_str("reasoning_effort") catch { std.json.Bad { .. } => .None } {
+        .Some(ef) => parse_effort_str(ef),
+        .None => .Medium,
+    }
+
+    let stops: Vec<str> = []
+    if (cur.opt_field("stop") catch { std.json.Bad { .. } => .None }) is .Some(sc) {
+        let sk = sc.kind() catch { std.json.Bad { .. } => .Null }
+        if sk == .Str {
+            if (try sc.as_str()) is .Ok(sv) {
+                if !sv.is_empty() { stops.push(sv) }
+            }
+        } else if sk == .Array {
+            let sit = sc
+            while true {
+                let elem = sit.next_elem() catch { std.json.Bad { .. } => .None }
+                let .Some(se) = elem else { break }
+                if (try se.as_str()) is .Ok(sv) {
+                    if !sv.is_empty() { stops.push(sv) }
+                }
+            }
+        }
+    }
+
     let tool_choice_mode = ""
     let tc_opt = cur.opt_field("tool_choice") catch { std.json.Bad { .. } => .None }
     if tc_opt is .Some(tc_cur) {
@@ -490,18 +786,32 @@ priv fn extract_prompt_preview(body: [u8]) -> Result<(str, str, bool, u32, str, 
             .None => "",
         },
     }
-    if prompt_text.is_empty() {
-        if (cur.opt_field("messages") catch { std.json.Bad { .. } => .None }) is .Some(msgs_cur) {
-            let m_it = msgs_cur
-            while true {
-                let elem = m_it.next_elem() catch { std.json.Bad { .. } => .None }
-                let .Some(mc) = elem else { break }
-                if (mc.opt_str("content") catch { std.json.Bad { .. } => .None }) is .Some(txt) {
-                    if !txt.is_empty() {
-                        if !prompt_text.is_empty() { prompt_text.push(" ") }
-                        prompt_text.push(txt)
-                    }
-                }
+
+    let messages: Vec<ChatMessage> = []
+    if (cur.opt_str("system") catch { std.json.Bad { .. } => .None }) is .Some(sys_txt) {
+        if !sys_txt.is_empty() {
+            messages.push(ChatMessage { role: "system", content: sys_txt })
+        }
+    }
+    if (cur.opt_field("messages") catch { std.json.Bad { .. } => .None }) is .Some(msgs_cur) {
+        let m_it = msgs_cur
+        while true {
+            let elem = m_it.next_elem() catch { std.json.Bad { .. } => .None }
+            let .Some(mc) = elem else { break }
+            let role = mc.str_or("role", "user") catch { std.json.Bad { .. } => "user" }
+            let txt = extract_message_content_text(mc)
+            let reason = match mc.opt_str("reasoning_content") catch { std.json.Bad { .. } => .None } {
+                .Some(rv) => rv,
+                .None => "",
+            }
+            messages.push(ChatMessage {
+                role: role,
+                content: txt.clone(),
+                reasoning_content: reason,
+            })
+            if !txt.is_empty() {
+                if !prompt_text.is_empty() { prompt_text.push(" ") }
+                prompt_text.push(txt)
             }
         }
     }
@@ -510,7 +820,425 @@ priv fn extract_prompt_preview(body: [u8]) -> Result<(str, str, bool, u32, str, 
         .Some(v) => v.to_u32(),
         .None => ((prompt_text.len() / 4u64) + 1u64).to_u32(),
     }
-    .Ok((model, prompt_text, stream, est_tokens, tool_choice_mode, simulate_empty_tool, simulate_no_tool_emitted))
+
+    .Ok(ParsedInferenceRequest {
+        model: model,
+        prompt_text: prompt_text,
+        messages: messages,
+        stream: stream,
+        est_tokens: est_tokens,
+        max_tokens: max_toks,
+        temperature: temperature,
+        top_p: top_p,
+        top_k: top_k,
+        seed: seed,
+        stop_sequences: stops,
+        parallel_tool_calls: parallel_tool_calls,
+        enable_thinking: enable_thinking,
+        reasoning_effort: effort,
+        tool_choice_mode: tool_choice_mode,
+        simulate_empty_tool: simulate_empty_tool,
+        simulate_no_tool: simulate_no_tool_emitted,
+    })
+}
+
+priv struct LiveTurnOutput {
+    prompt_tokens: u32,
+    cached_tokens: u32,
+    completion_tokens: u32,
+    reasoning_tokens: u32,
+    visible_chunks: Vec<str>,
+    reasoning_chunks: Vec<str>,
+    visible_text: str,
+    reasoning_text: str,
+    tool_calls: Vec<ParsedToolCall>,
+    finish_reason: str,
+    matched_stop: bool,
+    hit_max_tokens: bool,
+    prefix_sha256_hex: str,
+    prefill_us: f64,
+    decode_us: f64,
+}
+
+priv fn sha256_hex_raw(data: [u8]) -> str {
+    let sha = std.crypto.Sha256.new()
+    sha.update(data)
+    let digest = sha.finish()
+    let hex_chars: [u8] = "0123456789abcdef"
+    let out: Vec<u8> = Vec.with_capacity(64u64)
+    let i: u64 = 0u64
+    while i < 32u64 {
+        let b = digest[i]
+        out.push(hex_chars[(b >> 4u8).to_u64()])
+        out.push(hex_chars[(b & 15u8).to_u64()])
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn encode_bytes_fallback_ids(text: str) -> Vec<i32> {
+    let raw: [u8] = text
+    let out: Vec<i32> = Vec.with_capacity(raw.len() + 1u64)
+    for b in raw {
+        out.push(b.to_i32() + 1i32)
+    }
+    if out.is_empty() {
+        out.push(1i32)
+    }
+    out
+}
+
+priv fn decode_fallback_token_str(tid: i32) -> str {
+    if tid >= 32i32 && tid <= 126i32 {
+        let one: Vec<u8> = [tid.to_u8()]
+        return std.text.from_utf8_lossy(one)
+    }
+    "t${tid} "
+}
+
+priv fn append_turn_event(
+    ev: TurnStreamEvent,
+    mut vis_chunks: Vec<str>,
+    mut reason_chunks: Vec<str>,
+    mut vis_text: str,
+    mut reason_text: str,
+    mut calls: Vec<ParsedToolCall>,
+) {
+    if !ev.reasoning_delta.is_empty() {
+        reason_chunks.push(ev.reasoning_delta.clone())
+        reason_text.push(ev.reasoning_delta)
+    }
+    if !ev.visible_delta.is_empty() {
+        vis_chunks.push(ev.visible_delta.clone())
+        vis_text.push(ev.visible_delta)
+    }
+    for tc in ev.tool_calls {
+        calls.push(ParsedToolCall {
+            name: tc.name.clone(),
+            arguments_json: tc.arguments_json.clone(),
+        })
+    }
+}
+
+/// Execute the complete live inference pipeline via an explicit callback bridge:
+/// `RenderMemo -> LoadedTokenizer -> load_prefix_ssd -> prefill_ids -> loop decode_next ->
+/// TokenizerStreamDecoder (ByteLevel / PrefixDiffStreamingDetokenizer) -> 23-syntax
+/// StreamingTurnPipeline -> TerminalWaitCacheController (save_prefix_ssd on finish/tool-wait)!`
+priv fn execute_live_turn_with(
+    mut state: HttpServerState,
+    parsed: ParsedInferenceRequest,
+    model: str,
+    on_engine: LiveEngineCmd -> LiveEngineReply,
+) -> Option<LiveTurnOutput> {
+    if state.engine_handle == 0u64 {
+        return .None
+    }
+    let avail = match on_engine(.IsAvailable { engine_handle: state.engine_handle }) {
+        .Avail { ok } => ok,
+        _ => false,
+    }
+    if !avail {
+        return .None
+    }
+
+    // 1. RenderMemo incremental chat template rendering + SHA-256 prefix cache key
+    let rendered_prompt = ""
+    let cache_key_hex = ""
+    let prefix_fnv: u64 = 0u64
+    if !parsed.messages.is_empty() {
+        let fam = detect_chat_template_family(state.config.model_arch, model)
+        let r_opts = ChatRenderOptions {
+            add_generation_prompt: true,
+            enable_thinking: parsed.enable_thinking,
+            reasoning_effort: parsed.reasoning_effort,
+            utility_task: false,
+            drop_thinking_with_context_count: 1u32,
+        }
+        let r = state.render_memo.render_incremental(fam, parsed.messages, [], r_opts)
+        rendered_prompt = r.prompt
+        cache_key_hex = r.prefix_sha256_hex
+        prefix_fnv = r.prefix_fnv64
+    } else {
+        rendered_prompt = parsed.prompt_text.clone()
+        let raw_p = std.bytes.of_str(rendered_prompt)
+        cache_key_hex = sha256_hex_raw(raw_p)
+        prefix_fnv = bloodengine.runtime.fnv1a_64(raw_p)
+    }
+
+    // 2. Tokenize with native `LoadedTokenizer` (or byte-ID fallback when no tokenizer.json)
+    let has_tok = !state.tokenizers.is_empty()
+    let prompt_ids: Vec<i32> = if has_tok {
+        let ids = state.tokenizers[0].encode(rendered_prompt)
+        if ids.is_empty() { [1i32] } else { ids }
+    } else {
+        encode_bytes_fallback_ids(rendered_prompt)
+    }
+    let prompt_tokens = prompt_ids.len().to_u32()
+
+    // 3. SSD Prefix Cache load (`be_metal_v2_load_prefix_ssd`) before prefill
+    let session_id = state.next_session_id
+    state.next_session_id += 1u64
+    let cached_tokens: u32 = 0u32
+    let pfx_enabled = state.config.prefix_cache_mode != "off"
+    if pfx_enabled && !cache_key_hex.is_empty() {
+        let lres = match on_engine(.LoadPrefixSsd {
+            engine_handle: state.engine_handle,
+            session_id: session_id,
+            cache_key_hex: cache_key_hex.clone(),
+        }) {
+            .LoadPrefix { res } => res,
+            _ => LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() },
+        }
+        if lres.hit && lres.restored_tokens > 0u32 {
+            cached_tokens = if lres.restored_tokens > prompt_tokens { prompt_tokens } else { lres.restored_tokens }
+            state.prefix_cache_hits += 1u64
+            state.ssd_prefix_loads += 1u64
+            state.total_ssd_read_bytes += lres.stats.ssd_read_bytes
+            if lres.stats.phys_footprint_bytes > 0u64 {
+                state.last_phys_footprint_bytes = lres.stats.phys_footprint_bytes
+            }
+        } else {
+            state.prefix_cache_misses += 1u64
+        }
+    }
+
+    // Compute uncached suffix for prefill (always pass >= 1 token so prefill yields the first logit)
+    let prefill_start: u64 = if cached_tokens > 0u32 && cached_tokens.to_u64() < prompt_ids.len() {
+        cached_tokens.to_u64()
+    } else if cached_tokens >= prompt_tokens && prompt_ids.len() > 1u64 {
+        prompt_ids.len() - 1u64
+    } else {
+        0u64
+    }
+    let prefill_slice = prompt_ids.slice(prefill_start, prompt_ids.len())
+
+    // 4. Prefill across C ABI v2 (`be_metal_v2_prefill_ids`)
+    let pf = match on_engine(.Prefill {
+        engine_handle: state.engine_handle,
+        session_id: session_id,
+        prompt_ids: prefill_slice,
+    }) {
+        .Prefill { res } => res,
+        _ => LivePrefillResult { ok: false, first_token: -1i32, stats: LiveStepTelemetry.zero() },
+    }
+    if !pf.ok {
+        let _ = on_engine(.ResetSession { engine_handle: state.engine_handle, session_id: session_id })
+        return .None
+    }
+    let kv_bytes = if pf.stats.kv_bytes_resident > 0u64 {
+        pf.stats.kv_bytes_resident
+    } else {
+        prompt_tokens.to_u64() * 256u64
+    }
+    if pf.stats.phys_footprint_bytes > 0u64 {
+        state.last_phys_footprint_bytes = pf.stats.phys_footprint_bytes
+    } else {
+        let fp_now = match on_engine(.PhysFootprint) {
+            .Footprint { bytes } => bytes,
+            _ => 0u64,
+        }
+        if fp_now > 0u64 { state.last_phys_footprint_bytes = fp_now }
+    }
+
+    // 5. Decode loop (`be_metal_v2_decode_next`) -> Detokenizer -> 23-Syntax StreamingTurnPipeline
+    let syntax = auto_detect_reasoning_syntax(state.config.model_arch, model)
+    let think_mode: ThinkingMode = if parsed.enable_thinking { .Enabled } else { .Disabled }
+    let pipe = StreamingTurnPipeline.new(
+        syntax,
+        parsed.reasoning_effort,
+        think_mode,
+        parsed.max_tokens,
+        rendered_prompt,
+        parsed.stop_sequences,
+        parsed.parallel_tool_calls,
+    )
+
+    let vis_chunks: Vec<str> = []
+    let reason_chunks: Vec<str> = []
+    let vis_text = ""
+    let reason_text = ""
+    let tool_calls: Vec<ParsedToolCall> = []
+    let emitted_tokens: u32 = 0u32
+    let decode_us_total: f64 = 0.0
+    let stopped_early = false
+    let matched_stop = false
+    let eos_id: Option<i32> = if has_tok { state.tokenizers[0].eos_id } else { .None }
+
+    let sdec_opt: Vec<TokenizerStreamDecoder> = []
+    if has_tok {
+        sdec_opt.push(TokenizerStreamDecoder.for_tokenizer(state.tokenizers[0]))
+    }
+
+    // Emit prefill's first token
+    let last_tok = pf.first_token
+    let is_first_eos = match eos_id {
+        .Some(eid) => last_tok == eid,
+        .None => false,
+    }
+    if !is_first_eos && parsed.max_tokens > 0u32 {
+        emitted_tokens += 1u32
+        let piece = if has_tok {
+            sdec_opt[0].decode_stream_delta(state.tokenizers[0], last_tok, true)
+        } else {
+            decode_fallback_token_str(last_tok)
+        }
+        if !piece.is_empty() {
+            let ev = pipe.feed(piece)
+            if ev.stopped_by_sequence {
+                stopped_early = true
+                matched_stop = true
+            }
+            append_turn_event(ev, mut vis_chunks, mut reason_chunks, mut vis_text, mut reason_text, mut tool_calls)
+        }
+    } else {
+        stopped_early = true
+    }
+
+    let step_idx: u64 = 0u64
+    let max_steps = parsed.max_tokens.to_u64() + 1u64
+    while !stopped_early && emitted_tokens < parsed.max_tokens && step_idx < max_steps {
+        let rem = parsed.max_tokens - emitted_tokens
+        let burst_cap = if rem < 8u32 { rem } else { 8u32 }
+        let dec = match on_engine(.Decode {
+            engine_handle: state.engine_handle,
+            session_id: session_id,
+            req: LiveDecodeStepRequest {
+                last_token: last_tok,
+                temperature: parsed.temperature,
+                top_p: parsed.top_p,
+                top_k: parsed.top_k,
+                rng_seed: parsed.seed + step_idx,
+                max_out_tokens: burst_cap,
+            },
+        }) {
+            .Decode { res } => res,
+            _ => LiveDecodeResult { ok: false, tokens: [], stats: LiveStepTelemetry.zero() },
+        }
+        step_idx += 1u64
+        if !dec.ok || dec.tokens.is_empty() {
+            break
+        }
+        decode_us_total = decode_us_total + dec.stats.ttft_or_step_us
+        if dec.stats.kv_bytes_resident > 0u64 { kv_bytes = dec.stats.kv_bytes_resident }
+        if dec.stats.phys_footprint_bytes > 0u64 {
+            state.last_phys_footprint_bytes = dec.stats.phys_footprint_bytes
+        }
+        state.total_specdec_steps += 1u64
+        state.total_specdec_accepted += dec.stats.specdec_accepted.to_u64()
+        if state.total_specdec_steps > 0u64 {
+            let avg_acc = state.total_specdec_accepted.to_f64() / state.total_specdec_steps.to_f64()
+            state.specdec_accept_rate = if avg_acc > 1.0 { 1.0 } else { avg_acc }
+        }
+
+        for tok_id in dec.tokens {
+            if eos_id is .Some(eid) {
+                if tok_id == eid {
+                    stopped_early = true
+                    break
+                }
+            }
+            last_tok = tok_id
+            emitted_tokens += 1u32
+            let piece = if has_tok {
+                sdec_opt[0].decode_stream_delta(state.tokenizers[0], tok_id, true)
+            } else {
+                decode_fallback_token_str(tok_id)
+            }
+            if !piece.is_empty() {
+                let ev = pipe.feed(piece)
+                if ev.stopped_by_sequence {
+                    stopped_early = true
+                    matched_stop = true
+                }
+                append_turn_event(ev, mut vis_chunks, mut reason_chunks, mut vis_text, mut reason_text, mut tool_calls)
+            }
+            if stopped_early || emitted_tokens >= parsed.max_tokens {
+                break
+            }
+        }
+    }
+
+    // Flush streaming detokenizer + 23-syntax reasoning/tool pipeline
+    if has_tok {
+        let tail = sdec_opt[0].flush(state.tokenizers[0])
+        if !tail.is_empty() {
+            let ev_tail = pipe.feed(tail)
+            if ev_tail.stopped_by_sequence { matched_stop = true }
+            append_turn_event(ev_tail, mut vis_chunks, mut reason_chunks, mut vis_text, mut reason_text, mut tool_calls)
+        }
+    }
+    let fin_ev = pipe.finish()
+    if fin_ev.stopped_by_sequence { matched_stop = true }
+    append_turn_event(fin_ev, mut vis_chunks, mut reason_chunks, mut vis_text, mut reason_text, mut tool_calls)
+
+    // 6. TerminalWaitCacheController + `be_metal_v2_save_prefix_ssd` on finish / tool-wait!
+    let wait_out = state.terminal_wait_cache.on_tool_call_pause(
+        mut state.ssd_cache_pool,
+        prefix_fnv,
+        0u64,
+        session_id,
+        kv_bytes,
+    )
+    let should_save_ssd = pfx_enabled && !cache_key_hex.is_empty()
+        && (wait_out.flushed_to_ssd || !tool_calls.is_empty() || state.config.prefix_cache_mode == "ssd" || state.config.prefix_cache_mode == "auto" || state.config.prefix_cache_mode == "pure-ssd")
+    if should_save_ssd {
+        let sstats = match on_engine(.SavePrefixSsd {
+            engine_handle: state.engine_handle,
+            session_id: session_id,
+            cache_key_hex: cache_key_hex.clone(),
+        }) {
+            .SavePrefix { stats } => stats,
+            _ => LiveStepTelemetry {
+                emitted_count: 0u32,
+                specdec_accepted: 0u32,
+                prefix_hit_tokens: 0u32,
+                status_code: -1i32,
+                ttft_or_step_us: 0.0,
+                phys_footprint_bytes: 0u64,
+                kv_bytes_resident: 0u64,
+                ssd_read_bytes: 0u64,
+                ssd_write_bytes: 0u64,
+                total_tokens_in_ctx: 0u64,
+            },
+        }
+        if sstats.status_code == 0i32 {
+            state.ssd_prefix_saves += 1u64
+            state.total_ssd_write_bytes += sstats.ssd_write_bytes
+            state.saved_prefix_keys.insert(cache_key_hex.clone(), prompt_tokens.to_u64())
+            if sstats.phys_footprint_bytes > 0u64 {
+                state.last_phys_footprint_bytes = sstats.phys_footprint_bytes
+            }
+        }
+    }
+    let _ = on_engine(.ResetSession { engine_handle: state.engine_handle, session_id: session_id })
+
+    state.total_tokens_generated += emitted_tokens.to_u64()
+    let hit_max = emitted_tokens >= parsed.max_tokens && !stopped_early
+    let finish_reason = if !tool_calls.is_empty() {
+        "tool_calls"
+    } else if hit_max {
+        "length"
+    } else {
+        "stop"
+    }
+
+    .Some(LiveTurnOutput {
+        prompt_tokens: prompt_tokens,
+        cached_tokens: cached_tokens,
+        completion_tokens: emitted_tokens,
+        reasoning_tokens: pipe.reasoning.reasoning_tokens_emitted,
+        visible_chunks: vis_chunks,
+        reasoning_chunks: reason_chunks,
+        visible_text: vis_text,
+        reasoning_text: reason_text,
+        tool_calls: tool_calls,
+        finish_reason: finish_reason,
+        matched_stop: matched_stop,
+        hit_max_tokens: hit_max,
+        prefix_sha256_hex: cache_key_hex,
+        prefill_us: pf.stats.ttft_or_step_us,
+        decode_us: decode_us_total,
+    })
 }
 
 priv fn format_tool_choice_422_with_usage(
@@ -532,24 +1260,27 @@ priv fn handle_health(state: HttpServerState) -> HttpResponse {
     let m_name = std.json.encode(state.config.metal_backend_name)
     let kv_p = std.json.encode(state.config.kv_precision)
     let model = std.json.encode(state.config.model_id)
-    let body = "{\"status\":\"ok\",\"schema_version\":${state.schema_version},\"model\":${model},\"active_requests\":${state.active_requests},\"total_requests\":${state.total_requests},\"total_tokens_generated\":${state.total_tokens_generated},\"metal\":{\"backend\":${m_name},\"kv_precision\":${kv_p}},\"cache\":{\"prefix_hits\":${state.prefix_cache_hits},\"prefix_misses\":${state.prefix_cache_misses},\"render_memo_hits\":${state.render_memo.hits}},\"specdec\":{\"accept_rate\":${state.specdec_accept_rate}}}"
+    let live = state.engine_handle != 0u64
+    let body = "{\"status\":\"ok\",\"schema_version\":${state.schema_version},\"model\":${model},\"live_engine\":${live},\"phys_footprint_bytes\":${state.last_phys_footprint_bytes},\"active_requests\":${state.active_requests},\"total_requests\":${state.total_requests},\"total_tokens_generated\":${state.total_tokens_generated},\"metal\":{\"backend\":${m_name},\"kv_precision\":${kv_p}},\"cache\":{\"prefix_hits\":${state.prefix_cache_hits},\"prefix_misses\":${state.prefix_cache_misses},\"render_memo_hits\":${state.render_memo.hits},\"ssd_prefix_saves\":${state.ssd_prefix_saves},\"ssd_prefix_loads\":${state.ssd_prefix_loads},\"ssd_read_bytes\":${state.total_ssd_read_bytes},\"ssd_write_bytes\":${state.total_ssd_write_bytes}},\"specdec\":{\"accept_rate\":${state.specdec_accept_rate}}}"
     json_response(200u16, body)
 }
 
-priv fn handle_chat_completions(mut state: HttpServerState, req: HttpRequest) -> HttpResponse {
+priv fn handle_chat_completions(
+    mut state: HttpServerState,
+    req: HttpRequest,
+    on_engine: LiveEngineCmd -> LiveEngineReply,
+) -> HttpResponse {
     if validate_body_media_ssrf(req.body) is .Err(e) {
         return error_door_response(.OpenAi, e)
     }
-    let parsed = match extract_prompt_preview(req.body) {
+    let parsed = match extract_inference_request(req.body) {
         .Ok(v) => v,
         .Err(e) => { return error_door_response(.OpenAi, e) },
     }
-    let model = if parsed.0.is_empty() { state.config.model_id.clone() } else { parsed.0 }
-    let stream = parsed.2
-    let prompt_tokens = parsed.3
-    let tc_mode = parsed.4
-    let sim_empty = parsed.5
-    let sim_no_tool = parsed.6
+    let model = if parsed.model.is_empty() { state.config.model_id.clone() } else { parsed.model.clone() }
+    let stream = parsed.stream
+    let prompt_tokens = parsed.est_tokens
+    let tc_mode = parsed.tool_choice_mode.clone()
 
     if prompt_tokens > state.config.max_context {
         return error_door_response(.OpenAi, .PromptTooLong {
@@ -557,12 +1288,12 @@ priv fn handle_chat_completions(mut state: HttpServerState, req: HttpRequest) ->
             max_context: state.config.max_context,
         })
     }
-    if sim_empty {
+    if parsed.simulate_empty_tool {
         return error_door_response(.OpenAi, .EmptyToolTask {
             message: "tool task completed with empty text and zero tool calls",
         })
     }
-    if !tc_mode.is_empty() && tc_mode != "auto" && tc_mode != "none" && sim_no_tool {
+    if !tc_mode.is_empty() && tc_mode != "auto" && tc_mode != "none" && parsed.simulate_no_tool {
         return format_tool_choice_422_with_usage(
             .OpenAi,
             "model did not emit required tool_choice '${tc_mode}'",
@@ -571,9 +1302,88 @@ priv fn handle_chat_completions(mut state: HttpServerState, req: HttpRequest) ->
         )
     }
 
+    let req_id = "chatcmpl-${state.total_requests}"
+
+    // Live C ABI v2 inference path when engine is attached!
+    if execute_live_turn_with(mut state, parsed, model, on_engine) is .Some(turn) {
+        if !tc_mode.is_empty() && tc_mode != "auto" && tc_mode != "none" && turn.tool_calls.is_empty() {
+            return format_tool_choice_422_with_usage(
+                .OpenAi,
+                "model did not emit required tool_choice '${tc_mode}'",
+                turn.prompt_tokens,
+                turn.completion_tokens,
+            )
+        }
+        if stream {
+            let out: Vec<u8> = Vec.with_capacity(1024u64)
+            let id_b: [u8] = req_id
+            let mod_b: [u8] = model
+            for b in std.bytes.of_str(format_openai_role_sse_chunk(req_id, model)) { out.push(b) }
+            for rc in turn.reasoning_chunks {
+                let rc_b: [u8] = rc
+                let _ = state.framer.write_openai_reasoning_delta(id_b, mod_b, rc_b)
+                for b in state.framer.frame_bytes() { out.push(b) }
+            }
+            for vc in turn.visible_chunks {
+                let vc_b: [u8] = vc
+                let _ = state.framer.write_openai_content_delta(id_b, mod_b, vc_b)
+                for b in state.framer.frame_bytes() { out.push(b) }
+            }
+            let tci: u32 = 0u32
+            for tc in turn.tool_calls {
+                let tc_wire = format_openai_tool_call_sse_chunk(
+                    req_id,
+                    model,
+                    tci,
+                    "call_${state.total_requests}_${tci}",
+                    tc.name,
+                    tc.arguments_json,
+                )
+                for b in std.bytes.of_str(tc_wire) { out.push(b) }
+                tci += 1u32
+            }
+            let fin_wire = format_openai_sse_chunk(build_openai_finish_chunk(req_id, model, turn.finish_reason))
+            for b in std.bytes.of_str(fin_wire) { out.push(b) }
+            let usage_wire = format_openai_usage_sse_chunk(
+                req_id,
+                model,
+                turn.prompt_tokens,
+                turn.completion_tokens,
+                turn.reasoning_tokens,
+                turn.cached_tokens,
+            )
+            for b in std.bytes.of_str(usage_wire) { out.push(b) }
+            for b in std.bytes.of_str(openai_sse_done()) { out.push(b) }
+            return sse_response(move out)
+        }
+
+        let total = turn.prompt_tokens + turn.completion_tokens
+        let body = "{\"id\":${std.json.encode(req_id)},\"object\":\"chat.completion\",\"model\":${std.json.encode(model)},\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":${std.json.encode(turn.visible_text)}"
+        if !turn.reasoning_text.is_empty() {
+            body.push(",\"reasoning_content\":${std.json.encode(turn.reasoning_text)}")
+        }
+        if !turn.tool_calls.is_empty() {
+            body.push(",\"tool_calls\":[")
+            let ti: u64 = 0u64
+            while ti < turn.tool_calls.len() {
+                if ti > 0u64 { body.push(",") }
+                let tc = turn.tool_calls[ti]
+                body.push("{\"id\":\"call_${state.total_requests}_${ti}\",\"type\":\"function\",\"function\":{\"name\":${std.json.encode(tc.name)},\"arguments\":${std.json.encode(tc.arguments_json)}}}")
+                ti += 1u64
+            }
+            body.push("]")
+        }
+        body.push("},\"finish_reason\":${std.json.encode(turn.finish_reason)}}],\"usage\":{\"prompt_tokens\":${turn.prompt_tokens},\"completion_tokens\":${turn.completion_tokens},\"total_tokens\":${total}")
+        if turn.cached_tokens > 0u32 {
+            body.push(",\"prompt_tokens_details\":{\"cached_tokens\":${turn.cached_tokens}}")
+        }
+        body.push("}}")
+        return json_response(200u16, body)
+    }
+
+    // Deterministic synthetic control-plane fallback (`--smoke` / no model loaded)
     let reply = "ok"
     state.total_tokens_generated += 2u64
-    let req_id = "chatcmpl-${state.total_requests}"
 
     if stream {
         let out: Vec<u8> = Vec.with_capacity(512u64)
@@ -593,17 +1403,21 @@ priv fn handle_chat_completions(mut state: HttpServerState, req: HttpRequest) ->
     json_response(200u16, body)
 }
 
-priv fn handle_responses(mut state: HttpServerState, req: HttpRequest) -> HttpResponse {
+priv fn handle_responses(
+    mut state: HttpServerState,
+    req: HttpRequest,
+    on_engine: LiveEngineCmd -> LiveEngineReply,
+) -> HttpResponse {
     if validate_body_media_ssrf(req.body) is .Err(e) {
         return error_door_response(.Responses, e)
     }
-    let parsed = match extract_prompt_preview(req.body) {
+    let parsed = match extract_inference_request(req.body) {
         .Ok(v) => v,
         .Err(e) => { return error_door_response(.Responses, e) },
     }
-    let model = if parsed.0.is_empty() { state.config.model_id.clone() } else { parsed.0 }
-    let stream = parsed.2
-    let prompt_tokens = parsed.3
+    let model = if parsed.model.is_empty() { state.config.model_id.clone() } else { parsed.model.clone() }
+    let stream = parsed.stream
+    let prompt_tokens = parsed.est_tokens
     if prompt_tokens > state.config.max_context {
         return error_door_response(.Responses, .PromptTooLong {
             prompt_tokens: prompt_tokens,
@@ -612,6 +1426,54 @@ priv fn handle_responses(mut state: HttpServerState, req: HttpRequest) -> HttpRe
     }
 
     let resp_id = "resp_${state.total_requests}"
+
+    if execute_live_turn_with(mut state, parsed, model, on_engine) is .Some(turn) {
+        let usage = OpenAiUsage {
+            prompt_tokens: turn.prompt_tokens,
+            completion_tokens: turn.completion_tokens,
+            total_tokens: turn.prompt_tokens + turn.completion_tokens,
+        }
+        if stream {
+            let out: Vec<u8> = Vec.with_capacity(1024u64)
+            let rs = ResponsesStreamState.new(resp_id, model)
+            for b in std.bytes.of_str(rs.emit_created()) { out.push(b) }
+            let out_idx: u32 = 0u32
+            if !turn.reasoning_chunks.is_empty() {
+                let rid = "rs_${state.total_requests}"
+                for b in std.bytes.of_str(rs.emit_output_item_added(ResponsesItemSpec { output_index: out_idx, item_id: rid.clone(), item_type: "reasoning" })) { out.push(b) }
+                for rc in turn.reasoning_chunks {
+                    for b in std.bytes.of_str(rs.emit_reasoning_summary_delta(out_idx, 0u32, rid, rc)) { out.push(b) }
+                }
+                for b in std.bytes.of_str(rs.emit_output_item_done(ResponsesItemSpec { output_index: out_idx, item_id: rid, item_type: "reasoning", status: "completed", final_payload: turn.reasoning_text.clone() })) { out.push(b) }
+                out_idx += 1u32
+            }
+            let mid = "msg_${state.total_requests}"
+            for b in std.bytes.of_str(rs.emit_output_item_added(ResponsesItemSpec { output_index: out_idx, item_id: mid.clone(), item_type: "message" })) { out.push(b) }
+            let mid_b: [u8] = mid
+            for vc in turn.visible_chunks {
+                let seq = rs.next_sequence_number
+                rs.next_sequence_number += 1u64
+                let vc_b: [u8] = vc
+                let _ = state.framer.write_responses_text_delta(seq, out_idx, 0u32, mid_b, vc_b)
+                for b in state.framer.frame_bytes() { out.push(b) }
+            }
+            for b in std.bytes.of_str(rs.emit_output_item_done(ResponsesItemSpec { output_index: out_idx, item_id: mid, item_type: "message", status: "completed", final_payload: turn.visible_text.clone() })) { out.push(b) }
+            out_idx += 1u32
+            for tc in turn.tool_calls {
+                let cid = "call_${state.total_requests}_${out_idx}"
+                let fid = "fc_${state.total_requests}_${out_idx}"
+                for b in std.bytes.of_str(rs.emit_output_item_added(ResponsesItemSpec { output_index: out_idx, item_id: fid.clone(), item_type: "function_call", name: tc.name.clone(), call_id: cid.clone() })) { out.push(b) }
+                for b in std.bytes.of_str(rs.emit_function_call_args_delta(out_idx, fid, cid, tc.arguments_json)) { out.push(b) }
+                for b in std.bytes.of_str(rs.emit_output_item_done(ResponsesItemSpec { output_index: out_idx, item_id: fid, item_type: "function_call", name: tc.name.clone(), call_id: cid, status: "completed", final_payload: tc.arguments_json.clone() })) { out.push(b) }
+                out_idx += 1u32
+            }
+            for b in std.bytes.of_str(rs.emit_completed(usage)) { out.push(b) }
+            return sse_response(move out)
+        }
+        let body = "{\"id\":${std.json.encode(resp_id)},\"object\":\"response\",\"status\":\"completed\",\"model\":${std.json.encode(model)},\"output\":[{\"id\":\"msg_0\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":${std.json.encode(turn.visible_text)}}]}],\"usage\":{\"prompt_tokens\":${turn.prompt_tokens},\"completion_tokens\":${turn.completion_tokens},\"total_tokens\":${usage.total_tokens}}}"
+        return json_response(200u16, body)
+    }
+
     state.total_tokens_generated += 2u64
     let usage = OpenAiUsage {
         prompt_tokens: prompt_tokens,
@@ -632,14 +1494,18 @@ priv fn handle_responses(mut state: HttpServerState, req: HttpRequest) -> HttpRe
     json_response(200u16, body)
 }
 
-priv fn handle_completions(mut state: HttpServerState, req: HttpRequest) -> HttpResponse {
-    let parsed = match extract_prompt_preview(req.body) {
+priv fn handle_completions(
+    mut state: HttpServerState,
+    req: HttpRequest,
+    on_engine: LiveEngineCmd -> LiveEngineReply,
+) -> HttpResponse {
+    let parsed = match extract_inference_request(req.body) {
         .Ok(v) => v,
         .Err(e) => { return error_door_response(.OpenAi, e) },
     }
-    let model = if parsed.0.is_empty() { state.config.model_id.clone() } else { parsed.0 }
-    let stream = parsed.2
-    let prompt_tokens = parsed.3
+    let model = if parsed.model.is_empty() { state.config.model_id.clone() } else { parsed.model.clone() }
+    let stream = parsed.stream
+    let prompt_tokens = parsed.est_tokens
     if prompt_tokens > state.config.max_context {
         return error_door_response(.OpenAi, .PromptTooLong {
             prompt_tokens: prompt_tokens,
@@ -647,6 +1513,16 @@ priv fn handle_completions(mut state: HttpServerState, req: HttpRequest) -> Http
         })
     }
     let cid = "cmpl-${state.total_requests}"
+
+    if execute_live_turn_with(mut state, parsed, model, on_engine) is .Some(turn) {
+        if stream {
+            let chunk = "data: {\"id\":${std.json.encode(cid)},\"object\":\"text_completion\",\"model\":${std.json.encode(model)},\"choices\":[{\"index\":0,\"text\":${std.json.encode(turn.visible_text)},\"finish_reason\":${std.json.encode(turn.finish_reason)}}]}\n\ndata: [DONE]\n\n"
+            return sse_response(std.bytes.of_str(chunk))
+        }
+        let body = "{\"id\":${std.json.encode(cid)},\"object\":\"text_completion\",\"model\":${std.json.encode(model)},\"choices\":[{\"index\":0,\"text\":${std.json.encode(turn.visible_text)},\"finish_reason\":${std.json.encode(turn.finish_reason)}}],\"usage\":{\"prompt_tokens\":${turn.prompt_tokens},\"completion_tokens\":${turn.completion_tokens},\"total_tokens\":${turn.prompt_tokens + turn.completion_tokens}}}"
+        return json_response(200u16, body)
+    }
+
     state.total_tokens_generated += 2u64
     if stream {
         let chunk = "data: {\"id\":${std.json.encode(cid)},\"object\":\"text_completion\",\"model\":${std.json.encode(model)},\"choices\":[{\"index\":0,\"text\":\"ok\",\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
@@ -656,17 +1532,21 @@ priv fn handle_completions(mut state: HttpServerState, req: HttpRequest) -> Http
     json_response(200u16, body)
 }
 
-priv fn handle_anthropic_messages(mut state: HttpServerState, req: HttpRequest) -> HttpResponse {
+priv fn handle_anthropic_messages(
+    mut state: HttpServerState,
+    req: HttpRequest,
+    on_engine: LiveEngineCmd -> LiveEngineReply,
+) -> HttpResponse {
     if validate_body_media_ssrf(req.body) is .Err(e) {
         return error_door_response(.Anthropic, e)
     }
-    let parsed = match extract_prompt_preview(req.body) {
+    let parsed = match extract_inference_request(req.body) {
         .Ok(v) => v,
         .Err(e) => { return error_door_response(.Anthropic, e) },
     }
-    let model = if parsed.0.is_empty() { state.config.model_id.clone() } else { parsed.0 }
-    let stream = parsed.2
-    let prompt_tokens = parsed.3
+    let model = if parsed.model.is_empty() { state.config.model_id.clone() } else { parsed.model.clone() }
+    let stream = parsed.stream
+    let prompt_tokens = parsed.est_tokens
     if prompt_tokens > state.config.max_context {
         return error_door_response(.Anthropic, .PromptTooLong {
             prompt_tokens: prompt_tokens,
@@ -674,6 +1554,51 @@ priv fn handle_anthropic_messages(mut state: HttpServerState, req: HttpRequest) 
         })
     }
     let mid = "msg_${state.total_requests}"
+
+    if execute_live_turn_with(mut state, parsed, model, on_engine) is .Some(turn) {
+        let au = AnthropicUsage.split(turn.prompt_tokens, turn.cached_tokens, turn.completion_tokens)
+        let stop_reason = resolve_anthropic_stop_reason(AnthropicStopOutcome {
+            saw_tool_use: !turn.tool_calls.is_empty(),
+            hit_max_tokens: turn.hit_max_tokens,
+            matched_stop_seq: turn.matched_stop,
+        })
+        if stream {
+            let out: Vec<u8> = Vec.with_capacity(1024u64)
+            for b in std.bytes.of_str(format_anthropic_message_start(mid, model, au)) { out.push(b) }
+            let blk: u32 = 0u32
+            if !turn.reasoning_chunks.is_empty() {
+                for b in std.bytes.of_str(format_anthropic_content_block_start_thinking(blk)) { out.push(b) }
+                for rc in turn.reasoning_chunks {
+                    for b in std.bytes.of_str(format_anthropic_thinking_delta(blk, rc)) { out.push(b) }
+                }
+                for b in std.bytes.of_str(format_anthropic_content_block_stop(blk)) { out.push(b) }
+                blk += 1u32
+            }
+            if !turn.visible_chunks.is_empty() || turn.tool_calls.is_empty() {
+                for b in std.bytes.of_str(format_anthropic_content_block_start_text(blk)) { out.push(b) }
+                for vc in turn.visible_chunks {
+                    let vc_b: [u8] = vc
+                    let _ = state.framer.write_anthropic_text_delta(blk, vc_b)
+                    for b in state.framer.frame_bytes() { out.push(b) }
+                }
+                for b in std.bytes.of_str(format_anthropic_content_block_stop(blk)) { out.push(b) }
+                blk += 1u32
+            }
+            for tc in turn.tool_calls {
+                let tid = "toolu_${state.total_requests}_${blk}"
+                for b in std.bytes.of_str(format_anthropic_content_block_start_tool_use(blk, tid, tc.name)) { out.push(b) }
+                for b in std.bytes.of_str(format_anthropic_input_json_delta(blk, tc.arguments_json)) { out.push(b) }
+                for b in std.bytes.of_str(format_anthropic_content_block_stop(blk)) { out.push(b) }
+                blk += 1u32
+            }
+            for b in std.bytes.of_str(format_anthropic_message_delta(stop_reason, turn.completion_tokens)) { out.push(b) }
+            for b in std.bytes.of_str(format_anthropic_message_stop()) { out.push(b) }
+            return sse_response(move out)
+        }
+        let body = "{\"id\":${std.json.encode(mid)},\"type\":\"message\",\"role\":\"assistant\",\"model\":${std.json.encode(model)},\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(turn.visible_text)}}],\"stop_reason\":${std.json.encode(stop_reason)},\"usage\":{\"input_tokens\":${au.input_tokens},\"cache_read_input_tokens\":${au.cache_read_input_tokens},\"output_tokens\":${turn.completion_tokens}}}"
+        return json_response(200u16, body)
+    }
+
     let au = AnthropicUsage.split(prompt_tokens, 0u32, 2u32)
     state.total_tokens_generated += 2u64
 
@@ -691,17 +1616,46 @@ priv fn handle_anthropic_messages(mut state: HttpServerState, req: HttpRequest) 
     json_response(200u16, body)
 }
 
-priv fn handle_ollama_chat(mut state: HttpServerState, req: HttpRequest) -> HttpResponse {
-    let parsed = match extract_prompt_preview(req.body) {
+priv fn handle_ollama_chat(
+    mut state: HttpServerState,
+    req: HttpRequest,
+    on_engine: LiveEngineCmd -> LiveEngineReply,
+) -> HttpResponse {
+    let parsed = match extract_inference_request(req.body) {
         .Ok(v) => v,
         .Err(e) => { return error_door_response(.Ollama, e) },
     }
-    let model = if parsed.0.is_empty() { state.config.model_id.clone() } else { parsed.0 }
+    let model = if parsed.model.is_empty() { state.config.model_id.clone() } else { parsed.model.clone() }
+    let est_tokens = parsed.est_tokens
+
+    if execute_live_turn_with(mut state, parsed, model, on_engine) is .Some(turn) {
+        let p_ns = (turn.prefill_us * 1000.0).to_u64()
+        let d_ns = (turn.decode_us * 1000.0).to_u64()
+        let timing = OllamaTimingNs {
+            total_duration: p_ns + d_ns,
+            load_duration: 0u64,
+            prompt_eval_count: turn.prompt_tokens,
+            prompt_eval_duration: p_ns,
+            eval_count: turn.completion_tokens,
+            eval_duration: d_ns,
+        }
+        let line = format_ollama_chat_ndjson(OllamaChatLine {
+            model: model,
+            created_at: "2026-12-31T00:00:00Z",
+            content: turn.visible_text,
+            thinking: turn.reasoning_text,
+            done: true,
+            done_reason: turn.finish_reason,
+            timing: timing,
+        })
+        return ndjson_response(200u16, line)
+    }
+
     state.total_tokens_generated += 2u64
     let timing = OllamaTimingNs {
         total_duration: 5_000_000u64,
         load_duration: 1_000_000u64,
-        prompt_eval_count: parsed.3,
+        prompt_eval_count: est_tokens,
         prompt_eval_duration: 2_000_000u64,
         eval_count: 2u32,
         eval_duration: 2_000_000u64,
@@ -718,17 +1672,44 @@ priv fn handle_ollama_chat(mut state: HttpServerState, req: HttpRequest) -> Http
     ndjson_response(200u16, line)
 }
 
-priv fn handle_ollama_generate(mut state: HttpServerState, req: HttpRequest) -> HttpResponse {
-    let parsed = match extract_prompt_preview(req.body) {
+priv fn handle_ollama_generate(
+    mut state: HttpServerState,
+    req: HttpRequest,
+    on_engine: LiveEngineCmd -> LiveEngineReply,
+) -> HttpResponse {
+    let parsed = match extract_inference_request(req.body) {
         .Ok(v) => v,
         .Err(e) => { return error_door_response(.Ollama, e) },
     }
-    let model = if parsed.0.is_empty() { state.config.model_id.clone() } else { parsed.0 }
+    let model = if parsed.model.is_empty() { state.config.model_id.clone() } else { parsed.model.clone() }
+    let est_tokens = parsed.est_tokens
+
+    if execute_live_turn_with(mut state, parsed, model, on_engine) is .Some(turn) {
+        let p_ns = (turn.prefill_us * 1000.0).to_u64()
+        let d_ns = (turn.decode_us * 1000.0).to_u64()
+        let timing = OllamaTimingNs {
+            total_duration: p_ns + d_ns,
+            load_duration: 0u64,
+            prompt_eval_count: turn.prompt_tokens,
+            prompt_eval_duration: p_ns,
+            eval_count: turn.completion_tokens,
+            eval_duration: d_ns,
+        }
+        let line = format_ollama_generate_ndjson(OllamaGenerateLine {
+            model: model,
+            created_at: "2026-12-31T00:00:00Z",
+            response: turn.visible_text,
+            done: true,
+            timing: timing,
+        })
+        return ndjson_response(200u16, line)
+    }
+
     state.total_tokens_generated += 2u64
     let timing = OllamaTimingNs {
         total_duration: 4_000_000u64,
         load_duration: 1_000_000u64,
-        prompt_eval_count: parsed.3,
+        prompt_eval_count: est_tokens,
         prompt_eval_duration: 1_500_000u64,
         eval_count: 2u32,
         eval_duration: 1_500_000u64,
@@ -870,9 +1851,35 @@ priv fn handle_admin_downloads_cancel(mut state: HttpServerState, req: HttpReque
     json_response(404u16, "{\"error\":{\"type\":\"not_found\",\"code\":\"download_not_found\",\"message\":\"download job not found\"}}")
 }
 
+priv fn service_bridge_cmd(cmd: LiveEngineCmd) -> LiveEngineReply needs { LiveInferenceEngine } {
+    match cmd {
+        .IsAvailable { engine_handle } => .Avail { ok: LiveInferenceEngine.is_available(engine_handle) },
+        .Prefill { engine_handle, session_id, prompt_ids } => {
+            .Prefill { res: LiveInferenceEngine.prefill_ids(engine_handle, session_id, prompt_ids) }
+        },
+        .Decode { engine_handle, session_id, req } => {
+            .Decode { res: LiveInferenceEngine.decode_next(engine_handle, session_id, req) }
+        },
+        .SavePrefixSsd { engine_handle, session_id, cache_key_hex } => {
+            .SavePrefix { stats: LiveInferenceEngine.save_prefix_ssd(engine_handle, session_id, cache_key_hex) }
+        },
+        .LoadPrefixSsd { engine_handle, session_id, cache_key_hex } => {
+            .LoadPrefix { res: LiveInferenceEngine.load_prefix_ssd(engine_handle, session_id, cache_key_hex) }
+        },
+        .ResetSession { engine_handle, session_id } => {
+            .Reset { code: LiveInferenceEngine.reset_session(engine_handle, session_id) }
+        },
+        .PhysFootprint => .Footprint { bytes: LiveInferenceEngine.phys_footprint_bytes() },
+    }
+}
+
 /// Core pure-Blood 5-door HTTP/1.1 + SSE router dispatching all 21 OpenAI, Responses, Anthropic,
-/// Ollama, Embeddings, Rerank, Probes, SystemOne, Health, and Admin routes with full security guards!
-pub fn dispatch_http_request(mut state: HttpServerState, req: HttpRequest) -> HttpResponse {
+/// Ollama, Embeddings, Rerank, Probes, SystemOne, Health, and Admin routes with callback bridge!
+pub fn dispatch_http_request_with(
+    mut state: HttpServerState,
+    req: HttpRequest,
+    on_engine: LiveEngineCmd -> LiveEngineReply,
+) -> HttpResponse {
     let door = door_for_path(req.path)
 
     // 1. Loopback guard
@@ -898,12 +1905,12 @@ pub fn dispatch_http_request(mut state: HttpServerState, req: HttpRequest) -> Ht
         (.Get, "/v1/models") => json_response(200u16, "{\"object\":\"list\",\"data\":[{\"id\":${std.json.encode(state.config.model_id)},\"object\":\"model\",\"owned_by\":\"bloodengine\"}]}"),
         (.Get, "/api/tags") => json_response(200u16, "{\"models\":[{\"name\":${std.json.encode(state.config.model_id)},\"model\":${std.json.encode(state.config.model_id)}}]}"),
         (.Post, "/api/show") => json_response(200u16, "{\"modelfile\":\"\",\"model\":${std.json.encode(state.config.model_id)},\"details\":{\"format\":\"bloodengine\"}}"),
-        (.Post, "/v1/chat/completions") => handle_chat_completions(mut state, req),
-        (.Post, "/v1/responses") => handle_responses(mut state, req),
-        (.Post, "/v1/completions") => handle_completions(mut state, req),
-        (.Post, "/v1/messages") => handle_anthropic_messages(mut state, req),
-        (.Post, "/api/chat") => handle_ollama_chat(mut state, req),
-        (.Post, "/api/generate") => handle_ollama_generate(mut state, req),
+        (.Post, "/v1/chat/completions") => handle_chat_completions(mut state, req, on_engine),
+        (.Post, "/v1/responses") => handle_responses(mut state, req, on_engine),
+        (.Post, "/v1/completions") => handle_completions(mut state, req, on_engine),
+        (.Post, "/v1/messages") => handle_anthropic_messages(mut state, req, on_engine),
+        (.Post, "/api/chat") => handle_ollama_chat(mut state, req, on_engine),
+        (.Post, "/api/generate") => handle_ollama_generate(mut state, req, on_engine),
         (.Post, "/api/embed") => handle_ollama_embed(state, req, false),
         (.Post, "/api/embeddings") => handle_ollama_embed(state, req, true),
         (.Post, "/v1/embeddings") => handle_openai_embeddings(state, req),
@@ -912,7 +1919,7 @@ pub fn dispatch_http_request(mut state: HttpServerState, req: HttpRequest) -> Ht
         (.Post, "/v1/probes/choice") => handle_probe_choice(),
         (.Post, "/v1/systemone") => json_response(200u16, "{\"object\":\"systemone.decision\",\"selected_model\":${std.json.encode(state.config.model_id)},\"route\":\"fast_local\"}"),
         (.Get, "/v1/systemone/models") => json_response(200u16, "{\"object\":\"list\",\"data\":[{\"id\":${std.json.encode(state.config.model_id)},\"tier\":\"systemone\"}]}"),
-        (.Get, "/admin/cache-stats") => json_response(200u16, "{\"prefix_hits\":${state.prefix_cache_hits},\"prefix_misses\":${state.prefix_cache_misses},\"render_memo_hits\":${state.render_memo.hits},\"render_memo_misses\":${state.render_memo.misses},\"specdec_accept_rate\":${state.specdec_accept_rate}}"),
+        (.Get, "/admin/cache-stats") => json_response(200u16, "{\"prefix_hits\":${state.prefix_cache_hits},\"prefix_misses\":${state.prefix_cache_misses},\"render_memo_hits\":${state.render_memo.hits},\"render_memo_misses\":${state.render_memo.misses},\"ssd_prefix_saves\":${state.ssd_prefix_saves},\"ssd_prefix_loads\":${state.ssd_prefix_loads},\"ssd_read_bytes\":${state.total_ssd_read_bytes},\"ssd_write_bytes\":${state.total_ssd_write_bytes},\"phys_footprint_bytes\":${state.last_phys_footprint_bytes},\"specdec_accept_rate\":${state.specdec_accept_rate}}"),
         (.Get, "/admin/downloads") => {
             let out = "{\"downloads\":["
             let di: u64 = 0u64
@@ -935,21 +1942,68 @@ pub fn dispatch_http_request(mut state: HttpServerState, req: HttpRequest) -> Ht
     resp
 }
 
-/// Serve a single accepted TCP connection (`linear struct std.os.Fd` guaranteed closed on every path!).
-pub fn serve_single_tcp_connection(
+/// Core pure-Blood 5-door HTTP/1.1 + SSE router wired to `LiveInferenceEngine` service!
+pub fn dispatch_http_request_live(
+    mut state: HttpServerState,
+    req: HttpRequest,
+) -> HttpResponse needs { LiveInferenceEngine } {
+    dispatch_http_request_with(mut state, req) { cmd => service_bridge_cmd(cmd) }
+}
+
+/// Pure control-plane 5-door HTTP/1.1 + SSE router (uses `LiveInferenceEngine.Disabled` for `--smoke` & unit tests).
+pub fn dispatch_http_request(mut state: HttpServerState, req: HttpRequest) -> HttpResponse {
+    provide { LiveInferenceEngine.Disabled } {
+        dispatch_http_request_live(mut state, req)
+    }
+}
+
+priv fn extract_content_length_from_headers(raw: [u8], hdr_end: u64) -> u64 {
+    let hdr_str = std.text.from_utf8_lossy(raw[0u64..hdr_end])
+    for ln in hdr_str.lines() {
+        let lower = std.text.ascii_lower_str(ln)
+        if lower.starts_with("content-length:") {
+            let val = trim_ascii_ws(ln[15u64..ln.len()].clone())
+            return std.num.parse_u64(val) catch {
+                std.Malformed { .. } | std.Overflow { .. } => 0u64
+            }
+        }
+    }
+    0u64
+}
+
+/// Serve a single accepted TCP connection via callback engine bridge (`linear struct std.os.Fd` guaranteed closed!).
+pub fn serve_single_tcp_connection_with(
     move peer: std.os.Fd,
     mut state: HttpServerState,
     peer_is_loopback: bool,
+    on_engine: LiveEngineCmd -> LiveEngineReply,
 ) needs { std.sys.Net } fails { std.sys.IoError } {
-    let rx = std.bytes.Bytes.with_capacity(8192u64)
-    let _ = std.sys.Net.recv(peer, mut rx) catch {
-        e => {
-            std.sys.Net.close_quiet(move peer)
-            fail e
-        },
+    let rx = std.bytes.Bytes.with_capacity(16384u64)
+    let chunk = std.bytes.Bytes.with_capacity(8192u64)
+    let reads: u32 = 0u32
+    while reads < 64u32 && rx.len() < 4_194_304u64 {
+        chunk.clear()
+        let n = std.sys.Net.recv(peer, mut chunk) catch {
+            e => {
+                std.sys.Net.close_quiet(move peer)
+                fail e
+            },
+        }
+        if n == 0u64 {
+            break
+        }
+        rx.push_bytes(chunk.view_of())
+        reads += 1u32
+        if find_crlf2(rx.view_of()) is .Some(hdr_end) {
+            let body_start = hdr_end + 4u64
+            let cl = extract_content_length_from_headers(rx.view_of(), hdr_end)
+            if rx.len() >= body_start + cl {
+                break
+            }
+        }
     }
     let resp = match parse_http1_request(rx.view_of(), peer_is_loopback) {
-        .Ok(req) => dispatch_http_request(mut state, req),
+        .Ok(req) => dispatch_http_request_with(mut state, req, on_engine),
         .Err(msg) => json_response(400u16, "{\"error\":{\"type\":\"invalid_request_error\",\"code\":\"bad_http\",\"message\":${std.json.encode(msg)}}}"),
     }
     let tx = std.bytes.Bytes.with_capacity(resp.body.len() + 256u64)
@@ -963,11 +2017,32 @@ pub fn serve_single_tcp_connection(
     std.sys.Net.close_quiet(move peer)
 }
 
-/// Bind a live HTTP/1.1 + SSE TCP listener via `std.sys.Net` and serve `max_connections`
-/// (`0` = serve indefinitely). Guarantees clean linear closure of the listener socket!
-pub fn run_http_server_loop(
+/// Serve a single accepted TCP connection with `LiveInferenceEngine` service!
+pub fn serve_single_tcp_connection_live(
+    move peer: std.os.Fd,
+    mut state: HttpServerState,
+    peer_is_loopback: bool,
+) needs { std.sys.Net, LiveInferenceEngine } fails { std.sys.IoError } {
+    serve_single_tcp_connection_with(move peer, mut state, peer_is_loopback) { cmd => service_bridge_cmd(cmd) }?
+}
+
+/// Serve a single accepted TCP connection (control-plane / `--smoke` wrapper).
+pub fn serve_single_tcp_connection(
+    move peer: std.os.Fd,
+    mut state: HttpServerState,
+    peer_is_loopback: bool,
+) needs { std.sys.Net } fails { std.sys.IoError } {
+    provide { LiveInferenceEngine.Disabled } {
+        serve_single_tcp_connection_live(move peer, mut state, peer_is_loopback)?
+    }
+}
+
+/// Bind a live HTTP/1.1 + SSE TCP listener via `std.sys.Net` wired to a native engine callback
+/// and serve `max_connections` (`0` = serve indefinitely). Guarantees linear listener closure!
+pub fn run_http_server_loop_with(
     mut state: HttpServerState,
     max_connections: u64,
+    on_engine: LiveEngineCmd -> LiveEngineReply,
 ) -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
     let bind_addr = if state.config.host == "127.0.0.1" || state.config.host == "localhost" || state.config.host.is_empty() {
         std.sys.SocketAddr.localhost(state.config.port)
@@ -996,11 +2071,29 @@ pub fn run_http_server_loop(
                 fail e
             },
         }
-        serve_single_tcp_connection(move peer, mut state, is_loopback) catch {
+        serve_single_tcp_connection_with(move peer, mut state, is_loopback, on_engine) catch {
             std.sys.IoError { .. } => { state.connection_errors += 1u64 },
         }
         served += 1u64
     }
     std.sys.Net.close_quiet(move listener)
     bound_port
+}
+
+/// Bind a live HTTP/1.1 + SSE TCP listener wired to `LiveInferenceEngine` service!
+pub fn run_http_server_loop_live(
+    mut state: HttpServerState,
+    max_connections: u64,
+) -> u16 needs { std.sys.Net, LiveInferenceEngine } fails { std.sys.IoError } {
+    run_http_server_loop_with(mut state, max_connections) { cmd => service_bridge_cmd(cmd) }?
+}
+
+/// Bind a control-plane HTTP/1.1 + SSE TCP listener (`LiveInferenceEngine.Disabled` wrapper).
+pub fn run_http_server_loop(
+    mut state: HttpServerState,
+    max_connections: u64,
+) -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    provide { LiveInferenceEngine.Disabled } {
+        run_http_server_loop_live(mut state, max_connections)?
+    }
 }

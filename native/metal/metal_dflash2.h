@@ -223,11 +223,11 @@ kernel void be_m_df2_noncausal_attn(
     if (qh >= p.qh || row >= p.M) return;
     const uint hd = p.hd;
     const uint kh = qh / (p.qh / p.kvh);
-    const int bcl = int(p.block_ctx_len);
-    const int k_hi = (p.is_causal != 0u) ? (bcl + int(row) + 1) : (bcl + int(p.M));
-    const int k_lo = (p.window > 0u)
-        ? min((p.is_causal != 0u) ? (bcl + int(row)) : bcl, max(0, bcl + int(row) + 1 - int(p.window)))
-        : 0;
+    const long bcl = long(p.block_ctx_len);
+    const long k_hi = (p.is_causal != 0u) ? (bcl + long(row) + 1L) : (bcl + long(p.M));
+    const long k_lo = (p.window > 0u)
+        ? min((p.is_causal != 0u) ? (bcl + long(row)) : bcl, max(0L, bcl + long(row) + 1L - long(p.window)))
+        : 0L;
 
     threadgroup float sm_m[4];
     threadgroup float sm_l[4];
@@ -245,8 +245,8 @@ kernel void be_m_df2_noncausal_attn(
     float m_max = -1e30f, l_sum = 0.0f;
     ulong kh_base = ulong(kh) * p.kv_cap * hd;
 
-    for (int kp = k_lo + int(sg); kp < k_hi; kp += 4) {
-        uint slot = uint(kp) % p.kv_cap;
+    for (long kp = k_lo + long(sg); kp < k_hi; kp += 4L) {
+        uint slot = uint(ulong(kp) % ulong(p.kv_cap));
         ulong kbase = kh_base + ulong(slot) * hd;
         float dot = 0.0f;
         for (uint c = 0u; c < chunks; ++c) {
@@ -255,8 +255,8 @@ kernel void be_m_df2_noncausal_attn(
         }
         float sc = simd_sum(dot);
         float nm = max(m_max, sc);
-        float al = (m_max <= -1e29f) ? 0.0f : exp(m_max - nm);
-        float be = exp(sc - nm);
+        float al = (m_max <= -1e29f) ? 0.0f : metal::precise::exp(m_max - nm);
+        float be = metal::precise::exp(sc - nm);
         l_sum = l_sum * al + be;
         for (uint c = 0u; c < chunks; ++c) {
             uint d = c * 32u + lane;
@@ -275,10 +275,10 @@ kernel void be_m_df2_noncausal_attn(
 
     if (sg == 0u) {
         float gm = max(max(sm_m[0], sm_m[1]), max(sm_m[2], sm_m[3]));
-        float w0 = (sm_m[0] <= -1e29f) ? 0.0f : exp(sm_m[0] - gm);
-        float w1 = (sm_m[1] <= -1e29f) ? 0.0f : exp(sm_m[1] - gm);
-        float w2 = (sm_m[2] <= -1e29f) ? 0.0f : exp(sm_m[2] - gm);
-        float w3 = (sm_m[3] <= -1e29f) ? 0.0f : exp(sm_m[3] - gm);
+        float w0 = (sm_m[0] <= -1e29f) ? 0.0f : metal::precise::exp(sm_m[0] - gm);
+        float w1 = (sm_m[1] <= -1e29f) ? 0.0f : metal::precise::exp(sm_m[1] - gm);
+        float w2 = (sm_m[2] <= -1e29f) ? 0.0f : metal::precise::exp(sm_m[2] - gm);
+        float w3 = (sm_m[3] <= -1e29f) ? 0.0f : metal::precise::exp(sm_m[3] - gm);
         float gl = w0 * sm_l[0] + w1 * sm_l[1] + w2 * sm_l[2] + w3 * sm_l[3];
         float inv_l = (gl > 0.0f) ? (1.0f / gl) : 0.0f;
         ulong obase = (ulong(row) * p.qh + qh) * hd;
@@ -721,16 +721,64 @@ kernel void be_m_df2_markov_select(
     }
 }
 
-/* Wave 8C: 1-TG Best-First Markov Lattice Tree Selector (< 20 us, W <= 16, guaranteed topological parent[i] < i!)
+/* Wave 12C: Single-Dispatch Parallel Markov Lattice Edges (Grid (16, depth, 1) x 128 threads, 1.0 KiB TG, 0 B alloca!)
+ * Computes all pairwise 16x16 predecessor->successor edge scores for every depth row in ONE parallel GPU wave! */
+struct Df2LatticeEdgeP { int anchor_id; uint depth; uint rank; uint top_k; float softcap; uint softcap_after; uint has_sel; };
+kernel void be_m_dflash2_lattice_edges(
+    device const Df2TopKCandM *top16 [[buffer(0)]],
+    device const float *sel_h [[buffer(1)]],
+    device const uint16_t *pred_cb [[buffer(2)]],
+    device const uint16_t *succ_cb [[buffer(3)]],
+    device float *edges_out [[buffer(4)]], /* [depth, 16, 16] */
+    constant Df2LatticeEdgeP &p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    uint pk = tgid.x, row = tgid.y;
+    if (pk >= 16u || row >= p.depth) return;
+    if (row == 0u && pk > 0u) return;
+    int prev = (row == 0u) ? p.anchor_id : top16[(row - 1u) * 16u + pk].id;
+    threadgroup float s_ph[256];
+    if (p.has_sel != 0u && p.rank > 0u) {
+        for (uint r = tid; r < p.rank; r += 128u) {
+            float pv = (prev >= 0) ? df2_bf16(pred_cb[ulong(prev) * p.rank + r]) : 0.0f;
+            s_ph[r] = pv * sel_h[ulong(row) * p.rank + r];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    ulong obase = (ulong(row) * 16u + pk) * 16u;
+    for (uint pass = 0u; pass < 4u; ++pass) {
+        uint sk = sg + pass * 4u;
+        if (sk < p.top_k) {
+            Df2TopKCandM cand = top16[row * 16u + sk];
+            float edge = 0.0f;
+            if (p.has_sel != 0u && p.rank > 0u && cand.id >= 0 && prev >= 0) {
+                device const uint16_t *sc = succ_cb + ulong(cand.id) * p.rank;
+                float sum = 0.0f;
+                for (uint r = lane; r < p.rank; r += 32u) sum = fma(s_ph[r], df2_bf16(sc[r]), sum);
+                edge = simd_sum(sum);
+            }
+            if (lane == 0u) {
+                float score = cand.val + edge;
+                if (p.softcap > 0.0f && p.softcap_after != 0u) score = p.softcap * metal::precise::tanh(score / p.softcap);
+                edges_out[obase + sk] = score;
+            }
+        }
+    }
+}
+
+/* Wave 8C + 12C: 1-TG Wide [8, 16, 32] Best-First Markov Lattice Tree Selector (< 15 us, W <= 32, 0 B alloca!)
  * Every prefix [0 .. w-1] is an optimal rooted subtree with exact expected accepts prefix_exp[w]! */
 struct Df2TreeOut {
     uint count;
-    int  toks[16];
-    int  parent[16];
-    uint depth[16];
-    uint anc_mask[16];
-    float node_prob[16];
-    float prefix_exp[17];
+    int  toks[32];
+    int  parent[32];
+    uint depth[32];
+    uint anc_mask[32];
+    float node_prob[32];
+    float prefix_exp[33];
 };
 struct Df2TreeP {
     int   anchor_id;
@@ -745,6 +793,7 @@ struct Df2TreeP {
     uint  max_branch_inner;
     float branch_min_ratio;
     float temp;
+    uint  use_edges;
 };
 kernel void be_m_df2_markov_tree_select(
     device const Df2TopKCandM *top16 [[buffer(0)]],
@@ -753,37 +802,42 @@ kernel void be_m_df2_markov_tree_select(
     device const uint16_t *succ_cb [[buffer(3)]],
     device Df2TreeOut *out [[buffer(4)]],
     constant Df2TreeP &p [[buffer(5)]],
+    device const float *edges_in [[buffer(6)]],
     uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]])
 {
     threadgroup float s_scores[16];
+    threadgroup float s_exps[16];
     threadgroup int   s_cids[16];
     threadgroup float s_ph[256];
 
     threadgroup uint  t_cnt;
-    threadgroup int   t_toks[16];
-    threadgroup int   t_par[16];
-    threadgroup uint  t_dep[16];
-    threadgroup uint  t_anc[16];
-    threadgroup float t_prob[16];
+    threadgroup int   t_toks[32];
+    threadgroup int   t_par[32];
+    threadgroup uint  t_dep[32];
+    threadgroup uint  t_anc[32];
+    threadgroup uint  t_topk[32];
+    threadgroup float t_prob[32];
 
-    threadgroup int   f_tok[48];
-    threadgroup int   f_par[48];
-    threadgroup uint  f_dep[48];
-    threadgroup float f_prob[48];
+    threadgroup int   f_tok[96];
+    threadgroup int   f_par[96];
+    threadgroup uint  f_dep[96];
+    threadgroup uint  f_topk[96];
+    threadgroup float f_prob[96];
     threadgroup uint  f_cnt;
 
     threadgroup int   s_exp_node;
     threadgroup uint  s_done;
 
-    uint max_n = min(p.max_nodes, 16u);
+    uint max_n = min(p.max_nodes, 32u);
     if (tid == 0u) {
         t_cnt = 1u;
         t_toks[0] = p.anchor_id;
         t_par[0]  = -1;
         t_dep[0]  = 0u;
         t_anc[0]  = 1u;
+        t_topk[0] = 0u;
         t_prob[0] = 1.0f;
         f_cnt = 0u;
         s_exp_node = 0;
@@ -791,38 +845,47 @@ kernel void be_m_df2_markov_tree_select(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    for (uint iter = 0u; iter < 16u; ++iter) {
+    for (uint iter = 0u; iter < 32u; ++iter) {
         if (s_done != 0u) break;
         int u = s_exp_node;
         if (u >= 0 && t_dep[uint(u)] < p.depth) {
             uint row = t_dep[uint(u)];
-            int prev = t_toks[uint(u)];
-            if (p.has_sel != 0u && p.rank > 0u && tid < p.rank) {
-                float pv = (prev >= 0) ? df2_bf16(pred_cb[ulong(prev) * p.rank + tid]) : 0.0f;
-                s_ph[tid] = pv * sel_h[ulong(row) * p.rank + tid];
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (p.use_edges != 0u) {
+                if (tid < p.top_k) {
+                    uint pk = (row == 0u) ? 0u : t_topk[uint(u)];
+                    s_scores[tid] = edges_in[(ulong(row) * 16u + pk) * 16u + tid];
+                    s_cids[tid]   = top16[row * 16u + tid].id;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            } else {
+                int prev = t_toks[uint(u)];
+                if (p.has_sel != 0u && p.rank > 0u && tid < p.rank) {
+                    float pv = (prev >= 0) ? df2_bf16(pred_cb[ulong(prev) * p.rank + tid]) : 0.0f;
+                    s_ph[tid] = pv * sel_h[ulong(row) * p.rank + tid];
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            for (uint pass = 0u; pass < 2u; ++pass) {
-                uint k = sg + pass * 8u;
-                if (k < p.top_k) {
-                    Df2TopKCandM cand = top16[row * 16u + k];
-                    float edge = 0.0f;
-                    if (p.has_sel != 0u && p.rank > 0u && cand.id >= 0) {
-                        device const uint16_t *sc = succ_cb + ulong(cand.id) * p.rank;
-                        float sum = 0.0f;
-                        for (uint r = lane; r < p.rank; r += 32u) sum = fma(s_ph[r], df2_bf16(sc[r]), sum);
-                        edge = simd_sum(sum);
-                    }
-                    if (lane == 0u) {
-                        float score = cand.val + edge;
-                        if (p.softcap > 0.0f && p.softcap_after != 0u) score = p.softcap * metal::precise::tanh(score / p.softcap);
-                        s_scores[k] = score;
-                        s_cids[k]   = cand.id;
+                for (uint pass = 0u; pass < 2u; ++pass) {
+                    uint k = sg + pass * 8u;
+                    if (k < p.top_k) {
+                        Df2TopKCandM cand = top16[row * 16u + k];
+                        float edge = 0.0f;
+                        if (p.has_sel != 0u && p.rank > 0u && cand.id >= 0) {
+                            device const uint16_t *sc = succ_cb + ulong(cand.id) * p.rank;
+                            float sum = 0.0f;
+                            for (uint r = lane; r < p.rank; r += 32u) sum = fma(s_ph[r], df2_bf16(sc[r]), sum);
+                            edge = simd_sum(sum);
+                        }
+                        if (lane == 0u) {
+                            float score = cand.val + edge;
+                            if (p.softcap > 0.0f && p.softcap_after != 0u) score = p.softcap * metal::precise::tanh(score / p.softcap);
+                            s_scores[k] = score;
+                            s_cids[k]   = cand.id;
+                        }
                     }
                 }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
 
             if (tid == 0u) {
                 float inv_t = (p.temp > 1e-4f) ? (1.0f / p.temp) : 1.0f;
@@ -830,11 +893,10 @@ kernel void be_m_df2_markov_tree_select(
                 for (uint k = 0u; k < p.top_k; ++k) {
                     if (s_cids[k] >= 0 && s_scores[k] > smax) smax = s_scores[k];
                 }
-                float exps[16];
                 float esum = 0.0f;
                 for (uint k = 0u; k < p.top_k; ++k) {
                     float e = (s_cids[k] >= 0) ? metal::precise::exp((s_scores[k] - smax) * inv_t) : 0.0f;
-                    exps[k] = e;
+                    s_exps[k] = e;
                     esum += e;
                 }
                 float inv_esum = (esum > 0.0f) ? (1.0f / esum) : 0.0f;
@@ -854,13 +916,14 @@ kernel void be_m_df2_markov_tree_select(
                     }
                     if (bk < 0) break;
                     used_mask |= (1u << uint(bk));
-                    float cond_p = exps[uint(bk)] * inv_esum;
+                    float cond_p = s_exps[uint(bk)] * inv_esum;
                     if (b > 0u && cond_p < p.branch_min_ratio) break;
-                    if (f_cnt < 48u) {
+                    if (f_cnt < 96u) {
                         uint fi = f_cnt++;
                         f_tok[fi]  = s_cids[uint(bk)];
                         f_par[fi]  = u;
                         f_dep[fi]  = c_dep;
+                        f_topk[fi] = uint(bk);
                         f_prob[fi] = p_prob * cond_p;
                     }
                 }
@@ -887,12 +950,14 @@ kernel void be_m_df2_markov_tree_select(
                     t_par[idx]  = par;
                     t_dep[idx]  = f_dep[uint(bi)];
                     t_anc[idx]  = t_anc[uint(par)] | (1u << idx);
+                    t_topk[idx] = f_topk[uint(bi)];
                     t_prob[idx] = f_prob[uint(bi)];
                     uint last = --f_cnt;
                     if (uint(bi) != last) {
                         f_tok[uint(bi)]  = f_tok[last];
                         f_par[uint(bi)]  = f_par[last];
                         f_dep[uint(bi)]  = f_dep[last];
+                        f_topk[uint(bi)] = f_topk[last];
                         f_prob[uint(bi)] = f_prob[last];
                     }
                     s_exp_node = int(idx);
@@ -919,12 +984,12 @@ kernel void be_m_df2_markov_tree_select(
                 out->prefix_exp[i + 1u] = cum;
             }
         }
-        for (uint w = t_cnt + 1u; w <= 16u; ++w) out->prefix_exp[w] = cum;
+        for (uint w = t_cnt + 1u; w <= 32u; ++w) out->prefix_exp[w] = cum;
     }
 }
 
-/* Wave 8C: 1-Launch Race-Free In-Place Tap Compaction along Strictly Increasing Winning Tree Path! */
-struct Df2GatherTapsP { uint n_commit; uint tap_w4; uint path_idx[16]; };
+/* Wave 8C + 12C: 1-Launch Race-Free In-Place Tap Compaction along Strictly Increasing Winning Tree Path (W <= 32!) */
+struct Df2GatherTapsP { uint n_commit; uint tap_w4; uint path_idx[32]; };
 kernel void be_m_df2_gather_taps(
     device float4 *taps [[buffer(0)]],
     constant Df2GatherTapsP &p [[buffer(1)]],
@@ -936,16 +1001,294 @@ kernel void be_m_df2_gather_taps(
         if (src != i) taps[ulong(i) * p.tap_w4 + gid] = taps[ulong(src) * p.tap_w4 + gid];
     }
 }
+
+/* ============================================================================
+ * Wave 12C: 2-Stage Top-128 Certified GPU Gumbel-Max / Lossless SpecDec Sampler
+ *   - Stage 1 (be_m_spec_sample_s1): Grid (32, M, 1) x 256 threads (4.2 KiB TG, 0 B alloca!)
+ *     Computes exact full-vocab (max, sum_exp) AND extracts 32 x 8 = 256 global top candidates.
+ *   - Stage 2 (be_m_spec_sample_s2): Grid (M, 1, 1) x 256 threads (3.6 KiB TG, 0 B alloca!)
+ *     256-element parallel Bitonic Sort -> Top-128 exact full-vocab softmax -> min_p -> top_p ->
+ *     deterministic SplitMix64 sampling:
+ *       mode == 0: direct AR / common-random-numbers SpecDec draw (exact marginal p(x) + 0-ULP seed parity!)
+ *       mode == 1: lossless Leviathan/Chen coupled rejection (accept w.p. min(1, p(d)/q(d)),
+ *                  residual draw from norm(max(0, p(x) - q(x))))!
+ * ============================================================================ */
+struct SpecSampleP {
+    uint  M;
+    uint  V;
+    float temp;
+    float top_p;
+    float min_p;
+    uint  seed_lo;
+    uint  seed_hi;
+    uint  step_base;
+    uint  mode;      /* 0=direct/CRN sample, 1=coupled rejection+residual */
+    uint  has_qdist; /* 1 if draft_q_ids/probs provided for mode==1 */
+    uint  use_depth; /* 1 to add depth_map[row] instead of row to step_base */
+    uint  _pad;
+};
+inline float spec_sm64_u01(ulong seed, ulong stream) {
+    ulong z = seed + (stream * 0x9E3779B97F4A7C15ul) + 0xBF58476D1CE4E5B9ul;
+    z = (z ^ (z >> 30u)) * 0xBF58476D1CE4E5B9ul;
+    z = (z ^ (z >> 27u)) * 0x94D049BB133111EBul;
+    z = z ^ (z >> 31u);
+    /* Map top 24 bits strictly into (0, 1) */
+    return (float((z >> 40u) & 0xFFFFFFul) + 0.5f) * (1.0f / 16777216.0f);
+}
+kernel void be_m_spec_sample_s1(
+    device const float *logits [[buffer(0)]],
+    device Df2TopKCandM *part_cands [[buffer(1)]], /* [M, 32, 8] */
+    device float2 *part_stats [[buffer(2)]],       /* [M, 32] = (c_max, c_sum_exp) */
+    constant SpecSampleP &p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    uint chunk = tgid.x, row = tgid.y;
+    if (chunk >= 32u || row >= p.M) return;
+    uint csz = (p.V + 31u) >> 5u;
+    uint lo = chunk * csz, hi = min(p.V, lo + csz);
+    device const float *lr = logits + ulong(row) * p.V;
+    float inv_t = (p.temp > 1e-6f) ? (1.0f / p.temp) : 1.0f;
+
+    float t0 = -1e30f, t1 = -1e30f;
+    int i0 = -1, i1 = -1;
+    for (uint i = lo + tid; i < hi; i += 256u) {
+        float lv = lr[i];
+        if (!isfinite(lv)) lv = -1e30f;
+        int gid = int(i);
+        if (lv > t0 || (lv == t0 && (i0 < 0 || gid < i0))) { t1 = t0; i1 = i0; t0 = lv; i0 = gid; }
+        else if (lv > t1 || (lv == t1 && (i1 < 0 || gid < i1))) { t1 = lv; i1 = gid; }
+    }
+
+    threadgroup float c_val[512];
+    threadgroup int   c_id[512];
+    threadgroup float sm_v[8];
+    threadgroup int   sm_p[8];
+    threadgroup float sm_l[8];
+
+    /* Chunk exact max for numerically stable full-vocab softmax */
+    float smx = simd_max(t0);
+    if (lane == 0u) sm_v[sg] = smx;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float gm = simd_max((lane < 8u) ? sm_v[lane] : -1e30f);
+        if (lane == 0u) sm_v[0] = gm;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float cmax = sm_v[0];
+    float sexp = 0.0f;
+    if (p.temp > 1e-6f && cmax > -1e29f) {
+        for (uint i = lo + tid; i < hi; i += 256u) {
+            float lv = lr[i];
+            if (isfinite(lv)) sexp += metal::precise::exp((lv - cmax) * inv_t);
+        }
+    }
+    float sg_se = simd_sum(sexp);
+    if (lane == 0u) sm_l[sg] = sg_se;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float tot = simd_sum((lane < 8u) ? sm_l[lane] : 0.0f);
+        if (lane == 0u) part_stats[ulong(row) * 32u + chunk] = float2(cmax, tot);
+    }
+
+    c_val[tid] = t0; c_id[tid] = i0;
+    c_val[tid + 256u] = t1; c_id[tid + 256u] = i1;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    ulong out_base = (ulong(row) * 32u + chunk) * 8u;
+    for (uint k = 0u; k < 8u; ++k) {
+        float bv = c_val[tid]; int bp = int(tid); int bid = c_id[tid];
+        float bv2 = c_val[tid + 256u]; int bid2 = c_id[tid + 256u];
+        if (bv2 > bv || (bv2 == bv && bid2 >= 0 && (bid < 0 || bid2 < bid))) { bv = bv2; bp = int(tid + 256u); bid = bid2; }
+        for (ushort st = 16; st >= 1; st >>= 1) {
+            float ov = simd_shuffle_down(bv, st);
+            int op = simd_shuffle_down(bp, st);
+            int oid = simd_shuffle_down(bid, st);
+            if (ov > bv || (ov == bv && oid >= 0 && (bid < 0 || oid < bid))) { bv = ov; bp = op; bid = oid; }
+        }
+        if (lane == 0u) { sm_v[sg] = bv; sm_p[sg] = bp; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            float gv = (lane < 8u) ? sm_v[lane] : -1e30f;
+            int gp = (lane < 8u) ? sm_p[lane] : 0;
+            int gid = (lane < 8u) ? c_id[uint(gp)] : -1;
+            for (ushort st = 4; st >= 1; st >>= 1) {
+                float ov = simd_shuffle_down(gv, st);
+                int op = simd_shuffle_down(gp, st);
+                int oid = simd_shuffle_down(gid, st);
+                if (ov > gv || (ov == gv && oid >= 0 && (gid < 0 || oid < gid))) { gv = ov; gp = op; gid = oid; }
+            }
+            if (lane == 0u) {
+                part_cands[out_base + k] = Df2TopKCandM{ c_val[uint(gp)], c_id[uint(gp)] };
+                c_val[uint(gp)] = -1e30f;
+                c_id[uint(gp)] = -1;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+kernel void be_m_spec_sample_s2(
+    device const Df2TopKCandM *part_cands [[buffer(0)]], /* [M, 256] */
+    device const float2 *part_stats [[buffer(1)]],       /* [M, 32] */
+    device const int *draft_ids [[buffer(2)]],           /* [M] (mode==1) */
+    device const Df2TopKCandM *draft_q [[buffer(3)]],    /* [M, 16] optional soft draft q(val=prob, id=tok) */
+    device const uint *depth_map [[buffer(4)]],          /* [M] optional tree depth */
+    device int *out_tok [[buffer(5)]],                   /* [M] */
+    device uint *out_accept [[buffer(6)]],               /* [M] (mode==1) */
+    constant SpecSampleP &p [[buffer(7)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    if (row >= p.M) return;
+    threadgroup float c_val[256];
+    threadgroup int   c_id[256];
+    threadgroup float s_p[128];
+    threadgroup float s_r[128];
+    threadgroup float s_cm[32];
+    threadgroup float s_cl[32];
+
+    Df2TopKCandM c = part_cands[ulong(row) * 256u + tid];
+    c_val[tid] = c.val;
+    c_id[tid]  = c.id;
+    if (tid < 32u) {
+        float2 st = part_stats[ulong(row) * 32u + tid];
+        s_cm[tid] = st.x;
+        s_cl[tid] = st.y;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    /* Exact 256-element parallel Bitonic Sort descending (tie-break smaller token ID) */
+    for (uint k = 2u; k <= 256u; k <<= 1u) {
+        for (uint j = k >> 1u; j > 0u; j >>= 1u) {
+            uint ixj = tid ^ j;
+            if (ixj > tid) {
+                bool desc = ((tid & k) == 0u);
+                float va = c_val[tid], vb = c_val[ixj];
+                int ia = c_id[tid], ib = c_id[ixj];
+                bool a_gt_b = (va > vb) || (va == vb && ia >= 0 && (ib < 0 || ia < ib));
+                if (desc ? (!a_gt_b) : a_gt_b) {
+                    c_val[tid] = vb; c_id[tid] = ib;
+                    c_val[ixj] = va; c_id[ixj] = ia;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    if (tid == 0u) {
+        if (p.temp <= 1e-6f || c_id[0] < 0) {
+            int top0 = (c_id[0] >= 0) ? c_id[0] : 0;
+            out_tok[row] = top0;
+            if (p.mode != 0u) out_accept[row] = (draft_ids[row] == top0) ? 1u : 0u;
+            return;
+        }
+        float inv_t = 1.0f / p.temp;
+        float gmax = -1e30f;
+        for (uint i = 0u; i < 32u; ++i) gmax = max(gmax, s_cm[i]);
+        float gsum = 0.0f;
+        for (uint i = 0u; i < 32u; ++i) {
+            if (s_cm[i] > -1e29f) gsum += s_cl[i] * metal::precise::exp((s_cm[i] - gmax) * inv_t);
+        }
+        float inv_g = (gsum > 0.0f) ? (1.0f / gsum) : 1.0f;
+        float p0 = (c_id[0] >= 0) ? (metal::precise::exp((c_val[0] - gmax) * inv_t) * inv_g) : 0.0f;
+        float min_thresh = (p.min_p > 0.0f) ? (p.min_p * p0) : 0.0f;
+
+        uint keep = 0u;
+        float cum_p = 0.0f;
+        float top_p_lim = (p.top_p > 0.0f && p.top_p < 1.0f) ? p.top_p : 1.0f;
+        for (uint i = 0u; i < 128u; ++i) {
+            if (c_id[i] < 0) break;
+            float pi = metal::precise::exp((c_val[i] - gmax) * inv_t) * inv_g;
+            if (i > 0u && pi < min_thresh) break;
+            s_p[i] = pi;
+            cum_p += pi;
+            keep = i + 1u;
+            if (cum_p >= top_p_lim) break;
+        }
+        if (keep == 0u) { s_p[0] = 1.0f; keep = 1u; cum_p = 1.0f; }
+        float inv_norm = (cum_p > 0.0f) ? (1.0f / cum_p) : 1.0f;
+        for (uint i = 0u; i < keep; ++i) s_p[i] *= inv_norm;
+
+        ulong seed = ulong(p.seed_lo) | (ulong(p.seed_hi) << 32u);
+        ulong step_id = ulong(p.step_base) + ulong((p.use_depth != 0u) ? depth_map[row] : row);
+
+        if (p.mode == 0u) {
+            float u = spec_sm64_u01(seed, step_id);
+            float acc = 0.0f;
+            int chosen = c_id[0];
+            for (uint i = 0u; i < keep; ++i) {
+                acc += s_p[i];
+                if (u <= acc || i + 1u == keep) { chosen = c_id[i]; break; }
+            }
+            out_tok[row] = chosen;
+            out_accept[row] = 0u;
+        } else {
+            int dtok = draft_ids[row];
+            float pd = 0.0f;
+            for (uint i = 0u; i < keep; ++i) if (c_id[i] == dtok) { pd = s_p[i]; break; }
+            float qd = (dtok >= 0) ? 1.0f : 0.0f;
+            if (p.has_qdist != 0u && dtok >= 0) {
+                qd = 0.0f;
+                for (uint k = 0u; k < 16u; ++k) {
+                    Df2TopKCandM qc = draft_q[ulong(row) * 16u + k];
+                    if (qc.id == dtok) { qd = max(qc.val, 1e-7f); break; }
+                }
+                if (qd <= 0.0f) qd = 1e-7f;
+            }
+            float u_acc = spec_sm64_u01(seed, step_id * 2ul);
+            bool accepted = (dtok >= 0) && (u_acc * qd <= pd);
+            out_accept[row] = accepted ? 1u : 0u;
+
+            /* Coupled lossless residual norm(max(0, p(x) - q(x))) (or full p(x) if dtok < 0 bonus slot!) */
+            float rsum = 0.0f;
+            for (uint i = 0u; i < keep; ++i) {
+                float qi = 0.0f;
+                if (dtok >= 0) {
+                    if (p.has_qdist != 0u) {
+                        for (uint k = 0u; k < 16u; ++k) {
+                            Df2TopKCandM qc = draft_q[ulong(row) * 16u + k];
+                            if (qc.id == c_id[i]) { qi = qc.val; break; }
+                        }
+                    } else if (c_id[i] == dtok) {
+                        qi = 1.0f;
+                    }
+                }
+                float ri = max(0.0f, s_p[i] - qi);
+                s_r[i] = ri;
+                rsum += ri;
+            }
+            float u_res = spec_sm64_u01(seed, step_id * 2ul + 1ul);
+            int chosen = c_id[0];
+            if (rsum > 1e-12f) {
+                float inv_r = 1.0f / rsum, acc = 0.0f;
+                for (uint i = 0u; i < keep; ++i) {
+                    acc += s_r[i] * inv_r;
+                    if (u_res <= acc || i + 1u == keep) { chosen = c_id[i]; break; }
+                }
+            } else {
+                float acc = 0.0f;
+                for (uint i = 0u; i < keep; ++i) {
+                    acc += s_p[i];
+                    if (u_res <= acc || i + 1u == keep) { chosen = c_id[i]; break; }
+                }
+            }
+            out_tok[row] = chosen;
+        }
+    }
+}
 )MSL";
 
 struct Df2TreeOutHost {
     uint32_t count;
-    int32_t  toks[16];
-    int32_t  parent[16];
-    uint32_t depth[16];
-    uint32_t anc_mask[16];
-    float    node_prob[16];
-    float    prefix_exp[17];
+    int32_t  toks[32];
+    int32_t  parent[32];
+    uint32_t depth[32];
+    uint32_t anc_mask[32];
+    float    node_prob[32];
+    float    prefix_exp[33];
 };
 
 /* Rule-0 Adaptive Speculative Controller + Verbatim N-Gram Lookup (zero hard depth caps!) */
@@ -978,25 +1321,25 @@ public:
         if (remaining_budget <= 1u || tree.count <= 1u) return 1u;
         if (fixed_w > 0u) return std::max<uint32_t>(2u, std::min<uint32_t>(fixed_w, tree.count));
         if (parked_ar_left_ > 0) return 1u;
-        const uint32_t max_w = std::min<uint32_t>(tree.count, 16u);
-        if (spec_cycles_ < 2u) return std::min<uint32_t>(max_w, 12u);
+        const uint32_t max_w = std::min<uint32_t>(tree.count, 32u);
+        if (spec_cycles_ < 2u) return std::min<uint32_t>(max_w, 16u);
 
         double est_ar = ar_ms_;
         if (est_ar <= 0.0) {
-            for (int w = 16; w >= 2; --w) {
+            for (int w = 32; w >= 2; --w) {
                 if (verify_ms_[w] > 0.0) {
                     est_ar = verify_ms_[w] / (1.0 + 0.14 * (double)(w - 1));
                     break;
                 }
             }
         }
-        if (est_ar <= 0.0) return std::min<uint32_t>(max_w, 12u);
+        if (est_ar <= 0.0) return std::min<uint32_t>(max_w, 16u);
 
         auto est_v_ms = [&](uint32_t w) -> double {
             if (verify_ms_[w] > 0.0) return verify_ms_[w];
             int lo = -1, hi = -1;
             for (int i = (int)w - 1; i >= 2; --i) if (verify_ms_[i] > 0.0) { lo = i; break; }
-            for (int i = (int)w + 1; i <= 16; ++i) if (verify_ms_[i] > 0.0) { hi = i; break; }
+            for (int i = (int)w + 1; i <= 32; ++i) if (verify_ms_[i] > 0.0) { hi = i; break; }
             if (lo > 0 && hi > 0) {
                 double t = (double)((int)w - lo) / (double)(hi - lo);
                 return verify_ms_[lo] * (1.0 - t) + verify_ms_[hi] * t;
@@ -1006,7 +1349,8 @@ public:
             return est_ar * (1.0 + 0.14 * (double)(w - 1));
         };
         double d_ms = (tree_draft_ms_ > 0.0) ? tree_draft_ms_ : (0.28 * est_ar);
-        static constexpr uint32_t kWLadder[] = { 4u, 6u, 8u, 10u, 12u, 14u, 16u };
+        /* Wave 12C Wide [8, 16, 32] Lattice Tree Ladder */
+        static constexpr uint32_t kWLadder[] = { 4u, 8u, 12u, 16u, 24u, 32u };
         uint32_t best_w = std::min<uint32_t>(max_w, 8u);
         double best_rate = (1.0 / est_ar) * 0.85;
         for (uint32_t wc : kWLadder) {
@@ -1023,7 +1367,7 @@ public:
     void observe_tree(uint32_t W, double pred_exp, uint32_t accepted, double draft_ms, double verify_ms, bool hit_leaf) {
         ++spec_cycles_;
         if (draft_ms > 0.0) tree_draft_ms_ = (tree_draft_ms_ <= 0.0) ? draft_ms : (0.75 * tree_draft_ms_ + 0.25 * draft_ms);
-        if (W >= 2u && W <= 16u && verify_ms > 0.0) {
+        if (W >= 2u && W <= 32u && verify_ms > 0.0) {
             verify_ms_[W] = (verify_ms_[W] <= 0.0) ? verify_ms : (0.75 * verify_ms_[W] + 0.25 * verify_ms);
         }
         double obs_ratio = (double)accepted / std::max(0.25, pred_exp);
@@ -1190,7 +1534,7 @@ private:
     uint32_t max_depth_ = 15u, start_depth_ = 7u, last_depth_ = 7u;
     double   pos_acc_[16]{}, pos_obs_[16]{};
     double   ar_ms_ = 0.0;
-    double   draft_ms_[17]{}, verify_ms_[18]{};
+    double   draft_ms_[17]{}, verify_ms_[34]{};
     int      parked_ar_left_ = 0, sub_ar_streak_ = 0, reprobe_span_ = 8;
     double   lookup_acc_ema_ = 0.85;
     std::unordered_map<uint64_t, PosBucket> ngram_index_;
@@ -1225,7 +1569,8 @@ struct BeMetalDFlash2Drafter {
     /* Pipelines */
     id<MTLComputePipelineState> p_cap_tap = nil, p_conv0 = nil, p_conv1_rms = nil;
     id<MTLComputePipelineState> p_qkr_kv = nil, p_attn = nil;
-    id<MTLComputePipelineState> p_idx_aff = nil, p_idx_bf16 = nil, p_q4_sg32_lm = nil, p_top16 = nil, p_top16_part = nil, p_top16_merge = nil, p_markov = nil, p_markov_tree = nil, p_gather_taps = nil;
+    id<MTLComputePipelineState> p_idx_aff = nil, p_idx_bf16 = nil, p_q4_sg32_lm = nil, p_top16 = nil, p_top16_part = nil, p_top16_merge = nil, p_markov = nil, p_lattice_edges = nil, p_markov_tree = nil, p_gather_taps = nil;
+    id<MTLComputePipelineState> p_spec_sample_s1 = nil, p_spec_sample_s2 = nil;
 
     /* Weights */
     MetalMatrix fc, sel_hidden_proj, q4_head;
@@ -1239,21 +1584,30 @@ struct BeMetalDFlash2Drafter {
     id<MTLBuffer> b_taps = nil, b_ids = nil, b_h = nil, b_x = nil, b_prep = nil, b_y = nil, b_delta = nil;
     id<MTLBuffer> b_q = nil, b_k = nil, b_v = nil, b_attn = nil, b_gate = nil, b_up = nil, b_act = nil;
     id<MTLBuffer> b_k_conc = nil, b_v_conc = nil;
-    id<MTLBuffer> b_sel_h = nil, b_logits = nil, b_top16 = nil, b_top16_part = nil, b_out_ids = nil, b_tree_out = nil;
+    id<MTLBuffer> b_sel_h = nil, b_logits = nil, b_top16 = nil, b_top16_part = nil, b_out_ids = nil, b_lattice_edges = nil, b_tree_out = nil;
+    id<MTLBuffer> b_samp_cands = nil, b_samp_stats = nil, b_samp_draft = nil, b_samp_depth = nil, b_samp_tok = nil, b_samp_acc = nil;
 
-    /* Active draft vocabulary (96K English+Code base + special/seen high IDs -> 2.5x faster than 248K with ~0% English misses!) */
-    uint32_t active_base_vocab = 98304;
+    /* Wave 12C: 2-Tier Progressive Draft Vocabulary (Tier 1: 32K fast base -> auto-promotes to Tier 2: 96K on OOV rise!) */
+    uint32_t tier1_base_vocab = 32768u;
+    uint32_t tier2_base_vocab = 98304u;
+    uint32_t active_base_vocab = 32768u;
+    uint32_t vocab_tier = 1u;
+    uint32_t vocab_oov_hits = 0u, vocab_obs = 0u;
     std::vector<int32_t> h_active_rows;
     std::vector<uint8_t> h_active_bitmap;
     id<MTLBuffer> b_active_rows = nil;
     uint32_t active_count = 0;
     bool active_dirty = true;
+    bool sampler_ready = false;
 
     BeMetalAdaptiveSpecCtrl ctrl;
 
     void reset_kv() { kv_len = 0; }
 
     void reset_active_vocab() {
+        vocab_tier = (getenv("BE_DF2_TIER2") != nullptr && atoi(getenv("BE_DF2_TIER2")) != 0) ? 2u : 1u;
+        active_base_vocab = (vocab_tier == 1u && vocab_size > 65536u) ? tier1_base_vocab : tier2_base_vocab;
+        vocab_oov_hits = 0u; vocab_obs = 0u;
         h_active_rows.clear();
         h_active_bitmap.assign(vocab_size, 0u);
         active_dirty = true;
@@ -1264,18 +1618,43 @@ struct BeMetalDFlash2Drafter {
             }
         };
         uint32_t base_lim = std::min(vocab_size, active_base_vocab);
-        h_active_rows.reserve(base_lim + 1024u);
+        h_active_rows.reserve(std::min(vocab_size, tier2_base_vocab) + 1024u);
         for (uint32_t t = 0u; t < base_lim; ++t) add((int32_t)t);
         if (vocab_size > 248000u) {
             for (uint32_t t = 248000u; t < std::min(vocab_size, 248100u); ++t) add((int32_t)t);
         }
     }
 
+    void promote_vocab_tier2() {
+        if (vocab_tier >= 2u || vocab_size <= active_base_vocab) return;
+        vocab_tier = 2u;
+        active_base_vocab = std::min(vocab_size, tier2_base_vocab);
+        /* Rebuild contiguous [0 .. active_base_vocab) prefix first so q4_head aligns identically! */
+        std::vector<int32_t> extras;
+        for (int32_t t : h_active_rows) if ((uint32_t)t >= active_base_vocab) extras.push_back(t);
+        h_active_rows.clear();
+        h_active_bitmap.assign(vocab_size, 0u);
+        for (uint32_t t = 0u; t < active_base_vocab; ++t) { h_active_bitmap[t] = 1u; h_active_rows.push_back((int32_t)t); }
+        for (int32_t t : extras) {
+            if (t >= 0 && (uint32_t)t < vocab_size && !h_active_bitmap[(size_t)t]) {
+                h_active_bitmap[(size_t)t] = 1u;
+                h_active_rows.push_back(t);
+            }
+        }
+        active_dirty = true;
+    }
+
     void note_token(int32_t t) {
-        if (t >= 0 && (uint32_t)t < vocab_size && !h_active_bitmap[(size_t)t]) {
+        if (t < 0 || (uint32_t)t >= vocab_size) return;
+        ++vocab_obs;
+        if (!h_active_bitmap[(size_t)t]) {
+            ++vocab_oov_hits;
             h_active_bitmap[(size_t)t] = 1u;
             h_active_rows.push_back(t);
             active_dirty = true;
+            if (vocab_tier == 1u && vocab_obs >= 64u && (vocab_oov_hits * 25u > vocab_obs || h_active_rows.size() > active_base_vocab + 2048u)) {
+                promote_vocab_tier2();
+            }
         }
     }
 
@@ -1291,6 +1670,7 @@ struct BeMetalDFlash2Drafter {
     }
 
     bool init_pipelines(id<MTLDevice> dev) {
+        if (p_cap_tap && p_spec_sample_s1 && p_spec_sample_s2 && p_lattice_edges) return true;
         NSError* err = nil;
         id<MTLLibrary> lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:kMetalDFlash2MSL]
                                                options:[[MTLCompileOptions alloc] init]
@@ -1303,29 +1683,47 @@ struct BeMetalDFlash2Drafter {
             id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:nm]];
             return fn ? [dev newComputePipelineStateWithFunction:fn error:nil] : nil;
         };
-        p_cap_tap   = mk("be_m_df2_capture_tap");
-        p_conv0     = mk("be_m_df2_conv0");
-        p_conv1_rms = mk("be_m_df2_conv1_add_rms");
-        p_qkr_kv    = mk("be_m_df2_qknorm_rope_kv_ring");
-        p_attn      = mk("be_m_df2_noncausal_attn");
-        p_idx_aff    = mk("be_m_df2_idx_lm_affine");
-        p_idx_bf16   = mk("be_m_df2_idx_lm_bf16");
-        p_q4_sg32_lm = mk("be_m_df2_q4_sg32_lm");
-        p_top16       = mk("be_m_df2_extract_top16");
-        p_top16_part  = mk("be_m_df2_top16_part");
-        p_top16_merge = mk("be_m_df2_top16_merge");
-        p_markov      = mk("be_m_df2_markov_select");
-        p_markov_tree = mk("be_m_df2_markov_tree_select");
-        p_gather_taps = mk("be_m_df2_gather_taps");
-        return (p_cap_tap && p_conv0 && p_conv1_rms && p_qkr_kv && p_attn && p_idx_aff && p_idx_bf16 && p_q4_sg32_lm && p_top16 && p_top16_part && p_top16_merge && p_markov && p_markov_tree && p_gather_taps);
+        p_cap_tap        = mk("be_m_df2_capture_tap");
+        p_conv0          = mk("be_m_df2_conv0");
+        p_conv1_rms      = mk("be_m_df2_conv1_add_rms");
+        p_qkr_kv         = mk("be_m_df2_qknorm_rope_kv_ring");
+        p_attn           = mk("be_m_df2_noncausal_attn");
+        p_idx_aff        = mk("be_m_df2_idx_lm_affine");
+        p_idx_bf16       = mk("be_m_df2_idx_lm_bf16");
+        p_q4_sg32_lm     = mk("be_m_df2_q4_sg32_lm");
+        p_top16          = mk("be_m_df2_extract_top16");
+        p_top16_part     = mk("be_m_df2_top16_part");
+        p_top16_merge    = mk("be_m_df2_top16_merge");
+        p_markov         = mk("be_m_df2_markov_select");
+        p_lattice_edges  = mk("be_m_dflash2_lattice_edges");
+        p_markov_tree    = mk("be_m_df2_markov_tree_select");
+        p_gather_taps    = mk("be_m_df2_gather_taps");
+        p_spec_sample_s1 = mk("be_m_spec_sample_s1");
+        p_spec_sample_s2 = mk("be_m_spec_sample_s2");
+        return (p_cap_tap && p_conv0 && p_conv1_rms && p_qkr_kv && p_attn && p_idx_aff && p_idx_bf16 && p_q4_sg32_lm &&
+                p_top16 && p_top16_part && p_top16_merge && p_markov && p_lattice_edges && p_markov_tree && p_gather_taps &&
+                p_spec_sample_s1 && p_spec_sample_s2);
     }
 
-    /* Wave 8B: Build Contiguous Q4/g64 Proposal-Only Active-Vocab Head (100% Lossless — target verify keeps exact Q8!) */
+    bool init_sampler(id<MTLDevice> dev, uint32_t max_samp_m = 36u) {
+        if (sampler_ready) return true;
+        if (!init_pipelines(dev)) return false;
+        b_samp_cands = [dev newBufferWithLength:(size_t)max_samp_m * 256u * 8u options:MTLResourceStorageModePrivate];
+        b_samp_stats = [dev newBufferWithLength:(size_t)max_samp_m * 32u * 8u options:MTLResourceStorageModePrivate];
+        b_samp_draft = [dev newBufferWithLength:(size_t)max_samp_m * 4u options:MTLResourceStorageModeShared];
+        b_samp_depth = [dev newBufferWithLength:(size_t)max_samp_m * 4u options:MTLResourceStorageModeShared];
+        b_samp_tok   = [dev newBufferWithLength:(size_t)max_samp_m * 4u options:MTLResourceStorageModeShared];
+        b_samp_acc   = [dev newBufferWithLength:(size_t)max_samp_m * 4u options:MTLResourceStorageModeShared];
+        sampler_ready = (p_spec_sample_s1 && p_spec_sample_s2 && b_samp_cands && b_samp_stats && b_samp_draft && b_samp_depth && b_samp_tok && b_samp_acc);
+        return sampler_ready;
+    }
+
+    /* Wave 8B + 12C: Build Contiguous Q4/g64 Proposal-Only Head up to Tier-2 (96K) so Tier-1->Tier-2 promotion is instant! */
     void build_q4_proposal_head(id<MTLDevice> dev, const MetalMatrix& d_head) {
         if (getenv("BE_DF2_Q4_HEAD") != nullptr && atoi(getenv("BE_DF2_Q4_HEAD")) == 0) return;
         if (d_head.kind != 4u || d_head.bits != 8u || d_head.gs != 64u || d_head.signs != nil) return;
         if ((d_head.K & 63u) != 0u || d_head.N < 100000u || !d_head.w || !d_head.s || !d_head.b) return;
-        const uint32_t N = std::min<uint32_t>(d_head.N, active_base_vocab);
+        const uint32_t N = std::min<uint32_t>(d_head.N, tier2_base_vocab);
         const uint32_t K = d_head.K, gs = 64u, gpr = K / gs, wpr = K / 8u;
         const uint8_t* sw = (const uint8_t*)[d_head.w contents];
         const uint16_t* ss = (const uint16_t*)[d_head.s contents];
@@ -1655,6 +2053,7 @@ struct BeMetalDFlash2Drafter {
         b_top16       = [dev newBufferWithLength:(size_t)max_rows * 16u * 8u options:MTLResourceStorageModeShared];
         b_top16_part  = [dev newBufferWithLength:(size_t)max_rows * 32u * 16u * 8u options:MTLResourceStorageModePrivate];
         b_out_ids     = [dev newBufferWithLength:max_rows * 4u options:MTLResourceStorageModeShared];
+        b_lattice_edges = [dev newBufferWithLength:(size_t)max_rows * 16u * 16u * 4u options:MTLResourceStorageModePrivate];
         b_tree_out    = [dev newBufferWithLength:sizeof(Df2TreeOutHost) options:MTLResourceStorageModeShared];
         b_active_rows = [dev newBufferWithLength:(size_t)vocab_size * 4u options:MTLResourceStorageModeShared];
 
@@ -1682,7 +2081,7 @@ struct BeMetalDFlash2Drafter {
             am(L.gate_proj); am(L.up_proj); am(L.down_proj);
         }
         id<MTLBuffer> sc[] = { b_taps, b_ids, b_h, b_x, b_prep, b_y, b_delta, b_q, b_k, b_v, b_k_conc, b_v_conc, b_attn,
-                               b_gate, b_up, b_act, b_sel_h, b_logits, b_top16, b_top16_part, b_out_ids, b_tree_out, b_active_rows };
+                               b_gate, b_up, b_act, b_sel_h, b_logits, b_top16, b_top16_part, b_out_ids, b_lattice_edges, b_tree_out, b_active_rows };
         for (id<MTLBuffer> b : sc) ab(b);
     }
 };

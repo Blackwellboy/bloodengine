@@ -128,3 +128,511 @@ pub fn release_app_nap_lease(move lease: AppNapLease) -> u64 {
     let AppNapLease { activity_token } = move lease
     activity_token
 }
+
+// ============================================================================
+// Wave 13C-1: Live C ABI v2 Structs, Real macOS App Nap, Footprint & Engine FFI
+// ============================================================================
+
+pub const BLOODENGINE_ABI_V2: u32 = 2u32
+
+pub const BE_KV_MODE_AUTO: u32 = 0u32
+pub const BE_KV_MODE_INT8: u32 = 1u32
+pub const BE_KV_MODE_FP8: u32 = 2u32
+pub const BE_KV_MODE_BF16: u32 = 3u32
+pub const BE_KV_MODE_TQ4: u32 = 4u32
+pub const BE_KV_MODE_FP4: u32 = 5u32
+
+pub const BE_EXPERT_OFFLOAD_AUTO: u32 = 0u32
+pub const BE_EXPERT_OFFLOAD_OFF: u32 = 1u32
+pub const BE_EXPERT_OFFLOAD_RAM: u32 = 2u32
+pub const BE_EXPERT_OFFLOAD_SSD: u32 = 3u32
+
+pub const BE_PREFIX_CACHE_AUTO: u32 = 0u32
+pub const BE_PREFIX_CACHE_OFF: u32 = 1u32
+pub const BE_PREFIX_CACHE_RAM: u32 = 2u32
+pub const BE_PREFIX_CACHE_SSD: u32 = 3u32
+
+pub const BE_ENGRAM_MODE_AUTO: u32 = 0u32
+pub const BE_ENGRAM_MODE_OFF: u32 = 1u32
+pub const BE_ENGRAM_MODE_SSD: u32 = 2u32
+pub const BE_ENGRAM_MODE_VRAM: u32 = 3u32
+
+pub const BE_PLE_MODE_AUTO: u32 = 0u32
+pub const BE_PLE_MODE_SSD: u32 = 1u32
+pub const BE_PLE_MODE_VRAM: u32 = 2u32
+
+pub const BE_SPEC_MODE_AUTO: u32 = 0u32
+pub const BE_SPEC_MODE_OFF: u32 = 1u32
+pub const BE_SPEC_MODE_DFLASH2: u32 = 2u32
+pub const BE_SPEC_MODE_DFLY2: u32 = 3u32
+pub const BE_SPEC_MODE_DSPARK: u32 = 4u32
+pub const BE_SPEC_MODE_MTP: u32 = 5u32
+pub const BE_SPEC_MODE_NGRAM: u32 = 6u32
+pub const BE_SPEC_MODE_SAM: u32 = 7u32
+
+pub const BE_CFG_FLAG_DIRECT_IO: u32 = 1u32
+pub const BE_CFG_FLAG_EXPERT_LOOKAHEAD: u32 = 2u32
+pub const BE_CFG_FLAG_METAL_AOT: u32 = 4u32
+pub const BE_CFG_FLAG_EMULATE_NO_NAX: u32 = 8u32
+pub const BE_CFG_FLAG_VISION_ON: u32 = 16u32
+pub const BE_CFG_FLAG_SPEC_PARITY: u32 = 32u32
+pub const BE_CFG_FLAG_PURE_SSD_ZERO_RAM: u32 = 64u32
+
+/// Single-crossing C ABI v2 step result envelope (`@repr(C)`, exact 64 B, zero padding holes)
+/// matching `be_step_result_v2_t` in `native/include/bloodengine_engine_abi.h`.
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct BeStepResultV2 {
+    pub step_seq: u64,
+    pub gpu_elapsed_us: f64,
+    pub out_tokens_ptr: u64,
+    pub out_logprobs_ptr: u64,
+    pub resident_kv_bytes: u64,
+    pub status_code: i32,
+    pub ring_slot: u32,
+    pub emitted_count: u32,
+    pub specdec_accepted: u32,
+    pub active_batch_slots: u32,
+    pub flags: u32,
+}
+
+/// Standardized cross-backend C ABI v2 runtime configuration (`@repr(C)`, exact 128 B, zero padding holes)
+/// matching `be_runtime_config_v2_t` in `native/include/bloodengine_engine_abi.h`.
+@repr(C)
+@derive(Eq, Show)
+pub struct BeRuntimeConfigV2 {
+    pub abi_version: u32,
+    pub max_context: u32,
+    pub max_batch: u32,
+    pub kv_mode: u32,
+    pub expert_offload_mode: u32,
+    pub expert_offload_pct: u32,
+    pub prefix_cache_mode: u32,
+    pub ram_cache_mb: u32,
+    pub ssd_cache_mb: u32,
+    pub engram_mode: u32,
+    pub ple_mode: u32,
+    pub spec_mode: u32,
+    pub draft_k: u32,
+    pub flags: u32,
+    pub reserved0: u32,
+    pub reserved1: u32,
+    pub model_dir_ptr: u64,
+    pub draft_dir_ptr: u64,
+    pub prefix_cache_dir_ptr: u64,
+    pub expert_ssd_dir_ptr: u64,
+    pub engram_dir_ptr: u64,
+    pub reserved_ptrs: [u64; 3],
+}
+
+/// Per-step session telemetry envelope (`@repr(C)`, exact 64 B, zero padding holes)
+/// matching `be_session_step_out_v2_t` in `native/include/bloodengine_engine_abi.h`.
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct BeSessionStepOutV2 {
+    pub emitted_count: u32,
+    pub specdec_accepted: u32,
+    pub prefix_hit_tokens: u32,
+    pub status_code: i32,
+    pub ttft_or_step_us: f64,
+    pub phys_footprint_bytes: u64,
+    pub kv_bytes_resident: u64,
+    pub ssd_read_bytes: u64,
+    pub ssd_write_bytes: u64,
+    pub total_tokens_in_ctx: u64,
+}
+
+pub fn BeStepPlanV2.zero() -> BeStepPlanV2 {
+    BeStepPlanV2 {
+        step_seq: 0u64,
+        gpu_elapsed_us: 0.0,
+        scratch_bytes_used: 0u64,
+        kv_bytes_resident: 0u64,
+        ring_slot: 0u32,
+        emitted_tokens: 0u32,
+        argmax_token_id: -1i32,
+        verify_accepted: 0u32,
+        status_code: 0i32,
+        flags: 0u32,
+        reserved0: 0u32,
+        reserved1: 0u32,
+    }
+}
+
+pub fn BeStepResultV2.zero() -> BeStepResultV2 {
+    BeStepResultV2 {
+        step_seq: 0u64,
+        gpu_elapsed_us: 0.0,
+        out_tokens_ptr: 0u64,
+        out_logprobs_ptr: 0u64,
+        resident_kv_bytes: 0u64,
+        status_code: 0i32,
+        ring_slot: 0u32,
+        emitted_count: 0u32,
+        specdec_accepted: 0u32,
+        active_batch_slots: 0u32,
+        flags: 0u32,
+    }
+}
+
+pub fn BeRuntimeConfigV2.defaults() -> BeRuntimeConfigV2 {
+    BeRuntimeConfigV2 {
+        abi_version: BLOODENGINE_ABI_V2,
+        max_context: 32768u32,
+        max_batch: 1u32,
+        kv_mode: BE_KV_MODE_AUTO,
+        expert_offload_mode: BE_EXPERT_OFFLOAD_AUTO,
+        expert_offload_pct: 0u32,
+        prefix_cache_mode: BE_PREFIX_CACHE_AUTO,
+        ram_cache_mb: 0u32,
+        ssd_cache_mb: 0u32,
+        engram_mode: BE_ENGRAM_MODE_AUTO,
+        ple_mode: BE_PLE_MODE_AUTO,
+        spec_mode: BE_SPEC_MODE_AUTO,
+        draft_k: 0u32,
+        flags: BE_CFG_FLAG_DIRECT_IO | BE_CFG_FLAG_EXPERT_LOOKAHEAD | BE_CFG_FLAG_METAL_AOT,
+        reserved0: 0u32,
+        reserved1: 0u32,
+        model_dir_ptr: 0u64,
+        draft_dir_ptr: 0u64,
+        prefix_cache_dir_ptr: 0u64,
+        expert_ssd_dir_ptr: 0u64,
+        engram_dir_ptr: 0u64,
+        reserved_ptrs: [0u64; 3],
+    }
+}
+
+pub fn BeSessionStepOutV2.zero() -> BeSessionStepOutV2 {
+    BeSessionStepOutV2 {
+        emitted_count: 0u32,
+        specdec_accepted: 0u32,
+        prefix_hit_tokens: 0u32,
+        status_code: 0i32,
+        ttft_or_step_us: 0.0,
+        phys_footprint_bytes: 0u64,
+        kv_bytes_resident: 0u64,
+        ssd_read_bytes: 0u64,
+        ssd_write_bytes: 0u64,
+        total_tokens_in_ctx: 0u64,
+    }
+}
+
+/// Foreign C/Objective-C Metal C ABI v2 dynamic-dispatch service (`metal_bridge.m` / `metal_stub.c`).
+pub extern service MetalV2Sys {
+    fn app_nap_begin(reason: std.ffi.CStr) -> u64 = "be_metal_app_nap_begin"
+    fn app_nap_end(token: u64) = "be_metal_app_nap_end"
+    fn phys_footprint_bytes() -> u64 = "be_metal_phys_footprint_bytes"
+    fn v2_load_dylib(explicit_path: std.ffi.CStr) -> i32 = "be_metal_v2_load_dylib"
+    fn v2_load(path: std.ffi.CStr) -> i32 = "be_metal_v2_load"
+    fn v2_is_loaded() -> u32 = "be_metal_v2_is_loaded"
+    fn v2_create(
+        cfg: BeRuntimeConfigV2,
+        model_dir: std.ffi.CStr,
+        draft_dir: std.ffi.CStr,
+        prefix_cache_dir: std.ffi.CStr,
+        expert_ssd_dir: std.ffi.CStr,
+        engram_dir: std.ffi.CStr,
+    ) -> u64 = "be_metal_v2_create"
+    fn v2_destroy(handle: u64) = "be_metal_v2_destroy"
+    fn v2_prefill_ids(
+        handle: u64,
+        session_id: u64,
+        @ptr ids: [i32],
+        n: u32,
+        mut out_tok: i32,
+        mut out_stats: BeSessionStepOutV2,
+    ) -> i32 = "be_metal_v2_prefill_ids"
+    fn v2_decode_next(
+        handle: u64,
+        session_id: u64,
+        last_tok: i32,
+        temp: f32,
+        top_p: f32,
+        top_k: u32,
+        seed: u64,
+        @ptr mut out_toks: [i32],
+        max_out: u32,
+        mut out_stats: BeSessionStepOutV2,
+    ) -> i32 = "be_metal_v2_decode_next"
+    fn v2_save_prefix_ssd(
+        handle: u64,
+        session_id: u64,
+        cache_key_hex: std.ffi.CStr,
+        mut out_stats: BeSessionStepOutV2,
+    ) -> i32 = "be_metal_v2_save_prefix_ssd"
+    fn v2_load_prefix_ssd(
+        handle: u64,
+        session_id: u64,
+        cache_key_hex: std.ffi.CStr,
+        mut out_restored_tokens: u32,
+        mut out_stats: BeSessionStepOutV2,
+    ) -> i32 = "be_metal_v2_load_prefix_ssd"
+    fn v2_reset_session(handle: u64, session_id: u64) -> i32 = "be_metal_v2_reset_session"
+    fn v2_submit_step(
+        handle: u64,
+        ring_slot: u32,
+        desc: BeBatchRaggedDescV2,
+        mut out_ticket: u64,
+    ) -> i32 = "be_metal_v2_submit_step"
+    fn v2_await_step(
+        handle: u64,
+        ticket: u64,
+        mut out_plan: BeStepPlanV2,
+        mut out_result: BeStepResultV2,
+    ) -> i32 = "be_metal_v2_await_step"
+}
+
+/// Acquire a REAL macOS `NSProcessInfo` (`NSActivityUserInitiated | NSActivityLatencyCritical`)
+/// App Nap assertion wrapped in Blood's compile-time `linear struct AppNapLease`!
+pub fn acquire_live_app_nap_lease(reason: str) -> AppNapLease needs { MetalV2Sys } {
+    provide { std.mem.Arena } {
+        let c_reason = std.ffi.CStr.from_str(reason) catch {
+            std.Malformed { .. } => c"BloodEngine live Metal inference"
+        }
+        let tok = MetalV2Sys.app_nap_begin(c_reason)
+        AppNapLease { activity_token: tok }
+    }
+}
+
+/// Explicitly end a REAL macOS `NSProcessInfo` App Nap assertion and consume `AppNapLease`!
+pub fn release_live_app_nap_lease(move lease: AppNapLease) -> u64 needs { MetalV2Sys } {
+    let AppNapLease { activity_token } = move lease
+    if activity_token != 0u64 {
+        MetalV2Sys.app_nap_end(activity_token)
+    }
+    activity_token
+}
+
+/// Query real macOS process physical memory footprint (`task_vm_info.phys_footprint`, bytes).
+pub fn query_phys_footprint_bytes() -> u64 needs { MetalV2Sys } {
+    MetalV2Sys.phys_footprint_bytes()
+}
+
+/// Dynamically load `libbloodengine_metal.dylib` from `explicit_path`, `$BLOODENGINE_METAL_DYLIB`,
+/// executable directory, `./build/`, or `/usr/local/lib/`.
+pub fn load_metal_v2_dylib(explicit_path: str) -> bool needs { MetalV2Sys } {
+    provide { std.mem.Arena } {
+        let c_path = std.ffi.CStr.from_str(explicit_path) catch {
+            std.Malformed { .. } => { return false }
+        }
+        MetalV2Sys.v2_load(c_path) == 0i32
+    }
+}
+
+/// Returns `true` when `libbloodengine_metal.dylib` has been loaded and bound.
+pub fn is_metal_v2_loaded() -> bool needs { MetalV2Sys } {
+    MetalV2Sys.v2_is_loaded() != 0u32
+}
+
+/// Safe handle wrapping an opaque `u64` C ABI v2 Metal engine instance.
+@derive(Copy, Eq, Show)
+pub struct MetalEngineV2Handle {
+    pub raw: u64,
+}
+
+pub fn MetalEngineV2Handle.from_raw(raw: u64) -> MetalEngineV2Handle {
+    MetalEngineV2Handle { raw: raw }
+}
+
+pub fn MetalEngineV2Handle.is_valid(h: MetalEngineV2Handle) -> bool {
+    h.raw != 0u64
+}
+
+/// Named directory paths passed across the C ABI v2 boundary when creating a Metal v2 engine.
+@derive(Eq, Show)
+pub struct MetalV2Paths {
+    pub model_dir: str = "",
+    pub draft_dir: str = "",
+    pub prefix_cache_dir: str = "",
+    pub expert_ssd_dir: str = "",
+    pub engram_dir: str = "",
+}
+
+/// Create a live C ABI v2 Metal engine instance configured with standardized cross-backend flags.
+pub fn MetalEngineV2Handle.create(
+    cfg: BeRuntimeConfigV2,
+    paths: MetalV2Paths,
+) -> MetalEngineV2Handle needs { MetalV2Sys } fails { MetalError } {
+    let raw = provide { std.mem.Arena } {
+        let c_model = std.ffi.CStr.from_str(paths.model_dir) catch {
+            std.Malformed { .. } => { fail .InvalidArg }
+        }
+        let c_draft = std.ffi.CStr.from_str(paths.draft_dir) catch {
+            std.Malformed { .. } => { fail .InvalidArg }
+        }
+        let c_pfx = std.ffi.CStr.from_str(paths.prefix_cache_dir) catch {
+            std.Malformed { .. } => { fail .InvalidArg }
+        }
+        let c_exp = std.ffi.CStr.from_str(paths.expert_ssd_dir) catch {
+            std.Malformed { .. } => { fail .InvalidArg }
+        }
+        let c_eng = std.ffi.CStr.from_str(paths.engram_dir) catch {
+            std.Malformed { .. } => { fail .InvalidArg }
+        }
+        MetalV2Sys.v2_create(cfg, c_model, c_draft, c_pfx, c_exp, c_eng)
+    }
+    if raw == 0u64 {
+        fail .Unavailable
+    }
+    MetalEngineV2Handle { raw: raw }
+}
+
+/// Run prompt prefill across the C ABI v2 boundary, returning `(first_token, step_stats)`.
+pub fn MetalEngineV2Handle.prefill_ids(
+    h: MetalEngineV2Handle,
+    session_id: u64,
+    prompt_ids: [i32],
+) -> (i32, BeSessionStepOutV2) needs { MetalV2Sys } fails { MetalError } {
+    if h.raw == 0u64 || prompt_ids.is_empty() {
+        fail .InvalidArg
+    }
+    let first_tok: i32 = -1i32
+    let stats = BeSessionStepOutV2.zero()
+    let rc = MetalV2Sys.v2_prefill_ids(
+        h.raw,
+        session_id,
+        prompt_ids,
+        prompt_ids.len().to_u32(),
+        mut first_tok,
+        mut stats,
+    )
+    if rc != 0i32 {
+        fail map_status(rc)
+    }
+    (first_tok, stats)
+}
+
+/// Run one autoregressive or multi-token SpecDec decode step into `out_tokens`, returning `(emitted, stats)`.
+pub fn MetalEngineV2Handle.decode_next(
+    h: MetalEngineV2Handle,
+    session_id: u64,
+    last_token: i32,
+    temperature: f32,
+    top_p: f32,
+    top_k: u32,
+    rng_seed: u64,
+    mut out_tokens: [i32],
+) -> (u32, BeSessionStepOutV2) needs { MetalV2Sys } fails { MetalError } {
+    if h.raw == 0u64 || out_tokens.is_empty() {
+        fail .InvalidArg
+    }
+    let stats = BeSessionStepOutV2.zero()
+    let max_out = out_tokens.len().to_u32()
+    let rc = MetalV2Sys.v2_decode_next(
+        h.raw,
+        session_id,
+        last_token,
+        temperature,
+        top_p,
+        top_k,
+        rng_seed,
+        mut out_tokens,
+        max_out,
+        mut stats,
+    )
+    if rc != 0i32 {
+        fail map_status(rc)
+    }
+    let emitted = if stats.emitted_count > max_out { max_out } else { stats.emitted_count }
+    (emitted, stats)
+}
+
+/// Persist session KV prefix state to bounded SSD cache under `cache_key_hex`.
+pub fn MetalEngineV2Handle.save_prefix_ssd(
+    h: MetalEngineV2Handle,
+    session_id: u64,
+    cache_key_hex: str,
+) -> BeSessionStepOutV2 needs { MetalV2Sys } fails { MetalError } {
+    if h.raw == 0u64 || cache_key_hex.is_empty() {
+        fail .InvalidArg
+    }
+    let stats = BeSessionStepOutV2.zero()
+    let rc = provide { std.mem.Arena } {
+        let c_key = std.ffi.CStr.from_str(cache_key_hex) catch {
+            std.Malformed { .. } => { fail .InvalidArg }
+        }
+        MetalV2Sys.v2_save_prefix_ssd(h.raw, session_id, c_key, mut stats)
+    }
+    if rc != 0i32 {
+        fail map_status(rc)
+    }
+    stats
+}
+
+/// Restore session KV prefix state from bounded SSD cache under `cache_key_hex`.
+pub fn MetalEngineV2Handle.load_prefix_ssd(
+    h: MetalEngineV2Handle,
+    session_id: u64,
+    cache_key_hex: str,
+) -> (u32, BeSessionStepOutV2) needs { MetalV2Sys } fails { MetalError } {
+    if h.raw == 0u64 || cache_key_hex.is_empty() {
+        fail .InvalidArg
+    }
+    let restored: u32 = 0u32
+    let stats = BeSessionStepOutV2.zero()
+    let rc = provide { std.mem.Arena } {
+        let c_key = std.ffi.CStr.from_str(cache_key_hex) catch {
+            std.Malformed { .. } => { fail .InvalidArg }
+        }
+        MetalV2Sys.v2_load_prefix_ssd(h.raw, session_id, c_key, mut restored, mut stats)
+    }
+    if rc != 0i32 {
+        fail map_status(rc)
+    }
+    (restored, stats)
+}
+
+/// Reset per-session KV/SSM state cleanly inside the native v2 engine.
+pub fn MetalEngineV2Handle.reset_session(
+    h: MetalEngineV2Handle,
+    session_id: u64,
+) needs { MetalV2Sys } fails { MetalError } {
+    if h.raw == 0u64 {
+        fail .InvalidArg
+    }
+    let rc = MetalV2Sys.v2_reset_session(h.raw, session_id)
+    if rc != 0i32 {
+        fail map_status(rc)
+    }
+}
+
+/// Submit a ragged batch descriptor into overlap ring slot `0..=2` and return flight ticket.
+pub fn MetalEngineV2Handle.submit_step(
+    h: MetalEngineV2Handle,
+    ring_slot: u32,
+    desc: BeBatchRaggedDescV2,
+) -> u64 needs { MetalV2Sys } fails { MetalError } {
+    if h.raw == 0u64 || ring_slot >= 3u32 {
+        fail .InvalidArg
+    }
+    let ticket: u64 = 0u64
+    let rc = MetalV2Sys.v2_submit_step(h.raw, ring_slot, desc, mut ticket)
+    if rc != 0i32 {
+        fail map_status(rc)
+    }
+    ticket
+}
+
+/// Await a previously submitted flight ticket and return `(BeStepPlanV2, BeStepResultV2)`.
+pub fn MetalEngineV2Handle.await_step(
+    h: MetalEngineV2Handle,
+    ticket: u64,
+) -> (BeStepPlanV2, BeStepResultV2) needs { MetalV2Sys } fails { MetalError } {
+    if h.raw == 0u64 || ticket == 0u64 {
+        fail .InvalidArg
+    }
+    let plan = BeStepPlanV2.zero()
+    let res = BeStepResultV2.zero()
+    let rc = MetalV2Sys.v2_await_step(h.raw, ticket, mut plan, mut res)
+    if rc != 0i32 {
+        fail map_status(rc)
+    }
+    (plan, res)
+}
+
+/// Destroy the native C ABI v2 Metal engine instance.
+pub fn MetalEngineV2Handle.destroy(h: MetalEngineV2Handle) needs { MetalV2Sys } {
+    if h.raw != 0u64 {
+        MetalV2Sys.v2_destroy(h.raw)
+    }
+}

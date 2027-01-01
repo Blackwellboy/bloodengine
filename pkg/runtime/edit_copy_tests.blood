@@ -1,0 +1,402 @@
+namespace bloodengine.runtime
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_edit_copy_hot_step(
+    mut copy: ByteEditCopy,
+    commit_chunk: [u8],
+    gutter_line: [u8],
+    json_esc: [u8],
+    json_raw: [u8],
+    cfg: CopyCompeteConfig,
+    mut preview_out: Vec<u8>,
+) -> (u32, u64, bool, bool, u32) {
+    let g = strip_editor_gutter(gutter_line, 2u32)
+    let jm = json_unescape_match(json_esc, json_raw)
+    copy.on_commit_bytes(commit_chunk)
+    let pn = copy.preview_step_into(64u32, mut preview_out)
+    let pv = copy.preview_step(64u32)
+    let pv_len = pv.len().to_u32()
+    let dec = preview_copy_compete(copy, cfg, 1u32, 4u32, 2.0f32, 64u32)
+    (pn, g.len(), jm.matched, dec.use_copy && dec.k_neural == 0u32, pv_len)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_column_lookup_step(
+    csv_src: [u8],
+    key: [u8],
+    mut out: Vec<u8>,
+    mut capped: u64,
+) -> bool {
+    lookup_source_column_into(csv_src, key, 0u16, 2u16, ',', mut out, mut capped)
+}
+
+test "edit_copy: verbatim whole-file rewrite with deferred indexing and BPE-immune byte cursor" {
+    let src = "fn compute_loss(logits: [f32], target: u32) -> f32 {\n    let sum = 0.0f32\n    return sum\n}\n"
+    let copy = ByteEditCopy.new(8192u32)
+    let loaded = copy.load_prompt_str(src)
+    assert loaded == src.len().to_u32()
+    // Deferred indexing: cold TTFT pays ZERO indexing cost before copy mode activates!
+    assert copy.indexed_upto == 0u32 && !copy.copy_mode_active
+
+    // Commit odd 5-byte chunks (splitting across arbitrary BPE boundaries!)
+    copy.on_commit_str("fn co")
+    assert copy.copy_mode_active && copy.indexed_upto > 0u32
+    assert copy.has_active_cursor() && !copy.in_open_edit
+
+    let preview = copy.preview_step(48u32)
+    let expected_next: [u8] = "mpute_loss(logits: [f32], target: u32) -> f32 {\n"
+    assert std.bytes.cmp(preview, expected_next) == .Equal
+
+    // Continue committing across newlines in arbitrary unaligned slices
+    copy.on_commit_str("mpute_loss(logits: ")
+    copy.on_commit_str("[f32], target: u32) -> f32 {\n    let sum = 0.0f32\n")
+    let tail_preview = copy.preview_step(32u32)
+    let expected_tail: [u8] = "    return sum\n}\n"
+    assert std.bytes.cmp(tail_preview, expected_tail) == .Equal
+}
+
+test "edit_copy: up to 6 disambiguating twins resolve repeated boilerplate anchors cleanly" {
+    // Source contains 4 identical boilerplate blocks differing only on the second line
+    let src = "fn handle() {\n    alpha_path()\n}\nfn handle() {\n    beta_path()\n}\nfn handle() {\n    gamma_path()\n}\nfn handle() {\n    delta_path()\n}\n"
+    let copy = ByteEditCopy.new(8192u32)
+    let _ = copy.load_prompt_str(src)
+
+    // Initial anchor `"fn handle() {\n"` matches all 4 occurrences -> 1 primary + 3 twins!
+    copy.on_commit_str("fn handle() {\n")
+    assert copy.has_active_cursor()
+    assert copy.active_twins() == 3u32 && copy.active_twins() <= EDIT_COPY_MAX_TWINS
+
+    // Next bytes `"    gamma_"` eliminate 3 candidates and promote/lock onto the exact gamma branch!
+    copy.on_commit_str("    gamma_")
+    assert copy.has_active_cursor()
+    assert copy.active_twins() == 0u32
+    assert !copy.in_open_edit
+    let pv = copy.preview_step(16u32)
+    let want: [u8] = "path()\n}\nfn hand"
+    assert std.bytes.cmp(pv, want) == .Equal
+}
+
+test "edit_copy: single-line edit triggers +-400 B realignment, 4-byte fast rebound, and online ident rename" {
+    let src = "fn process() {\n    let old_val = compute_a()\n    let x = old_val + 10\n    return old_val\n}\n"
+    let copy = ByteEditCopy.new(8192u32)
+    let _ = copy.load_prompt_str(src)
+
+    // Lock onto verbatim prefix up to `"    let "`
+    copy.on_commit_str("fn process() {\n    let ")
+    assert copy.has_active_cursor() && !copy.in_open_edit
+
+    // Model renames `old_val` -> `new_val` (triggers open edit)
+    copy.on_commit_str("new_val")
+    assert copy.in_open_edit && copy.confidence == 0.0f32
+
+    // Feed 3 unchanged bytes (`" = "`) -> still < 4 bytes, must NOT rebound yet!
+    copy.on_commit_str(" = ")
+    assert copy.in_open_edit && copy.confidence == 0.0f32
+
+    // Feed 4th unchanged byte (`"c"`) -> `±400 B` realignment snaps and rebounds confidence immediately!
+    copy.on_commit_str("c")
+    assert !copy.in_open_edit
+    assert copy.confidence >= 0.85f32
+    assert copy.realigned_streak >= EDIT_COPY_FAST_REBOUND_BYTES
+    assert copy.total_realignments == 1u64 && copy.total_fast_rebounds == 1u64
+    // Online Class 2 rule `old_val -> new_val` was learned automatically from the edit!
+    assert copy.active_rule_count() >= 1u32
+
+    // Verify preview applies learned `old_val -> new_val` automatically on the next lines!
+    let pv = copy.preview_step(80u32)
+    let expected: [u8] = "ompute_a()\n    let x = new_val + 10\n    return new_val\n}\n"
+    assert std.bytes.cmp(pv, expected) == .Equal
+
+    // Verify word-boundary safety: `old_val` rule must NOT corrupt `my_old_val_2`!
+    let copy2 = ByteEditCopy.new(4096u32)
+    let _ = copy2.load_prompt_str("let a = my_old_val_2 + old_val\n")
+    assert copy2.add_ident_rule(b"old_val", b"new_val")
+    copy2.on_commit_str("let a = ")
+    let pv2 = copy2.preview_step(40u32)
+    let want2: [u8] = "my_old_val_2 + new_val\n"
+    assert std.bytes.cmp(pv2, want2) == .Equal
+}
+
+test "edit_copy: line-number gutter stripping (tab, arrow, colon, pipe) from line 2+ onward" {
+    let tab_line: [u8] = "42\tlet x = 1"
+    let arrow_line: [u8] = "  42→let x = 1"
+    let colon_line: [u8] = "123:let x = 1"
+    let pipe_line: [u8] = "42 | let x = 1"
+    let plain_line: [u8] = "let x = 1"
+
+    // Line 1 is NEVER stripped (strictly from line 2+ onward!)
+    assert strip_editor_gutter_len(tab_line, 1u32) == 0u64
+    assert strip_editor_gutter_len(arrow_line, 1u32) == 0u64
+    assert strip_editor_gutter_len(colon_line, 1u32) == 0u64
+    assert strip_editor_gutter_len(pipe_line, 1u32) == 0u64
+
+    // Line 2+ strips all 4 editor gutter formats cleanly with zero allocs!
+    assert std.bytes.cmp(strip_editor_gutter(tab_line, 2u32), plain_line) == .Equal
+    assert std.bytes.cmp(strip_editor_gutter(arrow_line, 2u32), plain_line) == .Equal
+    assert std.bytes.cmp(strip_editor_gutter(colon_line, 2u32), plain_line) == .Equal
+    assert std.bytes.cmp(strip_editor_gutter(pipe_line, 2u32), plain_line) == .Equal
+    assert strip_editor_gutter_str_len("99 | code()", 5u32) == 5u64
+
+    // End-to-end cursor rewrite over a guttered tool-read excerpt in the prompt!
+    let guttered_prompt = "1\tfn greet() {\n2\t    println(\"hi\")\n3→    return 0\n4 | }\n"
+    let copy = ByteEditCopy.new(4096u32)
+    let _ = copy.load_prompt_str(guttered_prompt)
+    copy.on_commit_str("fn greet() {\n")
+    let pv = copy.preview_step(64u32)
+    let expected: [u8] = "    println(\"hi\")\n    return 0\n}\n"
+    assert std.bytes.cmp(pv, expected) == .Equal
+}
+
+test "edit_copy: JSON-escaped tool-call matching against raw source and escaped preview" {
+    let raw_src = "fn main() {\n\tprintln(\"a\\b\");\n}\n"
+    let escaped_chunk: [u8] = "fn main() {\\n\\tprintln(\\\"a\\\\b\\\");\\n}"
+    let raw_bytes: [u8] = raw_src
+
+    // Direct zero-alloc matcher verifies \n, \t, \", \\ against raw prompt bytes!
+    let m = json_unescape_match(escaped_chunk, raw_bytes)
+    assert m.matched && !m.pending_escape && !m.hit_closing_quote
+    assert m.escaped_consumed == escaped_chunk.len()
+    assert m.raw_consumed == raw_bytes.len() - 1u64
+
+    // Verify \u000a matches raw `\n` and trailing `\` signals `pending_escape` cleanly
+    let u_esc: [u8] = "hi\\u000a\\"
+    let u_raw: [u8] = "hi\nnext"
+    let um = json_unescape_match(u_esc, u_raw)
+    assert um.matched && um.pending_escape && um.raw_consumed == 3u64
+
+    // End-to-end `ByteEditCopy` in `json_string_mode` tracks split escapes & drafts escaped JSON!
+    let copy = ByteEditCopy.new(4096u32)
+    let _ = copy.load_prompt_str(raw_src)
+    copy.json_string_mode = true
+    copy.on_commit_str("fn main() {\\")
+    // Split escape across chunk boundary: next chunk starts with `n\t`
+    copy.on_commit_str("n\\t")
+    assert copy.has_active_cursor() && !copy.in_open_edit
+    let pv = copy.preview_step(64u32)
+    let expected_json: [u8] = "println(\\\"a\\\\b\\\");\\n}\\n"
+    assert std.bytes.cmp(pv, expected_json) == .Equal
+}
+
+test "edit_copy: unified diff hunk normalization and Class 3 affix / auto-increment rules" {
+    assert normalize_diff_line_prefix(b"@@ -1,3 +1,4 @@").0 == .HunkHeader
+    assert normalize_diff_line_prefix(b"--- a/src.rs").0 == .FileHeader
+    assert normalize_diff_line_prefix(b"+++ b/src.rs").0 == .FileHeader
+    assert normalize_diff_line_prefix(b" unchanged").0 == .Context
+    assert normalize_diff_line_prefix(b"+inserted").0 == .Added
+    assert normalize_diff_line_prefix(b"-deleted").0 == .Removed
+
+    // Unified diff rewrite preserves cursor across added `+` lines and removed `-` lines!
+    let src = "line_one()\nline_two()\nline_three()\n"
+    let copy = ByteEditCopy.new(4096u32)
+    let _ = copy.load_prompt_str(src)
+    copy.diff_mode = true
+    copy.on_commit_str("line_one()\n")
+    // Added `+` line does not advance source cursor; next context `' '` line aligns cleanly!
+    copy.on_commit_str("+brand_new_line()\n")
+    copy.on_commit_str(" line_two()\n")
+    assert copy.has_active_cursor() && !copy.in_open_edit
+    let pv = copy.preview_step(32u32)
+    let want: [u8] = " line_three()\n"
+    assert std.bytes.cmp(pv, want) == .Equal
+
+    // Class 3 rules: line prefix insert (`// `) + numeric auto-increment (`+1`)
+    let copy_r = ByteEditCopy.new(4096u32)
+    let _ = copy_r.load_prompt_str("header:\nstep_1\nstep_2\n")
+    assert copy_r.add_line_affix_rule(RULE_KIND_PREFIX_INSERT, b"// ")
+    assert copy_r.add_numeric_increment_rule(1i32)
+    copy_r.on_commit_str("header:\n")
+    let pv_r = copy_r.preview_step(32u32)
+    let want_r: [u8] = "// step_2\n// step_3\n"
+    assert std.bytes.cmp(pv_r, want_r) == .Equal
+}
+
+test "edit_copy: Class 1 key/column lookup respects 16 KiB pathological line safety cap" {
+    // Normal CSV lookup succeeds with 0 allocs
+    let csv: [u8] = "alice,100,us-west\nbob,250,eu-central\ncarol,400,ap-east\n"
+    let out: Vec<u8> = Vec.with_capacity(64u64)
+    let capped: u64 = 0u64
+    assert zero_alloc_column_lookup_step(csv, b"bob", mut out, mut capped)
+    assert std.bytes.cmp(out, b"eu-central") == .Equal && capped == 0u64
+
+    // Build a pathological 32,768-byte minified single line with a target column PAST byte 16,384!
+    let giant: Vec<u8> = Vec.with_capacity(33000u64)
+    giant.push_bytes(b"target_key,")
+    let k: u32 = 0u32
+    while k < 20000u32 {
+        giant.push('x')
+        k += 1u32
+    }
+    giant.push_bytes(b",past_16k_value\n")
+
+    let cap_hit = false
+    // Column 2 lies beyond byte 16,384 -> MUST be refused and set `cap_hit == true`!
+    let col2 = extract_column_capped(giant, 2u16, ',', mut cap_hit)
+    assert cap_hit && col2.is_none()
+
+    // Full lookup increments `capped_skips` and safely returns false without stalling!
+    let out2: Vec<u8> = Vec.with_capacity(64u64)
+    let capped2: u64 = 0u64
+    assert !zero_alloc_column_lookup_step(giant, b"target_key", mut out2, mut capped2)
+    assert capped2 == 1u64
+}
+
+test "edit_copy: CopyCompete B=1 vs B>=2 safety gates (128 B / 160 B / twins == 0 / mismatch drop) and </think> cross-phase copy" {
+    // Build a 220-byte confirmed `</think>` reasoning block after a short prompt
+    let prompt = "Write the verified config block.\n"
+    let think_block = "cfg_alpha_0001 cfg_alpha_0002 cfg_alpha_0003 cfg_alpha_0004 cfg_alpha_0005 cfg_alpha_0006 cfg_alpha_0007 cfg_alpha_0008 cfg_alpha_0009 cfg_alpha_0010 cfg_alpha_0011 cfg_alpha_0012 cfg_alpha_0013 cfg_alpha_0014 cfg_alpha_0015 "
+    assert think_block.len() >= 200u64
+
+    let copy = ByteEditCopy.new(8192u32)
+    let _ = copy.load_prompt_str(prompt)
+    let _ = copy.append_think_phase_str(think_block)
+    let cfg = CopyCompeteConfig.default()
+
+    // Warm empirical 20-bucket Bayesian survival table with high acceptance observations
+    let w: u32 = 0u32
+    while w < 8u32 {
+        copy.record_verify_outcome(20u32, 20u32)
+        w += 1u32
+    }
+    assert copy.bucket_survival_prob(0u32) > 0.90f32
+
+    // Commit first 100 bytes from completed `</think>` phase:
+    // - `B=1` wins front-of-step CopyCompete (`k_neural == 0`, Wide Linear Verify!)
+    // - `B=4` MUST reject (`100 B < 128 B` multi-slot anchor minimum!)
+    let think_raw: [u8] = think_block
+    copy.on_commit_bytes(think_raw[0..100])
+    assert copy.has_active_cursor() && copy.active_twins() == 0u32
+    assert copy.cursors.phase_id[0] == 1u32 && copy.cursors.confirmed_phase[0]
+
+    let d_b1 = preview_copy_compete(copy, cfg, 1u32, 4u32, 3.0f32, 512u32)
+    assert d_b1.use_copy && d_b1.wide_linear && d_b1.k_neural == 0u32 && d_b1.copy_draft_len == 512u32
+
+    let d_b4_short = preview_copy_compete(copy, cfg, 4u32, 4u32, 3.0f32, 512u32)
+    assert !d_b4_short.use_copy && d_b4_short.k_neural == 4u32
+    assert d_b4_short.reason == .MultiSlotGateAnchorTooShort
+
+    // Advance to 135 unbroken verbatim bytes (`128 <= 135 < 160`):
+    // `B=4` unlocks REGULAR mode (`<= 32`), MUST NOT enter wide linear yet!
+    copy.on_commit_bytes(think_raw[100..135])
+    let d_b4_reg = preview_copy_compete(copy, cfg, 4u32, 4u32, 3.0f32, 512u32)
+    assert d_b4_reg.use_copy && !d_b4_reg.wide_linear && d_b4_reg.k_neural == 0u32
+    assert d_b4_reg.copy_draft_len == 32u32
+
+    // Advance to 170 unbroken verbatim bytes (`>= 160`):
+    // `B=4` unlocks WIDE LINEAR bypass (`k_neural == 0`, capped cleanly at `<= 2048`)!
+    copy.on_commit_bytes(think_raw[135..170])
+    let d_b4_wide = preview_copy_compete(copy, cfg, 4u32, 4u32, 3.0f32, 4096u32)
+    assert d_b4_wide.use_copy && d_b4_wide.wide_linear && d_b4_wide.k_neural == 0u32
+    assert d_b4_wide.copy_draft_len == COPY_COMPETE_MAX_WIDE_M
+
+    // Any mismatch in `B >= 2` immediately drops back to neural draft!
+    copy.on_commit_str("!!!")
+    let d_b4_drop = preview_copy_compete(copy, cfg, 4u32, 4u32, 3.0f32, 128u32)
+    assert !d_b4_drop.use_copy && d_b4_drop.k_neural == 4u32
+    assert d_b4_drop.reason == .MultiSlotGateMismatchDrop
+
+    // Multi-slot gate also rejects `active_twins > 0` and unconfirmed phase!
+    let twin_copy = ByteEditCopy.new(8192u32)
+    let block140 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789ab"
+    let _ = twin_copy.load_prompt_str(block140)
+    let _ = twin_copy.append_source_phase(b"SEP", PHASE_KIND_PROMPT, true)
+    let _ = twin_copy.append_source_phase(block140, PHASE_KIND_PROMPT, true)
+    twin_copy.on_commit_str(block140)
+    assert twin_copy.active_twins() >= 1u32
+    let d_twins = preview_copy_compete(twin_copy, cfg, 2u32, 4u32, 1.0f32, 32u32)
+    assert !d_twins.use_copy && d_twins.reason == .MultiSlotGateActiveTwins
+
+    let unconf = ByteEditCopy.new(8192u32)
+    let _ = unconf.append_source_phase(block140, PHASE_KIND_UNCONFIRMED, false)
+    unconf.on_commit_str(block140)
+    let d_unconf = preview_copy_compete(unconf, cfg, 2u32, 4u32, 1.0f32, 32u32)
+    assert !d_unconf.use_copy && d_unconf.reason == .MultiSlotGateUnconfirmedPhase
+}
+
+test "edit_copy: mathematical @budget(max_heap_allocs: 0, max_buffer_copies: 0) proof on hot paths" {
+    let src = "pub fn fast_path(x: u64) -> u64 {\n    let y = x + 1u64\n    return y * 2u64\n}\n"
+    let copy = ByteEditCopy.new(8192u32)
+    let _ = copy.load_prompt_str(src)
+    let _ = copy.index_catch_up(16u32)
+    copy.on_commit_str("pub fn fast_")
+    let cfg = CopyCompeteConfig.default()
+    let preview_out: Vec<u8> = Vec.with_capacity(128u64)
+
+    let res = zero_alloc_edit_copy_hot_step(
+        mut copy,
+        b"path(x: u64)",
+        b"17 | let y = x + 1u64",
+        b"a\\nb\\t\\\"c\\\"",
+        b"a\nb\t\"c\"",
+        cfg,
+        mut preview_out,
+    )
+    assert res.0 > 0u32 && res.1 == 16u64 && res.2 && res.3 && res.4 == res.0
+}
+
+test "edit_copy: multibyte UTF-8 split tokens, 6-twin cap, deferred catch_up_units, and survival rejection drop" {
+    // 1. Multibyte UTF-8 bytes (`日本語😀`) split across arbitrary byte chunks
+    let utf8_src = "msg = \"日本語😀_end\"\n"
+    let utf8_raw: [u8] = utf8_src
+    let ucopy = ByteEditCopy.new(4096u32)
+    let _ = ucopy.load_prompt_bytes(utf8_raw)
+    // Split right in the middle of the 3-byte UTF-8 sequence for `日` (`E6 97 A5`)!
+    ucopy.on_commit_bytes(utf8_raw[0..8])
+    ucopy.on_commit_bytes(utf8_raw[8..11])
+    assert ucopy.has_active_cursor() && !ucopy.in_open_edit
+    let upv = ucopy.preview_step(32u32)
+    assert std.bytes.cmp(upv, utf8_raw[11..]) == .Equal
+
+    // 2. Cap strictly at `EDIT_COPY_MAX_TWINS` (`6`) even when 8 identical boilerplate blocks exist
+    let rep: Vec<u8> = Vec.with_capacity(512u64)
+    let r: u32 = 0u32
+    while r < 8u32 {
+        rep.push_bytes(b"fn dup_block() {\n    body()\n}\n")
+        r += 1u32
+    }
+    let tcopy = ByteEditCopy.new(4096u32)
+    let _ = tcopy.load_prompt_bytes(rep)
+    tcopy.on_commit_str("fn dup_block() {")
+    assert tcopy.has_active_cursor() && tcopy.active_twins() == EDIT_COPY_MAX_TWINS
+
+    // 3. Deferred incremental `catch_up_units` on a 16 KiB prompt (0 bytes indexed at cold TTFT!)
+    let big: Vec<u8> = Vec.filled(16384u64, 'a')
+    let bcopy = ByteEditCopy.new(20000u32)
+    let _ = bcopy.load_prompt_bytes(big)
+    assert bcopy.indexed_upto == 0u32
+    let step1 = bcopy.index_catch_up(4u32)
+    assert step1 == 4u32 * EDIT_COPY_INDEX_UNIT_BYTES && bcopy.indexed_upto == 256u32
+    let step2 = bcopy.index_catch_up(4u32)
+    assert step2 == 256u32 && bcopy.indexed_upto == 512u32
+
+    // 4. Bayesian 20-bucket survival table lowers `E[acc_copy]` after rejections so neural wins!
+    let scopy = ByteEditCopy.new(4096u32)
+    let _ = scopy.load_prompt_str("fn neural_wins_after_misses() { return 42 }\n")
+    scopy.on_commit_str("fn neural_wins_")
+    let fail_i: u32 = 0u32
+    while fail_i < 20u32 {
+        scopy.record_verify_outcome(16u32, 0u32)
+        fail_i += 1u32
+    }
+    let cfg = CopyCompeteConfig.default()
+    let dec = preview_copy_compete(scopy, cfg, 1u32, 4u32, 2.5f32, 16u32)
+    assert !dec.use_copy && dec.k_neural == 4u32 && dec.reason == .NeuralWinsMargin
+
+    // 5. Class 1 `apply_key_column_rule_into` + Class 3 `RULE_KIND_SUFFIX_DELETE` + JSON surrogate match
+    let ccopy = ByteEditCopy.new(4096u32)
+    let _ = ccopy.load_prompt_str("k1,10,alpha\nk2,20,beta\n")
+    assert ccopy.add_key_column_rule(',', 0u16, 2u16)
+    let col_out: Vec<u8> = Vec.with_capacity(32u64)
+    assert ccopy.apply_key_column_rule_into(b"k2", mut col_out)
+    assert std.bytes.cmp(col_out, b"beta") == .Equal
+
+    let sdcopy = ByteEditCopy.new(4096u32)
+    let _ = sdcopy.load_prompt_str("let a = 1;\nlet b = 2;\n")
+    assert sdcopy.add_line_affix_rule(RULE_KIND_SUFFIX_DELETE, b";")
+    sdcopy.on_commit_str("let a = 1")
+    sdcopy.on_commit_str("\n")
+    let sdpv = sdcopy.preview_step(32u32)
+    assert std.bytes.cmp(sdpv, b"let b = 2\n") == .Equal
+
+    let sur_m = json_unescape_match(b"\\uD83D\\uDE00!", "😀!")
+    assert sur_m.matched && sur_m.raw_consumed == 5u64
+}

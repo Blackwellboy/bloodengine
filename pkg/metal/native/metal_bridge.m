@@ -18,9 +18,16 @@
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <dlfcn.h>
 #include <fcntl.h>
+#include <libgen.h>
+#include <limits.h>
+#include <mach/mach.h>
 #include <mach/mach_time.h>
+#include <mach/task_info.h>
+#include <mach-o/dyld.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1912,4 +1919,477 @@ int32_t be_metal_ext_op_verify(uint32_t op_id, be_kernel_probe_t *out_probe)
         }
         return BE_ERR_INVALID_ARG;
     }
+}
+
+/* ============================================================================
+ * Wave 13C-1: Real macOS App Nap, Phys Footprint & C ABI v2 Dynamic Engine FFI
+ * ============================================================================ */
+
+static pthread_mutex_t g_app_nap_lock = PTHREAD_MUTEX_INITIALIZER;
+static NSMutableDictionary<NSNumber *, id<NSObject>> *g_app_nap_tokens = nil;
+static uint64_t g_app_nap_next_token = 1ULL;
+
+uint64_t be_metal_app_nap_begin(const char *reason) {
+    @autoreleasepool {
+        NSString *ns_reason = nil;
+        if (reason && reason[0] != '\0') {
+            ns_reason = [NSString stringWithUTF8String:reason];
+        }
+        if (!ns_reason || ns_reason.length == 0) {
+            ns_reason = @"BloodEngine live Metal inference";
+        }
+        NSActivityOptions opts = NSActivityUserInitiated | NSActivityLatencyCritical;
+        id<NSObject> activity = [[NSProcessInfo processInfo] beginActivityWithOptions:opts
+                                                                               reason:ns_reason];
+        if (!activity) return 0ULL;
+
+        pthread_mutex_lock(&g_app_nap_lock);
+        if (!g_app_nap_tokens) {
+            g_app_nap_tokens = [[NSMutableDictionary alloc] init];
+        }
+        uint64_t token = g_app_nap_next_token++;
+        if (token == 0ULL) token = g_app_nap_next_token++;
+        g_app_nap_tokens[@(token)] = activity;
+        pthread_mutex_unlock(&g_app_nap_lock);
+        return token;
+    }
+}
+
+void be_metal_app_nap_end(uint64_t token) {
+    if (token == 0ULL) return;
+    @autoreleasepool {
+        id<NSObject> activity = nil;
+        pthread_mutex_lock(&g_app_nap_lock);
+        if (g_app_nap_tokens) {
+            NSNumber *key = @(token);
+            activity = g_app_nap_tokens[key];
+            if (activity) {
+                [g_app_nap_tokens removeObjectForKey:key];
+            }
+        }
+        pthread_mutex_unlock(&g_app_nap_lock);
+        if (activity) {
+            [[NSProcessInfo processInfo] endActivity:activity];
+        }
+    }
+}
+
+uint64_t be_metal_phys_footprint_bytes(void) {
+    task_vm_info_data_t vm_info;
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    memset(&vm_info, 0, sizeof(vm_info));
+    kern_return_t kr = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm_info, &count);
+    if (kr != KERN_SUCCESS) return 0ULL;
+    return (uint64_t)vm_info.phys_footprint;
+}
+
+/* Function pointer types matching native/include/bloodengine_engine_abi.h */
+typedef uint32_t (*fn_be_v2_abi_version)(void);
+typedef int32_t  (*fn_be_v2_create)(uint32_t, const char *, uint32_t, uint32_t, be_engine_v2_t **);
+typedef int32_t  (*fn_be_v2_create_configured)(uint32_t, const be_runtime_config_v2_t *, be_engine_v2_t **);
+typedef void     (*fn_be_v2_destroy)(be_engine_v2_t *);
+typedef int32_t  (*fn_be_v2_submit_step)(be_engine_v2_t *, uint32_t, const be_batch_ragged_desc_v2_t *, be_flight_ticket_v2_t *);
+typedef int32_t  (*fn_be_v2_await_step)(be_engine_v2_t *, be_flight_ticket_v2_t, be_step_plan_v2_t *, be_step_result_v2_t *);
+typedef int32_t  (*fn_be_v2_prefill_ids)(be_engine_v2_t *, uint64_t, const int32_t *, uint32_t, int32_t *, be_session_step_out_v2_t *);
+typedef int32_t  (*fn_be_v2_decode_next)(be_engine_v2_t *, uint64_t, int32_t, float, float, uint32_t, uint64_t, int32_t *, uint32_t, be_session_step_out_v2_t *);
+typedef int32_t  (*fn_be_v2_save_prefix_ssd)(be_engine_v2_t *, uint64_t, const char *, be_session_step_out_v2_t *);
+typedef int32_t  (*fn_be_v2_load_prefix_ssd)(be_engine_v2_t *, uint64_t, const char *, uint32_t *, be_session_step_out_v2_t *);
+typedef int32_t  (*fn_be_v2_reset_session)(be_engine_v2_t *, uint64_t);
+typedef uint64_t (*fn_be_v2_phys_footprint)(void);
+
+typedef struct BeMetalV2Api {
+    void *dylib_handle;
+    char loaded_path[PATH_MAX];
+    fn_be_v2_abi_version abi_version;
+    fn_be_v2_create create;
+    fn_be_v2_create_configured create_configured;
+    fn_be_v2_destroy destroy;
+    fn_be_v2_submit_step submit_step;
+    fn_be_v2_await_step await_step;
+    fn_be_v2_prefill_ids prefill_ids;
+    fn_be_v2_decode_next decode_next;
+    fn_be_v2_save_prefix_ssd save_prefix_ssd;
+    fn_be_v2_load_prefix_ssd load_prefix_ssd;
+    fn_be_v2_reset_session reset_session;
+    fn_be_v2_phys_footprint phys_footprint;
+} BeMetalV2Api;
+
+#define BE_V2_MAX_HANDLES 64u
+
+typedef struct BeMetalV2HandleSlot {
+    uint64_t id;
+    be_engine_v2_t *engine;
+} BeMetalV2HandleSlot;
+
+static pthread_mutex_t g_v2_lock = PTHREAD_MUTEX_INITIALIZER;
+static BeMetalV2Api g_v2_api;
+static BeMetalV2HandleSlot g_v2_handles[BE_V2_MAX_HANDLES];
+static uint64_t g_v2_next_handle_id = 1ULL;
+
+static int32_t try_bind_v2_dylib_locked(const char *path) {
+    if (!path || path[0] == '\0') return BE_ERR_INVALID_ARG;
+    void *h = dlopen(path, RTLD_LAZY | RTLD_LOCAL);
+    if (!h) return BE_ERR_UNAVAILABLE;
+
+    fn_be_v2_abi_version p_abi = (fn_be_v2_abi_version)dlsym(h, "be_engine_v2_abi_version");
+    if (p_abi && p_abi() != BLOODENGINE_ABI_V2) {
+        return BE_ERR_ABI_MISMATCH;
+    }
+
+    fn_be_v2_create p_create = (fn_be_v2_create)dlsym(h, "be_engine_v2_create");
+    fn_be_v2_create_configured p_create_cfg = (fn_be_v2_create_configured)dlsym(h, "be_engine_v2_create_configured");
+    fn_be_v2_destroy p_destroy = (fn_be_v2_destroy)dlsym(h, "be_engine_v2_destroy");
+    if ((!p_create && !p_create_cfg) || !p_destroy) {
+        return BE_ERR_ABI_MISMATCH;
+    }
+
+    g_v2_api.dylib_handle = h;
+    snprintf(g_v2_api.loaded_path, sizeof(g_v2_api.loaded_path), "%s", path);
+    g_v2_api.abi_version = p_abi;
+    g_v2_api.create = p_create;
+    g_v2_api.create_configured = p_create_cfg;
+    g_v2_api.destroy = p_destroy;
+    g_v2_api.submit_step = (fn_be_v2_submit_step)dlsym(h, "be_engine_v2_submit_step");
+    g_v2_api.await_step = (fn_be_v2_await_step)dlsym(h, "be_engine_v2_await_step");
+    g_v2_api.prefill_ids = (fn_be_v2_prefill_ids)dlsym(h, "be_engine_v2_prefill_ids");
+    g_v2_api.decode_next = (fn_be_v2_decode_next)dlsym(h, "be_engine_v2_decode_next");
+    g_v2_api.save_prefix_ssd = (fn_be_v2_save_prefix_ssd)dlsym(h, "be_engine_v2_save_prefix_ssd");
+    g_v2_api.load_prefix_ssd = (fn_be_v2_load_prefix_ssd)dlsym(h, "be_engine_v2_load_prefix_ssd");
+    g_v2_api.reset_session = (fn_be_v2_reset_session)dlsym(h, "be_engine_v2_reset_session");
+    g_v2_api.phys_footprint = (fn_be_v2_phys_footprint)dlsym(h, "be_process_phys_footprint_bytes");
+    return BE_OK;
+}
+
+int32_t be_metal_v2_load_dylib(const char *explicit_path) {
+    pthread_mutex_lock(&g_v2_lock);
+
+    /* 1. Explicit path override (if non-empty) */
+    if (explicit_path && explicit_path[0] != '\0') {
+        if (g_v2_api.dylib_handle && strcmp(g_v2_api.loaded_path, explicit_path) == 0) {
+            pthread_mutex_unlock(&g_v2_lock);
+            return BE_OK;
+        }
+        int32_t rc = try_bind_v2_dylib_locked(explicit_path);
+        pthread_mutex_unlock(&g_v2_lock);
+        return rc;
+    }
+
+    /* 2. Environment override $BLOODENGINE_METAL_DYLIB */
+    const char *env_path = getenv("BLOODENGINE_METAL_DYLIB");
+    if (env_path && env_path[0] != '\0') {
+        if (g_v2_api.dylib_handle && strcmp(g_v2_api.loaded_path, env_path) == 0) {
+            pthread_mutex_unlock(&g_v2_lock);
+            return BE_OK;
+        }
+        if (try_bind_v2_dylib_locked(env_path) == BE_OK) {
+            pthread_mutex_unlock(&g_v2_lock);
+            return BE_OK;
+        }
+    }
+
+    if (g_v2_api.dylib_handle) {
+        pthread_mutex_unlock(&g_v2_lock);
+        return BE_OK;
+    }
+
+    /* 3. <exe_dir>/libbloodengine_metal.dylib and <exe_dir>/../build/libbloodengine_metal.dylib */
+    char exe_raw[PATH_MAX];
+    uint32_t exe_sz = (uint32_t)sizeof(exe_raw);
+    if (_NSGetExecutablePath(exe_raw, &exe_sz) == 0) {
+        char exe_real[PATH_MAX];
+        const char *resolved = realpath(exe_raw, exe_real);
+        char dir_scratch[PATH_MAX];
+        snprintf(dir_scratch, sizeof(dir_scratch), "%s", resolved ? resolved : exe_raw);
+        char *exe_dir = dirname(dir_scratch);
+        if (exe_dir && exe_dir[0] != '\0') {
+            char cand1[PATH_MAX];
+            char cand2[PATH_MAX];
+            snprintf(cand1, sizeof(cand1), "%s/libbloodengine_metal.dylib", exe_dir);
+            if (try_bind_v2_dylib_locked(cand1) == BE_OK) {
+                pthread_mutex_unlock(&g_v2_lock);
+                return BE_OK;
+            }
+            snprintf(cand2, sizeof(cand2), "%s/../build/libbloodengine_metal.dylib", exe_dir);
+            if (try_bind_v2_dylib_locked(cand2) == BE_OK) {
+                pthread_mutex_unlock(&g_v2_lock);
+                return BE_OK;
+            }
+        }
+    }
+
+    /* 4. ./build/libbloodengine_metal.dylib and ./libbloodengine_metal.dylib */
+    static const char *kFallbackPaths[] = {
+        "./build/libbloodengine_metal.dylib",
+        "./libbloodengine_metal.dylib",
+        "/usr/local/lib/libbloodengine_metal.dylib",
+    };
+    for (size_t i = 0; i < sizeof(kFallbackPaths) / sizeof(kFallbackPaths[0]); i++) {
+        if (try_bind_v2_dylib_locked(kFallbackPaths[i]) == BE_OK) {
+            pthread_mutex_unlock(&g_v2_lock);
+            return BE_OK;
+        }
+    }
+
+    pthread_mutex_unlock(&g_v2_lock);
+    return BE_ERR_UNAVAILABLE;
+}
+
+int32_t be_metal_v2_load(const char *path) {
+    return be_metal_v2_load_dylib(path);
+}
+
+uint32_t be_metal_v2_is_loaded(void) {
+    pthread_mutex_lock(&g_v2_lock);
+    uint32_t loaded = (g_v2_api.dylib_handle != NULL) ? 1u : 0u;
+    pthread_mutex_unlock(&g_v2_lock);
+    return loaded;
+}
+
+static be_engine_v2_t *lookup_v2_handle_locked(uint64_t handle) {
+    if (handle == 0ULL) return NULL;
+    for (uint32_t i = 0; i < BE_V2_MAX_HANDLES; i++) {
+        if (g_v2_handles[i].id == handle) {
+            return g_v2_handles[i].engine;
+        }
+    }
+    return NULL;
+}
+
+uint64_t be_metal_v2_create(
+    const be_runtime_config_v2_t *cfg,
+    const char *model_dir,
+    const char *draft_dir,
+    const char *prefix_cache_dir,
+    const char *expert_ssd_dir,
+    const char *engram_dir
+) {
+    if (!be_metal_v2_is_loaded()) {
+        if (be_metal_v2_load_dylib(NULL) != BE_OK) return 0ULL;
+    }
+
+    be_runtime_config_v2_t local_cfg;
+    if (cfg) {
+        local_cfg = *cfg;
+    } else {
+        memset(&local_cfg, 0, sizeof(local_cfg));
+    }
+    local_cfg.abi_version = BLOODENGINE_ABI_V2;
+    if (model_dir && model_dir[0] != '\0') local_cfg.model_dir_ptr = (uint64_t)(uintptr_t)model_dir;
+    if (draft_dir && draft_dir[0] != '\0') local_cfg.draft_dir_ptr = (uint64_t)(uintptr_t)draft_dir;
+    if (prefix_cache_dir && prefix_cache_dir[0] != '\0') local_cfg.prefix_cache_dir_ptr = (uint64_t)(uintptr_t)prefix_cache_dir;
+    if (expert_ssd_dir && expert_ssd_dir[0] != '\0') local_cfg.expert_ssd_dir_ptr = (uint64_t)(uintptr_t)expert_ssd_dir;
+    if (engram_dir && engram_dir[0] != '\0') local_cfg.engram_dir_ptr = (uint64_t)(uintptr_t)engram_dir;
+
+    pthread_mutex_lock(&g_v2_lock);
+    fn_be_v2_create_configured p_create_cfg = g_v2_api.create_configured;
+    fn_be_v2_create p_create = g_v2_api.create;
+    fn_be_v2_destroy p_destroy = g_v2_api.destroy;
+    pthread_mutex_unlock(&g_v2_lock);
+
+    be_engine_v2_t *eng = NULL;
+    int32_t rc = BE_ERR_UNAVAILABLE;
+    if (p_create_cfg) {
+        rc = p_create_cfg(BE_BACKEND_METAL, &local_cfg, &eng);
+    } else if (p_create) {
+        const char *mdir = (local_cfg.model_dir_ptr != 0ULL) ? (const char *)(uintptr_t)local_cfg.model_dir_ptr : "";
+        rc = p_create(BE_BACKEND_METAL, mdir, local_cfg.max_context, local_cfg.max_batch, &eng);
+    }
+    if (rc != BE_OK || !eng) return 0ULL;
+
+    pthread_mutex_lock(&g_v2_lock);
+    uint64_t assigned = 0ULL;
+    for (uint32_t i = 0; i < BE_V2_MAX_HANDLES; i++) {
+        if (g_v2_handles[i].id == 0ULL) {
+            assigned = g_v2_next_handle_id++;
+            if (assigned == 0ULL) assigned = g_v2_next_handle_id++;
+            g_v2_handles[i].id = assigned;
+            g_v2_handles[i].engine = eng;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_v2_lock);
+
+    if (assigned == 0ULL) {
+        if (p_destroy) p_destroy(eng);
+        return 0ULL;
+    }
+    return assigned;
+}
+
+void be_metal_v2_destroy(uint64_t handle) {
+    if (handle == 0ULL) return;
+    be_engine_v2_t *eng = NULL;
+    fn_be_v2_destroy p_destroy = NULL;
+
+    pthread_mutex_lock(&g_v2_lock);
+    p_destroy = g_v2_api.destroy;
+    for (uint32_t i = 0; i < BE_V2_MAX_HANDLES; i++) {
+        if (g_v2_handles[i].id == handle) {
+            eng = g_v2_handles[i].engine;
+            g_v2_handles[i].id = 0ULL;
+            g_v2_handles[i].engine = NULL;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_v2_lock);
+
+    if (eng && p_destroy) {
+        p_destroy(eng);
+    }
+}
+
+int32_t be_metal_v2_prefill_ids(
+    uint64_t handle,
+    uint64_t session_id,
+    const int32_t *ids,
+    uint32_t n,
+    int32_t *out_tok,
+    be_session_step_out_v2_t *out_stats
+) {
+    if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
+    if (!ids || n == 0u || !out_tok) return BE_ERR_INVALID_ARG;
+
+    pthread_mutex_lock(&g_v2_lock);
+    be_engine_v2_t *eng = lookup_v2_handle_locked(handle);
+    fn_be_v2_prefill_ids fn = g_v2_api.prefill_ids;
+    pthread_mutex_unlock(&g_v2_lock);
+
+    if (!eng) return BE_ERR_INVALID_ARG;
+    if (!fn) return BE_ERR_UNAVAILABLE;
+
+    int32_t rc = fn(eng, session_id, ids, n, out_tok, out_stats);
+    if (out_stats && out_stats->phys_footprint_bytes == 0ULL) {
+        out_stats->phys_footprint_bytes = be_metal_phys_footprint_bytes();
+    }
+    return rc;
+}
+
+int32_t be_metal_v2_decode_next(
+    uint64_t handle,
+    uint64_t session_id,
+    int32_t last_tok,
+    float temp,
+    float top_p,
+    uint32_t top_k,
+    uint64_t seed,
+    int32_t *out_toks,
+    uint32_t max_out,
+    be_session_step_out_v2_t *out_stats
+) {
+    if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
+    if (!out_toks || max_out == 0u) return BE_ERR_INVALID_ARG;
+
+    pthread_mutex_lock(&g_v2_lock);
+    be_engine_v2_t *eng = lookup_v2_handle_locked(handle);
+    fn_be_v2_decode_next fn = g_v2_api.decode_next;
+    pthread_mutex_unlock(&g_v2_lock);
+
+    if (!eng) return BE_ERR_INVALID_ARG;
+    if (!fn) return BE_ERR_UNAVAILABLE;
+
+    int32_t rc = fn(eng, session_id, last_tok, temp, top_p, top_k, seed, out_toks, max_out, out_stats);
+    if (out_stats && out_stats->phys_footprint_bytes == 0ULL) {
+        out_stats->phys_footprint_bytes = be_metal_phys_footprint_bytes();
+    }
+    return rc;
+}
+
+int32_t be_metal_v2_save_prefix_ssd(
+    uint64_t handle,
+    uint64_t session_id,
+    const char *cache_key_hex,
+    be_session_step_out_v2_t *out_stats
+) {
+    if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
+    if (!cache_key_hex || cache_key_hex[0] == '\0') return BE_ERR_INVALID_ARG;
+
+    pthread_mutex_lock(&g_v2_lock);
+    be_engine_v2_t *eng = lookup_v2_handle_locked(handle);
+    fn_be_v2_save_prefix_ssd fn = g_v2_api.save_prefix_ssd;
+    pthread_mutex_unlock(&g_v2_lock);
+
+    if (!eng) return BE_ERR_INVALID_ARG;
+    if (!fn) return BE_ERR_UNAVAILABLE;
+
+    int32_t rc = fn(eng, session_id, cache_key_hex, out_stats);
+    if (out_stats && out_stats->phys_footprint_bytes == 0ULL) {
+        out_stats->phys_footprint_bytes = be_metal_phys_footprint_bytes();
+    }
+    return rc;
+}
+
+int32_t be_metal_v2_load_prefix_ssd(
+    uint64_t handle,
+    uint64_t session_id,
+    const char *cache_key_hex,
+    uint32_t *out_restored_tokens,
+    be_session_step_out_v2_t *out_stats
+) {
+    if (out_restored_tokens) *out_restored_tokens = 0u;
+    if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
+    if (!cache_key_hex || cache_key_hex[0] == '\0' || !out_restored_tokens) return BE_ERR_INVALID_ARG;
+
+    pthread_mutex_lock(&g_v2_lock);
+    be_engine_v2_t *eng = lookup_v2_handle_locked(handle);
+    fn_be_v2_load_prefix_ssd fn = g_v2_api.load_prefix_ssd;
+    pthread_mutex_unlock(&g_v2_lock);
+
+    if (!eng) return BE_ERR_INVALID_ARG;
+    if (!fn) return BE_ERR_UNAVAILABLE;
+
+    int32_t rc = fn(eng, session_id, cache_key_hex, out_restored_tokens, out_stats);
+    if (out_stats && out_stats->phys_footprint_bytes == 0ULL) {
+        out_stats->phys_footprint_bytes = be_metal_phys_footprint_bytes();
+    }
+    return rc;
+}
+
+int32_t be_metal_v2_reset_session(uint64_t handle, uint64_t session_id) {
+    pthread_mutex_lock(&g_v2_lock);
+    be_engine_v2_t *eng = lookup_v2_handle_locked(handle);
+    fn_be_v2_reset_session fn = g_v2_api.reset_session;
+    pthread_mutex_unlock(&g_v2_lock);
+
+    if (!eng) return BE_ERR_INVALID_ARG;
+    if (!fn) return BE_ERR_UNAVAILABLE;
+    return fn(eng, session_id);
+}
+
+int32_t be_metal_v2_submit_step(
+    uint64_t handle,
+    uint32_t ring_slot,
+    const be_batch_ragged_desc_v2_t *desc,
+    uint64_t *out_ticket
+) {
+    if (out_ticket) *out_ticket = 0ULL;
+    if (!desc || !out_ticket) return BE_ERR_INVALID_ARG;
+
+    pthread_mutex_lock(&g_v2_lock);
+    be_engine_v2_t *eng = lookup_v2_handle_locked(handle);
+    fn_be_v2_submit_step fn = g_v2_api.submit_step;
+    pthread_mutex_unlock(&g_v2_lock);
+
+    if (!eng) return BE_ERR_INVALID_ARG;
+    if (!fn) return BE_ERR_UNAVAILABLE;
+    return fn(eng, ring_slot, desc, out_ticket);
+}
+
+int32_t be_metal_v2_await_step(
+    uint64_t handle,
+    uint64_t ticket,
+    be_step_plan_v2_t *out_plan,
+    be_step_result_v2_t *out_result
+) {
+    if (out_plan) memset(out_plan, 0, sizeof(*out_plan));
+    if (out_result) memset(out_result, 0, sizeof(*out_result));
+    if (!out_plan || !out_result) return BE_ERR_INVALID_ARG;
+
+    pthread_mutex_lock(&g_v2_lock);
+    be_engine_v2_t *eng = lookup_v2_handle_locked(handle);
+    fn_be_v2_await_step fn = g_v2_api.await_step;
+    pthread_mutex_unlock(&g_v2_lock);
+
+    if (!eng) return BE_ERR_INVALID_ARG;
+    if (!fn) return BE_ERR_UNAVAILABLE;
+    return fn(eng, ticket, out_plan, out_result);
 }
