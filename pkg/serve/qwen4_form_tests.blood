@@ -1,0 +1,73 @@
+namespace bloodengine.serve
+
+/// The text Blood's server renders for one chat request, with the model type alone to go by.
+priv fn rendered_chat(arch: str, body: str) -> str {
+    let st = HttpServerState.new(HttpServerConfig { model_id: "local", model_arch: arch.clone() })
+    let r = dispatch_http_request(mut st, make_test_http_req(.Post, "/v1/chat/apply-template", body, [], true))
+    assert r.status == 200u16
+    std.json.Cursor.new(r.body).str_or("prompt", "") catch { std.json.Bad { .. } => "no prompt in the reply" }
+}
+
+// Expected texts: encoding_qwen4.py from the Qwen4-35B-A3B NVFP4 pack (Apache 2.0), the model's own encoder.
+test "qwen4 chats are rendered the way the model's own encoder does" {
+    // 1 plain, no setting given
+    assert rendered_chat("qwen4_moe", "{\"messages\":[{\"role\":\"user\",\"content\":\"What is 17 times 23?\"}]}")
+        == "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nWhat is 17 times 23?<|im_end|>\n<|im_start|>assistant\n<think>"
+    // 2 with system text
+    assert rendered_chat("qwen4_moe", "{\"messages\":[{\"role\":\"system\",\"content\":\"You are a short and polite helper.\"},{\"role\":\"user\",\"content\":\"What is 17 times 23?\"}]}")
+        == "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>system\nYou are a short and polite helper.<|im_end|>\n<|im_start|>user\nWhat is 17 times 23?<|im_end|>\n<|im_start|>assistant\n<think>"
+    // 3 thinking off
+    assert rendered_chat("qwen4_moe", "{\"messages\":[{\"role\":\"user\",\"content\":\"What is 17 times 23?\"}],\"enable_thinking\":false}")
+        == "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nWhat is 17 times 23?<|im_end|>\n<|im_start|>assistant\n<think></think>"
+    // 4 thinking low
+    assert rendered_chat("qwen4_moe", "{\"messages\":[{\"role\":\"user\",\"content\":\"What is 17 times 23?\"}],\"reasoning_effort\":\"low\"}")
+        == "<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n<|im_start|>user\nWhat is 17 times 23?<|im_end|>\n<|im_start|>assistant\n<think>"
+    // 5 thinking high (the default)
+    assert rendered_chat("qwen4_moe", "{\"messages\":[{\"role\":\"user\",\"content\":\"What is 17 times 23?\"}],\"reasoning_effort\":\"high\"}")
+        == "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nWhat is 17 times 23?<|im_end|>\n<|im_start|>assistant\n<think>"
+    // 6 thinking xhigh (the highest)
+    assert rendered_chat("qwen4_moe", "{\"messages\":[{\"role\":\"user\",\"content\":\"What is 17 times 23?\"}],\"reasoning_effort\":\"xhigh\"}")
+        == "<|im_start|>system\nReasoning effort is set to xhigh.<|im_end|>\n<|im_start|>user\nWhat is 17 times 23?<|im_end|>\n<|im_start|>assistant\n<think>"
+    // 7 two tools
+    assert rendered_chat("qwen4_moe", "{\"messages\":[{\"role\":\"user\",\"content\":\"What's the weather in Sydney?\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Weather for a city today.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\",\"description\":\"Name of the city\"},\"days\":{\"type\":\"integer\"}},\"required\":[\"city\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"add_numbers\",\"description\":\"Adds two numbers.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"number\"},\"b\":{\"type\":\"number\"}},\"required\":[\"a\",\"b\"]}}}]}")
+        == "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather for a city today.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"Name of the city\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"add_numbers\", \"description\": \"Adds two numbers.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"a\": {\"type\": \"number\"}, \"b\": {\"type\": \"number\"}}, \"required\": [\"a\", \"b\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nWhat's the weather in Sydney?<|im_end|>\n<|im_start|>assistant\n<think>"
+    // 8 tool call and its result, two tools
+    assert rendered_chat("qwen4_moe", "{\"messages\":[{\"role\":\"user\",\"content\":\"What's the weather in Sydney?\"},{\"role\":\"assistant\",\"reasoning_content\":\"I need the weather tool.\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\": \\\"Sydney\\\", \\\"days\\\": 1}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"call_1\",\"content\":\"{\\\"temp_c\\\": 24, \\\"sky\\\": \\\"clear\\\"}\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Weather for a city today.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\",\"description\":\"Name of the city\"},\"days\":{\"type\":\"integer\"}},\"required\":[\"city\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"add_numbers\",\"description\":\"Adds two numbers.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"number\"},\"b\":{\"type\":\"number\"}},\"required\":[\"a\",\"b\"]}}}]}")
+        == "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather for a city today.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"Name of the city\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"add_numbers\", \"description\": \"Adds two numbers.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"a\": {\"type\": \"number\"}, \"b\": {\"type\": \"number\"}}, \"required\": [\"a\", \"b\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nWhat's the weather in Sydney?<|im_end|>\n<|im_start|>assistant\n<think>I need the weather tool.</think><tool_call>\n<function=get_weather>\n<parameter=city>\nSydney\n</parameter>\n<parameter=days>\n1\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\n{\"temp_c\": 24, \"sky\": \"clear\"}\n<|im_end|>\n<|im_start|>assistant\n<think>"
+    // 9 three turns
+    assert rendered_chat("qwen4_moe", "{\"messages\":[{\"role\":\"user\",\"content\":\"Name a colour.\"},{\"role\":\"assistant\",\"reasoning_content\":\"Any colour will do.\",\"content\":\"Blue.\"},{\"role\":\"user\",\"content\":\"Another one.\"},{\"role\":\"assistant\",\"content\":\"Green.\"},{\"role\":\"user\",\"content\":\"Which was first?\"}]}")
+        == "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nName a colour.<|im_end|>\n<|im_start|>assistant\n<think>Any colour will do.</think>Blue.<|im_end|>\n<|im_start|>user\nAnother one.<|im_end|>\n<|im_start|>assistant\n<think></think>Green.<|im_end|>\n<|im_start|>user\nWhich was first?<|im_end|>\n<|im_start|>assistant\n<think>"
+    // 10 three turns, old thinking dropped
+    assert rendered_chat("qwen4_moe", "{\"messages\":[{\"role\":\"user\",\"content\":\"Name a colour.\"},{\"role\":\"assistant\",\"reasoning_content\":\"Any colour will do.\",\"content\":\"Blue.\"},{\"role\":\"user\",\"content\":\"Another one.\"},{\"role\":\"assistant\",\"content\":\"Green.\"},{\"role\":\"user\",\"content\":\"Which was first?\"}],\"preserve_thinking\":false}")
+        == "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nName a colour.<|im_end|>\n<|im_start|>assistant\n<think></think>Blue.<|im_end|>\n<|im_start|>user\nAnother one.<|im_end|>\n<|im_start|>assistant\n<think></think>Green.<|im_end|>\n<|im_start|>user\nWhich was first?<|im_end|>\n<|im_start|>assistant\n<think>"
+}
+
+test "qwen4 effort names it does not know go to the nearest one it does" {
+    assert rendered_chat("qwen4_moe", "{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"reasoning_effort\":\"none\"}")
+        == "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think></think>"
+    assert rendered_chat("qwen4_moe", "{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"reasoning_effort\":\"minimal\"}")
+        == "<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>"
+    assert rendered_chat("qwen4_moe", "{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"reasoning_effort\":\"medium\"}")
+        == "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>"
+    assert rendered_chat("qwen4_moe", "{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"reasoning_effort\":\"xhigh\"}")
+        == "<|im_start|>system\nReasoning effort is set to xhigh.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>"
+}
+
+test "qwen4 tool results follow the order of the calls, and a tool loop keeps its thinking" {
+    assert rendered_chat("qwen4_moe", "{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"},{\"role\":\"assistant\",\"reasoning_content\":\"Two calls.\",\"content\":\"\",\"tool_calls\":[{\"id\":\"a\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{\\\"x\\\":[1,2],\\\"s\\\":\\\"a, b\\\"}\"}},{\"id\":\"b\",\"type\":\"function\",\"function\":{\"name\":\"g\",\"arguments\":\"{}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"b\",\"content\":\"B\"},{\"role\":\"tool\",\"tool_call_id\":\"a\",\"content\":\"A\"}]}")
+        == "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>Two calls.</think><tool_call>\n<function=f>\n<parameter=x>\n[1, 2]\n</parameter>\n<parameter=s>\na, b\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=g>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nA\n<|im_end|>\n<|im_start|>tool\nB\n<|im_end|>\n<|im_start|>assistant\n<think>"
+    assert rendered_chat("qwen4_moe", "{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"},{\"role\":\"assistant\",\"reasoning_content\":\"Two calls.\",\"content\":\"\",\"tool_calls\":[{\"id\":\"a\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{\\\"x\\\":[1,2],\\\"s\\\":\\\"a, b\\\"}\"}},{\"id\":\"b\",\"type\":\"function\",\"function\":{\"name\":\"g\",\"arguments\":\"{}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"b\",\"content\":\"B\"},{\"role\":\"tool\",\"tool_call_id\":\"a\",\"content\":\"A\"}],\"preserve_thinking\":false}")
+        == "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>Two calls.</think><tool_call>\n<function=f>\n<parameter=x>\n[1, 2]\n</parameter>\n<parameter=s>\na, b\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=g>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nA\n<|im_end|>\n<|im_start|>tool\nB\n<|im_end|>\n<|im_start|>assistant\n<think>"
+    // Escapes in a tool list are written out again the way the encoder does it.
+    assert rendered_chat("qwen4_moe", "{\"messages\": [{\"role\": \"user\", \"content\": \"Hi\"}], \"tools\": [{\"type\": \"function\", \"function\": {\"name\": \"f\", \"parameters\": {\"type\": \"object\", \"properties\": {\"caf\\u00e9\": {\"type\": \"string\", \"enum\": [\"a:b\", \"c,\\\"d\\\"\\n\"], \"default\": []}}}}}]}")
+        == "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"f\", \"parameters\": {\"type\": \"object\", \"properties\": {\"café\": {\"type\": \"string\", \"enum\": [\"a:b\", \"c,\\\"d\\\"\\n\"], \"default\": []}}}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>"
+}
+
+test "other chatml models keep their form" {
+    assert detect_chat_template_family("qwen3_moe", "Qwen4-style-tune") == .ChatMlQwen
+    assert detect_chat_template_family("", "Qwen4-35B-A3B") == .Qwen4
+    assert detect_chat_template_family_with_template("qwen3", "x", "<|im_start|>system\nReasoning effort is set to ") == .Qwen4
+    assert detect_chat_template_family_with_template("qwen4_moe", "x", "<|im_start|>") == .ChatMlQwen
+    assert rendered_chat("qwen3", "{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"enable_thinking\":false}")
+        == "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n"
+}

@@ -4,6 +4,7 @@ namespace bloodengine.serve
 @derive(Copy, Eq, Show)
 pub enum ChatTemplateFamily {
     ChatMlQwen,
+    Qwen4,
     Llama3,
     DeepSeekV4,
     DeepSeekV3Chat,
@@ -103,6 +104,8 @@ pub fn detect_chat_template_family(arch: str, model_id: str) -> ChatTemplateFami
     }
     if a.contains("minicpm") || m.contains("minicpm") { return .MiniCpm }
     if a.contains("llama") || m.contains("llama-3") || m.contains("llama3") { return .Llama3 }
+    // The model's own type decides before its name: a Qwen3 model may carry "qwen4" in its name.
+    if a.contains("qwen4") || (!a.contains("qwen") && (m.contains("qwen4") || m.contains("qwen-4"))) { return .Qwen4 }
     .ChatMlQwen
 }
 
@@ -146,6 +149,7 @@ pub fn detect_chat_template_family_with_template(
             if by_arch == .MiniMaxM3 || by_arch == .Lfm23 || by_arch == .MiniCpmO || by_arch == .MiMo || by_arch == .MiniCpm {
                 return by_arch
             }
+            if chat_template.contains("Reasoning effort is set to") { return .Qwen4 }
             return .ChatMlQwen
         }
     }
@@ -369,6 +373,58 @@ pub fn fold_strict_alternation_messages(
             content: pending_sys,
         })
     }
+    if family == .Qwen4 { return order_tool_results_by_call(out) }
+    out
+}
+
+/// Qwen4's form puts the results of one assistant turn in the order of its calls. Results with an unknown or
+/// missing id, or with media, keep the order they came in.
+priv fn order_tool_results_by_call(messages: [ChatMessage]) -> Vec<ChatMessage> {
+    let out: Vec<ChatMessage> = Vec.with_capacity(messages.len())
+    let call_ids: Vec<str> = []
+    let i: u64 = 0u64
+    while i < messages.len() {
+        if messages[i].role != "tool" {
+            if messages[i].role == "assistant" {
+                call_ids = []
+                for tc in messages[i].tool_calls {
+                    if !tc.id.is_empty() { call_ids.push(tc.id.clone()) }
+                }
+            }
+            out.push(messages[i].clone())
+            i += 1u64
+            continue
+        }
+        let end = i
+        let known = true
+        while end < messages.len() && messages[end].role == "tool" {
+            if messages[end].tool_call_id.is_empty() || !call_ids.contains(messages[end].tool_call_id)
+                || count_parts_media(messages[end].parts) > 0u32
+            {
+                known = false
+            }
+            end += 1u64
+        }
+        if known {
+            let seen: Vec<str> = []
+            for id in call_ids {
+                if seen.contains(id) { continue }
+                seen.push(id.clone())
+                let k = i
+                while k < end {
+                    if messages[k].tool_call_id == id { out.push(messages[k].clone()) }
+                    k += 1u64
+                }
+            }
+        } else {
+            let k = i
+            while k < end {
+                out.push(messages[k].clone())
+                k += 1u64
+            }
+        }
+        i = end
+    }
     out
 }
 
@@ -457,6 +513,74 @@ pub fn serialize_tools_preserving_order(tools: [ToolDefSpec]) -> str {
     out
 }
 
+/// JSON the way Python's `json.dumps(x, ensure_ascii=False)` writes it, with `, ` and `: ` between the parts.
+/// Qwen4 was trained on tool lists and arguments in this spelling.
+priv fn python_spaced_json(raw_json: str) -> str {
+    let raw: [u8] = raw_json
+    let buf = std.bytes.Bytes.with_capacity(raw.len() + raw.len() / 8u64 + 8u64)
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw[i]
+        if b == 34u8 {
+            let start = i
+            let escaped = false
+            i += 1u64
+            while i < raw.len() && raw[i] != 34u8 {
+                if raw[i] == 92u8 {
+                    escaped = true
+                    i += 1u64
+                }
+                i += 1u64
+            }
+            i = if i < raw.len() { i + 1u64 } else { raw.len() }
+            let word = raw[start..i]
+            if escaped && (try std.json.Cursor.new(word).as_str()) is .Ok(text) {
+                push_json_escaped_bytes(mut buf, NibbleStopLut.for_json_escape(), std.bytes.of_str(text))
+            } else {
+                buf.push_bytes(word)
+            }
+            continue
+        }
+        if b == 44u8 {
+            buf.push_str(", ")
+        } else if b == 58u8 {
+            buf.push_str(": ")
+        } else if b != 32u8 && b != 9u8 && b != 10u8 && b != 13u8 {
+            buf.push_byte(b)
+        }
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+/// Qwen4 lists one tool per line, not as one JSON array.
+priv fn serialize_tools_for_family(family: ChatTemplateFamily, tools: [ToolDefSpec]) -> str {
+    if family != .Qwen4 { return serialize_tools_preserving_order(tools) }
+    let out = ""
+    let i: u64 = 0u64
+    while i < tools.len() {
+        let one = ""
+        if tools[i].raw_parameters_json.is_empty() {
+            let list = serialize_tools_preserving_order(tools[i..i + 1u64])
+            one.push(list[1u64..list.len() - 1u64])
+        } else {
+            one.push("{\"type\":\"function\",\"function\":{\"name\":")
+            push_escaped_json_str(mut one, tools[i].name)
+            if !tools[i].description.is_empty() {
+                one.push(",\"description\":")
+                push_escaped_json_str(mut one, tools[i].description)
+            }
+            one.push(",\"parameters\":")
+            one.push(tools[i].raw_parameters_json)
+            one.push("}}")
+        }
+        out.push(python_spaced_json(one))
+        out.push("\n")
+        i += 1u64
+    }
+    out
+}
+
 priv fn render_message_body(msg: ChatMessage, family: ChatTemplateFamily) -> str {
     if msg.parts.is_empty() {
         return msg.content.clone()
@@ -465,13 +589,13 @@ priv fn render_message_body(msg: ChatMessage, family: ChatTemplateFamily) -> str
     for pt in msg.parts {
         match pt {
             .Text { text } => {
-                if !out.is_empty() { out.push("\n") }
+                if !out.is_empty() && family != .Qwen4 { out.push("\n") }
                 out.push(text)
             },
             .Image { url: _, detail: _ } => {
                 match family {
                     .Gemma34 | .Gemma3 => { out.push("<start_of_image>") },
-                    .ChatMlQwen => { out.push("<|vision_start|><|image_pad|><|vision_end|>") },
+                    .ChatMlQwen | .Qwen4 => { out.push("<|vision_start|><|image_pad|><|vision_end|>") },
                     .Mistral5 => { out.push("[IMG]") },
                     _ => { out.push("<image>") },
                 }
@@ -479,6 +603,7 @@ priv fn render_message_body(msg: ChatMessage, family: ChatTemplateFamily) -> str
             .Audio { url: _ } => {
                 match family {
                     .Gemma34 | .Gemma3 => { out.push("<start_of_audio>") },
+                    .Qwen4 => { out.push("<|audio_start|><|audio_pad|><|audio_end|>") },
                     _ => { out.push("<audio>") },
                 }
             },
@@ -486,7 +611,7 @@ priv fn render_message_body(msg: ChatMessage, family: ChatTemplateFamily) -> str
                 match family {
                     .Gemma34 => { out.push("<|video|>") },
                     .Gemma3 => { out.push("<start_of_video>") },
-                    .ChatMlQwen => { out.push("<|vision_start|><|video_pad|><|vision_end|>") },
+                    .ChatMlQwen | .Qwen4 => { out.push("<|vision_start|><|video_pad|><|vision_end|>") },
                     .MiniCpmO => { out.push("(<video>./</video>)") },
                     _ => { out.push("<video>") },
                 }
@@ -556,6 +681,17 @@ priv fn glm5_reasoning_effort_label(opts: ChatRenderOptions) -> str {
         .None | .Low => "Low",
         .Medium | .High => "High",
         .XHigh => "Max",
+    }
+}
+
+/// Qwen4 knows off, low, high (its default) and xhigh. It has no medium.
+priv fn qwen4_reasoning_effort_label(opts: ChatRenderOptions) -> str {
+    if !opts.enable_thinking || opts.utility_task { return "off" }
+    match opts.reasoning_effort {
+        .None => "off",
+        .Low => "low",
+        .Medium | .High => "high",
+        .XHigh => "xhigh",
     }
 }
 
@@ -708,6 +844,19 @@ priv fn render_preamble(
                 append_tool_choice_directive_if_any(mut out, dir)
                 out.push("<|end_message|>")
             }
+        },
+        .Qwen4 => {
+            // This turn is always there. The user's own system text follows as a turn of its own.
+            out.push("<|im_start|>system\nReasoning effort is set to ")
+            out.push(qwen4_reasoning_effort_label(opts))
+            out.push(".")
+            if !tools_json.is_empty() {
+                out.push("\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n")
+                out.push(tools_json)
+                out.push("</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>")
+            }
+            append_tool_choice_directive_if_any(mut out, dir)
+            out.push("<|im_end|>\n")
         },
         .ChatMlQwen | .MiniMaxM3 | .MiniCpmO | .MiMo | .MiniCpm => {
             if !tools_json.is_empty() || !dir.is_empty() {
@@ -989,6 +1138,34 @@ priv fn render_single_turn(
     }
     let out = ""
     match family {
+        .Qwen4 => {
+            out.push("<|im_start|>")
+            out.push(msg.role)
+            out.push("\n")
+            if msg.role == "assistant" {
+                out.push("<think>")
+                out.push(think_text.trim())
+                out.push("</think>")
+                out.push(body.trim())
+                for tc in msg.tool_calls {
+                    out.push("<tool_call>\n<function=")
+                    out.push(tc.name)
+                    out.push(">\n")
+                    for (k, is_text, val) in extract_tool_args_fields_ordered(tc.arguments_json, tc.argument_order) {
+                        out.push("<parameter=")
+                        out.push(k)
+                        out.push(">\n")
+                        out.push(if is_text { val } else { python_spaced_json(val) })
+                        out.push("\n</parameter>\n")
+                    }
+                    out.push("</function>\n</tool_call>")
+                }
+            } else {
+                out.push(body)
+                if msg.role == "tool" { out.push("\n") }
+            }
+            out.push("<|im_end|>\n")
+        },
         .ChatMlQwen | .MiMo => {
             if msg.role == "tool" {
                 out.push("<|im_start|>user\n<tool_response>\n")
@@ -1661,6 +1838,12 @@ priv fn render_generation_suffix(family: ChatTemplateFamily, opts: ChatRenderOpt
     }
     let eff_think = opts.enable_thinking && !opts.utility_task && opts.reasoning_effort != .None
     match family {
+        .Qwen4 => {
+            let base = "<|im_start|>assistant\n"
+            let strip_off = base.len().to_u32()
+            base.push(if eff_think { "<think>" } else { "<think></think>" })
+            (base, strip_off)
+        },
         .ChatMlQwen | .MiniCpmO | .MiMo | .MiniCpm => {
             let base = "<|im_start|>assistant\n"
             let strip_off = base.len().to_u32()
@@ -1929,7 +2112,7 @@ priv fn digest_turn_into(
     }
 }
 
-priv fn compute_keep_thinking_flags(folded: [ChatMessage], eff_opts: ChatRenderOptions) -> Vec<bool> {
+priv fn compute_keep_thinking_flags(family: ChatTemplateFamily, folded: [ChatMessage], eff_opts: ChatRenderOptions) -> Vec<bool> {
     let total_turns = folded.len()
     let keep_flags: Vec<bool> = Vec.filled(total_turns, false)
     if eff_opts.preserve_thinking {
@@ -1939,6 +2122,13 @@ priv fn compute_keep_thinking_flags(folded: [ChatMessage], eff_opts: ChatRenderO
                 keep_flags[idx] = true
             }
             idx += 1u64
+        }
+    } else if family == .Qwen4 {
+        // Thinking since the last user turn stays, so a tool loop keeps its own train of thought.
+        let idx = total_turns
+        while idx > 0u64 && folded[idx - 1u64].role != "user" {
+            idx -= 1u64
+            keep_flags[idx] = folded[idx].role == "assistant"
         }
     } else if eff_opts.drop_thinking_with_context_count > 0u32 {
         let rem = eff_opts.drop_thinking_with_context_count
@@ -1969,9 +2159,9 @@ pub fn render_completed_conversation_prefix(
         opts
     }
     let folded = fold_strict_alternation_messages(family, messages)
-    let tools_json = serialize_tools_preserving_order(tools)
+    let tools_json = serialize_tools_for_family(family, tools)
     let out = render_preamble(family, tools_json, eff_opts)
-    let keep_flags = compute_keep_thinking_flags(folded, eff_opts)
+    let keep_flags = compute_keep_thinking_flags(family, folded, eff_opts)
     let i: u64 = 0u64
     while i < folded.len() {
         out.push(render_single_turn(family, folded[i], keep_flags[i]))
@@ -1996,11 +2186,11 @@ pub fn RenderMemoCache.render_incremental(
         opts
     }
     let folded = fold_strict_alternation_messages(family, messages)
-    let tools_json = serialize_tools_preserving_order(tools)
+    let tools_json = serialize_tools_for_family(family, tools)
     let preamble = render_preamble(family, tools_json, eff_opts)
 
     let total_turns = folded.len()
-    let keep_flags = compute_keep_thinking_flags(folded, eff_opts)
+    let keep_flags = compute_keep_thinking_flags(family, folded, eff_opts)
 
     // Compute cumulative per-turn SHA-256 & FNV-1a digests
     let sha = std.crypto.Sha256.new()
@@ -2308,7 +2498,8 @@ pub struct ReasoningEffortPolicy {
 /// - `hunyuan`: key `"reasoning_effort"`, efforts `["low", "medium", "high"]`, default `"medium"`, `supports_disabling: true`, `off_effort: "no_think"`
 /// - `gpt_oss` / `harmony`: key `"reasoning_effort"`, efforts `["low", "medium", "high"]`, default `"medium"`, `supports_disabling: false`
 /// - `mistral5`: key `"reasoning_effort"`, efforts `["low", "medium", "high"]`, default `"medium"`, `supports_disabling: false`
-/// - `qwen4` / `qwen3`: key `"enable_thinking"`, efforts `["none", "low", "medium", "high"]`, default `"medium"`, `supports_disabling: true`
+/// - `qwen4`: key `"reasoning_effort"`, efforts `["low", "high", "xhigh"]`, default `"high"`, `supports_disabling: true`, `off_effort: "off"`
+/// - `qwen3`: key `"enable_thinking"`, efforts `["none", "low", "medium", "high"]`, default `"medium"`, `supports_disabling: true`
 /// - `bailing` / `ling3`: key `"enable_thinking"`, efforts `["none", "medium"]`, default `"medium"`, `supports_disabling: true`
 pub fn reasoning_effort_policy_for_model(arch: str, model_id: str) -> Option<ReasoningEffortPolicy> {
     if is_explicitly_non_reasoning_model(arch, model_id) {
@@ -2392,6 +2583,16 @@ pub fn reasoning_effort_policy_for_model(arch: str, model_id: str) -> Option<Rea
             default_effort: "medium",
             supports_disabling: true,
             off_effort: "none",
+        })
+    }
+    if detect_chat_template_family(arch, model_id) == .Qwen4 {
+        return .Some(ReasoningEffortPolicy {
+            family_name: "qwen4",
+            template_key: "reasoning_effort",
+            supported_efforts: ["low", "high", "xhigh"],
+            default_effort: "high",
+            supports_disabling: true,
+            off_effort: "off",
         })
     }
     if a.contains("qwen3") || a.contains("qwen4") || m.contains("qwen3") || m.contains("qwen-3") || m.contains("qwen4") || m.contains("qwq") {
