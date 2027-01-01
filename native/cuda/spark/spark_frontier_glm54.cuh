@@ -3909,6 +3909,7 @@ struct Glm54Runtime {
             cudaMemcpyAsync(h_df2_out_pin, d_df2_out_ids, static_cast<size_t>(d1) * sizeof(int32_t),
                             cudaMemcpyDeviceToHost, e->stream);
             cudaStreamSynchronize(e->stream);
+            if (!check_roce_synced(e, "glm54_df2_propose_sync")) return false;
             out_draft.assign(h_df2_out_pin, h_df2_out_pin + d1);
             return !out_draft.empty();
         }
@@ -3931,6 +3932,7 @@ struct Glm54Runtime {
         cudaMemcpyAsync(h_df2_out_pin, d_df2_out_chain, static_cast<size_t>(tot_d) * sizeof(int32_t),
                         cudaMemcpyDeviceToHost, e->stream);
         cudaStreamSynchronize(e->stream);
+        if (!check_roce_synced(e, "glm54_df2_propose2_sync")) return false;
         out_draft.assign(h_df2_out_pin, h_df2_out_pin + tot_d);
         return !out_draft.empty();
     }
@@ -3964,6 +3966,7 @@ struct Glm54Runtime {
         cudaMemcpyAsync(h_pin + 1, e->d_argmax, static_cast<size_t>(W) * sizeof(int32_t),
                         cudaMemcpyDeviceToHost, e->stream);
         cudaStreamSynchronize(e->stream);
+        if (!check_roce_synced(e, "glm54_verify_sync")) return false;
 
         uint32_t acc = 0u;
         int32_t bonus = h_pin[1];

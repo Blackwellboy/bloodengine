@@ -7129,6 +7129,7 @@ struct Hy41Runtime {
             }
             cudaStreamSynchronize(e->stream);
             e->prof_flush_synced();
+            if (!check_roce_synced(e, "hy41_dfly_propose_sync")) return false;
 
             uint32_t take_k = W;
             if (run_conf) {
@@ -7257,6 +7258,7 @@ struct Hy41Runtime {
             cudaMemcpyAsync(&picked, e->d_argmax, sizeof(int32_t), cudaMemcpyDeviceToHost, e->stream);
             if (dfly.has_conf) cudaMemcpyAsync(&conf_p, dfly.d_conf_p, sizeof(float), cudaMemcpyDeviceToHost, e->stream);
             cudaStreamSynchronize(e->stream);
+            if (!check_roce_synced(e, "hy41_dfly_lc_sync")) return false;
             out_draft.push_back(picked);
             prev_tok = picked;
             if (dfly.has_conf && dfly.conf_thresh > 0.0f && conf_p < dfly.conf_thresh) break;

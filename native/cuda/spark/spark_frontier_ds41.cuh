@@ -8918,6 +8918,7 @@ struct Ds41Runtime {
                             cudaMemcpyDeviceToHost, e->stream);
         }
         cudaStreamSynchronize(e->stream);
+        if (!check_roce_synced(e, "ds41_dspark_propose_sync")) return false;
 
         out_draft.reserve(n_slots);
         for (uint32_t s = 0u; s < n_slots; ++s) {
@@ -9061,6 +9062,7 @@ struct Ds41Runtime {
         cudaMemcpyAsync(preds, e->d_argmax, static_cast<size_t>(W) * sizeof(int32_t),
                         cudaMemcpyDeviceToHost, e->stream);
         cudaStreamSynchronize(e->stream);
+        if (!check_roce_synced(e, "ds41_dspark_verify_sync")) return false;
 
         /* 4. Exact greedy acceptance check */
         uint32_t acc = 0u;
@@ -9212,6 +9214,7 @@ struct Ds41Runtime {
             return true;
         }
         e->prof_mark(be_engine::PB_NONE);
+        if (!check_roce_synced(e, "ds41_dspark_propose_check")) return false;
 
         /* Clean 1-token AR fallback when K == 0 or near context/max_tokens boundary */
         auto t1 = std::chrono::steady_clock::now();
@@ -9222,6 +9225,7 @@ struct Ds41Runtime {
         int32_t nxt = 0;
         cudaMemcpyAsync(&nxt, e->d_argmax, sizeof(int32_t), cudaMemcpyDeviceToHost, e->stream);
         cudaStreamSynchronize(e->stream);
+        if (!check_roce_synced(e, "ds41_dspark_ar_sync")) return false;
         const float ar_ms = static_cast<float>(
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count());
         dspark_commit_taps(e, pos, 1u);

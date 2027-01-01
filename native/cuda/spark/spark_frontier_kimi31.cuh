@@ -4502,6 +4502,7 @@ struct Kimi31Runtime {
         int32_t* h_out = &h_k31_pin[16];
         cudaMemcpyAsync(h_out, d_df2_out_ids, static_cast<size_t>(n_pred) * sizeof(int32_t), cudaMemcpyDeviceToHost, e->stream);
         cudaStreamSynchronize(e->stream);
+        if (!check_roce_synced(e, "k31_df2_propose_sync")) return false;
         out_draft.insert(out_draft.end(), h_out, h_out + n_pred);
         k31_invalidate_fp8_x(e);
         return true;
