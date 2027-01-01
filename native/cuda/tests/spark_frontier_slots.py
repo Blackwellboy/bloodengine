@@ -1,0 +1,161 @@
+"""Exercise the Spark slot API with a CPU stand-in for a stateful model."""
+import json
+from pathlib import Path
+import subprocess
+from tempfile import TemporaryDirectory
+
+from host_loader import build_loader, dense, forward_source, shard
+
+
+def stateful(source):
+    # Keep model selection, the forward dispatcher and all slot entry points.
+    # A frontier runtime owns its recurrence, including across prefill chunks.
+    source = source.replace("template <class... A> bool load(A&&...) { return false; }", r"""
+    template<class E, class... A> bool load(E* e, A&&...) {
+        e->info.hidden_size = e->info.head_dim = e->inter_loc = 32;
+        e->info.num_kv_heads = e->info.num_q_heads = e->kv_heads_loc = e->q_heads_loc = 1;
+        e->info.vocab_size = 137;
+        return true;
+    }""")
+    q = source.index("struct Qwen4Runtime {")
+    end = source.index("};", q)
+    runtime = source[q:end].replace("template <class... A> bool forward_rows(A&&...) { return false; }", r"""
+    unsigned state = 0;
+    template<class E> bool forward_rows(E* e, const int32_t* ids, const int32_t*, unsigned n,
+                                       unsigned pos, const int32_t*, bool logits) {
+        for (unsigned i = 0; i < n; ++i) state = (state * 3 + ids[i] + pos + i) % 137;
+        if (logits) e->d_argmax[0] = state;
+        return true;
+    }""")
+    runtime = runtime.replace("void reset_state(A&&...) {}", "void reset_state(A&&...) { state = 0; }")
+    runtime = runtime.replace("bool has_native_spec() const { return false; }",
+                              "bool has_native_spec() const { return true; }")
+    runtime = runtime.replace("template <class... A> bool generate_mtp_spec(A&&...) { return false; }", r"""
+    template<class E> bool generate_mtp_spec(E* e, int32_t tok, unsigned pos,
+                                            int32_t* out, unsigned& n, bool& accepted) {
+        forward_rows(e, &tok, nullptr, 1, pos, nullptr, true);
+        out[0] = e->d_argmax[0];
+        n = 1;
+        accepted = false;
+        return true;
+    }""")
+    return source[:q] + runtime + source[end:]
+
+
+CHECK = r"""
+    const unsigned slots = be_engine_max_batch_slots(e);
+    // The limit is reported, the requested option stays as the caller set it.
+    assert(e->opts.max_batch_size == opts.max_batch_size);
+    printf("slots %u\n", slots);
+    if (e->frontier_kind == 1) {
+        using IDs = std::vector<int32_t>;
+        IDs prompts[] = {IDs(17, 3), IDs(137, 5), IDs(317, 7), IDs(4097, 9)};
+        IDs words[4];
+        auto start = [&](unsigned b, unsigned user) {
+            const IDs& p = prompts[user];
+            int32_t first;
+            double ms;
+            uint64_t bytes;
+            assert(be_engine_reset_slot_state(e, b) == BE_OK);
+            assert(be_engine_prefill_sampled_slot(e, b, p.data(), p.size(), 0, 1, 0, p.data(), p.size(),
+                                                  nullptr, &first, &ms, &bytes) == BE_OK);
+            words[user].push_back(first);
+        };
+        auto step = [&](unsigned b, unsigned user) {
+            auto& w = words[user];
+            unsigned n, drafted, accepted;
+            int32_t out[16];
+            assert(be_engine_decode_sampled_slot(e, b, w.back(), prompts[user].size() + w.size() - 1,
+                1, 8, nullptr, nullptr, 0, out, &n, &drafted, &accepted) == BE_OK && n == 1);
+            w.push_back(out[0]);
+        };
+
+        // Run each prompt on its own fresh engine for the reference.
+        if (opts.max_batch_size == 1) {
+            unsigned u = atoi(argv[3]);
+            start(0, u);
+            while (words[u].size() < 64) step(0, u);
+        } else {
+            // Admit up to the advertised limit. Repeat with the second
+            // user leaving early and a fourth taking the next free slot.
+            const bool cancel = argc == 4;
+            const unsigned users = cancel ? 4 : 3;
+            assert(slots == 1 || slots == 3);
+            unsigned active[3] = {}, next = 0;
+            for (unsigned b = 0; b < slots; ++b) {
+                active[b] = next++;
+                start(b, active[b]);
+            }
+            if (slots == 1) {
+                // A caller ignoring the limit must not reset or advance slot zero.
+                int32_t id = 3, out[16];
+                unsigned n = 1;
+                assert(be_engine_reset_slot_state(e, 1) == BE_ERR_INVALID_ARG);
+                assert(be_engine_prefill_sampled_slot(e, 1, &id, 1, 0, 1, 0, &id, 1,
+                    nullptr, out, nullptr, nullptr) == BE_ERR_INVALID_ARG);
+                assert(be_engine_decode_sampled_slot(e, 2, id, 1, 1, 8, nullptr, nullptr, 0,
+                    out, &n, nullptr, nullptr) == BE_ERR_INVALID_ARG && n == 0);
+                be_spark_batch_slot_req_t r{};
+                r.slot_idx = 1; r.token_count = 1; r.tokens = &id;
+                assert(be_engine_step_multi_slot_async(e, &r, 1, nullptr, out, nullptr) == BE_ERR_INVALID_ARG);
+            }
+            unsigned finished = 0;
+            while (finished < users) {
+                for (unsigned b = 0; b < slots; ++b) {
+                    unsigned u = active[b];
+                    if (u == users) continue;
+                    step(b, u);
+                    if (words[u].size() == (cancel && u == 1 ? 4u : 64u)) {
+                        ++finished;
+                        active[b] = next;
+                        if (next < users) start(b, next++);
+                    }
+                }
+            }
+        }
+        for (auto& row : words) {
+            if (row.empty()) continue;
+            for (int32_t t : row) printf("%d ", t);
+            puts("");
+        }
+    }
+"""
+
+
+with TemporaryDirectory() as directory:
+    tmp = Path(directory)
+    build_loader(tmp, CHECK, extra=forward_source(), instrument=stateful, setup="""
+    opts.max_batch_size = atoi(argv[2]);
+    opts.max_seq_len = 8192;
+    """)
+    cfg, weights = dense()
+    shard(tmp / "model.safetensors", weights)
+
+    def run(model, batch, *args):
+        cfg["model_type"] = model
+        (tmp / "config.json").write_text(json.dumps(cfg))
+        r = subprocess.run([tmp / "loader", tmp, str(batch), *args], capture_output=True, text=True)
+        assert r.returncode == 0, (model, r.returncode, r.stderr)
+        return r.stdout.splitlines(), r.stderr
+
+    solo = []
+    for u in range(4):
+        lines, log = run("qwen4_moe", 1, str(u))
+        assert lines[0] == "slots 1" and "one slot" not in log
+        solo.append(lines[1].split())
+        assert len(solo[-1]) == 64
+
+    for args in ((), ("cancel",)):
+        group, warning = run("qwen4_moe", 3, *args)
+        assert len(group) == (5 if args else 4)
+        for u, row in enumerate(group[1:]):
+            want, got = solo[u][:4 if args and u == 1 else 64], row.split()
+            assert len(want) == len(got)
+            for j, pair in enumerate(zip(want, got)):
+                assert pair[0] == pair[1], (u + 1, j + 1, pair)
+        assert group[0] == "slots 1" and "one slot" in warning
+
+    for model in ("hy_v4_flash", "bailing_moe_v3", "deepseek_v41", "glm_loop", "kimi_k31", "mistral5"):
+        assert run(model, 3)[0] == ["slots 1"], model
+    for model in ("llama", "muse_glimmer"):
+        assert run(model, 3)[0] == ["slots 3"], model
