@@ -36,6 +36,22 @@ priv fn w27g_recv_nb(fd: std.os.Fd, mut acc: std.bytes.Bytes) -> bool needs { st
     got_any
 }
 
+priv fn w27g_recv_all_closed(fd: std.os.Fd) -> str needs { std.sys.Net } {
+    let acc = std.bytes.Bytes.with_capacity(4096u64)
+    let tmp = std.bytes.Bytes.with_capacity(4096u64)
+    let deadline = std.perf.now_ns() + 10_000_000_000u64
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    while std.perf.now_ns() < deadline {
+        tmp.clear()
+        match try std.sys.Net.recv_upto(fd, mut tmp, 4096u64) {
+            .Ok(0u64) => { break },
+            .Ok(_) => { acc.push_bytes(tmp.view_of()) },
+            .Err(_) => {},
+        }
+    }
+    std.text.from_utf8_lossy(acc.view_of())
+}
+
 test "wave27g_bug1_qwen3_thinking_strip_saves_prompt_and_hits_strip_prefix" {
     // 1a. Qwen3 with enable_thinking: true -> compute_post_reply_save_key returns "" because
     //     <think>\n is stripped in history, YET SavePrefixSsd MUST still save under full_prompt_key_hex,
@@ -965,10 +981,7 @@ test "wave27g_single_tcp_stream_parity_for_bugs_1_2_3_5" {
                     .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
                 }
             } catch { e => { std.sys.Net.close_quiet(move c2); std.sys.Net.close_quiet(move listener); fail e } }
-            let _ = try std.sys.Net.set_nonblocking(c2, true)
-            let rx2 = std.bytes.Bytes.with_capacity(4096u64)
-            let _ = w27g_recv_nb(c2, mut rx2)
-            skip_wire = std.text.from_utf8_lossy(rx2.view_of())
+            skip_wire = w27g_recv_all_closed(c2)
             std.sys.Net.close_quiet(move c2)
             assert st.prefix_cache_hits == hits_before_skip
 
@@ -991,10 +1004,7 @@ test "wave27g_single_tcp_stream_parity_for_bugs_1_2_3_5" {
                     .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
                 }
             } catch { e => { std.sys.Net.close_quiet(move c3); std.sys.Net.close_quiet(move listener); fail e } }
-            let _ = try std.sys.Net.set_nonblocking(c3, true)
-            let rx3 = std.bytes.Bytes.with_capacity(4096u64)
-            let _ = w27g_recv_nb(c3, mut rx3)
-            bud_wire = std.text.from_utf8_lossy(rx3.view_of())
+            bud_wire = w27g_recv_all_closed(c3)
             std.sys.Net.close_quiet(move c3)
 
             // (d) Single-TCP streaming `/v1/responses` with `previous_response_id` -> includes field on `response.completed`!
@@ -1016,10 +1026,7 @@ test "wave27g_single_tcp_stream_parity_for_bugs_1_2_3_5" {
                     .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
                 }
             } catch { e => { std.sys.Net.close_quiet(move c4); std.sys.Net.close_quiet(move listener); fail e } }
-            let _ = try std.sys.Net.set_nonblocking(c4, true)
-            let rx4 = std.bytes.Bytes.with_capacity(4096u64)
-            let _ = w27g_recv_nb(c4, mut rx4)
-            resp_wire = std.text.from_utf8_lossy(rx4.view_of())
+            resp_wire = w27g_recv_all_closed(c4)
             std.sys.Net.close_quiet(move c4)
 
             std.sys.Net.close_quiet(move listener)
