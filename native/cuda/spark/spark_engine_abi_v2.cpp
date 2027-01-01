@@ -709,6 +709,7 @@ struct be_engine_v2_s {
     bool prefix_cache_enabled = true;
     bool has_verified_pool = false;
     bool is_recurrent_arch = false;
+    bool is_qwen4 = false;
 
     uint64_t lru_clock = 1ULL;
     std::array<uint64_t, kSparkMaxBatchV2> slot_owners{};
@@ -1271,7 +1272,10 @@ static int32_t decode_session_locked(
             /* 2. Refill burst via native SpecDec (or CUDA-graphed M=1 AR) with 4-byte GPU argmax. */
             const uint32_t ctx_rem = engine->max_seq_len - rec.emitted_pos;
             const uint32_t use_spec = (engine->spec_enabled && rec.greedy_session_ready) ? 1u : 0u;
-            const uint32_t req_burst = use_spec ? std::min<uint32_t>(kSparkMaxSpecBurst, ctx_rem) : 1u;
+            // Qwen4 saves at emitted_pos. Its live recurrent state cannot
+            // rewind an unconsumed second row when the reply ends here.
+            const bool single_q4 = engine->is_qwen4 && max_out_tokens == 1u;
+            const uint32_t req_burst = use_spec && !single_q4 ? std::min<uint32_t>(kSparkMaxSpecBurst, ctx_rem) : 1u;
 
             int32_t step_toks[kSparkBurstBufCap]{};
             uint32_t step_count = 0u;
@@ -1626,6 +1630,7 @@ int32_t be_engine_v2_create_configured(
     st->spec_enabled = (cfg->spec_mode != BE_SPEC_MODE_OFF);
     st->has_verified_pool = (be_engine_has_verified_prefix_pool(st->eng) != 0u);
     st->is_recurrent_arch = is_recurrent_arch_name(st->info.arch_name);
+    st->is_qwen4 = std::strstr(st->info.arch_name, "qwen4") != nullptr;
 
     *out_engine = st.release();
     return BE_OK;
@@ -2550,6 +2555,10 @@ int32_t be_engine_v2_save_prefix_tokens_ssd(
     }
 
     SessionRecord &rec = sit->second;
+    if (engine->is_qwen4 && token_count != rec.emitted_pos) {
+        if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+        return BE_ERR_INVALID_ARG;
+    }
     const uint32_t save_pos = std::min<uint32_t>(token_count, rec.emitted_pos);
     const uint32_t base_hit = (rec.prefix_hit_tokens < save_pos) ? rec.prefix_hit_tokens : 0u;
 

@@ -71,6 +71,7 @@ struct be_engine {
     float* d_norm = nullptr;
     bool prof_in_verify = false;
     bool roce_fault = false;
+    bool is_eos(int32_t, int32_t) const { return false; }
     void prof_mark(ProfBucket) {}
 };
 

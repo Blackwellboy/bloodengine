@@ -6846,14 +6846,16 @@ struct Qwen4Runtime {
     }
 
     /* Full 1-step Native MTP speculative decode step with 0-ULP greedy parity (propose + W=2 verify + rollback/replay).
-     * Writes 1 or 2 tokens into out_toks, sets out_count = (accepted ? 2 : 1) and out_accepted = accepted. */
+     * Only consume the draft as a second input if its bonus token will be returned. */
     bool generate_mtp_spec(
         be_engine* e,
         int32_t anchor_tok,
         uint32_t pos,
         int32_t out_toks[2],
         uint32_t& out_count,
-        bool& out_accepted)
+        bool& out_accepted,
+        int32_t eos_token_id = -1,
+        uint32_t remaining = 2u)
     {
         out_count = 0u;
         out_accepted = false;
@@ -6929,23 +6931,22 @@ struct Qwen4Runtime {
         if (cudaStreamSynchronize(e->stream) != cudaSuccess) return false;
         if (!check_roce_synced(e, "qwen4_mtp_verify_sync")) return false;
 
-        if (preds[0] == draft_tok) {
+        out_accepted = (preds[0] == draft_tok);
+        if (out_accepted && remaining > 1u && !e->is_eos(draft_tok, eos_token_id)) {
             out_toks[0]  = draft_tok;
             out_toks[1]  = preds[1];
             out_count    = 2u;
-            out_accepted = true;
             return true;
         }
 
-        /* Rejected: restore recurrent state; zero-replay mode already captured exact post-row-0 state! */
+        // Rejection and a terminal first prediction both commit only the anchor.
         if (!restore_state(e)) return false;
         if (!use_zero_replay) {
             if (cudaMemcpyAsync(e->d_tok_in, &anchor_tok, sizeof(int32_t), cudaMemcpyHostToDevice, e->stream) != cudaSuccess) return false;
             if (!forward_rows(e, e->d_tok_in, &anchor_tok, 1u, pos, nullptr, false)) return false;
         }
-        out_toks[0]  = preds[0];
-        out_count    = 1u;
-        out_accepted = false;
+        out_toks[0] = preds[0];
+        out_count   = 1u;
         return !e->roce_fault;
     }
 
