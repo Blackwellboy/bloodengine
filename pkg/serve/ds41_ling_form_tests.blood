@@ -90,3 +90,38 @@ test "ling 3.3 tool calls are read, whole and in 1-byte pieces" {
     let whole = parser.feed(text)
     assert whole.tool_calls.len() == 2u64 && whole.tool_calls[0].arguments_json == calls[0].arguments_json
 }
+
+test "deepseek-v4.1 string arguments keep their line ends" {
+    let text = "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"replace\">\n<｜DSML｜ parameter name=\"old_str\" string=\"true\">\nold_line\n</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"count\" string=\"false\">\n2\n</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>"
+    let (_, calls, rejected, _) = feed_tool_1byte(true, text)
+    assert rejected == 0u32 && calls.len() == 1u64
+    assert calls[0].arguments_json == "{\"old_str\":\"\\nold_line\\n\",\"count\":2}"
+    let parser = StreamingToolParser.new(true)
+    let whole = parser.feed(text)
+    assert whole.tool_calls.len() == 1u64 && whole.tool_calls[0].arguments_json == calls[0].arguments_json
+}
+
+test "tools that are switched off leave no trace in the older turns" {
+    let chat = "\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"},{\"role\":\"assistant\",\"content\":\"Hello.\",\"reasoning_content\":\"Easy.\"},{\"role\":\"user\",\"content\":\"And now?\"}]"
+    let tools = "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"list_all\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}]"
+    for arch in ["deepseek_v41", "hy_v4_flash"] {
+        let plain = rendered_chat(arch, "{${chat}}")
+        assert !plain.contains("Easy.")
+        assert rendered_chat(arch, "{${chat},${tools},\"tool_choice\":\"none\"}") == plain
+        assert rendered_chat(arch, "{${chat},${tools}}").contains("Easy.")
+    }
+}
+
+test "a picture in the leading system text is counted for the turns after it" {
+    let msgs: Vec<ChatMessage> = [
+        ChatMessage { role: "system", content: "", parts: [.Text { text: "House style:" }, .Image { url: "data:image/png;base64,AA==", detail: "auto" }] },
+        ChatMessage { role: "user", content: "Hi" },
+        ChatMessage { role: "assistant", content: "Hello." },
+        ChatMessage { role: "user", content: "And now?" },
+    ]
+    for family in [ChatTemplateFamily.DeepSeekV41, ChatTemplateFamily.Ling33, ChatTemplateFamily.Hy41] {
+        let memo = RenderMemoCache.new(4u32)
+        let r = memo.render_incremental(family, msgs, [], ChatRenderOptions {})
+        assert r.turn_cumulative_media_counts == [1u32, 1u32, 1u32]
+    }
+}

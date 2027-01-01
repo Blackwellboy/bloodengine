@@ -1122,6 +1122,10 @@ priv fn count_parts_media(parts: [ChatContentPart]) -> u32 {
     cnt
 }
 
+priv fn turn_media(msg: ChatMessage) -> u32 {
+    if msg.media_count > 0u32 { msg.media_count } else { count_parts_media(msg.parts) }
+}
+
 priv fn mistral5_reasoning_effort_str(opts: ChatRenderOptions) -> str {
     if !opts.enable_thinking || opts.utility_task {
         return "low"
@@ -1676,15 +1680,17 @@ priv fn append_dsml_invoke(mut out: str, tc: ParsedToolCall) {
 }
 
 priv fn trim_leading_newlines(text: str) -> str {
+    let raw: [u8] = text
     let i: u64 = 0u64
-    while i < text.len() && text.byte(i) == 10u8 { i += 1u64 }
-    text[i..text.len()].clone()
+    while i < raw.len() && raw[i] == 10u8 { i += 1u64 }
+    text[i..raw.len()].clone()
 }
 
 /// `text` without the line ends behind it, and with `both` without those in front of it.
 priv fn trim_newlines(text: str, both: bool) -> str {
-    let n = text.len()
-    while n > 0u64 && text.byte(n - 1u64) == 10u8 { n -= 1u64 }
+    let raw: [u8] = text
+    let n = raw.len()
+    while n > 0u64 && raw[n - 1u64] == 10u8 { n -= 1u64 }
     if both { trim_leading_newlines(text[0u64..n]) } else { text[0u64..n].clone() }
 }
 
@@ -3015,7 +3021,11 @@ pub fn RenderMemoCache.render_incremental(
     }
     let folded = fold_strict_alternation_messages(family, messages)
     let tools_json = serialize_tools_for_family(family, tools)
+    // Pictures in a system text that moves into the preamble still count for every turn after it.
+    let folded_len = folded.len()
+    let first_media = if folded.is_empty() { 0u32 } else { turn_media(folded[0]) }
     let lead_system = take_lead_system(family, mut folded)
+    let lead_media = if folded.len() < folded_len { first_media } else { 0u32 }
     let preamble = render_preamble(family, tools_json, lead_system, eff_opts)
 
     let total_turns = folded.len()
@@ -3160,16 +3170,11 @@ pub fn RenderMemoCache.render_incremental(
 
     let roles: Vec<str> = Vec.with_capacity(total_turns)
     let cum_media: Vec<u32> = Vec.with_capacity(total_turns)
-    let running_media: u32 = 0u32
+    let running_media = lead_media
     let ri: u64 = 0u64
     while ri < total_turns {
         roles.push(folded[ri].role.clone())
-        let m_cnt = if folded[ri].media_count > 0u32 {
-            folded[ri].media_count
-        } else {
-            count_parts_media(folded[ri].parts)
-        }
-        running_media += m_cnt
+        running_media += turn_media(folded[ri])
         cum_media.push(running_media)
         ri += 1u64
     }

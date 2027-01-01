@@ -4202,6 +4202,8 @@ priv struct XmlInvokeDelims {
     invoke_close: str,
     param_open: str,
     param_close: str,
+    /// A `string="true"` value is the text between its tags, line ends included.
+    literal_strings: bool = false,
 }
 
 /// Shared XML `<invoke>` + `<parameter>` multi-call parser powering MiniMax, MiniMax-M3, ATEM,
@@ -4313,7 +4315,12 @@ priv fn parse_namespaced_invoke_xml(
                 .Some(sv) => if sv == "true" { .String } else { .Any },
                 .None => .Any,
             }
-            let pval = strip_single_framing_newlines(inner[(pgt + 1u64)..pc])
+            let between = inner[(pgt + 1u64)..pc]
+            let pval = if delims.literal_strings && explicit_ty == .String {
+                between.clone()
+            } else {
+                strip_single_framing_newlines(between)
+            }
             pairs.push((pkey, pval, explicit_ty))
             pcur = pc + param_close.len()
         }
@@ -6094,6 +6101,7 @@ priv fn dispatch_completed_block(
                     invoke_close: if spaced { "</｜DSML｜ invoke>" } else { "</｜DSML｜invoke>" },
                     param_open: if spaced { "<｜DSML｜ parameter" } else { "<｜DSML｜parameter" },
                     param_close: if spaced { "</｜DSML｜ parameter>" } else { "</｜DSML｜parameter>" },
+                    literal_strings: spaced,
                 },
                 true,
                 parser.tool_schemas,
