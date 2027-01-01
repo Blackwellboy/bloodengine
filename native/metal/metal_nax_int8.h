@@ -2783,17 +2783,46 @@ kernel void be_m_qsa_score_blocks(
     const uint pw4 = (p.k_stride - p.hd) >> 2u, hd4 = p.hd >> 2u;
     const ulong t0 = ulong(b) * p.comp_ratio;
     device const float4 *q4 = (device const float4 *)(q_idx + ulong(m) * p.n_qh * p.hd);
-    float d[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+    const uint nq = min(p.n_qh, 8u);
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+    float d4 = 0.0f, d5 = 0.0f, d6 = 0.0f, d7 = 0.0f;
     uint i = 0u;
-    for (uint t = 0u; t < p.comp_ratio; ++t) {
-        device const half4 *k4 = (device const half4 *)(k_idx + (t0 + t) * p.n_kh * p.k_stride + p.hd);
-        for (uint j = 0u; j < pw4 && i < hd4; ++j, ++i) {
-            const float4 kv = float4(k4[j]);
-            for (uint h = 0u; h < p.n_qh; ++h) d[h] += dot(q4[h * hd4 + i], kv);
+    if (nq == 4u) {
+        for (uint t = 0u; t < p.comp_ratio; ++t) {
+            device const half4 *k4 = (device const half4 *)(k_idx + (t0 + t) * p.n_kh * p.k_stride + p.hd);
+            for (uint j = 0u; j < pw4 && i < hd4; ++j, ++i) {
+                const float4 kv = float4(k4[j]);
+                d0 += dot(q4[0u * hd4 + i], kv);
+                d1 += dot(q4[1u * hd4 + i], kv);
+                d2 += dot(q4[2u * hd4 + i], kv);
+                d3 += dot(q4[3u * hd4 + i], kv);
+            }
+        }
+    } else {
+        for (uint t = 0u; t < p.comp_ratio; ++t) {
+            device const half4 *k4 = (device const half4 *)(k_idx + (t0 + t) * p.n_kh * p.k_stride + p.hd);
+            for (uint j = 0u; j < pw4 && i < hd4; ++j, ++i) {
+                const float4 kv = float4(k4[j]);
+                if (nq > 0u) d0 += dot(q4[0u * hd4 + i], kv);
+                if (nq > 1u) d1 += dot(q4[1u * hd4 + i], kv);
+                if (nq > 2u) d2 += dot(q4[2u * hd4 + i], kv);
+                if (nq > 3u) d3 += dot(q4[3u * hd4 + i], kv);
+                if (nq > 4u) d4 += dot(q4[4u * hd4 + i], kv);
+                if (nq > 5u) d5 += dot(q4[5u * hd4 + i], kv);
+                if (nq > 6u) d6 += dot(q4[6u * hd4 + i], kv);
+                if (nq > 7u) d7 += dot(q4[7u * hd4 + i], kv);
+            }
         }
     }
     float sc = 0.0f;
-    for (uint h = 0u; h < p.n_qh; ++h) sc += max(d[h], 0.0f);
+    if (nq > 0u) sc += max(d0, 0.0f);
+    if (nq > 1u) sc += max(d1, 0.0f);
+    if (nq > 2u) sc += max(d2, 0.0f);
+    if (nq > 3u) sc += max(d3, 0.0f);
+    if (nq > 4u) sc += max(d4, 0.0f);
+    if (nq > 5u) sc += max(d5, 0.0f);
+    if (nq > 6u) sc += max(d6, 0.0f);
+    if (nq > 7u) sc += max(d7, 0.0f);
     blk_scores[ulong(m) * p.max_blks + b] = sc * p.scale;
 }
 
