@@ -312,6 +312,25 @@ static bool tcp_recv_all(int fd, void* buf, size_t len) {
     return true;
 }
 
+// One time limit for the whole message, so a peer that sends it in small pieces can't stretch it.
+static bool tcp_recv_by(int fd, void* buf, size_t len, std::chrono::steady_clock::time_point deadline) {
+    uint8_t* p = static_cast<uint8_t*>(buf);
+    for (size_t got = 0; got < len;) {
+        const int64_t rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now()).count();
+        if (rem_ms <= 0) return false;
+        struct pollfd pfd{fd, POLLIN, 0};
+        const int pr = ::poll(&pfd, 1, static_cast<int>(rem_ms));
+        if (pr < 0 && errno == EINTR) continue;
+        if (pr <= 0) return false;
+        const ssize_t n = ::recv(fd, p + got, len - got, MSG_DONTWAIT);
+        if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+        if (n <= 0) return false;
+        got += static_cast<size_t>(n);
+    }
+    return true;
+}
+
 static bool tcp_bootstrap_star(
     uint32_t rank, uint32_t world_size, const char* rank0_host, uint32_t port, int out_fds[kMaxWorld])
 {
@@ -385,7 +404,8 @@ static bool tcp_bootstrap_star(
             }
             set_sock_timeout_ms(cli, hs_ms);
             uint32_t hdr[2]{};
-            if (!tcp_recv_all(cli, hdr, sizeof(hdr)) || hdr[0] != kBootstrapMagic ||
+            const auto hello_by = std::chrono::steady_clock::now() + std::chrono::milliseconds(hs_ms);
+            if (!tcp_recv_by(cli, hdr, sizeof(hdr), hello_by) || hdr[0] != kBootstrapMagic ||
                 hdr[1] == 0u || hdr[1] >= world_size || out_fds[hdr[1]] >= 0) {
                 ::close(cli);
                 continue;

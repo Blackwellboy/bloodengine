@@ -2,7 +2,9 @@
 import json
 import os
 from pathlib import Path
+import re
 import socket
+import struct
 import subprocess
 from tempfile import TemporaryDirectory
 import time
@@ -194,6 +196,32 @@ int main(int argc, char** argv) {
             cli.close()
         dt2 = time.monotonic() - t0
         assert proc.returncode == 1 and "timed out" in err and dt2 < 2.5, (proc.returncode, dt2, err)
+
+        # 2b. A hello sent in pieces can't outlast the limit.
+        p2b = free_port()
+        proc = subprocess.Popen([exe, "0", str(p2b)],
+                                env=dict(os.environ, BE_ROCE_BOOTSTRAP_TIMEOUT_MS="500", BE_ROCE_BIND_ADDR="127.0.0.1"),
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        cli = None
+        for _ in range(40):
+            try:
+                cli = socket.create_connection(("127.0.0.1", p2b), timeout=0.5)
+                break
+            except OSError:
+                time.sleep(0.01)
+        assert cli is not None, "could not connect slow client to rank 0"
+        magic = int(re.search(r"kBootstrapMagic\s*=\s*(0x[0-9A-Fa-f]+)", ROCE_CPP)[1], 16)
+        try:
+            for byte in struct.pack("<II", magic, 1):
+                cli.sendall(bytes([byte]))
+                time.sleep(0.15)
+        except OSError:
+            pass  # rank 0 has hung up, as it should
+        try:
+            _, err = proc.communicate(timeout=5)
+        finally:
+            cli.close()
+        assert proc.returncode == 1 and "timed out" in err, (proc.returncode, err)
 
         # 3. Invalid BE_ROCE_BIND_ADDR fails immediately.
         p3 = free_port()
