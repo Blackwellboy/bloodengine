@@ -43,6 +43,54 @@ CHECK = r"""
     const uint32_t length = atoi(getenv("LENGTH"));
     uint32_t n = 0;
     be_gen_stats_t stats{};
+    if (getenv("PARTIAL")) {
+        // Fail the second GDN copy after the convolution has already landed.
+        const bool pool = getenv("POOL") != nullptr;
+        const unsigned slot = pool ? 1 : 0;
+        auto& L = e->layers[1];
+        assert(L.gdn_state_slots == 2 && L.d_gdn_ssm_st && L.d_gdn_conv_st);
+        const size_t stride = (2 * L.gdn_hk * L.gdn_dk + L.gdn_hv * L.gdn_dv) * (L.gdn_conv_k - 1);
+        float& conv = L.d_gdn_conv_st[stride * slot];
+        float& peer = L.d_gdn_conv_st[stride * (1 - slot)];
+        conv = 42;
+        peer = 17;
+        e->slot_recurrent_pos[slot] = length;
+        if (pool) {
+            assert(be_engine_save_prefix_verified_slot(e, slot, prompt, length, 0, nullptr,
+                                                        nullptr, nullptr) == BE_OK);
+            be_engine_drain_prefix_flusher(e);
+        } else {
+            assert(be_engine_save_kv_ssd(e, path, length, nullptr) == BE_OK);
+        }
+        auto load = [&] {
+            if (!pool) return be_engine_load_kv_ssd(e, path, &n, nullptr);
+            return be_engine_match_and_restore_prefix_slot(e, slot, prompt, length + 1,
+                                                            nullptr, &n, nullptr, nullptr);
+        };
+        assert(be_engine_reset_slot_state(e, slot) == BE_OK);
+        assert(load() == BE_OK && n == length && conv == 42);
+        assert(be_engine_reset_slot_state(e, slot) == BE_OK && conv == 0);
+        fail_dst = L.d_gdn_ssm_st + slot * L.gdn_hv * L.gdn_dk * L.gdn_dv;
+        assert(load() == (pool ? BE_OK : BE_ERR_IO_FAILED));
+        assert(!fail_dst && !n && !e->slot_recurrent_pos[slot]);
+        const int after_tail = int(conv);
+        if (!pool) {
+            assert(be_engine_reset_slot_state(e, slot) == BE_OK);
+            e->slot_recurrent_pos[slot] = length;
+            assert(be_engine_save_kv_ssd(e, path, length, nullptr) == BE_OK);
+        }
+        // Repeat with a failure in the attention layer of the same slot.
+        conv = 43;
+        e->slot_recurrent_pos[slot] = length;
+        auto& attn = e->layers[0];
+        fail_dst = static_cast<uint8_t*>(attn.d_v_cache) +
+                   size_t(slot) * opts.max_seq_len * e->kv_heads_loc * e->info.head_dim;
+        assert(load() == (pool ? BE_OK : BE_ERR_IO_FAILED));
+        assert(!fail_dst && !n);
+        printf("%d %d %d\n", after_tail, int(conv), int(peer));
+        be_engine_free(e);
+        return 0;
+    }
     // Give every byte of slot zero its own value in each layer, loop and buffer.
     // Prints 1 if exactly the first count positions hold them, 0 if all is empty, else 2.
     auto cache = [&](uint32_t count, bool fill) {
@@ -124,7 +172,22 @@ def model(path, kind="dense", value=0.25):
 
 
 def test(tmp):
-    build_loader(tmp, CHECK, extra=forward_source(), setup=SETUP, stubs=STUBS)
+    # Enable the real recurrent serializer for the partial-copy test only.
+    extra = forward_source().replace(
+        "#define cudaMemcpyAsync(a,b,n,k,s) (memcpy(a,b,n),cudaSuccess)",
+        """static void* fail_dst;
+static cudaError_t copy_data(void* dst, const void* src, size_t n) {
+    if (fail_dst && dst == fail_dst) {
+        fail_dst = nullptr;
+        return cudaErrorInvalidValue;
+    }
+    memcpy(dst, src, n);
+    return cudaSuccess;
+}
+#define cudaMemcpyAsync(a,b,n,k,s) copy_data(a,b,n)""")
+    build_loader(tmp, CHECK, extra=extra, setup=SETUP, stubs=STUBS,
+                 instrument=lambda s: s.replace("if (cacheable) e->prefix_model",
+                                                'if (cacheable || getenv("PARTIAL")) e->prefix_model'))
     a, b = tmp/"a", tmp/"b"
     model(a)
     model(b, value=0.5)
@@ -168,6 +231,9 @@ def test(tmp):
                 run(path, kv=kv, pool=pool, seed=True)
                 expected = (0,136,1) if kind == "loop" else (0,0,0)
                 check(kind, run(path, kv=kv, pool=pool), expected)
+
+        check("partial pool" if pool else "partial file",
+              run(tmp/"linear_attention", api="PARTIAL", pool=pool), (0, 0, 17))
 
     file = tmp/"prefix"
     check("manual save", run(api="SAVE", seed=True), (0,0,1))

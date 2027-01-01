@@ -9974,10 +9974,11 @@ static bool copy_prefix_range_slot_enqueue(
 static bool copy_prefix_range_slot(
     be_engine* e, uint32_t slot, uint32_t row_start, uint32_t row_count, uint8_t* host, bool restore)
 {
-    if (!copy_prefix_range_slot_enqueue(e, slot, row_start, row_count, host, restore, e ? e->stream : cudaStream_t{})) {
+    if (!copy_prefix_range_slot_enqueue(e, slot, row_start, row_count, host, restore, e ? e->stream : cudaStream_t{}) ||
+        cudaStreamSynchronize(e->stream) != cudaSuccess) {
+        if (restore) (void)be_engine_reset_slot_state(e, slot);
         return false;
     }
-    if (cudaStreamSynchronize(e->stream) != cudaSuccess) return false;
     if (!restore && !spark_validate_kv_range_finite(e, row_count, host)) {
         /* Pre-save NaN/Inf quarantine: never persist poisoned GPU KV rows to SSD! */
         return false;
@@ -10481,6 +10482,16 @@ static bool spark_copy_state_tail(
     return true;
 }
 
+// A late check or copy can fail after earlier layers have already changed.
+// Reset just this slot and finish queued copies before releasing the host buffer.
+static bool spark_restore_state_tail(
+    be_engine* e, uint32_t slot, uint32_t seq, uint8_t* host, size_t bytes)
+{
+    if (spark_copy_state_tail(e, slot, seq, host, bytes, true)) return true;
+    (void)be_engine_reset_slot_state(e, slot);
+    return false;
+}
+
 /* Atomic 4K-aligned `.tmp` + `rename` writer (eliminates torn `O_TRUNC` overwrites). */
 static bool spark_write_file_atomic_4k(const char* final_path, const void* buf_4k, size_t aligned_bytes) {
     if (!final_path || !final_path[0] || !buf_4k || aligned_bytes == 0u || (aligned_bytes & 4095ULL) != 0ULL) {
@@ -10614,7 +10625,7 @@ static int32_t load_prefix(be_engine* e, const char* path, uint32_t* out_seq_len
         free(buf); return BE_ERR_IO_FAILED;
     }
     if ((kv_pay > 0u && !copy_prefix(e, seq_len, payload, true)) ||
-        (has_rec && !spark_copy_state_tail(e, 0u, seq_len, payload + kv_pay, st_pay, true))) {
+        (has_rec && !spark_restore_state_tail(e, 0u, seq_len, payload + kv_pay, st_pay))) {
         /* Quarantine poisoned snapshot file containing NaN/Inf on disk! */
         ::unlink(path);
         free(buf);
@@ -11057,7 +11068,7 @@ static bool spark_restore_pool_chain_slot(
         std::memcpy(&dh, leaf.buf.data(), sizeof(dh));
         if (dh.state_tail_bytes > 0u) {
             uint8_t* st_ptr = leaf.buf.data() + sizeof(SparkPrefixDeltaHdr) + dh.kv_delta_bytes;
-            if (!spark_copy_state_tail(e, slot, target_n, st_ptr, dh.state_tail_bytes, true)) {
+            if (!spark_restore_state_tail(e, slot, target_n, st_ptr, dh.state_tail_bytes)) {
                 return false;
             }
         } else {
