@@ -5240,8 +5240,9 @@ test "wave17a-p0-live-http-sse: skip_special_tokens=false live decode, multi-EOS
         let prompt4: Vec<i32> = []
         let closers: u32 = 0u32
         let whole = false
-        let spins: u32 = 0u32
-        while srv.total_completed_requests == 0u64 && spins < 4000u32 {
+        // The server can be done before the last bytes arrive here: read until the end of the stream.
+        let deadline = std.perf.now_ns() + 10_000_000_000u64
+        while !std.text.from_utf8_lossy(rx.view_of()).contains("data: [DONE]") && std.perf.now_ns() < deadline {
             let _ = srv.poll_and_step(mut st_loop, { cmd =>
                 match cmd {
                     .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 1704u64 },
@@ -5272,9 +5273,7 @@ test "wave17a-p0-live-http-sse: skip_special_tokens=false live decode, multi-EOS
                 }
             }, |_| .Unavailable)
             let _ = recv_nb_into_buf(cli, mut rx)
-            spins += 1u32
         }
-        let _ = recv_nb_into_buf(cli, mut rx)
         let sse = std.text.from_utf8_lossy(rx.view_of())
         std.sys.Net.close_quiet(move cli)
         srv.close()
