@@ -13,6 +13,34 @@ STUBS = r"""
 #undef df2_propose
 #undef cudaMalloc
 #undef be_roce_agree_ctrl_64b
+#undef cudaGraphExecDestroy
+#undef cudaGraphDestroy
+#define cudaGraphExecDestroy(x) ((void)0)
+#define cudaGraphDestroy(x) cudaSuccess
+
+// A small stand-in for CUDA graphs: capture records one forward step and the copies after it.
+static bool g_capturing = false;
+static be_engine* g_graph_engine = nullptr;
+static struct { void* to; const void* from; size_t bytes; } g_graph_copy[8];
+static int g_graph_copies = 0, g_graph_launches = 0;
+static cudaError_t test_copy_async(void* to, const void* from, size_t bytes) {
+    if (!g_capturing) { memcpy(to, from, bytes); return cudaSuccess; }
+    if (g_graph_copies == 8) abort();
+    g_graph_copy[g_graph_copies++] = {to, from, bytes};
+    return cudaSuccess;
+}
+static cudaError_t test_begin_capture() {
+    if (!getenv("GRAPH")) return cudaErrorNotSupported;
+    g_capturing = true;
+    g_graph_copies = 0;
+    return cudaSuccess;
+}
+static cudaError_t test_end_capture(cudaGraph_t* graph) {
+    g_capturing = false;
+    *graph = reinterpret_cast<cudaGraph_t>(&g_graph_copy);
+    return cudaSuccess;
+}
+static cudaError_t test_launch();
 
 static bool g_fail_snap_alloc = false;
 static bool g_fault_on_verify_head = false;
@@ -50,7 +78,7 @@ static void mock_df2_propose(be_engine*, int32_t anchor, uint32_t K, std::vector
 """
 
 SETUP = r"""
-    opts.use_cuda_graph = 0;
+    opts.use_cuda_graph = getenv("GRAPH") != nullptr;
     opts.max_seq_len = 128;
     opts.max_batch_size = 1;
     opts.draft_k = 3;
@@ -101,6 +129,14 @@ CHECK = r"""
     g_fail_snap_alloc = (fail_snap != 0);
 
     const int32_t grc = be_engine_generate(e, prompt, 9u, 4u, -1, spec, nullptr, out, &out_len, &st);
+
+    // A second reply without speculation, which reuses the graph of the first.
+    if (getenv("FOLLOW")) {
+        g_step_tok = 2;
+        g_graph_launches = 0;
+        if (be_engine_generate(e, prompt, 9u, 4u, -1, 0u, nullptr, out, &out_len, &st) != BE_OK) return 3;
+        if (!g_graph_launches) return 4;
+    }
 
     // Fingerprint recurrent state bytes to verify OOM fallback never corrupts ShortConv/GDN state.
     uint64_t sh = 14695981039346656037ULL;
@@ -181,6 +217,28 @@ static void test_lm_head(be_engine* e, const float*, uint32_t W) {
         }
     }
 """ + src[brace + 1:]
+    # Capture records the step, and a launch runs it with whatever token is in d_tok_in by then.
+    step = src[src.index("    // Update recurrent state per token"):src.index("\n    }\n", src.index("L.d_gdn_ssm_st[0] * 1.125f")) + 7]
+    src = src.replace(step, "    if (g_capturing) { g_graph_engine = e; return true; }\n" + step, 1)
+    for name, new in (("cudaMemcpyAsync(a,b,n,k,s)", "test_copy_async(a,b,n)"),
+                      ("cudaStreamBeginCapture(...)", "test_begin_capture()"),
+                      ("cudaStreamEndCapture(s,g)", "test_end_capture(g)"),
+                      ("cudaGraphInstantiate(...)", "cudaSuccess"),
+                      ("cudaGraphLaunch(...)", "test_launch()")):
+        src, n = re.subn(r"#define " + name.split("(")[0] + r"\(.*", lambda m: f"#define {name} {new}", src)
+        assert n == 1, name
+    src += """
+static cudaError_t test_launch() {
+    be_engine* e = g_graph_engine;
+    const int32_t* d_ids = e->d_tok_in;
+    const uint32_t M = 1u;
+    ++g_graph_launches;
+""" + step + """
+    test_lm_head(e, nullptr, 1u);
+    for (int i = 0; i < g_graph_copies; ++i) memcpy(g_graph_copy[i].to, g_graph_copy[i].from, g_graph_copy[i].bytes);
+    return cudaSuccess;
+}
+"""
     # Fill N-gram verify argmax before get_tokens (since k_eng_argmax_rows_f32 was stripped).
     ng_gt = "if (!get_tokens(e, preds, W)) return failed_copy();"
     assert ng_gt in src
@@ -207,6 +265,8 @@ def instrument_frontier_stubs(source):
             f"template <class... A> bool {prop}(A&&...) {{ return false; }}",
             f"bool {prop}(be_engine*, int32_t, uint32_t, uint32_t, std::vector<int32_t>& out) {{ out = {{2, 3}}; return true; }}",
         )
+        block = block.replace("template <class... A> uint32_t choose_spec_depth(A&&...) { return 0u; }",
+                              "uint32_t choose_spec_depth(uint32_t budget, uint32_t) { return budget; }")
         source = source[:idx] + block + source[end:]
     return source
 
@@ -253,11 +313,13 @@ def test(tmp):
         mp = tmp / kind
         make_model(mp, kind)
 
-        def run(*, mode="rec", use_df2=0, spec=1, fail_snap=0, tp=1, rank=0, fk=0):
+        def run(*, mode="rec", use_df2=0, spec=1, fail_snap=0, tp=1, rank=0, fk=0, graph=False):
             env = dict(
                 os.environ, MODE=mode, USE_DF2=str(use_df2), SPEC=str(spec),
                 FAIL_SNAP=str(fail_snap), TP=str(tp), RANK=str(rank), FK=str(fk),
             )
+            if graph:
+                env.update(GRAPH="1", FOLLOW="1")
             p = subprocess.run([tmp / "loader", mp], env=env, capture_output=True, text=True)
             assert p.returncode == 0, p.stderr
             return p.stdout.strip().splitlines()[-1].split()
@@ -283,6 +345,10 @@ def test(tmp):
                 assert oom[6] == ar[6], f"{kind} df2={use_df2} recurrent state corrupted on OOM: {oom[6]} vs {ar[6]}"
             else:
                 assert rc == -4 and int(oom[5]) == 0, f"{kind} df2={use_df2} unexpected OOM rc: {oom}"
+
+            # The fallback may leave a decode graph behind. The next reply must feed each token back into it.
+            after = run(use_df2=use_df2, spec=1, fail_snap=1, graph=True)
+            assert after[1:3] == ar[1:3] and after[6] == ar[6], f"{kind} df2={use_df2} reply after OOM differs: {after} vs {ar}"
 
         # TP=2 lockstep: if rank 1 OOMs d_snap while rank 0 succeeds, both ranks must disable speculation together!
         pipes = [os.pipe(), os.pipe()]
