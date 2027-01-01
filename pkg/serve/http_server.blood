@@ -4916,6 +4916,14 @@ priv fn effective_max_context(state: HttpServerState, parsed: ParsedInferenceReq
     }
 }
 
+/// Most tokens a reply can have: what was asked for, but no more than the context has left after the prompt. The
+/// engine refuses a token past the context, and the whole reply would end as an error. A prompt that fills the
+/// context exactly still gets the one token its reading gives.
+priv fn fit_reply_tokens(asked: u32, max_context: u32, prompt_tokens: u32) -> u32 {
+    let room: u32 = if max_context > prompt_tokens { max_context - prompt_tokens } else { 1u32 }
+    if asked < room { asked } else { room }
+}
+
 priv fn keep_alive_requests_immediate_unload(ka: str) -> bool {
     let t = std.text.ascii_lower_str(ka.trim())
     t == "0" || t == "0s" || t == "0m" || t == "0ms" || t == "0h"
@@ -5505,7 +5513,7 @@ priv fn execute_live_turn_seeded_with(
     } else {
         parsed.max_tokens
     }
-    let eff_max_tokens: u32 = if raw_max_tokens > eff_ctx { eff_ctx } else { raw_max_tokens }
+    let eff_max_tokens = fit_reply_tokens(raw_max_tokens, eff_ctx, prompt_tokens)
     let pipe = StreamingTurnPipeline.new(
         syntax,
         if eff_think { parsed.reasoning_effort } else { .None },
@@ -9788,7 +9796,7 @@ priv fn try_stream_live_tcp_request(
     } else {
         parsed.max_tokens
     }
-    let eff_max_tokens = if raw_max_tokens > eff_ctx { eff_ctx } else { raw_max_tokens }
+    let eff_max_tokens = fit_reply_tokens(raw_max_tokens, eff_ctx, prompt_tokens)
     let pipe = StreamingTurnPipeline.new(
         syntax,
         if eff_think { parsed.reasoning_effort } else { .None },
@@ -11985,7 +11993,7 @@ priv fn try_admit_streaming_request_into_batch(
     } else {
         parsed.max_tokens
     }
-    let eff_max_tokens = if raw_max_tokens > eff_ctx { eff_ctx } else { raw_max_tokens }
+    let eff_max_tokens = fit_reply_tokens(raw_max_tokens, eff_ctx, prompt_tokens)
     let pipe = StreamingTurnPipeline.new(
         syntax,
         if eff_think { parsed.reasoning_effort } else { .None },
