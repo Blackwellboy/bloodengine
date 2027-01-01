@@ -1290,23 +1290,27 @@ struct Qwen4Runtime {
         std::vector<float>    h_emb;
         std::vector<std::vector<float>> fp8_scales; /* per shard: empty, [1] or [rows] (dense F8_E4M3 tables) */
 
-        void sync_hist_to_gpu(cudaStream_t stream) {
+        bool sync_hist_to_gpu(cudaStream_t stream) {
             if (d_ple_hist != nullptr) {
                 const int32_t pair[2] = { hist.prev2, hist.prev1 };
-                cudaMemcpyAsync(d_ple_hist, pair, sizeof(pair), cudaMemcpyHostToDevice, stream);
+                if (cudaMemcpyAsync(d_ple_hist, pair, sizeof(pair), cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+                    return false;
+                }
             }
             hist_gpu_dirty = false;
+            return true;
         }
 
-        void sync_hist_from_gpu(cudaStream_t stream) {
+        bool sync_hist_from_gpu(cudaStream_t stream) {
             if ((hist_gpu_dirty || graph_may_mutate_hist) && d_ple_hist != nullptr) {
                 int32_t pair[2] = { eos_id, eos_id };
-                cudaStreamSynchronize(stream);
-                cudaMemcpy(pair, d_ple_hist, sizeof(pair), cudaMemcpyDeviceToHost);
+                if (cudaStreamSynchronize(stream) != cudaSuccess) return false;
+                if (cudaMemcpy(pair, d_ple_hist, sizeof(pair), cudaMemcpyDeviceToHost) != cudaSuccess) return false;
                 hist.prev2 = pair[0];
                 hist.prev1 = pair[1];
                 hist_gpu_dirty = false;
             }
+            return true;
         }
 
         void free_gpu() {
@@ -4729,40 +4733,96 @@ struct Qwen4Runtime {
     }
 
     /* Snapshot / Restore ALL recurrent state (PLE hist + PLE conv_st + 30x GDN conv_st/ssm_st + QSA indexer pool + MTP cursor) */
-    void snapshot_state(be_engine* e) {
-        if (!loaded || !e) return;
-        const size_t ple_cb = ple.active ? (static_cast<size_t>(ple.conv_k - 1u) * ple.ngram_size * hc_flat * sizeof(float)) : 0u;
+    void free_snap_gpu() {
+        if (d_snap_ple_conv) { cudaFree(d_snap_ple_conv); d_snap_ple_conv = nullptr; }
+        if (d_snap_gdn_conv) { cudaFree(d_snap_gdn_conv); d_snap_gdn_conv = nullptr; }
+        if (d_snap_gdn_ssm)  { cudaFree(d_snap_gdn_ssm);  d_snap_gdn_ssm  = nullptr; }
+        if (d_snap_last_h4)  { cudaFree(d_snap_last_h4);  d_snap_last_h4  = nullptr; }
+        snap_valid = false;
+    }
+
+    bool ensure_snapshot_memory() {
+        if (!loaded) return false;
+        const size_t ple_cb = (ple.active && ple.d_conv_st && ple.conv_k > 1u)
+            ? (static_cast<size_t>(ple.conv_k - 1u) * ple.ngram_size * hc_flat * sizeof(float)) : 0u;
         size_t n_gdn = 0u;
         for (const auto& L : layers) if (!L.is_qsa) ++n_gdn;
-        const size_t gdn_cb = static_cast<size_t>(gdn_conv_dim) * (gdn_conv_k - 1u) * sizeof(float);
+        const size_t gdn_cb = (gdn_conv_k > 1u)
+            ? (static_cast<size_t>(gdn_conv_dim) * (gdn_conv_k - 1u) * sizeof(float)) : 0u;
         const size_t gdn_sb = static_cast<size_t>(gdn_hv) * gdn_dk * gdn_dv * sizeof(float);
+        const size_t h4_b   = (d_last_h4 && hc_flat > 0u) ? (static_cast<size_t>(hc_flat) * sizeof(float)) : 0u;
 
-        if (ple_cb > 0u && !d_snap_ple_conv) cudaMalloc(&d_snap_ple_conv, ple_cb);
-        if (n_gdn > 0u && !d_snap_gdn_conv)  cudaMalloc(&d_snap_gdn_conv, n_gdn * gdn_cb);
-        if (n_gdn > 0u && !d_snap_gdn_ssm)   cudaMalloc(&d_snap_gdn_ssm,  n_gdn * gdn_sb);
-        if (!d_snap_last_h4)                 cudaMalloc(&d_snap_last_h4,  static_cast<size_t>(hc_flat) * sizeof(float));
+        auto alloc_if = [](float*& ptr, size_t bytes) -> bool {
+            if (bytes == 0u || ptr != nullptr) return true;
+            if (cudaMalloc(&ptr, bytes) != cudaSuccess || !ptr) {
+                ptr = nullptr;
+                return false;
+            }
+            return true;
+        };
+        if (!alloc_if(d_snap_ple_conv, ple_cb) ||
+            !alloc_if(d_snap_gdn_conv, n_gdn * gdn_cb) ||
+            !alloc_if(d_snap_gdn_ssm,  n_gdn * gdn_sb) ||
+            !alloc_if(d_snap_last_h4,  h4_b)) {
+            free_snap_gpu();
+            return false;
+        }
+        return true;
+    }
 
-        if (ple.active) ple.sync_hist_from_gpu(e->stream);
+    bool prepare_spec_rollback(be_engine*) {
+        return ensure_snapshot_memory();
+    }
+
+    bool snapshot_state(be_engine* e) {
+        snap_valid = false;
+        if (!loaded || !e) return false;
+        if (!ensure_snapshot_memory()) return false;
+        const size_t ple_cb = (ple.active && ple.d_conv_st && ple.conv_k > 1u)
+            ? (static_cast<size_t>(ple.conv_k - 1u) * ple.ngram_size * hc_flat * sizeof(float)) : 0u;
+        const size_t gdn_cb = (gdn_conv_k > 1u)
+            ? (static_cast<size_t>(gdn_conv_dim) * (gdn_conv_k - 1u) * sizeof(float)) : 0u;
+        const size_t gdn_sb = static_cast<size_t>(gdn_hv) * gdn_dk * gdn_dv * sizeof(float);
+        const size_t h4_b   = (d_last_h4 && hc_flat > 0u) ? (static_cast<size_t>(hc_flat) * sizeof(float)) : 0u;
+
+        if (ple.active && !ple.sync_hist_from_gpu(e->stream)) return false;
         snap_ple_hist = ple.hist;
-        if (ple.active && ple.d_conv_st && d_snap_ple_conv) {
-            cudaMemcpyAsync(d_snap_ple_conv, ple.d_conv_st, ple_cb, cudaMemcpyDeviceToDevice, e->stream);
+        if (ple_cb > 0u) {
+            if (!d_snap_ple_conv ||
+                cudaMemcpyAsync(d_snap_ple_conv, ple.d_conv_st, ple_cb, cudaMemcpyDeviceToDevice, e->stream) != cudaSuccess) {
+                return false;
+            }
         }
         size_t gi = 0u;
         snap_idx_pooled.resize(layers.size(), 0u);
         for (size_t li = 0u; li < layers.size(); ++li) {
             const auto& L = layers[li];
             if (!L.is_qsa) {
-                cudaMemcpyAsync(reinterpret_cast<uint8_t*>(d_snap_gdn_conv) + gi * gdn_cb,
-                                L.d_gdn_conv_st, gdn_cb, cudaMemcpyDeviceToDevice, e->stream);
-                cudaMemcpyAsync(reinterpret_cast<uint8_t*>(d_snap_gdn_ssm) + gi * gdn_sb,
-                                L.d_gdn_ssm_st, gdn_sb, cudaMemcpyDeviceToDevice, e->stream);
+                if (gdn_cb > 0u && L.d_gdn_conv_st) {
+                    if (!d_snap_gdn_conv ||
+                        cudaMemcpyAsync(reinterpret_cast<uint8_t*>(d_snap_gdn_conv) + gi * gdn_cb,
+                                        L.d_gdn_conv_st, gdn_cb, cudaMemcpyDeviceToDevice, e->stream) != cudaSuccess) {
+                        return false;
+                    }
+                }
+                if (gdn_sb > 0u && L.d_gdn_ssm_st) {
+                    if (!d_snap_gdn_ssm ||
+                        cudaMemcpyAsync(reinterpret_cast<uint8_t*>(d_snap_gdn_ssm) + gi * gdn_sb,
+                                        L.d_gdn_ssm_st, gdn_sb, cudaMemcpyDeviceToDevice, e->stream) != cudaSuccess) {
+                        return false;
+                    }
+                }
                 ++gi;
             } else {
                 snap_idx_pooled[li] = L.idx_pooled_done;
             }
         }
-        cudaMemcpyAsync(d_snap_last_h4, d_last_h4, static_cast<size_t>(hc_flat) * sizeof(float),
-                        cudaMemcpyDeviceToDevice, e->stream);
+        if (h4_b > 0u) {
+            if (!d_snap_last_h4 ||
+                cudaMemcpyAsync(d_snap_last_h4, d_last_h4, h4_b, cudaMemcpyDeviceToDevice, e->stream) != cudaSuccess) {
+                return false;
+            }
+        }
         snap_last_h4_pos        = last_h4_pos;
         snap_has_prev_h4        = has_prev_h4;
         snap_mtp_kv_len         = mtp.kv_len;
@@ -4774,34 +4834,55 @@ struct Qwen4Runtime {
             snap_mtp_idx_pooled[mi] = mtp.layers[mi].idx_pooled_done;
         }
         snap_valid = true;
+        return true;
     }
 
-    void restore_state(be_engine* e) {
-        if (!loaded || !e || !snap_valid) return;
-        const size_t ple_cb = ple.active ? (static_cast<size_t>(ple.conv_k - 1u) * ple.ngram_size * hc_flat * sizeof(float)) : 0u;
-        const size_t gdn_cb = static_cast<size_t>(gdn_conv_dim) * (gdn_conv_k - 1u) * sizeof(float);
+    bool restore_state(be_engine* e) {
+        if (!loaded || !e || !snap_valid) return false;
+        const size_t ple_cb = (ple.active && ple.d_conv_st && ple.conv_k > 1u)
+            ? (static_cast<size_t>(ple.conv_k - 1u) * ple.ngram_size * hc_flat * sizeof(float)) : 0u;
+        const size_t gdn_cb = (gdn_conv_k > 1u)
+            ? (static_cast<size_t>(gdn_conv_dim) * (gdn_conv_k - 1u) * sizeof(float)) : 0u;
         const size_t gdn_sb = static_cast<size_t>(gdn_hv) * gdn_dk * gdn_dv * sizeof(float);
+        const size_t h4_b   = (d_last_h4 && hc_flat > 0u) ? (static_cast<size_t>(hc_flat) * sizeof(float)) : 0u;
 
         ple.hist = snap_ple_hist;
-        if (ple.active) ple.sync_hist_to_gpu(e->stream);
-        if (ple.active && ple.d_conv_st && d_snap_ple_conv) {
-            cudaMemcpyAsync(ple.d_conv_st, d_snap_ple_conv, ple_cb, cudaMemcpyDeviceToDevice, e->stream);
+        if (ple.active && !ple.sync_hist_to_gpu(e->stream)) return false;
+        if (ple_cb > 0u) {
+            if (!d_snap_ple_conv ||
+                cudaMemcpyAsync(ple.d_conv_st, d_snap_ple_conv, ple_cb, cudaMemcpyDeviceToDevice, e->stream) != cudaSuccess) {
+                return false;
+            }
         }
         size_t gi = 0u;
         for (size_t li = 0u; li < layers.size(); ++li) {
             auto& L = layers[li];
             if (!L.is_qsa) {
-                cudaMemcpyAsync(L.d_gdn_conv_st, reinterpret_cast<const uint8_t*>(d_snap_gdn_conv) + gi * gdn_cb,
-                                gdn_cb, cudaMemcpyDeviceToDevice, e->stream);
-                cudaMemcpyAsync(L.d_gdn_ssm_st,  reinterpret_cast<const uint8_t*>(d_snap_gdn_ssm)  + gi * gdn_sb,
-                                gdn_sb, cudaMemcpyDeviceToDevice, e->stream);
+                if (gdn_cb > 0u && L.d_gdn_conv_st) {
+                    if (!d_snap_gdn_conv ||
+                        cudaMemcpyAsync(L.d_gdn_conv_st, reinterpret_cast<const uint8_t*>(d_snap_gdn_conv) + gi * gdn_cb,
+                                        gdn_cb, cudaMemcpyDeviceToDevice, e->stream) != cudaSuccess) {
+                        return false;
+                    }
+                }
+                if (gdn_sb > 0u && L.d_gdn_ssm_st) {
+                    if (!d_snap_gdn_ssm ||
+                        cudaMemcpyAsync(L.d_gdn_ssm_st, reinterpret_cast<const uint8_t*>(d_snap_gdn_ssm) + gi * gdn_sb,
+                                        gdn_sb, cudaMemcpyDeviceToDevice, e->stream) != cudaSuccess) {
+                        return false;
+                    }
+                }
                 ++gi;
             } else if (li < snap_idx_pooled.size()) {
                 L.idx_pooled_done = snap_idx_pooled[li];
             }
         }
-        cudaMemcpyAsync(d_last_h4, d_snap_last_h4, static_cast<size_t>(hc_flat) * sizeof(float),
-                        cudaMemcpyDeviceToDevice, e->stream);
+        if (h4_b > 0u) {
+            if (!d_snap_last_h4 ||
+                cudaMemcpyAsync(d_last_h4, d_snap_last_h4, h4_b, cudaMemcpyDeviceToDevice, e->stream) != cudaSuccess) {
+                return false;
+            }
+        }
         last_h4_pos        = snap_last_h4_pos;
         has_prev_h4        = snap_has_prev_h4;
         mtp.kv_len         = snap_mtp_kv_len;
@@ -4811,6 +4892,7 @@ struct Qwen4Runtime {
         for (size_t mi = 0u; mi < mtp.layers.size() && mi < snap_mtp_idx_pooled.size(); ++mi) {
             mtp.layers[mi].idx_pooled_done = snap_mtp_idx_pooled[mi];
         }
+        return true;
     }
 
     /* Full 1-step Native MTP speculative decode step with 0-ULP greedy parity (propose + W=2 verify + rollback/replay).
@@ -4827,20 +4909,20 @@ struct Qwen4Runtime {
         out_accepted = false;
         if (!loaded || !e) return false;
         if (!mtp.loaded || pos + 2u >= max_seq) {
-            cudaMemcpyAsync(e->d_tok_in, &anchor_tok, sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
+            if (cudaMemcpyAsync(e->d_tok_in, &anchor_tok, sizeof(int32_t), cudaMemcpyHostToDevice, e->stream) != cudaSuccess) return false;
             if (!forward_rows(e, e->d_tok_in, &anchor_tok, 1u, pos, nullptr, true)) return false;
-            cudaMemcpyAsync(&out_toks[0], e->d_argmax, sizeof(int32_t), cudaMemcpyDeviceToHost, e->stream);
-            cudaStreamSynchronize(e->stream);
+            if (cudaMemcpyAsync(&out_toks[0], e->d_argmax, sizeof(int32_t), cudaMemcpyDeviceToHost, e->stream) != cudaSuccess) return false;
+            if (cudaStreamSynchronize(e->stream) != cudaSuccess) return false;
             out_count = 1u;
             return !e->roce_fault;
         }
 
-        snapshot_state(e);
+        if (!snapshot_state(e)) return false;
         int32_t draft_tok = 0;
         if (!mtp_propose_one(e, anchor_tok, pos, draft_tok)) return false;
 
         const int32_t verify_ids[2] = { anchor_tok, draft_tok };
-        cudaMemcpyAsync(e->d_tok_in, verify_ids, 2u * sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
+        if (cudaMemcpyAsync(e->d_tok_in, verify_ids, 2u * sizeof(int32_t), cudaMemcpyHostToDevice, e->stream) != cudaSuccess) return false;
         e->prof_in_verify = true;
         if (!forward_rows(e, e->d_tok_in, verify_ids, 2u, pos, nullptr, false)) {
             e->prof_in_verify = false;
@@ -4852,8 +4934,8 @@ struct Qwen4Runtime {
         e->prof_in_verify = false;
 
         int32_t preds[2] = { 0, 0 };
-        cudaMemcpyAsync(preds, e->d_argmax, 2u * sizeof(int32_t), cudaMemcpyDeviceToHost, e->stream);
-        cudaStreamSynchronize(e->stream);
+        if (cudaMemcpyAsync(preds, e->d_argmax, 2u * sizeof(int32_t), cudaMemcpyDeviceToHost, e->stream) != cudaSuccess) return false;
+        if (cudaStreamSynchronize(e->stream) != cudaSuccess) return false;
         if (e->roce_fault) return false;
 
         if (preds[0] == draft_tok) {
@@ -4865,8 +4947,8 @@ struct Qwen4Runtime {
         }
 
         /* Rejected: restore pre-verify recurrent state & replay 1 token so GDN/PLE/MTP remain 0-ULP exact! */
-        restore_state(e);
-        cudaMemcpyAsync(e->d_tok_in, &anchor_tok, sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
+        if (!restore_state(e)) return false;
+        if (cudaMemcpyAsync(e->d_tok_in, &anchor_tok, sizeof(int32_t), cudaMemcpyHostToDevice, e->stream) != cudaSuccess) return false;
         if (!forward_rows(e, e->d_tok_in, &anchor_tok, 1u, pos, nullptr, false)) return false;
         out_toks[0]  = preds[0];
         out_count    = 1u;

@@ -1821,23 +1821,25 @@ struct Ling33Runtime {
         return true;
     }
 
-    void apply_step_snap(be_engine* e, uint32_t step_idx) {
+    bool apply_step_snap(be_engine* e, uint32_t step_idx) {
         using namespace bloodengine::spark::ling33;
-        if (!e || !d_step_snap || step_idx >= step_snap_cap) return;
+        if (!e || !d_step_snap || step_idx >= step_snap_cap) return false;
         const size_t conv_el = 3ULL * dim_loc;
         const size_t ssm_el  = static_cast<size_t>(H_loc) * kKdaHeadDim * kKdaHeadDim;
         const size_t stg_el  = static_cast<size_t>(kCsaBlockSize) * kCsaIdxDim;
+        bool ok = true;
         for (auto& L : layers) {
             if (!L.is_mla) {
-                cudaMemcpyAsync(L.d_q_conv_st, L.d_q_conv_snap + static_cast<size_t>(step_idx) * conv_el, conv_el * sizeof(float), cudaMemcpyDeviceToDevice, e->stream);
-                cudaMemcpyAsync(L.d_k_conv_st, L.d_k_conv_snap + static_cast<size_t>(step_idx) * conv_el, conv_el * sizeof(float), cudaMemcpyDeviceToDevice, e->stream);
-                cudaMemcpyAsync(L.d_v_conv_st, L.d_v_conv_snap + static_cast<size_t>(step_idx) * conv_el, conv_el * sizeof(float), cudaMemcpyDeviceToDevice, e->stream);
-                cudaMemcpyAsync(L.d_ssm_st,    L.d_ssm_snap    + static_cast<size_t>(step_idx) * ssm_el,  ssm_el  * sizeof(float), cudaMemcpyDeviceToDevice, e->stream);
+                ok &= cudaMemcpyAsync(L.d_q_conv_st, L.d_q_conv_snap + static_cast<size_t>(step_idx) * conv_el, conv_el * sizeof(float), cudaMemcpyDeviceToDevice, e->stream) == cudaSuccess;
+                ok &= cudaMemcpyAsync(L.d_k_conv_st, L.d_k_conv_snap + static_cast<size_t>(step_idx) * conv_el, conv_el * sizeof(float), cudaMemcpyDeviceToDevice, e->stream) == cudaSuccess;
+                ok &= cudaMemcpyAsync(L.d_v_conv_st, L.d_v_conv_snap + static_cast<size_t>(step_idx) * conv_el, conv_el * sizeof(float), cudaMemcpyDeviceToDevice, e->stream) == cudaSuccess;
+                ok &= cudaMemcpyAsync(L.d_ssm_st,    L.d_ssm_snap    + static_cast<size_t>(step_idx) * ssm_el,  ssm_el  * sizeof(float), cudaMemcpyDeviceToDevice, e->stream) == cudaSuccess;
             } else if (L.has_indexer) {
-                cudaMemcpyAsync(L.d_csa_k_stage,  L.d_csa_k_snap  + static_cast<size_t>(step_idx) * stg_el, stg_el * sizeof(float), cudaMemcpyDeviceToDevice, e->stream);
-                cudaMemcpyAsync(L.d_csa_kg_stage, L.d_csa_kg_snap + static_cast<size_t>(step_idx) * stg_el, stg_el * sizeof(float), cudaMemcpyDeviceToDevice, e->stream);
+                ok &= cudaMemcpyAsync(L.d_csa_k_stage,  L.d_csa_k_snap  + static_cast<size_t>(step_idx) * stg_el, stg_el * sizeof(float), cudaMemcpyDeviceToDevice, e->stream) == cudaSuccess;
+                ok &= cudaMemcpyAsync(L.d_csa_kg_stage, L.d_csa_kg_snap + static_cast<size_t>(step_idx) * stg_el, stg_el * sizeof(float), cudaMemcpyDeviceToDevice, e->stream) == cudaSuccess;
             }
         }
+        return ok;
     }
 
     void destroy_dsp_graphs() {
@@ -3998,12 +4000,12 @@ struct Ling33Runtime {
                 if (h_ids[i] != step_snap_ids[i]) { ids_match = false; break; }
             }
             if (ids_match) {
-                apply_step_snap(e, M - 1u);
-                if (dspark_loaded) last_tap_M = M;
+                const bool applied = apply_step_snap(e, M - 1u);
+                if (dspark_loaded && applied) last_tap_M = M;
                 step_snap_valid    = false;
                 step_snap_restored = false;
                 step_snap_armed    = false;
-                return true;
+                return applied;
             }
         }
 
@@ -4671,6 +4673,42 @@ struct Ling33Runtime {
      * Optional Recurrent State Snapshot / Restore (for SpecDec KDA Rollback!)
      * ======================================================================== */
 
+    size_t rec_snap_need_bytes() const {
+        using namespace bloodengine::spark::ling33;
+        const size_t conv_b = 3ULL * dim_loc * sizeof(float);
+        const size_t ssm_b  = static_cast<size_t>(H_loc) * kKdaHeadDim * kKdaHeadDim * sizeof(float);
+        const size_t stg_b  = static_cast<size_t>(kCsaBlockSize) * kCsaIdxDim * sizeof(float);
+        size_t need = 0u;
+        for (const auto& L : layers) {
+            if (!L.is_mla) need += 3ULL * conv_b + ssm_b;
+            else if (L.has_indexer) need += 2ULL * stg_b;
+        }
+        return need;
+    }
+
+    bool ensure_rec_snap() {
+        const size_t need = rec_snap_need_bytes();
+        if (need == 0u) return true;
+        if (need > rec_snap_bytes || !d_rec_snap) {
+            if (d_rec_snap) { cudaFree(d_rec_snap); d_rec_snap = nullptr; rec_snap_bytes = 0u; }
+            if (cudaMalloc(&d_rec_snap, need) != cudaSuccess || !d_rec_snap) {
+                d_rec_snap = nullptr;
+                rec_snap_bytes = 0u;
+                return false;
+            }
+            rec_snap_bytes = need;
+        }
+        return true;
+    }
+
+    bool prepare_spec_rollback(be_engine*) {
+        if (!loaded) return false;
+        if (rec_snap_need_bytes() == 0u) return true;
+        const bool have_step = ensure_step_snap();
+        if (have_step && step_snap_cap >= kStepSnapMax) return true;
+        return ensure_rec_snap();
+    }
+
     bool save_recurrent_state(be_engine* e, uint32_t verify_W = 0u) {
         using namespace bloodengine::spark::ling33;
         if (!e || !loaded) return false;
@@ -4686,56 +4724,51 @@ struct Ling33Runtime {
         const size_t conv_b = 3ULL * dim_loc * sizeof(float);
         const size_t ssm_b  = static_cast<size_t>(H_loc) * kKdaHeadDim * kKdaHeadDim * sizeof(float);
         const size_t stg_b  = static_cast<size_t>(kCsaBlockSize) * kCsaIdxDim * sizeof(float);
-        size_t need = 0u;
-        for (const auto& L : layers) {
-            if (!L.is_mla) need += 3ULL * conv_b + ssm_b;
-            else if (L.has_indexer) need += 2ULL * stg_b;
-        }
-        if (need == 0u) return true;
-        if (need > rec_snap_bytes) {
-            if (d_rec_snap) { cudaFree(d_rec_snap); d_rec_snap = nullptr; rec_snap_bytes = 0u; }
-            if (cudaMalloc(&d_rec_snap, need) != cudaSuccess) return false;
-            rec_snap_bytes = need;
-        }
+        if (rec_snap_need_bytes() == 0u) return true;
+        if (!ensure_rec_snap()) return false;
         size_t off = 0u;
+        bool ok = true;
         for (const auto& L : layers) {
             if (!L.is_mla) {
-                cudaMemcpyAsync(d_rec_snap + off, L.d_q_conv_st, conv_b, cudaMemcpyDeviceToDevice, e->stream); off += conv_b;
-                cudaMemcpyAsync(d_rec_snap + off, L.d_k_conv_st, conv_b, cudaMemcpyDeviceToDevice, e->stream); off += conv_b;
-                cudaMemcpyAsync(d_rec_snap + off, L.d_v_conv_st, conv_b, cudaMemcpyDeviceToDevice, e->stream); off += conv_b;
-                cudaMemcpyAsync(d_rec_snap + off, L.d_ssm_st,    ssm_b,  cudaMemcpyDeviceToDevice, e->stream); off += ssm_b;
+                ok &= cudaMemcpyAsync(d_rec_snap + off, L.d_q_conv_st, conv_b, cudaMemcpyDeviceToDevice, e->stream) == cudaSuccess; off += conv_b;
+                ok &= cudaMemcpyAsync(d_rec_snap + off, L.d_k_conv_st, conv_b, cudaMemcpyDeviceToDevice, e->stream) == cudaSuccess; off += conv_b;
+                ok &= cudaMemcpyAsync(d_rec_snap + off, L.d_v_conv_st, conv_b, cudaMemcpyDeviceToDevice, e->stream) == cudaSuccess; off += conv_b;
+                ok &= cudaMemcpyAsync(d_rec_snap + off, L.d_ssm_st,    ssm_b,  cudaMemcpyDeviceToDevice, e->stream) == cudaSuccess; off += ssm_b;
             } else if (L.has_indexer) {
-                cudaMemcpyAsync(d_rec_snap + off, L.d_csa_k_stage,  stg_b, cudaMemcpyDeviceToDevice, e->stream); off += stg_b;
-                cudaMemcpyAsync(d_rec_snap + off, L.d_csa_kg_stage, stg_b, cudaMemcpyDeviceToDevice, e->stream); off += stg_b;
+                ok &= cudaMemcpyAsync(d_rec_snap + off, L.d_csa_k_stage,  stg_b, cudaMemcpyDeviceToDevice, e->stream) == cudaSuccess; off += stg_b;
+                ok &= cudaMemcpyAsync(d_rec_snap + off, L.d_csa_kg_stage, stg_b, cudaMemcpyDeviceToDevice, e->stream) == cudaSuccess; off += stg_b;
             }
         }
-        return true;
+        return ok;
     }
 
-    void restore_recurrent_state(be_engine* e) {
+    bool restore_recurrent_state(be_engine* e) {
         using namespace bloodengine::spark::ling33;
-        if (!e || !loaded) return;
+        if (!e || !loaded) return false;
         if (step_snap_valid && d_step_snap != nullptr) {
             /* Zero-Replay Fast Path: defer exact state restore to forward_rows(acc+1) -> apply_step_snap(acc)! */
             step_snap_restored = true;
-            return;
+            return true;
         }
-        if (!d_rec_snap) return;
+        if (rec_snap_need_bytes() == 0u) return true;
+        if (!d_rec_snap) return false;
         const size_t conv_b = 3ULL * dim_loc * sizeof(float);
         const size_t ssm_b  = static_cast<size_t>(H_loc) * kKdaHeadDim * kKdaHeadDim * sizeof(float);
         const size_t stg_b  = static_cast<size_t>(kCsaBlockSize) * kCsaIdxDim * sizeof(float);
         size_t off = 0u;
+        bool ok = true;
         for (auto& L : layers) {
             if (!L.is_mla) {
-                cudaMemcpyAsync(L.d_q_conv_st, d_rec_snap + off, conv_b, cudaMemcpyDeviceToDevice, e->stream); off += conv_b;
-                cudaMemcpyAsync(L.d_k_conv_st, d_rec_snap + off, conv_b, cudaMemcpyDeviceToDevice, e->stream); off += conv_b;
-                cudaMemcpyAsync(L.d_v_conv_st, d_rec_snap + off, conv_b, cudaMemcpyDeviceToDevice, e->stream); off += conv_b;
-                cudaMemcpyAsync(L.d_ssm_st,    d_rec_snap + off, ssm_b,  cudaMemcpyDeviceToDevice, e->stream); off += ssm_b;
+                ok &= cudaMemcpyAsync(L.d_q_conv_st, d_rec_snap + off, conv_b, cudaMemcpyDeviceToDevice, e->stream) == cudaSuccess; off += conv_b;
+                ok &= cudaMemcpyAsync(L.d_k_conv_st, d_rec_snap + off, conv_b, cudaMemcpyDeviceToDevice, e->stream) == cudaSuccess; off += conv_b;
+                ok &= cudaMemcpyAsync(L.d_v_conv_st, d_rec_snap + off, conv_b, cudaMemcpyDeviceToDevice, e->stream) == cudaSuccess; off += conv_b;
+                ok &= cudaMemcpyAsync(L.d_ssm_st,    d_rec_snap + off, ssm_b,  cudaMemcpyDeviceToDevice, e->stream) == cudaSuccess; off += ssm_b;
             } else if (L.has_indexer) {
-                cudaMemcpyAsync(L.d_csa_k_stage,  d_rec_snap + off, stg_b, cudaMemcpyDeviceToDevice, e->stream); off += stg_b;
-                cudaMemcpyAsync(L.d_csa_kg_stage, d_rec_snap + off, stg_b, cudaMemcpyDeviceToDevice, e->stream); off += stg_b;
+                ok &= cudaMemcpyAsync(L.d_csa_k_stage,  d_rec_snap + off, stg_b, cudaMemcpyDeviceToDevice, e->stream) == cudaSuccess; off += stg_b;
+                ok &= cudaMemcpyAsync(L.d_csa_kg_stage, d_rec_snap + off, stg_b, cudaMemcpyDeviceToDevice, e->stream) == cudaSuccess; off += stg_b;
             }
         }
+        return ok;
     }
 
     /* ========================================================================
