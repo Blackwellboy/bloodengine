@@ -30,7 +30,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#if defined(__aarch64__) || defined(__ARM_NEON)
+#if (defined(__aarch64__) || defined(__ARM_NEON)) && !defined(__CUDACC__)
 #include <arm_neon.h>
 #define BE_SSD_HAS_NEON 1
 #else
