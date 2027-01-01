@@ -8958,7 +8958,10 @@ kernel void be_m5_nax_bf16_coop(
                 }
             }
             local_theta = (float)cfg->f64("rope_local_base_freq", 10000.0);
-            swa_win = (uint32_t)cfg->i64("sliding_window", 0);
+            /* No entry at all means 4096 for these families; null means no window. */
+            swa_win = (uint32_t)cfg->i64("sliding_window", (!cfg->get("sliding_window") &&
+                (mt == "mistral" || mt == "gemma2" || mt == "gemma3" || mt == "gemma3_text")) ? 4096 : 0);
+            const uint32_t swa_pattern = (uint32_t)std::max<int64_t>(1, cfg->i64("sliding_window_pattern", 6)); /* Gemma 3: every n-th layer sees all */
             const JVal* lt_arr = cfg->get("layer_types");
             const JVal* hlp_arr = cfg->get("hybrid_layer_pattern");
             const JVal* nr_arr = cfg->get("no_rope_layer_indices");
@@ -9234,6 +9237,7 @@ kernel void be_m5_nax_bf16_coop(
                 if (ltype.empty() && !is_mtp_ly && hlp_arr && hlp_arr->kind == JVal::Arr && li < hlp_arr->arr.size()) {
                     ltype = (hlp_arr->arr[li].num > 0.5) ? "sliding_attention" : "full_attention";
                 }
+                bool own_base = false; /* a local layer of Gemma 3, also when it has no window */
                 if (btype == "mamba" || mtl_has_any(ts, lp + ".mixer.in_proj")) {
                     ly.kind = 5;
                     ly.no_mlp = is_nemotron_h;
@@ -9247,9 +9251,19 @@ kernel void be_m5_nax_bf16_coop(
                          (is_ling33 && lg_arr && lg_arr->kind == JVal::Arr && li < lg_arr->arr.size() && lg_arr->arr[li].num > 0.5)) ly.kind = 4;
                 else if (ltype == "linear_attention" || mtl_has_any(ts, lp + ".linear_attn.in_proj_qkv")) ly.kind = 1;
                 else if (mla_kv_lora > 0u && (mtl_has_any(ts, ap_det + ".kv_a_proj_with_mqa") || mtl_has_any(ts, ap_det + ".wkv"))) ly.kind = 3;
-                else if (!is_mtp_ly && (ltype == "sliding_attention" || (is_gemma && ltype.empty() && ((li + 1u) % 6u != 0u)))) {
-                    ly.window = swa_win;
-                    if (is_gemma || is_gemma4) ly.rope_theta = local_theta;
+                else if (!is_mtp_ly) {
+                    /* Older configs carry no layer_types: Mistral, Mixtral and Phi-3 then use the window on every layer,
+                     * Gemma 2 on every other layer from the first, Gemma 3 on all but every n-th (6 unless the config says so). */
+                    bool every_layer = (mt == "mistral" || mt == "mixtral" || mt == "phi3");
+                    bool slides = !ltype.empty() ? (ltype == "sliding_attention")
+                                : (mt == "gemma2") ? (li % 2u == 0u)
+                                : is_gemma ? ((li + 1u) % swa_pattern != 0u) : every_layer;
+                    if (slides) {
+                        ly.window = swa_win;
+                        /* Only Gemma 3 has its own rotary base on these layers, and it isn't stretched. */
+                        if (is_gemma && mt != "gemma2") { own_base = true; ly.rope_theta = local_theta; ly.rope_scale = 1.0f; }
+                        if (is_gemma4) ly.rope_theta = local_theta;
+                    }
                 }
                 if (is_ricursive && ly.window == 0u) ly.rope_theta = 0.0f;
                 if (!is_mtp_ly && nr_arr && nr_arr->kind == JVal::Arr) {
@@ -9327,7 +9341,7 @@ kernel void be_m5_nax_bf16_coop(
                         if (s_lt == my_lt) { ly.cla_kv_src = src_i; break; }
                     }
                 }
-                if ((ly.kind == 0 || ly.kind == 3) && shared_rope_inv && ly.rope_theta > 0.0f && !is_gemma4 && !(is_gemma && ly.window > 0) &&
+                if ((ly.kind == 0 || ly.kind == 3) && shared_rope_inv && ly.rope_theta > 0.0f && !is_gemma4 && !own_base &&
                     !is_hy41 && (!is_mtp_ly || fabsf(ly.rope_theta - theta) < 1e-3f)) ly.rope_inv = shared_rope_inv;
 
                 ly.in_norm   = load_vec_f32_mtl(dev, ts, lp + ".input_layernorm.weight", tot_bytes);
