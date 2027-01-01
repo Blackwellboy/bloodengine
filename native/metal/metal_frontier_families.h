@@ -6041,6 +6041,557 @@ kernel void be_ff_minimax_m3_msa_attend(
         for (uint d = tid; d < p.D; d += 128u) oh[d] = oh[d] * o_inv * ow[d];
     }
 }
+
+/* ============================================================================
+ * SUBSYSTEM 14: Ling / Bailing Native Roofline Kernels
+ *   (bailing_moe / bailingmoe2 / bailing_hybrid GLA+MLA / bailing_moe_v3)
+ *   - 100% GOLD (<= 4.2 KiB TG SRAM, 0 BC, 0 WAR, 0 alloca)
+ *   - Exact FP32 recurrent state (no FP16 overflow past 80 tokens)
+ *   - Exact group-limited top-k routing (-INFINITY exclusion, unbiased scores)
+ *   - Exact Bailing V3 post-SiLU SwiGLU clamp: min(silu(g), L) * clamp(u, -L, L)
+ * ============================================================================ */
+
+struct BeFfLingGlaP {
+    uint M;
+    uint nh;
+    uint dk;
+    uint dv;
+    uint gate_mode;     /* 0 = fixed per-head ALiBi log-slopes, 1 = explicit per-channel gk */
+    float q_scale;      /* 1 / sqrt(dk) */
+    float gate_norm;    /* gate_logit_normalizer (default 16.0) for gate_mode == 1 */
+    uint pad0;
+};
+
+/* 14a. Ling-2.5 / Ling-2.6 Lightning-2 GLA Decode/Verify Step (M=1..16, 2,064 B GOLD, 0 BC, 0 WAR!)
+ *   Grid: (nh, (dv + 31) / 32, 1), TG: 128 threads (4 SGs: sg splits dk, lane owns 1 V-col) */
+kernel void be_ff_ling_gla_step(
+    device const float *q_in [[buffer(0)]],      /* [M, nh * dk] */
+    device const float *k_in [[buffer(1)]],      /* [M, nh * dk] */
+    device const float *v_in [[buffer(2)]],      /* [M, nh * dv] */
+    device const float *gk_in [[buffer(3)]],     /* [M, nh * dk] when gate_mode == 1 */
+    device const float *slopes [[buffer(4)]],    /* [nh] negative log-decay g_h when gate_mode == 0 */
+    device float *state [[buffer(5)]],           /* [nh, dk, dv] FP32 */
+    device float *out [[buffer(6)]],             /* [M, nh * dv] */
+    constant BeFfLingGlaP &p [[buffer(7)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    const uint h = tgid.x;
+    const uint v_col = tgid.y * 32u + lane;
+    if (h >= p.nh) return;
+    const bool v_ok = (v_col < p.dv);
+
+    threadgroup float s_q[128];
+    threadgroup float s_k[128];
+    threadgroup float s_d[128];
+    threadgroup float s_y[4][33]; /* 2,064 B total <= 8 KiB GOLD, stride-33 -> 0 BC! */
+
+    const ulong k_tot = ulong(p.nh) * p.dk;
+    const ulong v_tot = ulong(p.nh) * p.dv;
+    device float *S_h = state + ulong(h) * ulong(p.dk) * p.dv;
+    const float head_decay = (p.gate_mode == 0u) ? metal::precise::exp(slopes[h]) : 1.0f;
+    const float inv_gn = (p.gate_norm > 0.0f) ? (1.0f / p.gate_norm) : 0.0625f;
+
+    for (uint m = 0u; m < p.M; ++m) {
+        const ulong kb = ulong(m) * k_tot + ulong(h) * p.dk;
+        const ulong vb = ulong(m) * v_tot + ulong(h) * p.dv;
+        if (tid < p.dk && tid < 128u) {
+            s_q[tid] = q_in[kb + tid] * p.q_scale;
+            s_k[tid] = k_in[kb + tid];
+            if (p.gate_mode == 1u) {
+                float gv = gk_in[kb + tid];
+                float sig = (gv >= 0.0f)
+                    ? (1.0f / (1.0f + metal::precise::exp(-gv)))
+                    : (metal::precise::exp(gv) / (1.0f + metal::precise::exp(gv)));
+                s_d[tid] = metal::precise::exp(metal::precise::log(max(sig, 1e-20f)) * inv_gn);
+            } else {
+                s_d[tid] = head_decay;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float y_part = 0.0f;
+        if (v_ok) {
+            const float vv = v_in[vb + v_col];
+            const uint dk_lim = min(p.dk, 128u);
+            for (uint k = sg; k < dk_lim; k += 4u) {
+                ulong si_idx = ulong(k) * p.dv + v_col;
+                float sv = fma(S_h[si_idx], s_d[k], s_k[k] * vv);
+                S_h[si_idx] = sv;
+                y_part = fma(s_q[k], sv, y_part);
+            }
+        }
+        s_y[sg][lane] = y_part;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (sg == 0u && v_ok) {
+            out[vb + v_col] = (s_y[0][lane] + s_y[1][lane]) + (s_y[2][lane] + s_y[3][lane]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+/* 14b. Ling-2.5 / Ling-2.6 Lightning-2 GLA Prefill (Register-Pinned FP32 State, 1,152 B GOLD, 0 BC, 0 WAR!)
+ *   Grid: (nh, (dv + 31) / 32, 1), TG: 32 threads (1 SG: each lane owns 1 V-col, 8 K-rows in scalar regs!)
+ *   Reads/writes FP32 state S[h, dk, dv] EXACTLY ONCE across all M tokens (M-fold bandwidth cut!) */
+kernel void be_ff_ling_gla_chunk_prefill(
+    device const float *q_in [[buffer(0)]],      /* [M, nh * dk] */
+    device const float *k_in [[buffer(1)]],      /* [M, nh * dk] */
+    device const float *v_in [[buffer(2)]],      /* [M, nh * dv] */
+    device const float *gk_in [[buffer(3)]],     /* [M, nh * dk] when gate_mode == 1 */
+    device const float *slopes [[buffer(4)]],    /* [nh] negative log-decay g_h */
+    device float *state [[buffer(5)]],           /* [nh, dk, dv] FP32 */
+    device float *out [[buffer(6)]],             /* [M, nh * dv] */
+    constant BeFfLingGlaP &p [[buffer(7)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    const uint h = tgid.x;
+    const uint v_col = tgid.y * 32u + lane;
+    if (h >= p.nh) return;
+    const bool v_ok = (v_col < p.dv);
+
+    threadgroup float s_q[128]; /* 512 B, flat 1D coalesced -> 0 BC */
+    threadgroup float s_k[128]; /* 512 B -> 1,024 B GOLD! */
+
+    const ulong k_tot = ulong(p.nh) * p.dk;
+    const ulong v_tot = ulong(p.nh) * p.dv;
+    device float *S_h = state + ulong(h) * ulong(p.dk) * p.dv;
+    const float gamma = metal::precise::exp(slopes[h]);
+    const float inv_gn = (p.gate_norm > 0.0f) ? (1.0f / p.gate_norm) : 0.0625f;
+
+    for (uint k0 = 0u; k0 < p.dk; k0 += 8u) {
+        const uint nk = min(8u, p.dk - k0);
+        float s0 = (v_ok && 0u < nk) ? S_h[ulong(k0 + 0u) * p.dv + v_col] : 0.0f;
+        float s1 = (v_ok && 1u < nk) ? S_h[ulong(k0 + 1u) * p.dv + v_col] : 0.0f;
+        float s2 = (v_ok && 2u < nk) ? S_h[ulong(k0 + 2u) * p.dv + v_col] : 0.0f;
+        float s3 = (v_ok && 3u < nk) ? S_h[ulong(k0 + 3u) * p.dv + v_col] : 0.0f;
+        float s4 = (v_ok && 4u < nk) ? S_h[ulong(k0 + 4u) * p.dv + v_col] : 0.0f;
+        float s5 = (v_ok && 5u < nk) ? S_h[ulong(k0 + 5u) * p.dv + v_col] : 0.0f;
+        float s6 = (v_ok && 6u < nk) ? S_h[ulong(k0 + 6u) * p.dv + v_col] : 0.0f;
+        float s7 = (v_ok && 7u < nk) ? S_h[ulong(k0 + 7u) * p.dv + v_col] : 0.0f;
+
+        for (uint m0 = 0u; m0 < p.M; m0 += 16u) {
+            const uint bt = min(16u, p.M - m0);
+            for (uint idx = lane; idx < bt * 8u; idx += 32u) {
+                uint lt = idx >> 3u;
+                uint lk = idx & 7u;
+                ulong kb = ulong(m0 + lt) * k_tot + ulong(h) * p.dk + (k0 + lk);
+                s_q[idx] = (lk < nk) ? (q_in[kb] * p.q_scale) : 0.0f;
+                s_k[idx] = (lk < nk) ? k_in[kb] : 0.0f;
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (v_ok) {
+                for (uint lt = 0u; lt < bt; ++lt) {
+                    const uint m = m0 + lt;
+                    const ulong vb = ulong(m) * v_tot + ulong(h) * p.dv + v_col;
+                    const float vv = v_in[vb];
+                    float g0 = gamma, g1 = gamma, g2 = gamma, g3 = gamma;
+                    float g4 = gamma, g5 = gamma, g6 = gamma, g7 = gamma;
+                    if (p.gate_mode == 1u) {
+                        ulong gb = ulong(m) * k_tot + ulong(h) * p.dk + k0;
+                        #define BE_LING_GK_DEC(J, DST) do { \
+                            if ((J) < nk) { \
+                                float gv = gk_in[gb + (J)]; \
+                                float sig = (gv >= 0.0f) ? (1.0f / (1.0f + metal::precise::exp(-gv))) \
+                                                         : (metal::precise::exp(gv) / (1.0f + metal::precise::exp(gv))); \
+                                (DST) = metal::precise::exp(metal::precise::log(max(sig, 1e-20f)) * inv_gn); \
+                            } \
+                        } while (0)
+                        BE_LING_GK_DEC(0u, g0); BE_LING_GK_DEC(1u, g1); BE_LING_GK_DEC(2u, g2); BE_LING_GK_DEC(3u, g3);
+                        BE_LING_GK_DEC(4u, g4); BE_LING_GK_DEC(5u, g5); BE_LING_GK_DEC(6u, g6); BE_LING_GK_DEC(7u, g7);
+                        #undef BE_LING_GK_DEC
+                    }
+                    const uint lb = lt * 8u;
+                    s0 = fma(s0, g0, s_k[lb + 0u] * vv);
+                    s1 = fma(s1, g1, s_k[lb + 1u] * vv);
+                    s2 = fma(s2, g2, s_k[lb + 2u] * vv);
+                    s3 = fma(s3, g3, s_k[lb + 3u] * vv);
+                    s4 = fma(s4, g4, s_k[lb + 4u] * vv);
+                    s5 = fma(s5, g5, s_k[lb + 5u] * vv);
+                    s6 = fma(s6, g6, s_k[lb + 6u] * vv);
+                    s7 = fma(s7, g7, s_k[lb + 7u] * vv);
+
+                    float yp = fma(s_q[lb + 0u], s0, fma(s_q[lb + 1u], s1,
+                               fma(s_q[lb + 2u], s2, fma(s_q[lb + 3u], s3,
+                               fma(s_q[lb + 4u], s4, fma(s_q[lb + 5u], s5,
+                               fma(s_q[lb + 6u], s6, s_q[lb + 7u] * s7)))))));
+                    out[vb] = (k0 == 0u) ? yp : (out[vb] + yp);
+                }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        if (v_ok) {
+            if (0u < nk) S_h[ulong(k0 + 0u) * p.dv + v_col] = s0;
+            if (1u < nk) S_h[ulong(k0 + 1u) * p.dv + v_col] = s1;
+            if (2u < nk) S_h[ulong(k0 + 2u) * p.dv + v_col] = s2;
+            if (3u < nk) S_h[ulong(k0 + 3u) * p.dv + v_col] = s3;
+            if (4u < nk) S_h[ulong(k0 + 4u) * p.dv + v_col] = s4;
+            if (5u < nk) S_h[ulong(k0 + 5u) * p.dv + v_col] = s5;
+            if (6u < nk) S_h[ulong(k0 + 6u) * p.dv + v_col] = s6;
+            if (7u < nk) S_h[ulong(k0 + 7u) * p.dv + v_col] = s7;
+        }
+    }
+}
+
+/* 14c. Ling-2.5 / Ling-2.6 GroupRMSNorm + Sigmoid Output Gate (16 B GOLD, 0 BC, 0 WAR!)
+ *   Grid: (groups, M, 1), TG: 128 threads (4 SGs)
+ *   Computes: out[b, g*gd + i] = (y[b, g*gd + i] * rsqrt(mean(y_g^2) + eps) * w[g*gd + i]) * sigmoid(gate[b, g*gd + i]) */
+struct BeFfLingGroupNormP {
+    uint M;
+    uint total_dim;
+    uint groups;
+    uint has_gate;
+    float eps;
+    uint pad0;
+};
+kernel void be_ff_ling_group_rmsnorm_gated(
+    device float *y_io [[buffer(0)]],            /* [M, total_dim] in-place */
+    device const float *gate_in [[buffer(1)]],   /* [M, total_dim] */
+    device const float *weight [[buffer(2)]],    /* [total_dim] */
+    constant BeFfLingGroupNormP &p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    const uint g = tgid.x, m = tgid.y;
+    if (g >= p.groups || m >= p.M) return;
+    const uint g_dim = p.total_dim / max(1u, p.groups);
+    const uint base = g * g_dim;
+    const ulong row_off = ulong(m) * p.total_dim + base;
+
+    threadgroup float s_sq[4]; /* 16 B GOLD */
+    float sq = 0.0f;
+    for (uint i = tid; i < g_dim; i += 128u) {
+        float v = y_io[row_off + i];
+        sq = fma(v, v, sq);
+    }
+    sq = simd_sum(sq);
+    if (lane == 0u) s_sq[sg] = sq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float tot = simd_sum((lane < 4u) ? s_sq[lane] : 0.0f);
+        if (lane == 0u) s_sq[0] = metal::precise::rsqrt(tot / float(g_dim) + p.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv_rms = s_sq[0];
+    for (uint i = tid; i < g_dim; i += 128u) {
+        float v = y_io[row_off + i] * inv_rms * weight[base + i];
+        if (p.has_gate != 0u) {
+            float gv = gate_in[row_off + i];
+            float sig = (gv >= 0.0f)
+                ? (1.0f / (1.0f + metal::precise::exp(-gv)))
+                : (metal::precise::exp(gv) / (1.0f + metal::precise::exp(gv)));
+            v *= sig;
+        }
+        y_io[row_off + i] = v;
+    }
+}
+
+/* 14d. Ling / Bailing Group-Limited Top-K Router (Sigmoid OR Softmax, -INFINITY Group Exclusion, Unbiased Weights!)
+ *   Grid: (M, 1, 1), TG: 128 threads (4 SGs), 4,224 B GOLD, 0 BC, 0 WAR! */
+struct BeFfLingRouteP {
+    uint M;
+    uint E;
+    uint tk;
+    uint use_sigmoid;   /* 1 = sigmoid, 0 = softmax */
+    uint n_grp;
+    uint tk_grp;
+    uint norm_tk;
+    uint has_eb;
+    float out_scale;    /* 1.0f when downstream combine multiplies routed_scaling_factor */
+    uint pad0;
+};
+kernel void be_ff_ling_moe_route(
+    device const float *logits [[buffer(0)]],    /* [M, E] */
+    device const float *ebias [[buffer(1)]],     /* [E] */
+    device int32_t *out_ids [[buffer(2)]],       /* [M, tk] */
+    device float *out_w [[buffer(3)]],           /* [M, tk] */
+    constant BeFfLingRouteP &p [[buffer(4)]],
+    uint m [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    if (m >= p.M || p.E == 0u || p.E > 512u) return;
+    threadgroup float sScore[512];
+    threadgroup float sSel[512];
+    threadgroup float sGrp[16];
+    threadgroup uint  sGrpOk[16]; /* 4,224 B total <= 8 KiB GOLD! */
+
+    device const float *row = logits + ulong(m) * p.E;
+
+    if (p.use_sigmoid != 0u) {
+        for (uint e = tid; e < p.E; e += 128u) {
+            float z = row[e];
+            float sc = (z >= 0.0f)
+                ? (1.0f / (1.0f + metal::precise::exp(-z)))
+                : (metal::precise::exp(z) / (1.0f + metal::precise::exp(z)));
+            sScore[e] = sc;
+            sSel[e] = (p.has_eb != 0u) ? (sc + ebias[e]) : sc;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    } else {
+        float lmax = -INFINITY;
+        for (uint e = tid; e < p.E; e += 128u) lmax = max(lmax, row[e]);
+        lmax = simd_max(lmax);
+        if (lane == 0u) sGrp[sg] = lmax;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            float gm = simd_max((lane < 4u) ? sGrp[lane] : -INFINITY);
+            if (lane == 0u) sGrp[0] = gm;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float max_v = sGrp[0];
+        float lsum = 0.0f;
+        for (uint e = tid; e < p.E; e += 128u) {
+            float ev = metal::precise::exp(row[e] - max_v);
+            sScore[e] = ev;
+            lsum += ev;
+        }
+        lsum = simd_sum(lsum);
+        if (lane == 0u) sGrp[4u + sg] = lsum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            float gs = simd_sum((lane < 4u) ? sGrp[4u + lane] : 0.0f);
+            if (lane == 0u) sGrp[4] = (gs > 0.0f) ? (1.0f / gs) : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float inv_s = sGrp[4];
+        for (uint e = tid; e < p.E; e += 128u) {
+            float sc = sScore[e] * inv_s;
+            sScore[e] = sc;
+            sSel[e] = (p.has_eb != 0u) ? (sc + ebias[e]) : sc;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (p.n_grp > 1u && p.n_grp <= 16u && p.tk_grp > 0u && p.tk_grp < p.n_grp) {
+        const uint gsz = p.E / p.n_grp;
+        for (uint g = sg; g < p.n_grp; g += 4u) {
+            const uint gb = g * gsz;
+            float m1 = -INFINITY, m2 = -INFINITY;
+            for (uint j = lane; j < gsz; j += 32u) {
+                float v = sSel[gb + j];
+                if (v > m1) { m2 = m1; m1 = v; }
+                else if (v > m2) { m2 = v; }
+            }
+            #pragma clang loop unroll(full)
+            for (ushort st = 16; st >= 1; st >>= 1) {
+                float o1 = simd_shuffle_xor(m1, st);
+                float o2 = simd_shuffle_xor(m2, st);
+                float n1 = max(m1, o1);
+                float n2 = max(min(m1, o1), max(m2, o2));
+                m1 = n1; m2 = n2;
+            }
+            if (lane == 0u) {
+                sGrp[g] = m1 + m2;
+                sGrpOk[g] = 0u;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            for (uint k = 0u; k < p.tk_grp; ++k) {
+                float best = -INFINITY; int bi = 0;
+                for (uint g = 0u; g < p.n_grp; ++g) {
+                    if (sGrpOk[g] == 0u && sGrp[g] > best) { best = sGrp[g]; bi = int(g); }
+                }
+                sGrpOk[bi] = 1u;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint e = tid; e < p.E; e += 128u) {
+            if (sGrpOk[e / gsz] == 0u) sSel[e] = -INFINITY;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (tid == 0u) {
+        float wsum = 0.0f;
+        for (uint k = 0u; k < p.tk; ++k) {
+            float best = -INFINITY; int bi = 0;
+            for (uint e = 0u; e < p.E; ++e) {
+                if (sSel[e] > best) { best = sSel[e]; bi = int(e); }
+            }
+            sSel[bi] = -INFINITY;
+            out_ids[ulong(m) * p.tk + k] = bi;
+            float wv = sScore[bi];
+            out_w[ulong(m) * p.tk + k] = wv;
+            wsum += wv;
+        }
+        float mul = p.out_scale;
+        if (p.norm_tk != 0u && p.tk > 1u) {
+            mul *= (1.0f / (wsum + 1e-20f));
+        }
+        if (mul != 1.0f) {
+            for (uint k = 0u; k < p.tk; ++k) out_w[ulong(m) * p.tk + k] *= mul;
+        }
+    }
+}
+
+/* 14e. Ling-3.2 / Bailing V3 Per-Layer Post-SiLU SwiGLU Clamp (0 B TG GOLD!)
+ *   Exact formula: min(g / (1 + exp(-g)), limit) * clamp(u, -limit, limit) */
+struct BeFfLingClampP { uint n; float limit; };
+kernel void be_ff_ling_post_silu_clamp(
+    device const float *g_in [[buffer(0)]],
+    device const float *u_in [[buffer(1)]],
+    device float *out [[buffer(2)]],
+    constant BeFfLingClampP &p [[buffer(3)]],
+    uint tid [[thread_position_in_grid]])
+{
+    if (tid >= p.n) return;
+    float g = g_in[tid], u = u_in[tid];
+    float sig = (g >= 0.0f)
+        ? (1.0f / (1.0f + metal::precise::exp(-g)))
+        : (metal::precise::exp(g) / (1.0f + metal::precise::exp(g)));
+    float sg = g * sig;
+    if (p.limit > 0.0f) {
+        sg = min(sg, p.limit);
+        u = clamp(u, -p.limit, p.limit);
+    }
+    out[tid] = sg * u;
+}
+
+/* 14f. Ling-3.2 / Ling-3.3 Single-Dispatch Fused 1-Token KDA Decode Megakernel (3,104 B GOLD, 0 BC, 0 WAR!)
+ *   Replaces 5 dispatches (3x conv1d_silu + recur_step + onorm_gate) + 3 global barriers + 2nd state write!
+ *   Grid: (hv, 1, 1), Group: (128, 1, 1) -> 1 TG/head, coalesced [dk, dv] columns (requires M==1, hk==hv, dk<=256, dv<=128). */
+static inline float be_ff_ling_kda_conv1_silu(
+    device float *buf, device const float *cw, device float *st,
+    ulong idx, uint ck, uint km1)
+{
+    float cur = buf[idx];
+    device const float *c = cw + idx * ck;
+    float sum = cur * c[km1];
+    if (km1 > 0u) {
+        device float *s = st + idx * km1;
+        float h0 = s[0];
+        float h1 = (km1 > 1u) ? s[1] : 0.0f;
+        float h2 = (km1 > 2u) ? s[2] : 0.0f;
+        if (km1 == 3u)      { sum = fma(h0, c[0], fma(h1, c[1], fma(h2, c[2], sum))); s[0] = h1; s[1] = h2; s[2] = cur; }
+        else if (km1 == 2u) { sum = fma(h0, c[0], fma(h1, c[1], sum));                s[0] = h1; s[1] = cur; }
+        else                { sum = fma(h0, c[0], sum);                               s[0] = cur; }
+    }
+    float sig = (sum >= 0.0f) ? (1.0f / (1.0f + metal::precise::exp(-sum)))
+                              : (metal::precise::exp(sum) / (1.0f + metal::precise::exp(sum)));
+    float outv = sum * sig;
+    buf[idx] = outv;
+    return outv;
+}
+
+struct BeFfLingKdaFusedP {
+    uint hv; uint dk; uint dv; uint ck;
+    float lb; float eps; uint safe_gate; uint g_headwise;
+};
+kernel void be_ff_ling_kda_decode_fused(
+    device float *q_in [[buffer(0)]],        /* [hv * dk] */
+    device float *k_in [[buffer(1)]],        /* [hv * dk] */
+    device float *v_in [[buffer(2)]],        /* [hv * dv] */
+    device const float *f_in [[buffer(3)]],  /* [hv * dk] */
+    device const float *b_in [[buffer(4)]],  /* [hv] */
+    device const float *g_in [[buffer(5)]],  /* [hv * dv] or [hv] */
+    device const float *q_cw [[buffer(6)]],  /* [hv * dk, ck] */
+    device const float *k_cw [[buffer(7)]],  /* [hv * dk, ck] */
+    device const float *v_cw [[buffer(8)]],  /* [hv * dv, ck] */
+    device float *q_st [[buffer(9)]],        /* [hv * dk, ck-1] */
+    device float *k_st [[buffer(10)]],       /* [hv * dk, ck-1] */
+    device float *v_st [[buffer(11)]],       /* [hv * dv, ck-1] */
+    device const float *alog [[buffer(12)]], /* [hv] */
+    device const float *dtb [[buffer(13)]],  /* [hv * dk] */
+    device const float *onorm [[buffer(14)]],/* [dv] */
+    device float *state [[buffer(15)]],      /* [hv, dk, dv] */
+    device float *y_out [[buffer(16)]],      /* [hv * dv] */
+    constant BeFfLingKdaFusedP &p [[buffer(17)]],
+    uint h [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    if (h >= p.hv) return;
+    threadgroup float sQ[256];   /* 1,024 B */
+    threadgroup float sK[256];   /* 1,024 B */
+    threadgroup float sDec[256]; /* 1,024 B */
+    threadgroup float sRed[8];   /*    32 B -> Total 3,104 B GOLD (0 BC, 0 WAR!) */
+
+    const uint km1 = (p.ck > 1u) ? (p.ck - 1u) : 0u;
+    const float rate = metal::precise::exp(alog[h]);
+    const float q_sc = rsqrt(float(p.dk));
+    const ulong kbase = ulong(h) * p.dk;
+    const ulong vbase = ulong(h) * p.dv;
+
+    float sq = 0.0f, sk = 0.0f;
+    for (uint d = tid; d < p.dk; d += 128u) {
+        ulong kd = kbase + d;
+        float qv = be_ff_ling_kda_conv1_silu(q_in, q_cw, q_st, kd, p.ck, km1);
+        float kv = be_ff_ling_kda_conv1_silu(k_in, k_cw, k_st, kd, p.ck, km1);
+        sQ[d] = qv;
+        sK[d] = kv;
+        sq = fma(qv, qv, sq);
+        sk = fma(kv, kv, sk);
+        float x = f_in[kd] + dtb[kd];
+        float gr;
+        if (p.safe_gate != 0u) {
+            float rx = rate * x;
+            float sgv = (rx >= 0.0f) ? (1.0f / (1.0f + metal::precise::exp(-rx)))
+                                     : (metal::precise::exp(rx) / (1.0f + metal::precise::exp(rx)));
+            gr = p.lb * sgv;
+        } else {
+            float sp = (x > 20.0f) ? x : metal::precise::log(1.0f + metal::precise::exp(x));
+            gr = -rate * sp;
+        }
+        sDec[d] = metal::precise::exp(gr);
+    }
+    float v_val = (tid < p.dv) ? be_ff_ling_kda_conv1_silu(v_in, v_cw, v_st, vbase + tid, p.ck, km1) : 0.0f;
+
+    sq = simd_sum(sq); sk = simd_sum(sk);
+    if (lane == 0u) { sRed[sg] = sq; sRed[4u + sg] = sk; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float inv_q = rsqrt((sRed[0] + sRed[1]) + (sRed[2] + sRed[3]) + 1e-6f) * q_sc;
+    float inv_k = rsqrt((sRed[4] + sRed[5]) + (sRed[6] + sRed[7]) + 1e-6f);
+    for (uint d = tid; d < p.dk; d += 128u) {
+        sQ[d] *= inv_q;
+        sK[d] *= inv_k;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    /* Coalesced column ownership (tid == j in [0..dv-1]): 1 write to state S[dk, dv]! */
+    float y_j = 0.0f;
+    if (tid < p.dv) {
+        device float *Sh = state + ulong(h) * p.dk * p.dv + tid;
+        const float bv = b_in[h];
+        const float beta = (bv >= 0.0f) ? (1.0f / (1.0f + metal::precise::exp(-bv)))
+                                        : (metal::precise::exp(bv) / (1.0f + metal::precise::exp(bv)));
+        float vpred = 0.0f;
+        for (uint d = 0u; d < p.dk; ++d) {
+            float sv = Sh[ulong(d) * p.dv] * sDec[d];
+            vpred = fma(sv, sK[d], vpred);
+        }
+        float delta = (v_val - vpred) * beta;
+        for (uint d = 0u; d < p.dk; ++d) {
+            ulong off = ulong(d) * p.dv;
+            float sv = fma(delta, sK[d], Sh[off] * sDec[d]);
+            Sh[off] = sv;
+            y_j = fma(sv, sQ[d], y_j);
+        }
+    }
+
+    float ysq = simd_sum(y_j * y_j);
+    if (lane == 0u) sRed[sg] = ysq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < p.dv) {
+        float inv_y = rsqrt(((sRed[0] + sRed[1]) + (sRed[2] + sRed[3])) / float(p.dv) + p.eps);
+        float gx = (p.g_headwise != 0u) ? g_in[h] : g_in[vbase + tid];
+        float gv = (gx >= 0.0f) ? (1.0f / (1.0f + metal::precise::exp(-gx)))
+                                : (metal::precise::exp(gx) / (1.0f + metal::precise::exp(gx)));
+        y_out[vbase + tid] = y_j * inv_y * onorm[tid] * gv;
+    }
+}
 )MSL";
 
 /* ============================================================================
@@ -8266,6 +8817,14 @@ struct BeFrontierFamiliesCtx {
     id<MTLComputePipelineState> p_glm53_hc_mix = nil;
     id<MTLComputePipelineState> p_minimax_m3_msa = nil;
 
+    /* Subsystem 14: Ling / Bailing (Lightning-2 GLA, GroupRMSNorm, Group-Limited Router, Post-SiLU Clamp, Fused KDA Decode) */
+    id<MTLComputePipelineState> p_ling_gla_step = nil;
+    id<MTLComputePipelineState> p_ling_gla_prefill = nil;
+    id<MTLComputePipelineState> p_ling_group_norm = nil;
+    id<MTLComputePipelineState> p_ling_moe_route = nil;
+    id<MTLComputePipelineState> p_ling_post_silu = nil;
+    id<MTLComputePipelineState> p_ling_kda_fused = nil;
+
     id<MTLBuffer> dummy = nil;
 
     bool init(id<MTLDevice> existing_dev = nil, id<MTLCommandQueue> existing_q = nil, BeMetalAotLibraryCache *aot_cache = nullptr) {
@@ -8371,6 +8930,12 @@ struct BeFrontierFamiliesCtx {
         p_ernie55_hc_mix  = mk3("be_ff_ernie55_hc_mix");
         p_glm53_hc_mix    = mk3("be_ff_glm53_hc_mix");
         p_minimax_m3_msa  = mk3("be_ff_minimax_m3_msa_attend");
+        p_ling_gla_step   = mk3("be_ff_ling_gla_step");
+        p_ling_gla_prefill= mk3("be_ff_ling_gla_chunk_prefill");
+        p_ling_group_norm = mk3("be_ff_ling_group_rmsnorm_gated");
+        p_ling_moe_route  = mk3("be_ff_ling_moe_route");
+        p_ling_post_silu  = mk3("be_ff_ling_post_silu_clamp");
+        p_ling_kda_fused  = mk3("be_ff_ling_kda_decode_fused");
 
         dummy = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
         if (dummy) memset([dummy contents], 0, 64);
@@ -9656,6 +10221,159 @@ struct BeFrontierFamiliesCtx {
         [enc setBytes:&pr length:sizeof(pr) atIndex:8];
         uint32_t gx = (mode == 0u) ? G : H_q;
         [enc dispatchThreadgroups:MTLSizeMake(gx, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    }
+
+    /* 14a/b. Ling-2.5 / Ling-2.6 Lightning-2 GLA (Step for M<=16, Register-Pinned Prefill for M>16) */
+    void enc_ling_gla(
+        id<MTLComputeCommandEncoder> enc,
+        id<MTLBuffer> q_in, id<MTLBuffer> k_in, id<MTLBuffer> v_in,
+        id<MTLBuffer> gk_in, id<MTLBuffer> slopes, id<MTLBuffer> state, id<MTLBuffer> out,
+        uint32_t M, uint32_t nh, uint32_t dk, uint32_t dv,
+        uint32_t gate_mode = 0u, float gate_norm = 16.0f)
+    {
+        if (M == 0u || nh == 0u || dk == 0u || dv == 0u) return;
+        struct { uint32_t M, nh, dk, dv, gm; float qs, gn; uint32_t p0; } pr = {
+            M, nh, dk, dv, gate_mode, 1.0f / sqrtf((float)dk), gate_norm, 0u
+        };
+        const bool use_chunk = (M > 16u && p_ling_gla_prefill != nil);
+        [enc setComputePipelineState:use_chunk ? p_ling_gla_prefill : p_ling_gla_step];
+        [enc setBuffer:q_in offset:0 atIndex:0];
+        [enc setBuffer:k_in offset:0 atIndex:1];
+        [enc setBuffer:v_in offset:0 atIndex:2];
+        [enc setBuffer:(gk_in ? gk_in : dummy) offset:0 atIndex:3];
+        [enc setBuffer:(slopes ? slopes : dummy) offset:0 atIndex:4];
+        [enc setBuffer:state offset:0 atIndex:5];
+        [enc setBuffer:out offset:0 atIndex:6];
+        [enc setBytes:&pr length:sizeof(pr) atIndex:7];
+        [enc dispatchThreadgroups:MTLSizeMake(nh, (dv + 31u) / 32u, 1)
+            threadsPerThreadgroup:MTLSizeMake(use_chunk ? 32u : 128u, 1, 1)];
+    }
+
+    /* 14c. Ling-2.5 / Ling-2.6 GroupRMSNorm + Sigmoid Gate */
+    void enc_ling_group_rmsnorm_gated(
+        id<MTLComputeCommandEncoder> enc,
+        id<MTLBuffer> y_io, id<MTLBuffer> gate_in, id<MTLBuffer> weight,
+        uint32_t M, uint32_t total_dim, uint32_t groups, float eps = 1e-6f)
+    {
+        if (M == 0u || total_dim == 0u || groups == 0u || !p_ling_group_norm) return;
+        struct { uint32_t M, td, gr, hg; float eps; uint32_t p0; } pr = {
+            M, total_dim, groups, gate_in ? 1u : 0u, eps, 0u
+        };
+        [enc setComputePipelineState:p_ling_group_norm];
+        [enc setBuffer:y_io offset:0 atIndex:0];
+        [enc setBuffer:(gate_in ? gate_in : dummy) offset:0 atIndex:1];
+        [enc setBuffer:weight offset:0 atIndex:2];
+        [enc setBytes:&pr length:sizeof(pr) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(groups, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    }
+
+    /* 14d. Ling / Bailing Group-Limited Top-K Router (Sigmoid/Softmax, -INFINITY Exclusion, Unbiased Weights) */
+    void enc_ling_moe_route(
+        id<MTLComputeCommandEncoder> enc,
+        id<MTLBuffer> logits, id<MTLBuffer> ebias, id<MTLBuffer> out_ids, id<MTLBuffer> out_w,
+        uint32_t M, uint32_t E, uint32_t tk, bool use_sigmoid,
+        uint32_t n_grp, uint32_t tk_grp, bool norm_tk, float out_scale = 1.0f)
+    {
+        if (M == 0u || E == 0u || tk == 0u || !p_ling_moe_route) return;
+        struct { uint32_t M, E, tk, sig, ng, tkg, ntk, heb; float osc; uint32_t p0; } pr = {
+            M, E, tk, use_sigmoid ? 1u : 0u, n_grp, tk_grp, norm_tk ? 1u : 0u, ebias ? 1u : 0u, out_scale, 0u
+        };
+        [enc setComputePipelineState:p_ling_moe_route];
+        [enc setBuffer:logits offset:0 atIndex:0];
+        [enc setBuffer:(ebias ? ebias : dummy) offset:0 atIndex:1];
+        [enc setBuffer:out_ids offset:0 atIndex:2];
+        [enc setBuffer:out_w offset:0 atIndex:3];
+        [enc setBytes:&pr length:sizeof(pr) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    }
+
+    /* 14e. Ling-3.2 / Bailing V3 Post-SiLU SwiGLU Clamp */
+    void enc_ling_post_silu_clamp(
+        id<MTLComputeCommandEncoder> enc,
+        id<MTLBuffer> g_in, id<MTLBuffer> u_in, id<MTLBuffer> out,
+        uint32_t n, float limit)
+    {
+        if (n == 0u || !p_ling_post_silu) return;
+        struct { uint32_t n; float lim; } pr = { n, limit };
+        [enc setComputePipelineState:p_ling_post_silu];
+        [enc setBuffer:g_in offset:0 atIndex:0];
+        [enc setBuffer:u_in offset:0 atIndex:1];
+        [enc setBuffer:out offset:0 atIndex:2];
+        [enc setBytes:&pr length:sizeof(pr) atIndex:3];
+        [enc dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+
+    /* 14f. Ling-3.2 / Ling-3.3 Single-Dispatch Fused 1-Token KDA Decode (3,104 B GOLD) */
+    void enc_ling_kda_decode_fused(
+        id<MTLComputeCommandEncoder> enc,
+        id<MTLBuffer> q_in, id<MTLBuffer> k_in, id<MTLBuffer> v_in,
+        id<MTLBuffer> f_in, id<MTLBuffer> b_in, id<MTLBuffer> g_in,
+        id<MTLBuffer> q_cw, id<MTLBuffer> k_cw, id<MTLBuffer> v_cw,
+        id<MTLBuffer> q_st, id<MTLBuffer> k_st, id<MTLBuffer> v_st,
+        id<MTLBuffer> alog, id<MTLBuffer> dtb, id<MTLBuffer> onorm,
+        id<MTLBuffer> state, id<MTLBuffer> y_out,
+        uint32_t hv, uint32_t dk, uint32_t dv, uint32_t ck,
+        float lb, float eps, bool safe_gate, bool g_headwise)
+    {
+        if (hv == 0u || dk == 0u || dv == 0u || !p_ling_kda_fused) return;
+        struct { uint32_t hv, dk, dv, ck; float lb, eps; uint32_t sg, gh; } pr = {
+            hv, dk, dv, ck, lb, eps, safe_gate ? 1u : 0u, g_headwise ? 1u : 0u
+        };
+        [enc setComputePipelineState:p_ling_kda_fused];
+        [enc setBuffer:q_in offset:0 atIndex:0];
+        [enc setBuffer:k_in offset:0 atIndex:1];
+        [enc setBuffer:v_in offset:0 atIndex:2];
+        [enc setBuffer:f_in offset:0 atIndex:3];
+        [enc setBuffer:b_in offset:0 atIndex:4];
+        [enc setBuffer:g_in offset:0 atIndex:5];
+        [enc setBuffer:q_cw offset:0 atIndex:6];
+        [enc setBuffer:k_cw offset:0 atIndex:7];
+        [enc setBuffer:v_cw offset:0 atIndex:8];
+        [enc setBuffer:q_st offset:0 atIndex:9];
+        [enc setBuffer:k_st offset:0 atIndex:10];
+        [enc setBuffer:v_st offset:0 atIndex:11];
+        [enc setBuffer:alog offset:0 atIndex:12];
+        [enc setBuffer:dtb offset:0 atIndex:13];
+        [enc setBuffer:onorm offset:0 atIndex:14];
+        [enc setBuffer:state offset:0 atIndex:15];
+        [enc setBuffer:y_out offset:0 atIndex:16];
+        [enc setBytes:&pr length:sizeof(pr) atIndex:17];
+        [enc dispatchThreadgroups:MTLSizeMake(hv, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    }
+
+    /* Helper: Compute exact Ling-2.5 / Ling-2.6 Lightning-2 per-head ALiBi negative log-decay slopes */
+    static std::vector<float> build_ling_gla_slopes(uint32_t num_heads, uint32_t layer_idx, uint32_t num_layers) {
+        auto pow2_slopes = [](uint32_t n) -> std::vector<double> {
+            std::vector<double> out(n, 0.0);
+            if (n == 0u) return out;
+            double log2_n = std::log2((double)n);
+            double start = std::pow(2.0, -std::pow(2.0, -(log2_n - 3.0)));
+            double cur = start;
+            for (uint32_t i = 0u; i < n; ++i) {
+                out[i] = cur;
+                cur *= start;
+            }
+            return out;
+        };
+        std::vector<double> a;
+        if (num_heads > 0u && (num_heads & (num_heads - 1u)) == 0u) {
+            a = pow2_slopes(num_heads);
+        } else {
+            uint32_t p = 1u;
+            while ((p << 1u) <= num_heads) p <<= 1u;
+            a = pow2_slopes(p);
+            std::vector<double> ext = pow2_slopes(p << 1u);
+            for (uint32_t i = 0u; a.size() < num_heads && (2u * i) < ext.size(); ++i) {
+                a.push_back(ext[2u * i]);
+            }
+        }
+        double denom = (num_layers > 1u) ? (double)(num_layers - 1u) : 1.0;
+        double layer_factor = 1.0 - ((double)layer_idx - 1.0) / denom + 1e-5;
+        std::vector<float> out(num_heads, 0.0f);
+        for (uint32_t h = 0u; h < num_heads; ++h) {
+            out[h] = (float)(-a[h] * layer_factor);
+        }
+        return out;
     }
 };
 

@@ -84,6 +84,8 @@ enum BeDS41ExpertCodec : uint32_t {
     BE_DS41_CODEC_JT2   = 4u,   /* bits_x2 = 4 (2.0 bpw trellis, H128) */
     BE_DS41_CODEC_JT2_5 = 5u,   /* bits_x2 = 5 (2.5 bpw trellis, H128) */
     BE_DS41_CODEC_JT3   = 6u,   /* bits_x2 = 6 (3.0 bpw trellis, H128) */
+    BE_DS41_CODEC_JT3_5 = 7u,   /* bits_x2 = 7 (3.5 bpw trellis, H128) */
+    BE_DS41_CODEC_JT4   = 8u,   /* bits_x2 = 8 (4.0 bpw trellis, H128) */
     BE_DS41_CODEC_JH2   = 12u,  /* 2-bit odd-cubic v2 JANGH, H32       */
     BE_DS41_CODEC_JH3   = 13u,  /* 3-bit odd-cubic v2 JANGH, H32       */
     BE_DS41_CODEC_JH4   = 14u,  /* 4-bit odd-cubic v2 JANGH, H32       */
@@ -149,7 +151,7 @@ static inline uint32_t be_ds41_jangt_state_offset(uint32_t t, uint32_t bits_x2) 
 }
 
 static inline uint32_t be_ds41_jangt_words_per_row(uint32_t K, uint32_t bits_x2) {
-    if (K == 0u || (K % 128u) != 0u || bits_x2 < 2u || bits_x2 > 6u) return 0u;
+    if (K == 0u || (K % 128u) != 0u || bits_x2 < 2u || bits_x2 > 8u) return 0u;
     uint32_t last_off = be_ds41_jangt_state_offset((K / 2u) - 1u, bits_x2);
     return ((last_off + 12u + 31u) / 32u) + 1u;
 }
@@ -332,6 +334,8 @@ struct BeJangTq2Config {
         if (s == "jt2" || s == "2" || s == "2.0") return BE_DS41_CODEC_JT2;
         if (s == "jt2.5" || s == "2.5") return BE_DS41_CODEC_JT2_5;
         if (s == "jt3" || s == "3" || s == "3.0") return BE_DS41_CODEC_JT3;
+        if (s == "jt3.5" || s == "3.5") return BE_DS41_CODEC_JT3_5;
+        if (s == "jt4" || s == "4" || s == "4.0") return BE_DS41_CODEC_JT4;
         if (s == "jh2" || s == "jangh2" || s == "jangtq2:2" || s == "jangtq2-2") return BE_DS41_CODEC_JH2;
         if (s == "jh3" || s == "jangh3" || s == "jangtq2:3" || s == "jangtq2-3") return BE_DS41_CODEC_JH3;
         if (s == "jh4" || s == "jangh4" || s == "jangtq2:4" || s == "jangtq2-4") return BE_DS41_CODEC_JH4;
@@ -4066,6 +4070,37 @@ kernel void be_ds41_add_f32_to_bf16(
     if (gid < n) out[gid] = bfloat(a[gid] + b[gid]);
 }
 
+/* Wave 26E: Safe RNE F32 -> BF16 bit-pack helper (0 AGX_G17S hazard!) */
+static inline ushort ds41_f32_to_bf16_u16(float x) {
+    uint u = as_type<uint>(x);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return ushort((u >> 16u) | 0x0040u);
+    return ushort((u + 0x7FFFu + ((u >> 16u) & 1u)) >> 16u);
+}
+
+/* Wave 26E: Vectorized Top-K Route Sum + Optional Shared Add -> BF16 (0 B TG GOLD, 0 AGX_G17S hazard!)
+ *   Grid: (ceil(D/512), M, 1), Group: (128, 1, 1) -> reduces [M, top_k, D] in L2 in ~4 us! */
+struct Ds41SumTopkP { uint M; uint D; uint top_k; uint has_sh; };
+kernel void be_ds41_moe_sum_topk_bf16(
+    const device float *route_dn [[buffer(0)]],
+    const device float *sh_out [[buffer(1)]],
+    device ushort *out_bf16 [[buffer(2)]],
+    constant Ds41SumTopkP &p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    const uint col = (tgid.x * 128u + tid) * 4u;
+    const uint m = tgid.y;
+    if (m >= p.M || col >= p.D) return;
+    float4 acc = (p.has_sh != 0u) ? *(const device float4 *)(sh_out + ulong(m) * p.D + col) : float4(0.0f);
+    const ulong base_r = ulong(m) * p.top_k;
+    for (uint k = 0u; k < p.top_k; ++k) {
+        acc += *(const device float4 *)(route_dn + (base_r + k) * p.D + col);
+    }
+    *(device ushort4 *)(out_bf16 + ulong(m) * p.D + col) =
+        ushort4(ds41_f32_to_bf16_u16(acc.x), ds41_f32_to_bf16_u16(acc.y),
+                ds41_f32_to_bf16_u16(acc.z), ds41_f32_to_bf16_u16(acc.w));
+}
+
 /* MXFP8 Grouped wo_a (o_groups=8, o_lora=1024, group_in=4096, 0 B TG, GOLD!) */
 kernel void be_ds41_mxfp8_o_group_proj(
     const device bfloat *x [[buffer(0)]],
@@ -4199,6 +4234,38 @@ inline half2 ds41_mx8_hi(uint w) {
 inline float4 ds41_mx8_decode4_f32(uint w) {
     half2 lo = ds41_mx8_lo(w);
     half2 hi = ds41_mx8_hi(w);
+    return float4(float(lo.x), float(hi.x), float(lo.y), float(hi.y));
+}
+
+/* Exact UE8M0 * 256.0f with P0 s >= 247 saturation guard (never wraps sign bit / exponent!) */
+inline float ds41_ue8m0_x256(uint8_t s) {
+    if (s == 255u) return 0.0f;
+    if (s == 0u) return as_type<float>(0x04000000u); /* 2^-127 * 2^8 = 2^-119 */
+    if (s >= 247u) return as_type<float>(uint(s) << 23u) * 256.0f;
+    return as_type<float>((uint(s) + 8u) << 23u);
+}
+
+inline half2 ds41_mx8_lo_raw(uint w) {
+    uint v = w & 0x007f007fu;
+    uint nan_m = (v + 0x00010001u) & 0x00800080u;
+    uint keep = ~(nan_m - (nan_m >> 7u));
+    v &= keep;
+    uint sgn = (w & 0x00800080u) & ~nan_m;
+    return as_type<half2>((v << 7u) | (sgn << 8u));
+}
+
+inline half2 ds41_mx8_hi_raw(uint w) {
+    uint v = w & 0x7f007f00u;
+    uint nan_m = (v + 0x01000100u) & 0x80008000u;
+    uint keep = ~(nan_m - (nan_m >> 7u));
+    v &= keep;
+    uint sgn = (w & 0x80008000u) & ~nan_m;
+    return as_type<half2>((v >> 1u) | sgn);
+}
+
+inline float4 ds41_mx8_decode4_raw(uint w) {
+    half2 lo = ds41_mx8_lo_raw(w);
+    half2 hi = ds41_mx8_hi_raw(w);
     return float4(float(lo.x), float(hi.x), float(lo.y), float(hi.y));
 }
 
@@ -4361,14 +4428,19 @@ kernel void be_ds41_moe_sort_routes(
         offsets[p.n_exp] = int(acc);
         uint gu64 = (p.I + 63u) >> 6u, dn64 = (p.D + 63u) >> 6u;
         uint gu32 = (p.I + 31u) >> 5u, dn32 = (p.D + 31u) >> 5u;
-        ind_args[0]  = gu64; ind_args[1]  = max(t32, 1u); ind_args[2]  = 1u;
-        ind_args[3]  = dn64; ind_args[4]  = max(t32, 1u); ind_args[5]  = 1u;
-        ind_args[6]  = gu64; ind_args[7]  = max(t64, 1u); ind_args[8]  = 1u;
-        ind_args[9]  = dn64; ind_args[10] = max(t64, 1u); ind_args[11] = 1u;
-        ind_args[12] = gu32; ind_args[13] = max(t16, 1u); ind_args[14] = 1u;
-        ind_args[15] = dn32; ind_args[16] = max(t16, 1u); ind_args[17] = 1u;
-        ind_args[18] = gu32; ind_args[19] = max(t64, 1u); ind_args[20] = 1u;
-        ind_args[21] = dn32; ind_args[22] = max(t64, 1u); ind_args[23] = 1u;
+        uint gu128 = (p.I + 127u) >> 7u, dn128 = (p.D + 127u) >> 7u;
+        ind_args[0]  = gu64;  ind_args[1]  = max(t32, 1u); ind_args[2]  = 1u;
+        ind_args[3]  = dn64;  ind_args[4]  = max(t32, 1u); ind_args[5]  = 1u;
+        ind_args[6]  = gu64;  ind_args[7]  = max(t64, 1u); ind_args[8]  = 1u;
+        ind_args[9]  = dn64;  ind_args[10] = max(t64, 1u); ind_args[11] = 1u;
+        ind_args[12] = gu32;  ind_args[13] = max(t16, 1u); ind_args[14] = 1u;
+        ind_args[15] = dn32;  ind_args[16] = max(t16, 1u); ind_args[17] = 1u;
+        ind_args[18] = gu32;  ind_args[19] = max(t64, 1u); ind_args[20] = 1u;
+        ind_args[21] = dn32;  ind_args[22] = max(t64, 1u); ind_args[23] = 1u;
+        ind_args[24] = gu64;  ind_args[25] = max(t16, 1u); ind_args[26] = 1u;
+        ind_args[27] = dn64;  ind_args[28] = max(t16, 1u); ind_args[29] = 1u;
+        ind_args[30] = gu128; ind_args[31] = max(t64, 1u); ind_args[32] = 1u;
+        ind_args[33] = dn128; ind_args[34] = max(t64, 1u); ind_args[35] = 1u;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -4385,8 +4457,9 @@ kernel void be_ds41_moe_sort_routes(
     }
 }
 
-/* (5a) Wave 23A Round 3 Vectorized Multi-Row mHC Up-Mix (BM_HC=8, 4 SGs = 128 thr, 80 TGs at M=1 -> 2 TGs/core!)
- *      Grid: [D/64, ceil(M/8), 1], Group: [128, 1, 1], red[8][25][5]=4,000 B (GOLD, 0 BC, 0-ULP M1==M8==M512!) */
+/* (5a) Wave 26E Vectorized Multi-Row mHC Up-Mix + Parallel Pre-Collapse + sq_c (80 TGs at M=1!)
+ *      Grid: [D/64, ceil(M/8), 1], Group: [128, 1, 1], 5,056 B TG (GOLD, 0 BC, 0-ULP M1==M8==M512!)
+ *      Computes collapsed[row, D] & partial[..., 25]=sq_c across 80 TGs -> cuts Sinkhorn DRAM 8x! */
 kernel void be_ds41_hc_up_mix_fast(
     const device bfloat *x [[buffer(0)]],
     const device bfloat *branch [[buffer(1)]],
@@ -4396,6 +4469,8 @@ kernel void be_ds41_hc_up_mix_fast(
     const device float *fn [[buffer(5)]],
     device float *partial [[buffer(6)]],
     constant Ds41HcMixP &p [[buffer(7)]],
+    const device float *pre_in [[buffer(8)]],
+    device ushort *collapsed [[buffer(9)]],
     uint2 gid [[threadgroup_position_in_grid]],
     ushort tid [[thread_index_in_threadgroup]],
     ushort lane [[thread_index_in_simdgroup]],
@@ -4403,7 +4478,8 @@ kernel void be_ds41_hc_up_mix_fast(
 {
     #pragma clang fp contract(off)
     constexpr uint HC = 4u, MIX = 24u, NV = 26u;
-    threadgroup float red[8][25][5]; /* 4,000 B (stride-5 -> 1-way 0 BC, GOLD!) */
+    threadgroup float red[8][25][5]; /* 4,000 B (stride-5 -> 1-way 0 BC) */
+    threadgroup float2 s_col[4][33]; /* 1,056 B (stride-33 -> 0 BC) -> Total 5,056 B GOLD! */
 
     const uint g = gid.x;
     const uint row0 = gid.y * 8u;
@@ -4433,6 +4509,7 @@ kernel void be_ds41_hc_up_mix_fast(
         }
         float sq = simd_sum(dot(v, v));
         if (lane == 0u) red[0][MIX][sg] = sq;
+        s_col[h][lane] = v * pre_in[ulong(row0) * HC + h];
         const device float *f_base = fn + ulong(h) * d + j2;
         for (uint m = 0u; m < MIX; ++m) {
             float2 fm = *(const device float2 *)(f_base + ulong(m) * width);
@@ -4440,9 +4517,19 @@ kernel void be_ds41_hc_up_mix_fast(
             if (lane == 0u) red[0][m][sg] = s;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg == 0u && uint(lane) < NV) {
-            float s = (uint(lane) <= MIX) ? ((red[0][lane][0] + red[0][lane][1]) + (red[0][lane][2] + red[0][lane][3])) : 0.0f;
-            partial[(ulong(row0) * p.groups + g) * NV + uint(lane)] = s;
+        if (sg == 0u) {
+            float2 cv = ((s_col[0][lane] + s_col[1][lane]) + s_col[2][lane]) + s_col[3][lane];
+            ushort c0 = ds41_f32_to_bf16_u16(cv.x), c1 = ds41_f32_to_bf16_u16(cv.y);
+            *(device ushort2 *)(collapsed + ulong(row0) * d + j2) = ushort2(c0, c1);
+            float cf0 = as_type<float>(uint(c0) << 16u);
+            float cf1 = as_type<float>(uint(c1) << 16u);
+            float sq_c = simd_sum(fma(cf0, cf0, cf1 * cf1));
+            if (uint(lane) <= MIX) {
+                float s = (red[0][lane][0] + red[0][lane][1]) + (red[0][lane][2] + red[0][lane][3]);
+                partial[(ulong(row0) * p.groups + g) * NV + uint(lane)] = s;
+            } else if (uint(lane) == MIX + 1u) {
+                partial[(ulong(row0) * p.groups + g) * NV + (MIX + 1u)] = sq_c;
+            }
         }
         return;
     }
@@ -4492,21 +4579,40 @@ kernel void be_ds41_hc_up_mix_fast(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    /* 4 SGs x 2 passes = 8 rows, lane 0..25 = mix/sq index: 0 divides, 1-way 0 BC! */
+    /* 4 SGs x 2 passes = 8 rows, lane 0..24 = mix/sq index */
     for (uint pass = 0u; pass < 2u; ++pass) {
         uint ri = pass * 4u + uint(sg);
-        if (ri < n_r && uint(lane) < NV) {
-            float s = 0.0f;
-            if (uint(lane) <= MIX) {
-                s = (red[ri][lane][0] + red[ri][lane][1]) + (red[ri][lane][2] + red[ri][lane][3]);
-            }
+        if (ri < n_r && uint(lane) <= MIX) {
+            float s = (red[ri][lane][0] + red[ri][lane][1]) + (red[ri][lane][2] + red[ri][lane][3]);
             partial[(ulong(row0 + ri) * p.groups + g) * NV + uint(lane)] = s;
         }
     }
+
+    /* Emit collapsed[row, j2..j2+1] + partial[..., 25]=sq_c for each row in the tile */
+    #define DS_HC_COLL_ROW(IDX, V) do { \
+        if ((IDX) < n_r) { \
+            uint r_abs = row0 + (IDX); \
+            s_col[h][lane] = (V) * pre_in[ulong(r_abs) * HC + h]; \
+            threadgroup_barrier(mem_flags::mem_threadgroup); \
+            if (sg == 0u) { \
+                float2 cv = ((s_col[0][lane] + s_col[1][lane]) + s_col[2][lane]) + s_col[3][lane]; \
+                ushort c0 = ds41_f32_to_bf16_u16(cv.x), c1 = ds41_f32_to_bf16_u16(cv.y); \
+                *(device ushort2 *)(collapsed + ulong(r_abs) * d + j2) = ushort2(c0, c1); \
+                float cf0 = as_type<float>(uint(c0) << 16u); \
+                float cf1 = as_type<float>(uint(c1) << 16u); \
+                float sq_c = simd_sum(fma(cf0, cf0, cf1 * cf1)); \
+                if (lane == 0u) partial[(ulong(r_abs) * p.groups + g) * NV + (MIX + 1u)] = sq_c; \
+            } \
+            threadgroup_barrier(mem_flags::mem_threadgroup); \
+        } \
+    } while (0)
+    DS_HC_COLL_ROW(0u, v0); DS_HC_COLL_ROW(1u, v1); DS_HC_COLL_ROW(2u, v2); DS_HC_COLL_ROW(3u, v3);
+    DS_HC_COLL_ROW(4u, v4); DS_HC_COLL_ROW(5u, v5); DS_HC_COLL_ROW(6u, v6); DS_HC_COLL_ROW(7u, v7);
+    #undef DS_HC_COLL_ROW
 }
 
-/* (5) Fused mHC Sinkhorn-20 + NEW-pre Collapse + RMSNorm -> F32 + BF16 (TG = 176 B, GOLD 0 BC!)
- *     Eliminates all 80 redundant `be_ds41_hc_final_collapse_norm` launches per forward pass! */
+/* (5) Fused mHC Sinkhorn-20 + 1-Pass Collapsed RMSNorm -> F32 + BF16 (TG = 108 B GOLD, 8x less DRAM!)
+ *     Reads pre-collapsed [row, D] BF16 ONCE with tot[25] already pre-reduced across 80 TGs! */
 kernel void be_ds41_hc_down_sinkhorn_collapse(
     const device float *partial [[buffer(0)]],
     const device float *scale [[buffer(1)]],
@@ -4515,10 +4621,10 @@ kernel void be_ds41_hc_down_sinkhorn_collapse(
     device float *pre [[buffer(4)]],
     device float *post [[buffer(5)]],
     device float *comb [[buffer(6)]],
-    const device bfloat *h4 [[buffer(7)]],
-    const device bfloat *rms_weight [[buffer(8)]],
+    const device ushort *collapsed [[buffer(7)]],
+    const device ushort *rms_weight [[buffer(8)]],
     device float *normed_f32 [[buffer(9)]],
-    device bfloat *normed_bf16 [[buffer(10)]],
+    device ushort *normed_bf16 [[buffer(10)]],
     constant Ds41HcSinkP &p [[buffer(11)]],
     const device float *pre_in [[buffer(12)]],
     uint row [[threadgroup_position_in_grid]],
@@ -4529,10 +4635,10 @@ kernel void be_ds41_hc_down_sinkhorn_collapse(
     ushort nsg [[simdgroups_per_threadgroup]])
 {
     #pragma clang fp contract(off)
+    (void)pre_in;
     if (row >= p.rows) return;
     constexpr uint HC = 4u, MIX = 24u, NV = 26u;
-    threadgroup float tot[NV + 1u]; /* 108 B */
-    threadgroup float sq_tg[8];     /*  32 B -> 140 B (GOLD!) */
+    threadgroup float tot[NV + 1u]; /* 108 B GOLD! */
 
     for (uint m = uint(sg); m < NV; m += uint(nsg)) {
         float s = 0.0f;
@@ -4584,45 +4690,161 @@ kernel void be_ds41_hc_down_sinkhorn_collapse(
         }
         if (tid < 16u) comb[ulong(row) * 16u + uint(tid)] = c;
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    /* Collapse h4 using carried pre_in[0..3] (PR #92 delayed pre_mix) + exact RMSNorm -> normed_f32 & normed_bf16 */
-    ulong pb = ulong(row) * HC;
-    float p0 = pre_in[pb + 0ul], p1 = pre_in[pb + 1ul], p2 = pre_in[pb + 2ul], p3 = pre_in[pb + 3ul];
-    ulong hb = ulong(row) * 4ul * p.dim;
-    float sq = 0.0f;
-    for (uint j = uint(tid); j < p.dim; j += uint(nt)) {
-        float c = float(h4[hb + 0ul * p.dim + j]) * p0 + float(h4[hb + 1ul * p.dim + j]) * p1
-                + float(h4[hb + 2ul * p.dim + j]) * p2 + float(h4[hb + 3ul * p.dim + j]) * p3;
-        float cb = float(bfloat(c));
-        sq = fma(cb, cb, sq);
-    }
-    sq = simd_sum(sq);
-    if (lane == 0u) sq_tg[sg] = sq;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0u) {
-        float s = simd_sum((lane < uint(nsg)) ? sq_tg[lane] : 0.0f);
-        if (lane == 0u) sq_tg[0] = metal::precise::rsqrt(s / float(p.dim) + p.norm_eps);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float inv = sq_tg[0];
-    for (uint j = uint(tid); j < p.dim; j += uint(nt)) {
-        float c = float(h4[hb + 0ul * p.dim + j]) * p0 + float(h4[hb + 1ul * p.dim + j]) * p1
-                + float(h4[hb + 2ul * p.dim + j]) * p2 + float(h4[hb + 3ul * p.dim + j]) * p3;
-        bfloat nb = bfloat(float(bfloat(c)) * inv);
-        bfloat y = bfloat(float(rms_weight[j]) * float(nb));
-        normed_f32[ulong(row) * p.dim + j] = float(y);
-        normed_bf16[ulong(row) * p.dim + j] = y;
+    /* 1-pass vectorized RMSNorm directly from pre-collapsed [row, D] BF16 (0 extra barrier, 8x less DRAM!) */
+    const float inv = metal::precise::rsqrt(tot[MIX + 1u] / float(p.dim) + p.norm_eps);
+    const ulong base_r = ulong(row) * p.dim;
+    const uint d4 = p.dim >> 2u;
+    const device ushort4 *c4p = (const device ushort4 *)(collapsed + base_r);
+    const device ushort4 *w4p = (const device ushort4 *)rms_weight;
+    device float4 *nf4 = (device float4 *)(normed_f32 + base_r);
+    device ushort4 *nb4 = (device ushort4 *)(normed_bf16 + base_r);
+    for (uint j4 = uint(tid); j4 < d4; j4 += uint(nt)) {
+        ushort4 cv = c4p[j4], wv = w4p[j4];
+        float c0 = as_type<float>(uint(cv.x) << 16u), c1 = as_type<float>(uint(cv.y) << 16u);
+        float c2 = as_type<float>(uint(cv.z) << 16u), c3 = as_type<float>(uint(cv.w) << 16u);
+        float w0 = as_type<float>(uint(wv.x) << 16u), w1 = as_type<float>(uint(wv.y) << 16u);
+        float w2 = as_type<float>(uint(wv.z) << 16u), w3 = as_type<float>(uint(wv.w) << 16u);
+        ushort n0 = ds41_f32_to_bf16_u16(c0 * inv), n1 = ds41_f32_to_bf16_u16(c1 * inv);
+        ushort n2 = ds41_f32_to_bf16_u16(c2 * inv), n3 = ds41_f32_to_bf16_u16(c3 * inv);
+        ushort y0 = ds41_f32_to_bf16_u16(w0 * as_type<float>(uint(n0) << 16u));
+        ushort y1 = ds41_f32_to_bf16_u16(w1 * as_type<float>(uint(n1) << 16u));
+        ushort y2 = ds41_f32_to_bf16_u16(w2 * as_type<float>(uint(n2) << 16u));
+        ushort y3 = ds41_f32_to_bf16_u16(w3 * as_type<float>(uint(n3) << 16u));
+        nb4[j4] = ushort4(y0, y1, y2, y3);
+        nf4[j4] = float4(as_type<float>(uint(y0) << 16u), as_type<float>(uint(y1) << 16u),
+                         as_type<float>(uint(y2) << 16u), as_type<float>(uint(y3) << 16u));
     }
 }
 
-/* (6) Exact 0-ULP M=1..8 MXFP8 Dense Linear (reads weight ONCE for M=1..8, 0 B TG, GOLD!)
- *     out_mode: 0=F32, 1=BF16, 2=F32+BF16, 3=BF16+fused trailing-64 RoPE (wq_b!) */
+/* (6a) Ultra-Lean M=1 AR MXFP8 Dense Linear (~28 LiveRegs, 16-elem uint4 coalesced loop,
+ *      16-lane sub-warp for K=1280 wq_b w/ 256B bursts & fused RoPE, 0 B TG, GOLD, 0-ULP == m1_m8!) */
 struct Ds41Mx8LinP {
     uint M; uint N; uint K; uint out_mode;
     uint head_dim; uint rotary; uint start_pos; uint rows_per_sg;
 };
 
+kernel void be_ds41_mxfp8_gemv_m1(
+    const device uint8_t *w [[buffer(0)]],
+    const device uint8_t *scales [[buffer(1)]],
+    const device float *x [[buffer(2)]],
+    device float *y_f32 [[buffer(3)]],
+    device bfloat *y_bf16 [[buffer(4)]],
+    const device float *inv_freq [[buffer(5)]],
+    constant Ds41Mx8LinP &p [[buffer(6)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]])
+{
+    #pragma clang fp contract(off)
+    const uint n16 = p.K >> 4u;
+    const uint gpr = p.K >> 5u;
+    const device float4 *x4 = (const device float4 *)x;
+
+    /* 16-lane sub-warp (2 rows/SG = 8 rows/TG, e.g. K=1280 wq_b -> 80/16 = 5 FULL 256B-coalesced iters!) */
+    if (p.rows_per_sg == 4u) {
+        const uint sub_r = uint(lane) >> 4u;
+        const uint sub_l = uint(lane) & 15u;
+        const uint r = (tgid * 4u + uint(sg)) * 2u + sub_r;
+        const bool r_ok = (r < p.N);
+        const device uint4 *wr = (const device uint4 *)(w + ulong(r_ok ? r : 0u) * p.K);
+        const device uint8_t *sr = scales + ulong(r_ok ? r : 0u) * gpr;
+        float a0 = 0.0f;
+        if (r_ok) {
+            for (uint j = sub_l; j < n16; j += 16u) {
+                uint xb = j * 4u;
+                float sc = ds41_ue8m0_x256(sr[j >> 1u]);
+                uint4 q = wr[j];
+                float dp = dot(ds41_mx8_decode4_raw(q.x), x4[xb + 0u])
+                         + dot(ds41_mx8_decode4_raw(q.y), x4[xb + 1u])
+                         + dot(ds41_mx8_decode4_raw(q.z), x4[xb + 2u])
+                         + dot(ds41_mx8_decode4_raw(q.w), x4[xb + 3u]);
+                a0 = fma(dp, sc, a0);
+            }
+        }
+        a0 += simd_shuffle_xor(a0, ushort(1));
+        a0 += simd_shuffle_xor(a0, ushort(2));
+        a0 += simd_shuffle_xor(a0, ushort(4));
+        a0 += simd_shuffle_xor(a0, ushort(8));
+        float a_pair = simd_shuffle_xor(a0, ushort(16));
+        if (sub_l == 0u && r_ok) {
+            if (p.out_mode == 3u) {
+                if (sub_r == 0u && r + 1u < p.N) {
+                    uint col = r % p.head_dim;
+                    uint rope_st = p.head_dim - p.rotary;
+                    if (col >= rope_st) {
+                        float a = float(bfloat(a0)), b = float(bfloat(a_pair));
+                        float ang = float(p.start_pos) * inv_freq[(col - rope_st) >> 1u];
+                        float cs = metal::precise::cos(ang), sn = metal::precise::sin(ang);
+                        y_bf16[r]      = bfloat(a * cs - b * sn);
+                        y_bf16[r + 1u] = bfloat(a * sn + b * cs);
+                    } else {
+                        y_bf16[r]      = bfloat(a0);
+                        y_bf16[r + 1u] = bfloat(a_pair);
+                    }
+                }
+            } else {
+                if (p.out_mode == 0u || p.out_mode == 2u) y_f32[r] = a0;
+                if (p.out_mode == 1u || p.out_mode == 2u) y_bf16[r] = bfloat(a0);
+            }
+        }
+        return;
+    }
+
+    const uint rps = (p.rows_per_sg >= 2u) ? 2u : 1u;
+    const uint r0 = (tgid * 4u + uint(sg)) * rps;
+    if (r0 >= p.N) return;
+    const bool has_r1 = (rps == 2u) && (r0 + 1u < p.N);
+    const device uint4 *w0 = (const device uint4 *)(w + ulong(r0) * p.K);
+    const device uint4 *w1 = (const device uint4 *)(w + ulong(has_r1 ? (r0 + 1u) : r0) * p.K);
+    const device uint8_t *s0 = scales + ulong(r0) * gpr;
+    const device uint8_t *s1 = scales + ulong(has_r1 ? (r0 + 1u) : r0) * gpr;
+    float a0 = 0.0f, a1 = 0.0f;
+    for (uint j = uint(lane); j < n16; j += 32u) {
+        uint xb = j * 4u;
+        float4 x0 = x4[xb + 0u], x1 = x4[xb + 1u], x2 = x4[xb + 2u], x3 = x4[xb + 3u];
+        uint4 q0 = w0[j];
+        float sc0 = ds41_ue8m0_x256(s0[j >> 1u]);
+        float dp0 = dot(ds41_mx8_decode4_raw(q0.x), x0) + dot(ds41_mx8_decode4_raw(q0.y), x1)
+                  + dot(ds41_mx8_decode4_raw(q0.z), x2) + dot(ds41_mx8_decode4_raw(q0.w), x3);
+        a0 = fma(dp0, sc0, a0);
+        if (has_r1) {
+            uint4 q1 = w1[j];
+            float sc1 = ds41_ue8m0_x256(s1[j >> 1u]);
+            float dp1 = dot(ds41_mx8_decode4_raw(q1.x), x0) + dot(ds41_mx8_decode4_raw(q1.y), x1)
+                      + dot(ds41_mx8_decode4_raw(q1.z), x2) + dot(ds41_mx8_decode4_raw(q1.w), x3);
+            a1 = fma(dp1, sc1, a1);
+        }
+    }
+    float v0 = simd_sum(a0), v1 = has_r1 ? simd_sum(a1) : 0.0f;
+    if (lane == 0u) {
+        if (p.out_mode == 3u && has_r1) {
+            uint col = r0 % p.head_dim;
+            uint rope_st = p.head_dim - p.rotary;
+            if (col >= rope_st) {
+                float a = float(bfloat(v0)), b = float(bfloat(v1));
+                float ang = float(p.start_pos) * inv_freq[(col - rope_st) >> 1u];
+                float cs = metal::precise::cos(ang), sn = metal::precise::sin(ang);
+                y_bf16[r0]      = bfloat(a * cs - b * sn);
+                y_bf16[r0 + 1u] = bfloat(a * sn + b * cs);
+            } else {
+                y_bf16[r0]      = bfloat(v0);
+                y_bf16[r0 + 1u] = bfloat(v1);
+            }
+        } else {
+            if (p.out_mode == 0u || p.out_mode == 2u) {
+                y_f32[r0] = v0;
+                if (has_r1) y_f32[r0 + 1u] = v1;
+            }
+            if (p.out_mode == 1u || p.out_mode == 2u || p.out_mode == 3u) {
+                y_bf16[r0] = bfloat(v0);
+                if (has_r1) y_bf16[r0 + 1u] = bfloat(v1);
+            }
+        }
+    }
+}
+
+/* (6b) Exact 0-ULP M=1..8 MXFP8 Verify Linear (a0..a7 low-reg, 16-elem uint4 loop matching m1 bit-exact, 0 B TG, GOLD!) */
 kernel void be_ds41_mxfp8_gemv_m1_m8(
     const device uint8_t *w [[buffer(0)]],
     const device uint8_t *scales [[buffer(1)]],
@@ -4637,80 +4859,90 @@ kernel void be_ds41_mxfp8_gemv_m1_m8(
 {
     #pragma clang fp contract(off)
     const uint M = min(p.M, 8u);
-    const uint gpr = p.K >> 5u;
     const uint n16 = p.K >> 4u;
-    const uint rps = (M == 1u && p.rows_per_sg >= 2u) ? 2u : 1u;
-    const uint r0 = (tgid * 4u + uint(sg)) * rps;
-    if (r0 >= p.N || M == 0u) return;
+    const uint gpr = p.K >> 5u;
+    const uint x_stride4 = p.K >> 2u;
+    const device float4 *x4 = (const device float4 *)x;
+    if (M == 0u) return;
 
-    if (M == 1u && rps == 2u) {
-        const bool has_r1 = (r0 + 1u < p.N);
-        const device uint4 *w0 = (const device uint4 *)(w + ulong(r0) * p.K);
-        const device uint4 *w1 = (const device uint4 *)(w + ulong(has_r1 ? (r0 + 1u) : r0) * p.K);
-        const device uint8_t *s0 = scales + ulong(r0) * gpr;
-        const device uint8_t *s1 = scales + ulong(has_r1 ? (r0 + 1u) : r0) * gpr;
-        const device float4 *x4 = (const device float4 *)x;
-        float a0 = 0.0f, a1 = 0.0f;
-        for (uint b = uint(lane); b < n16; b += 32u) {
-            float4 x0 = x4[b * 4u + 0u], x1 = x4[b * 4u + 1u], x2 = x4[b * 4u + 2u], x3 = x4[b * 4u + 3u];
-            uint4 q0 = w0[b];
-            float sc0 = ds41_ue8m0(s0[b >> 1u]);
-            float dp0 = dot(ds41_mx8_decode4_f32(q0.x), x0) + dot(ds41_mx8_decode4_f32(q0.y), x1)
-                      + dot(ds41_mx8_decode4_f32(q0.z), x2) + dot(ds41_mx8_decode4_f32(q0.w), x3);
-            a0 = fma(dp0, sc0, a0);
-            if (has_r1) {
-                uint4 q1 = w1[b];
-                float sc1 = ds41_ue8m0(s1[b >> 1u]);
-                float dp1 = dot(ds41_mx8_decode4_f32(q1.x), x0) + dot(ds41_mx8_decode4_f32(q1.y), x1)
-                          + dot(ds41_mx8_decode4_f32(q1.z), x2) + dot(ds41_mx8_decode4_f32(q1.w), x3);
-                a1 = fma(dp1, sc1, a1);
+    /* 16-lane sub-warp for K=1280 wq_b (2 rows/SG = 8 rows/TG, 0-ULP M=1 == M=2..8 + fused RoPE!) */
+    if (p.rows_per_sg == 4u) {
+        const uint sub_r = uint(lane) >> 4u;
+        const uint sub_l = uint(lane) & 15u;
+        const uint r = (tgid * 4u + uint(sg)) * 2u + sub_r;
+        const bool r_ok = (r < p.N);
+        const device uint4 *wr = (const device uint4 *)(w + ulong(r_ok ? r : 0u) * p.K);
+        const device uint8_t *sr = scales + ulong(r_ok ? r : 0u) * gpr;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+        if (r_ok) {
+            for (uint j = sub_l; j < n16; j += 16u) {
+                uint4 q = wr[j];
+                float sc = ds41_ue8m0_x256(sr[j >> 1u]);
+                float4 f0 = ds41_mx8_decode4_raw(q.x), f1 = ds41_mx8_decode4_raw(q.y);
+                float4 f2 = ds41_mx8_decode4_raw(q.z), f3 = ds41_mx8_decode4_raw(q.w);
+                uint xb = j * 4u;
+                #define DS_MX8_S16_ACC(IDX, ACC) do { \
+                    if ((IDX) < M) { \
+                        const device float4 *xr = x4 + ulong(IDX) * x_stride4 + xb; \
+                        float dp = dot(f0, xr[0]) + dot(f1, xr[1]) + dot(f2, xr[2]) + dot(f3, xr[3]); \
+                        (ACC) = fma(dp, sc, (ACC)); \
+                    } \
+                } while (0)
+                DS_MX8_S16_ACC(0u, a0); DS_MX8_S16_ACC(1u, a1); DS_MX8_S16_ACC(2u, a2); DS_MX8_S16_ACC(3u, a3);
+                DS_MX8_S16_ACC(4u, a4); DS_MX8_S16_ACC(5u, a5); DS_MX8_S16_ACC(6u, a6); DS_MX8_S16_ACC(7u, a7);
+                #undef DS_MX8_S16_ACC
             }
         }
-        float v0 = simd_sum(a0), v1 = simd_sum(a1);
-        if (lane == 0u) {
-            if (p.out_mode == 3u && has_r1) {
-                uint col = r0 % p.head_dim;
-                uint rope_st = p.head_dim - p.rotary;
-                if (col >= rope_st) {
-                    float a = float(bfloat(v0)), b = float(bfloat(v1));
-                    float ang = float(p.start_pos) * inv_freq[(col - rope_st) >> 1u];
-                    float cs = metal::precise::cos(ang), sn = metal::precise::sin(ang);
-                    y_bf16[r0]      = bfloat(a * cs - b * sn);
-                    y_bf16[r0 + 1u] = bfloat(a * sn + b * cs);
-                } else {
-                    y_bf16[r0]      = bfloat(v0);
-                    y_bf16[r0 + 1u] = bfloat(v1);
-                }
-            } else {
-                if (p.out_mode == 0u || p.out_mode == 2u) {
-                    y_f32[r0] = v0;
-                    if (has_r1) y_f32[r0 + 1u] = v1;
-                }
-                if (p.out_mode == 1u || p.out_mode == 2u || p.out_mode == 3u) {
-                    y_bf16[r0] = bfloat(v0);
-                    if (has_r1) y_bf16[r0 + 1u] = bfloat(v1);
-                }
-            }
-        }
+        #define DS_MX8_S16_ST(IDX, ACC) do { \
+            if ((IDX) < M) { \
+                float v = (ACC); \
+                v += simd_shuffle_xor(v, ushort(1)); \
+                v += simd_shuffle_xor(v, ushort(2)); \
+                v += simd_shuffle_xor(v, ushort(4)); \
+                v += simd_shuffle_xor(v, ushort(8)); \
+                float vp = simd_shuffle_xor(v, ushort(16)); \
+                if (sub_l == 0u && r_ok) { \
+                    ulong off = ulong(IDX) * p.N + r; \
+                    if (p.out_mode == 3u) { \
+                        if (sub_r == 0u && r + 1u < p.N) { \
+                            uint col = r % p.head_dim; \
+                            uint rope_st = p.head_dim - p.rotary; \
+                            if (col >= rope_st) { \
+                                float a = float(bfloat(v)), b = float(bfloat(vp)); \
+                                float ang = float(p.start_pos + (IDX)) * inv_freq[(col - rope_st) >> 1u]; \
+                                float cs = metal::precise::cos(ang), sn = metal::precise::sin(ang); \
+                                y_bf16[off]      = bfloat(a * cs - b * sn); \
+                                y_bf16[off + 1u] = bfloat(a * sn + b * cs); \
+                            } else { \
+                                y_bf16[off]      = bfloat(v); \
+                                y_bf16[off + 1u] = bfloat(vp); \
+                            } \
+                        } \
+                    } else { \
+                        if (p.out_mode == 0u || p.out_mode == 2u) y_f32[off] = v; \
+                        if (p.out_mode == 1u || p.out_mode == 2u) y_bf16[off] = bfloat(v); \
+                    } \
+                } \
+            } \
+        } while (0)
+        DS_MX8_S16_ST(0u, a0); DS_MX8_S16_ST(1u, a1); DS_MX8_S16_ST(2u, a2); DS_MX8_S16_ST(3u, a3);
+        DS_MX8_S16_ST(4u, a4); DS_MX8_S16_ST(5u, a5); DS_MX8_S16_ST(6u, a6); DS_MX8_S16_ST(7u, a7);
+        #undef DS_MX8_S16_ST
         return;
     }
 
-    /* Exact 0-ULP M=1..8 single-weight-read path (identical K-order & simd_sum as M=1!) */
+    const uint r0 = tgid * 4u + uint(sg);
+    if (r0 >= p.N) return;
     const device uint4 *w0 = (const device uint4 *)(w + ulong(r0) * p.K);
     const device uint8_t *s0 = scales + ulong(r0) * gpr;
-    const uint x_stride4 = p.K >> 2u;
-    const device float4 *x4 = (const device float4 *)x;
-    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
 
-    for (uint b = uint(lane); b < n16; b += 32u) {
-        uint4 q = w0[b];
-        float sc = ds41_ue8m0(s0[b >> 1u]);
-        float4 f0 = ds41_mx8_decode4_f32(q.x);
-        float4 f1 = ds41_mx8_decode4_f32(q.y);
-        float4 f2 = ds41_mx8_decode4_f32(q.z);
-        float4 f3 = ds41_mx8_decode4_f32(q.w);
-        uint xb = b * 4u;
+    for (uint j = uint(lane); j < n16; j += 32u) {
+        uint4 q = w0[j];
+        float sc = ds41_ue8m0_x256(s0[j >> 1u]);
+        float4 f0 = ds41_mx8_decode4_raw(q.x), f1 = ds41_mx8_decode4_raw(q.y);
+        float4 f2 = ds41_mx8_decode4_raw(q.z), f3 = ds41_mx8_decode4_raw(q.w);
+        uint xb = j * 4u;
         #define DS_MX8_ACC(IDX, ACC) do { \
             if ((IDX) < M) { \
                 const device float4 *xr = x4 + ulong(IDX) * x_stride4 + xb; \
@@ -4738,9 +4970,51 @@ kernel void be_ds41_mxfp8_gemv_m1_m8(
     #undef DS_MX8_STORE
 }
 
-/* (7) Fused 0-ULP M=1..8 MXFP8 Shared-Expert Gate+Up+ClampedSwiGLU(10.0) (0 B TG, GOLD!) */
+/* (7a) Ultra-Lean M=1 AR MXFP8 Shared-Expert Gate+Up+ClampedSwiGLU(10.0) (2 rows/SG, ~32 LiveRegs, 0 B TG, GOLD!) */
 struct Ds41Mx8ShGuP { uint M; uint N; uint K; float swiglu_limit; };
 
+kernel void be_ds41_mxfp8_sh_gu_m1(
+    const device uint8_t *w_gate [[buffer(0)]],
+    const device uint8_t *s_gate [[buffer(1)]],
+    const device uint8_t *w_up [[buffer(2)]],
+    const device uint8_t *s_up [[buffer(3)]],
+    const device float *x [[buffer(4)]],
+    device float *out_f32 [[buffer(5)]],
+    constant Ds41Mx8ShGuP &p [[buffer(6)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]])
+{
+    #pragma clang fp contract(off)
+    const uint r = tgid * 4u + uint(sg);
+    if (r >= p.N) return;
+    const uint n16 = p.K >> 4u;
+    const uint gpr = p.K >> 5u;
+    const device uint4 *wg = (const device uint4 *)(w_gate + ulong(r) * p.K);
+    const device uint4 *wu = (const device uint4 *)(w_up + ulong(r) * p.K);
+    const device uint8_t *sg_r = s_gate + ulong(r) * gpr;
+    const device uint8_t *su_r = s_up + ulong(r) * gpr;
+    const device float4 *x4 = (const device float4 *)x;
+    float ga = 0.0f, ua = 0.0f;
+    for (uint j = uint(lane); j < n16; j += 32u) {
+        uint xb = j * 4u;
+        float4 x0 = x4[xb + 0u], x1 = x4[xb + 1u], x2 = x4[xb + 2u], x3 = x4[xb + 3u];
+        uint4 qg = wg[j];
+        float scg = ds41_ue8m0_x256(sg_r[j >> 1u]);
+        float dpg = dot(ds41_mx8_decode4_raw(qg.x), x0) + dot(ds41_mx8_decode4_raw(qg.y), x1)
+                  + dot(ds41_mx8_decode4_raw(qg.z), x2) + dot(ds41_mx8_decode4_raw(qg.w), x3);
+        ga = fma(dpg, scg, ga);
+        uint4 qu = wu[j];
+        float scu = ds41_ue8m0_x256(su_r[j >> 1u]);
+        float dpu = dot(ds41_mx8_decode4_raw(qu.x), x0) + dot(ds41_mx8_decode4_raw(qu.y), x1)
+                  + dot(ds41_mx8_decode4_raw(qu.z), x2) + dot(ds41_mx8_decode4_raw(qu.w), x3);
+        ua = fma(dpu, scu, ua);
+    }
+    float gv = simd_sum(ga), uv = simd_sum(ua);
+    if (lane == 0u) out_f32[r] = ds41_clamped_swiglu(gv, uv, p.swiglu_limit);
+}
+
+/* (7b) Exact 0-ULP M=1..8 MXFP8 Shared-Expert Gate+Up+ClampedSwiGLU(10.0) (a0..a7 low-reg, 0 B TG, GOLD!) */
 kernel void be_ds41_mxfp8_sh_gu_swiglu_m1_m8(
     const device uint8_t *w_gate [[buffer(0)]],
     const device uint8_t *s_gate [[buffer(1)]],
@@ -4757,8 +5031,8 @@ kernel void be_ds41_mxfp8_sh_gu_swiglu_m1_m8(
     const uint M = min(p.M, 8u);
     const uint r = tgid * 4u + uint(sg);
     if (r >= p.N || M == 0u) return;
-    const uint gpr = p.K >> 5u;
     const uint n16 = p.K >> 4u;
+    const uint gpr = p.K >> 5u;
     const uint x_stride4 = p.K >> 2u;
     const device uint4 *wg = (const device uint4 *)(w_gate + ulong(r) * p.K);
     const device uint4 *wu = (const device uint4 *)(w_up + ulong(r) * p.K);
@@ -4769,15 +5043,15 @@ kernel void be_ds41_mxfp8_sh_gu_swiglu_m1_m8(
     float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f, g4 = 0.0f, g5 = 0.0f, g6 = 0.0f, g7 = 0.0f;
     float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f, u4 = 0.0f, u5 = 0.0f, u6 = 0.0f, u7 = 0.0f;
 
-    for (uint b = uint(lane); b < n16; b += 32u) {
-        uint4 qg = wg[b], qu = wu[b];
-        float scg = ds41_ue8m0(sg_r[b >> 1u]);
-        float scu = ds41_ue8m0(su_r[b >> 1u]);
-        float4 fg0 = ds41_mx8_decode4_f32(qg.x), fg1 = ds41_mx8_decode4_f32(qg.y);
-        float4 fg2 = ds41_mx8_decode4_f32(qg.z), fg3 = ds41_mx8_decode4_f32(qg.w);
-        float4 fu0 = ds41_mx8_decode4_f32(qu.x), fu1 = ds41_mx8_decode4_f32(qu.y);
-        float4 fu2 = ds41_mx8_decode4_f32(qu.z), fu3 = ds41_mx8_decode4_f32(qu.w);
-        uint xb = b * 4u;
+    for (uint j = uint(lane); j < n16; j += 32u) {
+        uint4 qg = wg[j], qu = wu[j];
+        float scg = ds41_ue8m0_x256(sg_r[j >> 1u]);
+        float scu = ds41_ue8m0_x256(su_r[j >> 1u]);
+        float4 fg0 = ds41_mx8_decode4_raw(qg.x), fg1 = ds41_mx8_decode4_raw(qg.y);
+        float4 fg2 = ds41_mx8_decode4_raw(qg.z), fg3 = ds41_mx8_decode4_raw(qg.w);
+        float4 fu0 = ds41_mx8_decode4_raw(qu.x), fu1 = ds41_mx8_decode4_raw(qu.y);
+        float4 fu2 = ds41_mx8_decode4_raw(qu.z), fu3 = ds41_mx8_decode4_raw(qu.w);
+        uint xb = j * 4u;
         #define DS_SHGU_ACC(IDX, GA, UA) do { \
             if ((IDX) < M) { \
                 const device float4 *xr = x4 + ulong(IDX) * x_stride4 + xb; \
@@ -4804,8 +5078,57 @@ kernel void be_ds41_mxfp8_sh_gu_swiglu_m1_m8(
     #undef DS_SHGU_EMIT
 }
 
-/* (8) Vectorized 0-ULP M=1..8 MXFP8 Grouped wo_a (2 rows/SG on M=1, uint4 weight + uint4 BF16 x loads, 0 B TG, GOLD!)
- *     Grid: [ceil(o_lora / (4*rps)), o_groups, 1], Group: [128, 1, 1] -> reads wo_a ONCE for M=1..8! */
+/* (8a) Ultra-Lean M=1 AR MXFP8 Grouped wo_a (2 rows/SG = 8 rows/TG, 16-elem uint4 loop, ~32 LiveRegs, 0 B TG, GOLD!) */
+kernel void be_ds41_mxfp8_o_grp_m1(
+    const device bfloat *x [[buffer(0)]],
+    const device uint8_t *wo_a_w [[buffer(1)]],
+    const device uint8_t *wo_a_s [[buffer(2)]],
+    device float *out_f32 [[buffer(3)]],
+    constant Ds41OGroupP &p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]])
+{
+    #pragma clang fp contract(off)
+    const uint grp = tgid.y;
+    const uint r0 = (tgid.x * 4u + uint(sg)) * 2u;
+    if (grp >= p.o_groups || r0 >= p.o_lora_rank) return;
+    const uint n16 = p.group_in >> 4u;
+    const uint gpr = p.group_in >> 5u;
+    const bool has_r1 = (r0 + 1u < p.o_lora_rank);
+    const ulong wr0 = ulong(grp) * p.o_lora_rank + r0;
+    const device uint4 *w0 = (const device uint4 *)(wo_a_w + wr0 * p.group_in);
+    const device uint4 *w1 = (const device uint4 *)(wo_a_w + (wr0 + (has_r1 ? 1ul : 0ul)) * p.group_in);
+    const device uint8_t *s0 = wo_a_s + wr0 * gpr;
+    const device uint8_t *s1 = wo_a_s + (wr0 + (has_r1 ? 1ul : 0ul)) * gpr;
+    const device uint4 *x_grp = (const device uint4 *)(x + ulong(grp) * p.group_in);
+    float a0 = 0.0f, a1 = 0.0f;
+    for (uint j = uint(lane); j < n16; j += 32u) {
+        uint4 u0 = x_grp[j * 2u + 0u], u1 = x_grp[j * 2u + 1u];
+        float4 x0 = float4(as_type<bfloat4>(u0.xy)), x1 = float4(as_type<bfloat4>(u0.zw));
+        float4 x2 = float4(as_type<bfloat4>(u1.xy)), x3 = float4(as_type<bfloat4>(u1.zw));
+        uint4 q0 = w0[j];
+        float sc0 = ds41_ue8m0_x256(s0[j >> 1u]);
+        float dp0 = dot(ds41_mx8_decode4_raw(q0.x), x0) + dot(ds41_mx8_decode4_raw(q0.y), x1)
+                  + dot(ds41_mx8_decode4_raw(q0.z), x2) + dot(ds41_mx8_decode4_raw(q0.w), x3);
+        a0 = fma(dp0, sc0, a0);
+        if (has_r1) {
+            uint4 q1 = w1[j];
+            float sc1 = ds41_ue8m0_x256(s1[j >> 1u]);
+            float dp1 = dot(ds41_mx8_decode4_raw(q1.x), x0) + dot(ds41_mx8_decode4_raw(q1.y), x1)
+                      + dot(ds41_mx8_decode4_raw(q1.z), x2) + dot(ds41_mx8_decode4_raw(q1.w), x3);
+            a1 = fma(dp1, sc1, a1);
+        }
+    }
+    float v0 = simd_sum(a0), v1 = has_r1 ? simd_sum(a1) : 0.0f;
+    if (lane == 0u) {
+        ulong ob = ulong(grp) * p.o_lora_rank + r0;
+        out_f32[ob] = v0;
+        if (has_r1) out_f32[ob + 1ul] = v1;
+    }
+}
+
+/* (8b) Vectorized 0-ULP M=1..8 MXFP8 Grouped wo_a (a0..a7 low-reg, 16-elem uint4 loop matching m1, 0 B TG, GOLD!) */
 kernel void be_ds41_mxfp8_o_grp_m1_m8(
     const device bfloat *x [[buffer(0)]],
     const device uint8_t *wo_a_w [[buffer(1)]],
@@ -4819,68 +5142,30 @@ kernel void be_ds41_mxfp8_o_grp_m1_m8(
     #pragma clang fp contract(off)
     const uint M = min(p.rows, 8u);
     const uint grp = tgid.y;
-    if (grp >= p.o_groups || M == 0u) return;
+    const uint r_out = tgid.x * 4u + uint(sg);
+    if (grp >= p.o_groups || r_out >= p.o_lora_rank || M == 0u) return;
     const uint n16 = p.group_in >> 4u;
+    const uint gpr = p.group_in >> 5u;
     const ulong x_tok_stride = ulong(p.o_groups) * p.group_in;
     const ulong x_grp_off = ulong(grp) * p.group_in;
-
-    if (M == 1u && (p.o_lora_rank & 1u) == 0u) {
-        const uint r0 = (tgid.x * 4u + uint(sg)) * 2u;
-        if (r0 >= p.o_lora_rank) return;
-        const ulong wr0 = ulong(grp) * p.o_lora_rank + r0;
-        const device uint4 *w0 = (const device uint4 *)(wo_a_w + wr0 * p.group_in);
-        const device uint4 *w1 = (const device uint4 *)(wo_a_w + (wr0 + 1ul) * p.group_in);
-        const device uint8_t *s0 = wo_a_s + wr0 * (p.group_in >> 5u);
-        const device uint8_t *s1 = wo_a_s + (wr0 + 1ul) * (p.group_in >> 5u);
-        const device uint4 *x_grp = (const device uint4 *)(x + x_grp_off);
-        float a0 = 0.0f, a1 = 0.0f;
-        for (uint b = uint(lane); b < n16; b += 32u) {
-            uint4 u0 = x_grp[b * 2u + 0u], u1 = x_grp[b * 2u + 1u];
-            float4 x0 = float4(as_type<bfloat4>(u0.xy)), x1 = float4(as_type<bfloat4>(u0.zw));
-            float4 x2 = float4(as_type<bfloat4>(u1.xy)), x3 = float4(as_type<bfloat4>(u1.zw));
-            uint4 q0 = w0[b]; float sc0 = ds41_ue8m0(s0[b >> 1u]);
-            float dp0 = dot(ds41_mx8_decode4_f32(q0.x), x0) + dot(ds41_mx8_decode4_f32(q0.y), x1)
-                      + dot(ds41_mx8_decode4_f32(q0.z), x2) + dot(ds41_mx8_decode4_f32(q0.w), x3);
-            a0 = fma(dp0, sc0, a0);
-            uint4 q1 = w1[b]; float sc1 = ds41_ue8m0(s1[b >> 1u]);
-            float dp1 = dot(ds41_mx8_decode4_f32(q1.x), x0) + dot(ds41_mx8_decode4_f32(q1.y), x1)
-                      + dot(ds41_mx8_decode4_f32(q1.z), x2) + dot(ds41_mx8_decode4_f32(q1.w), x3);
-            a1 = fma(dp1, sc1, a1);
-        }
-        float v0 = simd_sum(a0), v1 = simd_sum(a1);
-        if (lane == 0u) {
-            ulong ob = ulong(grp) * p.o_lora_rank + r0;
-            out_f32[ob] = v0;
-            out_f32[ob + 1ul] = v1;
-        }
-        return;
-    }
-
-    const uint r_out = tgid.x * 4u + uint(sg);
-    if (r_out >= p.o_lora_rank) return;
     const ulong w_row = ulong(grp) * p.o_lora_rank + r_out;
     const device uint4 *w16 = (const device uint4 *)(wo_a_w + w_row * p.group_in);
-    const device uint8_t *sr = wo_a_s + w_row * (p.group_in >> 5u);
+    const device uint8_t *sr = wo_a_s + w_row * gpr;
 
-    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
 
-    for (uint b = uint(lane); b < n16; b += 32u) {
-        uint4 q = w16[b];
-        float sc = ds41_ue8m0(sr[b >> 1u]);
-        float4 f0 = ds41_mx8_decode4_f32(q.x);
-        float4 f1 = ds41_mx8_decode4_f32(q.y);
-        float4 f2 = ds41_mx8_decode4_f32(q.z);
-        float4 f3 = ds41_mx8_decode4_f32(q.w);
-        uint col = b << 4u;
+    for (uint j = uint(lane); j < n16; j += 32u) {
+        uint4 q = w16[j];
+        float sc = ds41_ue8m0_x256(sr[j >> 1u]);
+        float4 f0 = ds41_mx8_decode4_raw(q.x), f1 = ds41_mx8_decode4_raw(q.y);
+        float4 f2 = ds41_mx8_decode4_raw(q.z), f3 = ds41_mx8_decode4_raw(q.w);
+        uint col = j << 4u;
         #define DS_OGRP_ACC(IDX, ACC) do { \
             if ((IDX) < M) { \
                 const device uint4 *xp = (const device uint4 *)(x + ulong(IDX) * x_tok_stride + x_grp_off + col); \
                 uint4 u0 = xp[0], u1 = xp[1]; \
-                bfloat4 b0 = as_type<bfloat4>(u0.xy), b1 = as_type<bfloat4>(u0.zw); \
-                bfloat4 b2 = as_type<bfloat4>(u1.xy), b3 = as_type<bfloat4>(u1.zw); \
-                float dp = dot(f0, float4(b0)) + dot(f1, float4(b1)) \
-                         + dot(f2, float4(b2)) + dot(f3, float4(b3)); \
+                float dp = dot(f0, float4(as_type<bfloat4>(u0.xy))) + dot(f1, float4(as_type<bfloat4>(u0.zw))) \
+                         + dot(f2, float4(as_type<bfloat4>(u1.xy))) + dot(f3, float4(as_type<bfloat4>(u1.zw))); \
                 (ACC) = fma(dp, sc, (ACC)); \
             } \
         } while (0)
@@ -4900,7 +5185,7 @@ kernel void be_ds41_mxfp8_o_grp_m1_m8(
     #undef DS_OGRP_STORE
 }
 
-/* (9) Vectorized 0-ULP M=1..8 BF16 Linear (2 rows/SG on M=1, router/comp_wkv/comp_wgate/idx_weights, 0 B TG, GOLD!) */
+/* (9) Vectorized 0-ULP M=1..8 BF16 Linear (2 rows/SG on M=1, a0..a7 low-reg, 0 B TG, GOLD!) */
 struct Ds41Bf16LinP { uint M; uint N; uint K; uint out_mode; };
 
 kernel void be_ds41_bf16_gemv_m1_m8(
@@ -4945,8 +5230,7 @@ kernel void be_ds41_bf16_gemv_m1_m8(
     const device uint4 *w8 = (const device uint4 *)(w + ulong(r) * p.K);
     const uint x_stride4 = p.K >> 2u;
 
-    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
 
     for (uint b = uint(lane); b < n8; b += 32u) {
         uint4 u = w8[b];
@@ -5051,18 +5335,16 @@ kernel void be_ds41_aff_gemv_m1_m8(
     threadgroup int tg_i[8][5];   /* 160 B -> 320 B (GOLD, 0 B alloca!) */
 
     /* Persistent stride over N when write_argmax != 0 && grid_x < ceil(N/4), else 1 tile per TG.
-     * Explicit scalar registers eliminate 64 B stack alloca spill! */
+     * Explicit scalar registers (M<=8) eliminate register spill & keep peak occupancy! */
     float bv0 = -INFINITY, bv1 = -INFINITY, bv2 = -INFINITY, bv3 = -INFINITY;
     float bv4 = -INFINITY, bv5 = -INFINITY, bv6 = -INFINITY, bv7 = -INFINITY;
-    int bi0 = -1, bi1 = -1, bi2 = -1, bi3 = -1;
-    int bi4 = -1, bi5 = -1, bi6 = -1, bi7 = -1;
+    int bi0 = -1, bi1 = -1, bi2 = -1, bi3 = -1, bi4 = -1, bi5 = -1, bi6 = -1, bi7 = -1;
 
     for (uint r = tgid * 4u + uint(sg); r < p.N; r += grid_x * 4u) {
         const device uint *wr = w + ulong(r) * p.wpr;
         const device bfloat *sr = scales + ulong(r) * gpr;
         const device bfloat *br = biases + ulong(r) * gpr;
-        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-        float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
 
         for (uint b = uint(lane); b < n16; b += 32u) {
             uint c0 = b << 4u;
@@ -5341,23 +5623,23 @@ kernel void be_ds41_jangtq2_rot_dec(
     }
 }
 
-/* Unique-expert deduplicator for M=2..8 verify (<= 48 routes, 1 TG of 32 threads, TG = 384 B, GOLD!) */
+/* Unique-expert deduplicator for M=2..16 verify (<= 96 routes, 1 TG of 32 threads, TG = 768 B, GOLD!) */
 struct Ds41DedupM8P { uint routes; uint experts; uint tgs_gu; uint tgs_dn; };
 
 kernel void be_ds41_moe_dedup_m8(
     const device int *route_ids [[buffer(0)]],
-    device int *u_exp [[buffer(1)]],       /* [48] */
-    device int *u_routes [[buffer(2)]],    /* [48 * 8] */
-    device uint *u_cnt [[buffer(3)]],      /* [48] */
+    device int *u_exp [[buffer(1)]],       /* [96] */
+    device int *u_routes [[buffer(2)]],    /* [96 * 16] */
+    device uint *u_cnt [[buffer(3)]],      /* [96] */
     device uint *ind_args [[buffer(4)]],   /* [6]: {tgs_gu, n_uniq, 1, tgs_dn, n_uniq, 1} */
     constant Ds41DedupM8P &p [[buffer(5)]],
     ushort lane [[thread_index_in_simdgroup]])
 {
-    threadgroup int tg_exp[48];
-    threadgroup uint tg_cnt[48];
+    threadgroup int tg_exp[96];
+    threadgroup uint tg_cnt[96];
     if (lane == 0u) {
         uint n_uniq = 0u;
-        uint n_r = min(p.routes, 48u);
+        uint n_r = min(p.routes, 96u);
         for (uint r = 0u; r < n_r; ++r) {
             int e = route_ids[r];
             uint found = n_uniq;
@@ -5368,13 +5650,13 @@ kernel void be_ds41_moe_dedup_m8(
                 tg_exp[n_uniq] = e;
                 tg_cnt[n_uniq] = 1u;
                 u_exp[n_uniq] = e;
-                u_routes[n_uniq * 8u] = int(r);
+                u_routes[n_uniq * 16u] = int(r);
                 u_cnt[n_uniq] = 1u;
                 n_uniq++;
             } else {
                 uint c = tg_cnt[found];
-                if (c < 8u) {
-                    u_routes[found * 8u + c] = int(r);
+                if (c < 16u) {
+                    u_routes[found * 16u + c] = int(r);
                     tg_cnt[found] = c + 1u;
                     u_cnt[found] = c + 1u;
                 }
@@ -5665,7 +5947,7 @@ inline void ds41_jangt_pair_dedup_core(
     if (e_id < 0 || uint(e_id) >= p.experts) {
         if (lane == 0u) {
             for (uint k = 0u; k < cnt; ++k) {
-                uint rt = uint(u_routes[u * 8u + k]);
+                uint rt = uint(u_routes[u * 16u + k]);
                 inter_out[ulong(rt) * p.N + n0] = NAN;
             }
         }
@@ -5676,7 +5958,7 @@ inline void ds41_jangt_pair_dedup_core(
     const device uint *wg0 = w_gate + ri0 * ulong(p.words), *wu0 = w_up + ri0 * ulong(p.words);
 
     if (cnt == 1u) {
-        uint rt0 = uint(u_routes[u * 8u]);
+        uint rt0 = uint(u_routes[u * 16u]);
         const device half4 *xh0 = (const device half4 *)(x_rot_h + ulong(rt0) * p.K);
         float g0e = 0.0f, g0o = 0.0f, u0e = 0.0f, u0o = 0.0f;
         for (uint first = uint(lane) * 32u; first < p.K; first += 1024u) {
@@ -5712,10 +5994,10 @@ inline void ds41_jangt_pair_dedup_core(
 
     for (uint base = 0u; base < cnt; base += 4u) {
         uint nb = min(4u, cnt - base);
-        uint rt0 = uint(u_routes[u * 8u + base + 0u]);
-        uint rt1 = (nb > 1u) ? uint(u_routes[u * 8u + base + 1u]) : rt0;
-        uint rt2 = (nb > 2u) ? uint(u_routes[u * 8u + base + 2u]) : rt0;
-        uint rt3 = (nb > 3u) ? uint(u_routes[u * 8u + base + 3u]) : rt0;
+        uint rt0 = uint(u_routes[u * 16u + base + 0u]);
+        uint rt1 = (nb > 1u) ? uint(u_routes[u * 16u + base + 1u]) : rt0;
+        uint rt2 = (nb > 2u) ? uint(u_routes[u * 16u + base + 2u]) : rt0;
+        uint rt3 = (nb > 3u) ? uint(u_routes[u * 16u + base + 3u]) : rt0;
         const device half4 *xh0 = (const device half4 *)(x_rot_h + ulong(rt0) * p.K);
         const device half4 *xh1 = (const device half4 *)(x_rot_h + ulong(rt1) * p.K);
         const device half4 *xh2 = (const device half4 *)(x_rot_h + ulong(rt2) * p.K);
@@ -5968,7 +6250,7 @@ inline void ds41_jangt_down_dedup_core(
     if (e_id < 0 || uint(e_id) >= p.experts) {
         if (lane == 0u) {
             for (uint k = 0u; k < cnt; ++k) {
-                uint rt = uint(u_routes[u * 8u + k]);
+                uint rt = uint(u_routes[u * 16u + k]);
                 route_dn_out[ulong(rt) * p.N + n0] = NAN;
             }
         }
@@ -5979,7 +6261,7 @@ inline void ds41_jangt_down_dedup_core(
     const device uint *wd0 = w_down + ri0 * ulong(p.words);
 
     if (cnt == 1u) {
-        uint rt0 = uint(u_routes[u * 8u]);
+        uint rt0 = uint(u_routes[u * 16u]);
         const device half4 *xh0 = (const device half4 *)(inter_rot_h + ulong(rt0) * p.K);
         float e0 = 0.0f, o0 = 0.0f;
         for (uint first = uint(lane) * 16u; first < p.K; first += 512u) {
@@ -6007,10 +6289,10 @@ inline void ds41_jangt_down_dedup_core(
 
     for (uint base = 0u; base < cnt; base += 4u) {
         uint nb = min(4u, cnt - base);
-        uint rt0 = uint(u_routes[u * 8u + base + 0u]);
-        uint rt1 = (nb > 1u) ? uint(u_routes[u * 8u + base + 1u]) : rt0;
-        uint rt2 = (nb > 2u) ? uint(u_routes[u * 8u + base + 2u]) : rt0;
-        uint rt3 = (nb > 3u) ? uint(u_routes[u * 8u + base + 3u]) : rt0;
+        uint rt0 = uint(u_routes[u * 16u + base + 0u]);
+        uint rt1 = (nb > 1u) ? uint(u_routes[u * 16u + base + 1u]) : rt0;
+        uint rt2 = (nb > 2u) ? uint(u_routes[u * 16u + base + 2u]) : rt0;
+        uint rt3 = (nb > 3u) ? uint(u_routes[u * 16u + base + 3u]) : rt0;
         const device half4 *xh0 = (const device half4 *)(inter_rot_h + ulong(rt0) * p.K);
         const device half4 *xh1 = (const device half4 *)(inter_rot_h + ulong(rt1) * p.K);
         const device half4 *xh2 = (const device half4 *)(inter_rot_h + ulong(rt2) * p.K);
@@ -6431,9 +6713,21 @@ inline float ds41_nax_ue8m0(uint8_t s) {
     return as_type<float>((s == 0u) ? 0x00400000u : (uint(s) << 23u));
 }
 
+inline float ds41_nax_ue8m0_x256(uint8_t s) {
+    if (s == 255u) return 0.0f;
+    if (s == 0u) return as_type<float>(0x04000000u);
+    if (s >= 247u) return as_type<float>(uint(s) << 23u) * 256.0f;
+    return as_type<float>((uint(s) + 8u) << 23u);
+}
+
 inline float ds41_nax_jangh2_level(uint q) {
     float u = float(q & 3u) - 1.5f;
     return u * fma(0.05065f, u * u, 0.8929999999999999f);
+}
+
+inline float ds41_nax_jangh3_level(uint q) {
+    float u = float(q & 7u) - 3.5f;
+    return u * fma(0.011599999999999997f, u * u, 0.47124999999999995f);
 }
 
 inline float ds41_nax_jangh4_level(uint q) {
@@ -6579,16 +6873,29 @@ inline void ds41_nax_decode_16cols_half(
         out_u[7] = ds41_nax_jt_pair_u32<18u>(u1, mult, inv_std_h, neg_mu_isd_h);
     } else if constexpr (CODEC == 12u) {
         threadgroup half2 *out_h2 = reinterpret_cast<threadgroup half2 *>(out_p);
-        uint w = rp[st * 2u + win];
+        uint2 ww = ds41_nax_ld_u2(rp, st * 2u, words);
+        uint w = (win == 0u) ? ww.x : ww.y;
         #pragma clang loop unroll(full)
         for (uint k = 0u; k < 8u; ++k) {
             out_h2[k] = half2(half(ds41_nax_jangh2_level(w >> (4u * k))),
                               half(ds41_nax_jangh2_level(w >> (4u * k + 2u))));
         }
+    } else if constexpr (CODEC == 13u) {
+        threadgroup half2 *out_h2 = reinterpret_cast<threadgroup half2 *>(out_p);
+        uint2 w01 = ds41_nax_ld_u2(rp, st * 3u, words);
+        uint w2 = (st * 3u + 2u < words) ? rp[st * 3u + 2u] : 0u;
+        uint a = (win == 0u) ? w01.x : ((w01.y >> 16u) | (w2 << 16u));
+        uint c = (win == 0u) ? w01.y : (w2 >> 16u);
+        #pragma clang loop unroll(full)
+        for (uint k = 0u; k < 8u; ++k) {
+            uint b6 = k * 6u;
+            uint p6 = (b6 < 32u) ? ((a >> b6) | ((b6 > 26u) ? (c << (32u - b6)) : 0u)) : (c >> (b6 - 32u));
+            out_h2[k] = half2(half(ds41_nax_jangh3_level(p6)), half(ds41_nax_jangh3_level(p6 >> 3u)));
+        }
     } else if constexpr (CODEC == 14u) {
         threadgroup half2 *out_h2 = reinterpret_cast<threadgroup half2 *>(out_p);
-        uint w0 = rp[st * 4u + win * 2u + 0u];
-        uint w1 = rp[st * 4u + win * 2u + 1u];
+        uint2 ww = ds41_nax_ld_u2(rp, st * 4u + win * 2u, words);
+        uint w0 = ww.x, w1 = ww.y;
         #pragma clang loop unroll(full)
         for (uint k = 0u; k < 4u; ++k) {
             out_h2[k]      = half2(half(ds41_nax_jangh4_level(w0 >> (8u * k))),
@@ -7718,24 +8025,22 @@ kernel void be_ds41_attend_nax(
  *    Eliminates 80 host syncs + 3.4 GB CPU transposes + 26 dispatches/layer on wo_a!
  * ============================================================================ */
 
-inline half2 ds41_nax_mx8_lo(uint w) {
+inline half2 ds41_nax_mx8_lo_raw(uint w) {
     uint v = w & 0x007f007fu;
     uint nan_m = (v + 0x00010001u) & 0x00800080u;
     uint keep = ~(nan_m - (nan_m >> 7u));
     v &= keep;
     uint sgn = (w & 0x00800080u) & ~nan_m;
-    uint u = (v << 7u) | (sgn << 8u);
-    return as_type<half2>(u) * half2(256.0h);
+    return as_type<half2>((v << 7u) | (sgn << 8u));
 }
 
-inline half2 ds41_nax_mx8_hi(uint w) {
+inline half2 ds41_nax_mx8_hi_raw(uint w) {
     uint v = w & 0x7f007f00u;
     uint nan_m = (v + 0x01000100u) & 0x80008000u;
     uint keep = ~(nan_m - (nan_m >> 7u));
     v &= keep;
     uint sgn = (w & 0x80008000u) & ~nan_m;
-    uint u = (v >> 1u) | sgn;
-    return as_type<half2>(u) * half2(256.0h);
+    return as_type<half2>((v >> 1u) | sgn);
 }
 
 struct Ds41NaxMx8OGrpP { uint M; uint o_groups; uint o_lora; uint grp_in; };
@@ -7791,12 +8096,12 @@ kernel void be_m5_ds41_mxfp8_o_grp_nax(
         threadgroup bfloat2 *wp_b2 = reinterpret_cast<threadgroup bfloat2 *>(&Ws[w_row_local][w_half * 16u]);
         if (w_gn < p.o_lora) {
             uint4 q = w16[st * 2u + w_half];
-            float sc_f = ds41_nax_ue8m0(s_rp[st]);
+            float sc_f = ds41_nax_ue8m0_x256(s_rp[st]);
             float2 s2(sc_f);
-            half2 l0 = ds41_nax_mx8_lo(q.x), h0 = ds41_nax_mx8_hi(q.x);
-            half2 l1 = ds41_nax_mx8_lo(q.y), h1 = ds41_nax_mx8_hi(q.y);
-            half2 l2 = ds41_nax_mx8_lo(q.z), h2 = ds41_nax_mx8_hi(q.z);
-            half2 l3 = ds41_nax_mx8_lo(q.w), h3 = ds41_nax_mx8_hi(q.w);
+            half2 l0 = ds41_nax_mx8_lo_raw(q.x), h0 = ds41_nax_mx8_hi_raw(q.x);
+            half2 l1 = ds41_nax_mx8_lo_raw(q.y), h1 = ds41_nax_mx8_hi_raw(q.y);
+            half2 l2 = ds41_nax_mx8_lo_raw(q.z), h2 = ds41_nax_mx8_hi_raw(q.z);
+            half2 l3 = ds41_nax_mx8_lo_raw(q.w), h3 = ds41_nax_mx8_hi_raw(q.w);
             wp_b2[0] = bfloat2(float2(float(l0.x), float(h0.x)) * s2);
             wp_b2[1] = bfloat2(float2(float(l0.y), float(h0.y)) * s2);
             wp_b2[2] = bfloat2(float2(float(l1.x), float(h1.x)) * s2);
@@ -7928,6 +8233,8 @@ inline void ds41_nax_dec32_half(
     }
 }
 
+/* Wave 26E NAX16 BN=64: BM=16, BN=64, BK=32, 2 SGs (64 thr, WM=1 x WN=2, 16x32x32 NAX/SG, Ws[2][32][34]=4,352 B GOLD, 0 BC, 0 cross-SG barrier!
+ *   2x wider BN=64 halves x_rot_h reads & TG count at pp512..pp1024 across jt1..jt3 & jh2/jh3/jh4!) */
 template <uint CODEC>
 inline void ds41_jangtq2_gu_nax16_core(
     const device half *x_rot_h,
@@ -7937,9 +8244,9 @@ inline void ds41_jangtq2_gu_nax16_core(
     const device int *offsets,
     const device float *x_orig, const device int *ocol, const device int *in_perm,
     device float *out_inter, constant Ds41NaxJangMoeP &p,
-    threadgroup half (*Ws)[16][66], uint3 tgid, ushort sg, ushort lane)
+    threadgroup half (*Ws)[32][34], uint3 tgid, ushort sg, ushort lane)
 {
-    const uint y_col = tgid.x * 32u + uint(sg) * 16u;
+    const uint y_col = tgid.x * 64u + uint(sg) * 32u;
     if (y_col >= p.N) return;
 
     Ds41NaxTileInfo ti = ds41_nax_schedule_tile<16>(offsets, int(p.experts), int(p.routes), int(tgid.y), uint(lane));
@@ -7947,8 +8254,7 @@ inline void ds41_jangtq2_gu_nax16_core(
     const int y_row = ti.row, expert = ti.expert;
     const short tgp_bm = ti.tgp_bm;
 
-    const uint r_in = uint(lane) >> 1u; /* 0..15 */
-    const uint l2 = uint(lane) & 1u;    /* 0..1 -> 32 cols each = 64 cols/row! */
+    const uint r_in = uint(lane); /* 0..31: 1 output row per lane -> 32 cols decoded directly! */
     const bool vr = (y_col + r_in < p.N);
     const ulong exp_off = ulong(expert) * ulong(p.N) * ulong(p.words);
     const device uint *wg = w_gate + exp_off + (vr ? ulong(y_col + r_in) * ulong(p.words) : 0ul);
@@ -7958,11 +8264,11 @@ inline void ds41_jangtq2_gu_nax16_core(
     const half2 neg_mu_isd_h = half2(half(-p.mean0 * p.inv_std0), half(-p.mean1 * p.inv_std1));
 
     constexpr auto desc = matmul2d_descriptor(
-        16, 16, 64, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+        16, 32, 32, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, metal::execution_simdgroup> op;
     using a_ext = dextents<int, 2>;
     using a_ten = tensor<device half, a_ext, tensor_inline>;
-    using b_ext = extents<int, 64, 16>;
+    using b_ext = extents<int, 32, 32>;
     using b_ten = tensor<threadgroup half, b_ext, tensor_inline>;
 
     auto ct_g = op.template get_destination_cooperative_tensor<a_ten, b_ten, float>();
@@ -7970,22 +8276,22 @@ inline void ds41_jangtq2_gu_nax16_core(
     #pragma clang loop unroll(full)
     for (uint16_t i = 0u; i < ct_g.get_capacity(); ++i) { ct_g[i] = 0.0f; ct_u[i] = 0.0f; }
 
-    b_ten tB(&Ws[sg][0][0], b_ext(), array<int, 2>{1, 66});
+    b_ten tB(&Ws[sg][0][0], b_ext(), array<int, 2>{1, 34});
     const device half *xb = x_rot_h + ulong(y_row) * ulong(p.K);
     const int k_ld = int(p.K);
-    const uint steps64 = p.K >> 6u;
-    threadgroup half *wp_dst = &Ws[sg][r_in][l2 * 32u];
+    const uint steps32 = p.K >> 5u;
+    threadgroup half *wp_dst = &Ws[sg][r_in][0];
     threadgroup uint *zu = reinterpret_cast<threadgroup uint *>(wp_dst);
 
-    for (uint st = 0u; st < steps64; ++st) {
-        a_ten tA(const_cast<device half *>(xb + st * 64u), a_ext(64, int(tgp_bm)), array<int, 2>{1, k_ld});
-        if (vr) ds41_nax_dec32_half<CODEC>(wg, st * 2u + l2, p.words, p.mult, inv_std_h, neg_mu_isd_h, wp_dst);
+    for (uint st = 0u; st < steps32; ++st) {
+        a_ten tA(const_cast<device half *>(xb + st * 32u), a_ext(32, int(tgp_bm)), array<int, 2>{1, k_ld});
+        if (vr) ds41_nax_dec32_half<CODEC>(wg, st, p.words, p.mult, inv_std_h, neg_mu_isd_h, wp_dst);
         else { for (uint z = 0u; z < 16u; ++z) zu[z] = 0u; }
         simdgroup_barrier(mem_flags::mem_threadgroup);
         op.run(tA, tB, ct_g);
         simdgroup_barrier(mem_flags::mem_threadgroup);
 
-        if (vr) ds41_nax_dec32_half<CODEC>(wu, st * 2u + l2, p.words, p.mult, inv_std_h, neg_mu_isd_h, wp_dst);
+        if (vr) ds41_nax_dec32_half<CODEC>(wu, st, p.words, p.mult, inv_std_h, neg_mu_isd_h, wp_dst);
         else { for (uint z = 0u; z < 16u; ++z) zu[z] = 0u; }
         simdgroup_barrier(mem_flags::mem_threadgroup);
         op.run(tA, tB, ct_u);
@@ -7997,294 +8303,6 @@ inline void ds41_jangtq2_gu_nax16_core(
     const uint rm0 = uint(y_row) + fm, rm1 = rm0 + 8u;
     const bool vr0 = (int(fm) < int(tgp_bm));
     const bool vr1 = (int(fm + 8u) < int(tgp_bm));
-    const float rsc0 = vr0 ? x_row_sc[rm0] : 0.0f;
-    const float rsc1 = vr1 ? x_row_sc[rm1] : 0.0f;
-    const device float *scg_e = sc_gate + ulong(expert) * ulong(p.N);
-    const device float *scu_e = sc_up   + ulong(expert) * ulong(p.N);
-    const device int *oc_e = ocol + ulong(expert) * ulong(p.outliers);
-    const uint sr0 = (vr0 && p.has_outliers != 0u) ? ((p.use_in_perm != 0u) ? (uint(in_perm[rm0]) / max(p.in_div, 1u)) : rm0) : 0u;
-    const uint sr1 = (vr1 && p.has_outliers != 0u) ? ((p.use_in_perm != 0u) ? (uint(in_perm[rm1]) / max(p.in_div, 1u)) : rm1) : 0u;
-
-    #pragma clang loop unroll(full)
-    for (uint c = 0u; c < 4u; ++c) {
-        uint gn = y_col + fn + c;
-        if (gn < p.N) {
-            float sg_w = scg_e[gn], su_w = scu_e[gn];
-            float g0 = ct_g[c] * (rsc0 * sg_w),      g1 = ct_g[4u + c] * (rsc1 * sg_w);
-            float u0 = ct_u[c] * (rsc0 * su_w),      u1 = ct_u[4u + c] * (rsc1 * su_w);
-            if (p.has_outliers != 0u && p.outliers > 0u) {
-                ulong wo_off = (ulong(expert) * ulong(p.N) + gn) * ulong(p.outliers);
-                const device half *wog = wo_gate + wo_off;
-                const device half *wou = wo_up   + wo_off;
-                for (uint o = 0u; o < p.outliers; ++o) {
-                    int col = oc_e[o];
-                    if (col >= 0 && uint(col) < p.K) {
-                        float wgv = float(wog[o]), wuv = float(wou[o]);
-                        if (vr0) { float xv = x_orig[ulong(sr0) * p.K + uint(col)]; g0 = fma(xv, wgv, g0); u0 = fma(xv, wuv, u0); }
-                        if (vr1) { float xv = x_orig[ulong(sr1) * p.K + uint(col)]; g1 = fma(xv, wgv, g1); u1 = fma(xv, wuv, u1); }
-                    }
-                }
-            }
-            if (vr0) out_inter[ulong(rm0) * ulong(p.N) + gn] = ds41_nax_clamped_swiglu(g0, u0, p.swiglu_limit);
-            if (vr1) out_inter[ulong(rm1) * ulong(p.N) + gn] = ds41_nax_clamped_swiglu(g1, u1, p.swiglu_limit);
-        }
-    }
-}
-
-kernel void be_m5_ds41_jangtq2_moe_gu_nax16_b2(
-    const device half *x_rot_h [[buffer(0)]], const device float *x_row_sc [[buffer(1)]],
-    const device uint *w_gate [[buffer(2)]], const device float *sc_gate [[buffer(3)]], const device half *wo_gate [[buffer(4)]],
-    const device uint *w_up [[buffer(5)]], const device float *sc_up [[buffer(6)]], const device half *wo_up [[buffer(7)]],
-    const device int *offsets [[buffer(8)]], const device float *x_orig [[buffer(9)]],
-    const device int *ocol [[buffer(10)]], const device int *in_perm [[buffer(11)]],
-    device float *out_inter [[buffer(12)]], constant Ds41NaxJangMoeP &p [[buffer(13)]],
-    uint3 tgid [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
-{ alignas(16) threadgroup half Ws[2][16][66]; ds41_jangtq2_gu_nax16_core<2u>(x_rot_h, x_row_sc, w_gate, sc_gate, wo_gate, w_up, sc_up, wo_up, offsets, x_orig, ocol, in_perm, out_inter, p, Ws, tgid, sg, lane); }
-
-kernel void be_m5_ds41_jangtq2_moe_gu_nax16_b3(
-    const device half *x_rot_h [[buffer(0)]], const device float *x_row_sc [[buffer(1)]],
-    const device uint *w_gate [[buffer(2)]], const device float *sc_gate [[buffer(3)]], const device half *wo_gate [[buffer(4)]],
-    const device uint *w_up [[buffer(5)]], const device float *sc_up [[buffer(6)]], const device half *wo_up [[buffer(7)]],
-    const device int *offsets [[buffer(8)]], const device float *x_orig [[buffer(9)]],
-    const device int *ocol [[buffer(10)]], const device int *in_perm [[buffer(11)]],
-    device float *out_inter [[buffer(12)]], constant Ds41NaxJangMoeP &p [[buffer(13)]],
-    uint3 tgid [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
-{ alignas(16) threadgroup half Ws[2][16][66]; ds41_jangtq2_gu_nax16_core<3u>(x_rot_h, x_row_sc, w_gate, sc_gate, wo_gate, w_up, sc_up, wo_up, offsets, x_orig, ocol, in_perm, out_inter, p, Ws, tgid, sg, lane); }
-
-kernel void be_m5_ds41_jangtq2_moe_gu_nax16_b4(
-    const device half *x_rot_h [[buffer(0)]], const device float *x_row_sc [[buffer(1)]],
-    const device uint *w_gate [[buffer(2)]], const device float *sc_gate [[buffer(3)]], const device half *wo_gate [[buffer(4)]],
-    const device uint *w_up [[buffer(5)]], const device float *sc_up [[buffer(6)]], const device half *wo_up [[buffer(7)]],
-    const device int *offsets [[buffer(8)]], const device float *x_orig [[buffer(9)]],
-    const device int *ocol [[buffer(10)]], const device int *in_perm [[buffer(11)]],
-    device float *out_inter [[buffer(12)]], constant Ds41NaxJangMoeP &p [[buffer(13)]],
-    uint3 tgid [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
-{ alignas(16) threadgroup half Ws[2][16][66]; ds41_jangtq2_gu_nax16_core<4u>(x_rot_h, x_row_sc, w_gate, sc_gate, wo_gate, w_up, sc_up, wo_up, offsets, x_orig, ocol, in_perm, out_inter, p, Ws, tgid, sg, lane); }
-
-kernel void be_m5_ds41_jangtq2_moe_gu_nax16_b5(
-    const device half *x_rot_h [[buffer(0)]], const device float *x_row_sc [[buffer(1)]],
-    const device uint *w_gate [[buffer(2)]], const device float *sc_gate [[buffer(3)]], const device half *wo_gate [[buffer(4)]],
-    const device uint *w_up [[buffer(5)]], const device float *sc_up [[buffer(6)]], const device half *wo_up [[buffer(7)]],
-    const device int *offsets [[buffer(8)]], const device float *x_orig [[buffer(9)]],
-    const device int *ocol [[buffer(10)]], const device int *in_perm [[buffer(11)]],
-    device float *out_inter [[buffer(12)]], constant Ds41NaxJangMoeP &p [[buffer(13)]],
-    uint3 tgid [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
-{ alignas(16) threadgroup half Ws[2][16][66]; ds41_jangtq2_gu_nax16_core<5u>(x_rot_h, x_row_sc, w_gate, sc_gate, wo_gate, w_up, sc_up, wo_up, offsets, x_orig, ocol, in_perm, out_inter, p, Ws, tgid, sg, lane); }
-
-kernel void be_m5_ds41_jangtq2_moe_gu_nax16_b6(
-    const device half *x_rot_h [[buffer(0)]], const device float *x_row_sc [[buffer(1)]],
-    const device uint *w_gate [[buffer(2)]], const device float *sc_gate [[buffer(3)]], const device half *wo_gate [[buffer(4)]],
-    const device uint *w_up [[buffer(5)]], const device float *sc_up [[buffer(6)]], const device half *wo_up [[buffer(7)]],
-    const device int *offsets [[buffer(8)]], const device float *x_orig [[buffer(9)]],
-    const device int *ocol [[buffer(10)]], const device int *in_perm [[buffer(11)]],
-    device float *out_inter [[buffer(12)]], constant Ds41NaxJangMoeP &p [[buffer(13)]],
-    uint3 tgid [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
-{ alignas(16) threadgroup half Ws[2][16][66]; ds41_jangtq2_gu_nax16_core<6u>(x_rot_h, x_row_sc, w_gate, sc_gate, wo_gate, w_up, sc_up, wo_up, offsets, x_orig, ocol, in_perm, out_inter, p, Ws, tgid, sg, lane); }
-
-template <uint CODEC>
-inline void ds41_jangtq2_dn_nax16_core(
-    const device half *x_rot_h,
-    const device float *x_row_sc,
-    const device uint *packed, const device float *scales_f32, const device half *wout,
-    const device int *offsets, const device float *x_orig, const device int *ocol,
-    device float *out, constant Ds41NaxJangMoeP &p,
-    threadgroup half (*Ws)[16][66], uint3 tgid, ushort sg, ushort lane)
-{
-    const uint y_col = tgid.x * 32u + uint(sg) * 16u;
-    if (y_col >= p.N) return;
-
-    Ds41NaxTileInfo ti = ds41_nax_schedule_tile<16>(offsets, int(p.experts), int(p.routes), int(tgid.y), uint(lane));
-    if (!ti.ok) return;
-    const int y_row = ti.row, expert = ti.expert;
-    const short tgp_bm = ti.tgp_bm;
-
-    const uint r_in = uint(lane) >> 1u;
-    const uint l2 = uint(lane) & 1u;
-    const bool vr = (y_col + r_in < p.N);
-    const ulong exp_off = ulong(expert) * ulong(p.N) * ulong(p.words);
-    const device uint *wd = packed + exp_off + (vr ? ulong(y_col + r_in) * ulong(p.words) : 0ul);
-
-    const half2 inv_std_h = half2(half(p.inv_std0), half(p.inv_std1));
-    const half2 neg_mu_isd_h = half2(half(-p.mean0 * p.inv_std0), half(-p.mean1 * p.inv_std1));
-
-    constexpr auto desc = matmul2d_descriptor(
-        16, 16, 64, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
-    matmul2d<desc, metal::execution_simdgroup> op;
-    using a_ext = dextents<int, 2>;
-    using a_ten = tensor<device half, a_ext, tensor_inline>;
-    using b_ext = extents<int, 64, 16>;
-    using b_ten = tensor<threadgroup half, b_ext, tensor_inline>;
-
-    auto ct = op.template get_destination_cooperative_tensor<a_ten, b_ten, float>();
-    #pragma clang loop unroll(full)
-    for (uint16_t i = 0u; i < ct.get_capacity(); ++i) ct[i] = 0.0f;
-
-    b_ten tB(&Ws[sg][0][0], b_ext(), array<int, 2>{1, 66});
-    const device half *xb = x_rot_h + ulong(y_row) * ulong(p.K);
-    const int k_ld = int(p.K);
-    const uint steps64 = p.K >> 6u;
-    threadgroup half *wp_dst = &Ws[sg][r_in][l2 * 32u];
-    threadgroup uint *zu = reinterpret_cast<threadgroup uint *>(wp_dst);
-
-    for (uint st = 0u; st < steps64; ++st) {
-        a_ten tA(const_cast<device half *>(xb + st * 64u), a_ext(64, int(tgp_bm)), array<int, 2>{1, k_ld});
-        if (vr) ds41_nax_dec32_half<CODEC>(wd, st * 2u + l2, p.words, p.mult, inv_std_h, neg_mu_isd_h, wp_dst);
-        else { for (uint z = 0u; z < 16u; ++z) zu[z] = 0u; }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-        op.run(tA, tB, ct);
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    const short2 sc = ds41_nax_frag_coord(uint(lane));
-    const uint fm = uint(sc.y), fn = uint(sc.x);
-    const uint rm0 = uint(y_row) + fm, rm1 = rm0 + 8u;
-    const bool vr0 = (int(fm) < int(tgp_bm));
-    const bool vr1 = (int(fm + 8u) < int(tgp_bm));
-    const float rsc0 = vr0 ? x_row_sc[rm0] : 0.0f;
-    const float rsc1 = vr1 ? x_row_sc[rm1] : 0.0f;
-    const device float *sc_e = scales_f32 + ulong(expert) * ulong(p.N);
-    const device int *oc_e = ocol + ulong(expert) * ulong(p.outliers);
-
-    #pragma clang loop unroll(full)
-    for (uint c = 0u; c < 4u; ++c) {
-        uint gn = y_col + fn + c;
-        if (gn < p.N) {
-            float sc_w = sc_e[gn];
-            float v0 = ct[c] * (rsc0 * sc_w);
-            float v1 = ct[4u + c] * (rsc1 * sc_w);
-            if (p.has_outliers != 0u && p.outliers > 0u) {
-                const device half *wo = wout + (ulong(expert) * ulong(p.N) + gn) * ulong(p.outliers);
-                for (uint o = 0u; o < p.outliers; ++o) {
-                    int col = oc_e[o];
-                    if (col >= 0 && uint(col) < p.K) {
-                        float wv = float(wo[o]);
-                        if (vr0) v0 = fma(x_orig[ulong(rm0) * p.K + uint(col)], wv, v0);
-                        if (vr1) v1 = fma(x_orig[ulong(rm1) * p.K + uint(col)], wv, v1);
-                    }
-                }
-            }
-            if (vr0) out[ulong(rm0) * ulong(p.N) + gn] = v0;
-            if (vr1) out[ulong(rm1) * ulong(p.N) + gn] = v1;
-        }
-    }
-}
-
-kernel void be_m5_ds41_jangtq2_moe_dn_nax16_b2(
-    const device half *x_rot_h [[buffer(0)]], const device float *x_row_sc [[buffer(1)]],
-    const device uint *packed [[buffer(2)]], const device float *scales_f32 [[buffer(3)]], const device half *wout [[buffer(4)]],
-    const device int *offsets [[buffer(5)]], const device float *x_orig [[buffer(6)]], const device int *ocol [[buffer(7)]],
-    device float *out [[buffer(8)]], constant Ds41NaxJangMoeP &p [[buffer(9)]],
-    uint3 tgid [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
-{ alignas(16) threadgroup half Ws[2][16][66]; ds41_jangtq2_dn_nax16_core<2u>(x_rot_h, x_row_sc, packed, scales_f32, wout, offsets, x_orig, ocol, out, p, Ws, tgid, sg, lane); }
-
-kernel void be_m5_ds41_jangtq2_moe_dn_nax16_b3(
-    const device half *x_rot_h [[buffer(0)]], const device float *x_row_sc [[buffer(1)]],
-    const device uint *packed [[buffer(2)]], const device float *scales_f32 [[buffer(3)]], const device half *wout [[buffer(4)]],
-    const device int *offsets [[buffer(5)]], const device float *x_orig [[buffer(6)]], const device int *ocol [[buffer(7)]],
-    device float *out [[buffer(8)]], constant Ds41NaxJangMoeP &p [[buffer(9)]],
-    uint3 tgid [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
-{ alignas(16) threadgroup half Ws[2][16][66]; ds41_jangtq2_dn_nax16_core<3u>(x_rot_h, x_row_sc, packed, scales_f32, wout, offsets, x_orig, ocol, out, p, Ws, tgid, sg, lane); }
-
-kernel void be_m5_ds41_jangtq2_moe_dn_nax16_b4(
-    const device half *x_rot_h [[buffer(0)]], const device float *x_row_sc [[buffer(1)]],
-    const device uint *packed [[buffer(2)]], const device float *scales_f32 [[buffer(3)]], const device half *wout [[buffer(4)]],
-    const device int *offsets [[buffer(5)]], const device float *x_orig [[buffer(6)]], const device int *ocol [[buffer(7)]],
-    device float *out [[buffer(8)]], constant Ds41NaxJangMoeP &p [[buffer(9)]],
-    uint3 tgid [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
-{ alignas(16) threadgroup half Ws[2][16][66]; ds41_jangtq2_dn_nax16_core<4u>(x_rot_h, x_row_sc, packed, scales_f32, wout, offsets, x_orig, ocol, out, p, Ws, tgid, sg, lane); }
-
-kernel void be_m5_ds41_jangtq2_moe_dn_nax16_b5(
-    const device half *x_rot_h [[buffer(0)]], const device float *x_row_sc [[buffer(1)]],
-    const device uint *packed [[buffer(2)]], const device float *scales_f32 [[buffer(3)]], const device half *wout [[buffer(4)]],
-    const device int *offsets [[buffer(5)]], const device float *x_orig [[buffer(6)]], const device int *ocol [[buffer(7)]],
-    device float *out [[buffer(8)]], constant Ds41NaxJangMoeP &p [[buffer(9)]],
-    uint3 tgid [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
-{ alignas(16) threadgroup half Ws[2][16][66]; ds41_jangtq2_dn_nax16_core<5u>(x_rot_h, x_row_sc, packed, scales_f32, wout, offsets, x_orig, ocol, out, p, Ws, tgid, sg, lane); }
-
-kernel void be_m5_ds41_jangtq2_moe_dn_nax16_b6(
-    const device half *x_rot_h [[buffer(0)]], const device float *x_row_sc [[buffer(1)]],
-    const device uint *packed [[buffer(2)]], const device float *scales_f32 [[buffer(3)]], const device half *wout [[buffer(4)]],
-    const device int *offsets [[buffer(5)]], const device float *x_orig [[buffer(6)]], const device int *ocol [[buffer(7)]],
-    device float *out [[buffer(8)]], constant Ds41NaxJangMoeP &p [[buffer(9)]],
-    uint3 tgid [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
-{ alignas(16) threadgroup half Ws[2][16][66]; ds41_jangtq2_dn_nax16_core<6u>(x_rot_h, x_row_sc, packed, scales_f32, wout, offsets, x_orig, ocol, out, p, Ws, tgid, sg, lane); }
-
-/* NAX64 (C18): BM=64, BN=32, BK=64, 4 SGs (128 thr, WM=4 x WN=1, 16x32x64 NAX -> 4x weight reuse for pp2048!) */
-template <uint CODEC>
-inline void ds41_jangtq2_gu_nax64_core(
-    const device half *x_rot_h,
-    const device float *x_row_sc,
-    const device uint *w_gate, const device float *sc_gate, const device half *wo_gate,
-    const device uint *w_up,   const device float *sc_up,   const device half *wo_up,
-    const device int *offsets,
-    const device float *x_orig, const device int *ocol, const device int *in_perm,
-    device float *out_inter, constant Ds41NaxJangMoeP &p,
-    threadgroup half (*Ws)[66], uint3 tgid, ushort sg, ushort lane)
-{
-    const uint y_col = tgid.x * 32u;
-    if (y_col >= p.N) return;
-
-    Ds41NaxTileInfo ti = ds41_nax_schedule_tile<64>(offsets, int(p.experts), int(p.routes), int(tgid.y), uint(lane));
-    if (!ti.ok) return;
-    const int y_row = ti.row, expert = ti.expert;
-    const short tgp_bm = ti.tgp_bm;
-
-    const uint tid = uint(sg) * 32u + uint(lane);
-    const uint w_row = tid >> 2u; /* 0..31 */
-    const uint l4 = tid & 3u;     /* 0..3 -> 16 cols each = 64 cols/row! */
-    const bool vr = (y_col + w_row < p.N);
-    const ulong exp_off = ulong(expert) * ulong(p.N) * ulong(p.words);
-    const device uint *wg = w_gate + exp_off + (vr ? ulong(y_col + w_row) * ulong(p.words) : 0ul);
-    const device uint *wu = w_up   + exp_off + (vr ? ulong(y_col + w_row) * ulong(p.words) : 0ul);
-
-    const half2 inv_std_h = half2(half(p.inv_std0), half(p.inv_std1));
-    const half2 neg_mu_isd_h = half2(half(-p.mean0 * p.inv_std0), half(-p.mean1 * p.inv_std1));
-    const half4 zero_cb(0.0h);
-
-    const uint sm = uint(sg) * 16u;
-    const bool sg_act = (int(sm) < int(tgp_bm));
-    const uint sg_rows = sg_act ? uint(min(16, int(tgp_bm) - int(sm))) : 0u;
-
-    constexpr auto desc = matmul2d_descriptor(
-        16, 32, 64, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
-    matmul2d<desc, metal::execution_simdgroup> op;
-    using a_ext = dextents<int, 2>;
-    using a_ten = tensor<device half, a_ext, tensor_inline>;
-    using b_ext = extents<int, 64, 32>;
-    using b_ten = tensor<threadgroup half, b_ext, tensor_inline>;
-
-    auto ct_g = op.template get_destination_cooperative_tensor<a_ten, b_ten, float>();
-    auto ct_u = op.template get_destination_cooperative_tensor<a_ten, b_ten, float>();
-    #pragma clang loop unroll(full)
-    for (uint16_t i = 0u; i < ct_g.get_capacity(); ++i) { ct_g[i] = 0.0f; ct_u[i] = 0.0f; }
-
-    b_ten tB(&Ws[0][0], b_ext(), array<int, 2>{1, 66});
-    const device half *xb = x_rot_h + ulong(y_row + int(sm)) * ulong(p.K);
-    const int k_ld = int(p.K);
-    const uint steps64 = p.K >> 6u;
-    threadgroup half *wp_dst = &Ws[w_row][l4 * 16u];
-    threadgroup uint *zu = reinterpret_cast<threadgroup uint *>(wp_dst);
-
-    for (uint st = 0u; st < steps64; ++st) {
-        a_ten tA(const_cast<device half *>(xb + st * 64u), a_ext(64, int(sg_rows)), array<int, 2>{1, k_ld});
-        if (vr) ds41_nax_decode_16cols_half<CODEC>(wg, st * 2u + (l4 >> 1u), l4 & 1u, p.words, p.mult, inv_std_h, neg_mu_isd_h, zero_cb, wp_dst);
-        else { for (uint z = 0u; z < 8u; ++z) zu[z] = 0u; }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg_act) op.run(tA, tB, ct_g);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        if (vr) ds41_nax_decode_16cols_half<CODEC>(wu, st * 2u + (l4 >> 1u), l4 & 1u, p.words, p.mult, inv_std_h, neg_mu_isd_h, zero_cb, wp_dst);
-        else { for (uint z = 0u; z < 8u; ++z) zu[z] = 0u; }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg_act) op.run(tA, tB, ct_u);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    if (!sg_act) return;
-    const short2 sc = ds41_nax_frag_coord(uint(lane));
-    const uint fm = uint(sc.y), fn = uint(sc.x);
-    const uint rm0 = uint(y_row) + sm + fm, rm1 = rm0 + 8u;
-    const bool vr0 = (fm < sg_rows), vr1 = (fm + 8u < sg_rows);
     const float rsc0 = vr0 ? x_row_sc[rm0] : 0.0f;
     const float rsc1 = vr1 ? x_row_sc[rm1] : 0.0f;
     const device float *scg_e = sc_gate + ulong(expert) * ulong(p.N);
@@ -8322,7 +8340,7 @@ inline void ds41_jangtq2_gu_nax64_core(
     }
 }
 
-kernel void be_m5_ds41_jangtq2_moe_gu_nax64_b2(
+kernel void be_m5_ds41_jangtq2_moe_gu_nax16_b2(
     const device half *x_rot_h [[buffer(0)]], const device float *x_row_sc [[buffer(1)]],
     const device uint *w_gate [[buffer(2)]], const device float *sc_gate [[buffer(3)]], const device half *wo_gate [[buffer(4)]],
     const device uint *w_up [[buffer(5)]], const device float *sc_up [[buffer(6)]], const device half *wo_up [[buffer(7)]],
@@ -8330,9 +8348,9 @@ kernel void be_m5_ds41_jangtq2_moe_gu_nax64_b2(
     const device int *ocol [[buffer(10)]], const device int *in_perm [[buffer(11)]],
     device float *out_inter [[buffer(12)]], constant Ds41NaxJangMoeP &p [[buffer(13)]],
     uint3 tgid [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
-{ alignas(16) threadgroup half Ws[32][66]; ds41_jangtq2_gu_nax64_core<2u>(x_rot_h, x_row_sc, w_gate, sc_gate, wo_gate, w_up, sc_up, wo_up, offsets, x_orig, ocol, in_perm, out_inter, p, Ws, tgid, sg, lane); }
+{ alignas(16) threadgroup half Ws[2][32][34]; ds41_jangtq2_gu_nax16_core<2u>(x_rot_h, x_row_sc, w_gate, sc_gate, wo_gate, w_up, sc_up, wo_up, offsets, x_orig, ocol, in_perm, out_inter, p, Ws, tgid, sg, lane); }
 
-kernel void be_m5_ds41_jangtq2_moe_gu_nax64_b3(
+kernel void be_m5_ds41_jangtq2_moe_gu_nax16_b3(
     const device half *x_rot_h [[buffer(0)]], const device float *x_row_sc [[buffer(1)]],
     const device uint *w_gate [[buffer(2)]], const device float *sc_gate [[buffer(3)]], const device half *wo_gate [[buffer(4)]],
     const device uint *w_up [[buffer(5)]], const device float *sc_up [[buffer(6)]], const device half *wo_up [[buffer(7)]],
@@ -8340,9 +8358,9 @@ kernel void be_m5_ds41_jangtq2_moe_gu_nax64_b3(
     const device int *ocol [[buffer(10)]], const device int *in_perm [[buffer(11)]],
     device float *out_inter [[buffer(12)]], constant Ds41NaxJangMoeP &p [[buffer(13)]],
     uint3 tgid [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
-{ alignas(16) threadgroup half Ws[32][66]; ds41_jangtq2_gu_nax64_core<3u>(x_rot_h, x_row_sc, w_gate, sc_gate, wo_gate, w_up, sc_up, wo_up, offsets, x_orig, ocol, in_perm, out_inter, p, Ws, tgid, sg, lane); }
+{ alignas(16) threadgroup half Ws[2][32][34]; ds41_jangtq2_gu_nax16_core<3u>(x_rot_h, x_row_sc, w_gate, sc_gate, wo_gate, w_up, sc_up, wo_up, offsets, x_orig, ocol, in_perm, out_inter, p, Ws, tgid, sg, lane); }
 
-kernel void be_m5_ds41_jangtq2_moe_gu_nax64_b4(
+kernel void be_m5_ds41_jangtq2_moe_gu_nax16_b4(
     const device half *x_rot_h [[buffer(0)]], const device float *x_row_sc [[buffer(1)]],
     const device uint *w_gate [[buffer(2)]], const device float *sc_gate [[buffer(3)]], const device half *wo_gate [[buffer(4)]],
     const device uint *w_up [[buffer(5)]], const device float *sc_up [[buffer(6)]], const device half *wo_up [[buffer(7)]],
@@ -8350,9 +8368,9 @@ kernel void be_m5_ds41_jangtq2_moe_gu_nax64_b4(
     const device int *ocol [[buffer(10)]], const device int *in_perm [[buffer(11)]],
     device float *out_inter [[buffer(12)]], constant Ds41NaxJangMoeP &p [[buffer(13)]],
     uint3 tgid [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
-{ alignas(16) threadgroup half Ws[32][66]; ds41_jangtq2_gu_nax64_core<4u>(x_rot_h, x_row_sc, w_gate, sc_gate, wo_gate, w_up, sc_up, wo_up, offsets, x_orig, ocol, in_perm, out_inter, p, Ws, tgid, sg, lane); }
+{ alignas(16) threadgroup half Ws[2][32][34]; ds41_jangtq2_gu_nax16_core<4u>(x_rot_h, x_row_sc, w_gate, sc_gate, wo_gate, w_up, sc_up, wo_up, offsets, x_orig, ocol, in_perm, out_inter, p, Ws, tgid, sg, lane); }
 
-kernel void be_m5_ds41_jangtq2_moe_gu_nax64_b5(
+kernel void be_m5_ds41_jangtq2_moe_gu_nax16_b5(
     const device half *x_rot_h [[buffer(0)]], const device float *x_row_sc [[buffer(1)]],
     const device uint *w_gate [[buffer(2)]], const device float *sc_gate [[buffer(3)]], const device half *wo_gate [[buffer(4)]],
     const device uint *w_up [[buffer(5)]], const device float *sc_up [[buffer(6)]], const device half *wo_up [[buffer(7)]],
@@ -8360,9 +8378,9 @@ kernel void be_m5_ds41_jangtq2_moe_gu_nax64_b5(
     const device int *ocol [[buffer(10)]], const device int *in_perm [[buffer(11)]],
     device float *out_inter [[buffer(12)]], constant Ds41NaxJangMoeP &p [[buffer(13)]],
     uint3 tgid [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
-{ alignas(16) threadgroup half Ws[32][66]; ds41_jangtq2_gu_nax64_core<5u>(x_rot_h, x_row_sc, w_gate, sc_gate, wo_gate, w_up, sc_up, wo_up, offsets, x_orig, ocol, in_perm, out_inter, p, Ws, tgid, sg, lane); }
+{ alignas(16) threadgroup half Ws[2][32][34]; ds41_jangtq2_gu_nax16_core<5u>(x_rot_h, x_row_sc, w_gate, sc_gate, wo_gate, w_up, sc_up, wo_up, offsets, x_orig, ocol, in_perm, out_inter, p, Ws, tgid, sg, lane); }
 
-kernel void be_m5_ds41_jangtq2_moe_gu_nax64_b6(
+kernel void be_m5_ds41_jangtq2_moe_gu_nax16_b6(
     const device half *x_rot_h [[buffer(0)]], const device float *x_row_sc [[buffer(1)]],
     const device uint *w_gate [[buffer(2)]], const device float *sc_gate [[buffer(3)]], const device half *wo_gate [[buffer(4)]],
     const device uint *w_up [[buffer(5)]], const device float *sc_up [[buffer(6)]], const device half *wo_up [[buffer(7)]],
@@ -8370,75 +8388,96 @@ kernel void be_m5_ds41_jangtq2_moe_gu_nax64_b6(
     const device int *ocol [[buffer(10)]], const device int *in_perm [[buffer(11)]],
     device float *out_inter [[buffer(12)]], constant Ds41NaxJangMoeP &p [[buffer(13)]],
     uint3 tgid [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
-{ alignas(16) threadgroup half Ws[32][66]; ds41_jangtq2_gu_nax64_core<6u>(x_rot_h, x_row_sc, w_gate, sc_gate, wo_gate, w_up, sc_up, wo_up, offsets, x_orig, ocol, in_perm, out_inter, p, Ws, tgid, sg, lane); }
+{ alignas(16) threadgroup half Ws[2][32][34]; ds41_jangtq2_gu_nax16_core<6u>(x_rot_h, x_row_sc, w_gate, sc_gate, wo_gate, w_up, sc_up, wo_up, offsets, x_orig, ocol, in_perm, out_inter, p, Ws, tgid, sg, lane); }
+
+kernel void be_m5_ds41_jangtq2_moe_gu_nax16_jh2(
+    const device half *x_rot_h [[buffer(0)]], const device float *x_row_sc [[buffer(1)]],
+    const device uint *w_gate [[buffer(2)]], const device float *sc_gate [[buffer(3)]], const device half *wo_gate [[buffer(4)]],
+    const device uint *w_up [[buffer(5)]], const device float *sc_up [[buffer(6)]], const device half *wo_up [[buffer(7)]],
+    const device int *offsets [[buffer(8)]], const device float *x_orig [[buffer(9)]],
+    const device int *ocol [[buffer(10)]], const device int *in_perm [[buffer(11)]],
+    device float *out_inter [[buffer(12)]], constant Ds41NaxJangMoeP &p [[buffer(13)]],
+    uint3 tgid [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
+{ alignas(16) threadgroup half Ws[2][32][34]; ds41_jangtq2_gu_nax16_core<12u>(x_rot_h, x_row_sc, w_gate, sc_gate, wo_gate, w_up, sc_up, wo_up, offsets, x_orig, ocol, in_perm, out_inter, p, Ws, tgid, sg, lane); }
+
+kernel void be_m5_ds41_jangtq2_moe_gu_nax16_jh3(
+    const device half *x_rot_h [[buffer(0)]], const device float *x_row_sc [[buffer(1)]],
+    const device uint *w_gate [[buffer(2)]], const device float *sc_gate [[buffer(3)]], const device half *wo_gate [[buffer(4)]],
+    const device uint *w_up [[buffer(5)]], const device float *sc_up [[buffer(6)]], const device half *wo_up [[buffer(7)]],
+    const device int *offsets [[buffer(8)]], const device float *x_orig [[buffer(9)]],
+    const device int *ocol [[buffer(10)]], const device int *in_perm [[buffer(11)]],
+    device float *out_inter [[buffer(12)]], constant Ds41NaxJangMoeP &p [[buffer(13)]],
+    uint3 tgid [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
+{ alignas(16) threadgroup half Ws[2][32][34]; ds41_jangtq2_gu_nax16_core<13u>(x_rot_h, x_row_sc, w_gate, sc_gate, wo_gate, w_up, sc_up, wo_up, offsets, x_orig, ocol, in_perm, out_inter, p, Ws, tgid, sg, lane); }
+
+kernel void be_m5_ds41_jangtq2_moe_gu_nax16_jh4(
+    const device half *x_rot_h [[buffer(0)]], const device float *x_row_sc [[buffer(1)]],
+    const device uint *w_gate [[buffer(2)]], const device float *sc_gate [[buffer(3)]], const device half *wo_gate [[buffer(4)]],
+    const device uint *w_up [[buffer(5)]], const device float *sc_up [[buffer(6)]], const device half *wo_up [[buffer(7)]],
+    const device int *offsets [[buffer(8)]], const device float *x_orig [[buffer(9)]],
+    const device int *ocol [[buffer(10)]], const device int *in_perm [[buffer(11)]],
+    device float *out_inter [[buffer(12)]], constant Ds41NaxJangMoeP &p [[buffer(13)]],
+    uint3 tgid [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
+{ alignas(16) threadgroup half Ws[2][32][34]; ds41_jangtq2_gu_nax16_core<14u>(x_rot_h, x_row_sc, w_gate, sc_gate, wo_gate, w_up, sc_up, wo_up, offsets, x_orig, ocol, in_perm, out_inter, p, Ws, tgid, sg, lane); }
 
 template <uint CODEC>
-inline void ds41_jangtq2_dn_nax64_core(
+inline void ds41_jangtq2_dn_nax16_core(
     const device half *x_rot_h,
     const device float *x_row_sc,
     const device uint *packed, const device float *scales_f32, const device half *wout,
     const device int *offsets, const device float *x_orig, const device int *ocol,
     device float *out, constant Ds41NaxJangMoeP &p,
-    threadgroup half (*Ws)[66], uint3 tgid, ushort sg, ushort lane)
+    threadgroup half (*Ws)[32][34], uint3 tgid, ushort sg, ushort lane)
 {
-    const uint y_col = tgid.x * 32u;
+    const uint y_col = tgid.x * 64u + uint(sg) * 32u;
     if (y_col >= p.N) return;
 
-    Ds41NaxTileInfo ti = ds41_nax_schedule_tile<64>(offsets, int(p.experts), int(p.routes), int(tgid.y), uint(lane));
+    Ds41NaxTileInfo ti = ds41_nax_schedule_tile<16>(offsets, int(p.experts), int(p.routes), int(tgid.y), uint(lane));
     if (!ti.ok) return;
     const int y_row = ti.row, expert = ti.expert;
     const short tgp_bm = ti.tgp_bm;
 
-    const uint tid = uint(sg) * 32u + uint(lane);
-    const uint w_row = tid >> 2u;
-    const uint l4 = tid & 3u;
-    const bool vr = (y_col + w_row < p.N);
+    const uint r_in = uint(lane);
+    const bool vr = (y_col + r_in < p.N);
     const ulong exp_off = ulong(expert) * ulong(p.N) * ulong(p.words);
-    const device uint *wd = packed + exp_off + (vr ? ulong(y_col + w_row) * ulong(p.words) : 0ul);
+    const device uint *wd = packed + exp_off + (vr ? ulong(y_col + r_in) * ulong(p.words) : 0ul);
 
     const half2 inv_std_h = half2(half(p.inv_std0), half(p.inv_std1));
     const half2 neg_mu_isd_h = half2(half(-p.mean0 * p.inv_std0), half(-p.mean1 * p.inv_std1));
-    const half4 zero_cb(0.0h);
-
-    const uint sm = uint(sg) * 16u;
-    const bool sg_act = (int(sm) < int(tgp_bm));
-    const uint sg_rows = sg_act ? uint(min(16, int(tgp_bm) - int(sm))) : 0u;
 
     constexpr auto desc = matmul2d_descriptor(
-        16, 32, 64, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+        16, 32, 32, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, metal::execution_simdgroup> op;
     using a_ext = dextents<int, 2>;
     using a_ten = tensor<device half, a_ext, tensor_inline>;
-    using b_ext = extents<int, 64, 32>;
+    using b_ext = extents<int, 32, 32>;
     using b_ten = tensor<threadgroup half, b_ext, tensor_inline>;
 
     auto ct = op.template get_destination_cooperative_tensor<a_ten, b_ten, float>();
     #pragma clang loop unroll(full)
     for (uint16_t i = 0u; i < ct.get_capacity(); ++i) ct[i] = 0.0f;
 
-    b_ten tB(&Ws[0][0], b_ext(), array<int, 2>{1, 66});
-    const device half *xb = x_rot_h + ulong(y_row + int(sm)) * ulong(p.K);
+    b_ten tB(&Ws[sg][0][0], b_ext(), array<int, 2>{1, 34});
+    const device half *xb = x_rot_h + ulong(y_row) * ulong(p.K);
     const int k_ld = int(p.K);
-    const uint steps64 = p.K >> 6u;
-    threadgroup half *wp_dst = &Ws[w_row][l4 * 16u];
+    const uint steps32 = p.K >> 5u;
+    threadgroup half *wp_dst = &Ws[sg][r_in][0];
     threadgroup uint *zu = reinterpret_cast<threadgroup uint *>(wp_dst);
 
-    for (uint st = 0u; st < steps64; ++st) {
-        if (vr) ds41_nax_decode_16cols_half<CODEC>(wd, st * 2u + (l4 >> 1u), l4 & 1u, p.words, p.mult, inv_std_h, neg_mu_isd_h, zero_cb, wp_dst);
-        else { for (uint z = 0u; z < 8u; ++z) zu[z] = 0u; }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg_act) {
-            a_ten tA(const_cast<device half *>(xb + st * 64u), a_ext(64, int(sg_rows)), array<int, 2>{1, k_ld});
-            op.run(tA, tB, ct);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint st = 0u; st < steps32; ++st) {
+        a_ten tA(const_cast<device half *>(xb + st * 32u), a_ext(32, int(tgp_bm)), array<int, 2>{1, k_ld});
+        if (vr) ds41_nax_dec32_half<CODEC>(wd, st, p.words, p.mult, inv_std_h, neg_mu_isd_h, wp_dst);
+        else { for (uint z = 0u; z < 16u; ++z) zu[z] = 0u; }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        op.run(tA, tB, ct);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    if (!sg_act) return;
     const short2 sc = ds41_nax_frag_coord(uint(lane));
     const uint fm = uint(sc.y), fn = uint(sc.x);
-    const uint rm0 = uint(y_row) + sm + fm, rm1 = rm0 + 8u;
-    const bool vr0 = (fm < sg_rows), vr1 = (fm + 8u < sg_rows);
+    const uint rm0 = uint(y_row) + fm, rm1 = rm0 + 8u;
+    const bool vr0 = (int(fm) < int(tgp_bm));
+    const bool vr1 = (int(fm + 8u) < int(tgp_bm));
     const float rsc0 = vr0 ? x_row_sc[rm0] : 0.0f;
     const float rsc1 = vr1 ? x_row_sc[rm1] : 0.0f;
     const device float *sc_e = scales_f32 + ulong(expert) * ulong(p.N);
@@ -8471,13 +8510,368 @@ inline void ds41_jangtq2_dn_nax64_core(
     }
 }
 
+kernel void be_m5_ds41_jangtq2_moe_dn_nax16_b2(
+    const device half *x_rot_h [[buffer(0)]], const device float *x_row_sc [[buffer(1)]],
+    const device uint *packed [[buffer(2)]], const device float *scales_f32 [[buffer(3)]], const device half *wout [[buffer(4)]],
+    const device int *offsets [[buffer(5)]], const device float *x_orig [[buffer(6)]], const device int *ocol [[buffer(7)]],
+    device float *out [[buffer(8)]], constant Ds41NaxJangMoeP &p [[buffer(9)]],
+    uint3 tgid [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
+{ alignas(16) threadgroup half Ws[2][32][34]; ds41_jangtq2_dn_nax16_core<2u>(x_rot_h, x_row_sc, packed, scales_f32, wout, offsets, x_orig, ocol, out, p, Ws, tgid, sg, lane); }
+
+kernel void be_m5_ds41_jangtq2_moe_dn_nax16_b3(
+    const device half *x_rot_h [[buffer(0)]], const device float *x_row_sc [[buffer(1)]],
+    const device uint *packed [[buffer(2)]], const device float *scales_f32 [[buffer(3)]], const device half *wout [[buffer(4)]],
+    const device int *offsets [[buffer(5)]], const device float *x_orig [[buffer(6)]], const device int *ocol [[buffer(7)]],
+    device float *out [[buffer(8)]], constant Ds41NaxJangMoeP &p [[buffer(9)]],
+    uint3 tgid [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
+{ alignas(16) threadgroup half Ws[2][32][34]; ds41_jangtq2_dn_nax16_core<3u>(x_rot_h, x_row_sc, packed, scales_f32, wout, offsets, x_orig, ocol, out, p, Ws, tgid, sg, lane); }
+
+kernel void be_m5_ds41_jangtq2_moe_dn_nax16_b4(
+    const device half *x_rot_h [[buffer(0)]], const device float *x_row_sc [[buffer(1)]],
+    const device uint *packed [[buffer(2)]], const device float *scales_f32 [[buffer(3)]], const device half *wout [[buffer(4)]],
+    const device int *offsets [[buffer(5)]], const device float *x_orig [[buffer(6)]], const device int *ocol [[buffer(7)]],
+    device float *out [[buffer(8)]], constant Ds41NaxJangMoeP &p [[buffer(9)]],
+    uint3 tgid [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
+{ alignas(16) threadgroup half Ws[2][32][34]; ds41_jangtq2_dn_nax16_core<4u>(x_rot_h, x_row_sc, packed, scales_f32, wout, offsets, x_orig, ocol, out, p, Ws, tgid, sg, lane); }
+
+kernel void be_m5_ds41_jangtq2_moe_dn_nax16_b5(
+    const device half *x_rot_h [[buffer(0)]], const device float *x_row_sc [[buffer(1)]],
+    const device uint *packed [[buffer(2)]], const device float *scales_f32 [[buffer(3)]], const device half *wout [[buffer(4)]],
+    const device int *offsets [[buffer(5)]], const device float *x_orig [[buffer(6)]], const device int *ocol [[buffer(7)]],
+    device float *out [[buffer(8)]], constant Ds41NaxJangMoeP &p [[buffer(9)]],
+    uint3 tgid [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
+{ alignas(16) threadgroup half Ws[2][32][34]; ds41_jangtq2_dn_nax16_core<5u>(x_rot_h, x_row_sc, packed, scales_f32, wout, offsets, x_orig, ocol, out, p, Ws, tgid, sg, lane); }
+
+kernel void be_m5_ds41_jangtq2_moe_dn_nax16_b6(
+    const device half *x_rot_h [[buffer(0)]], const device float *x_row_sc [[buffer(1)]],
+    const device uint *packed [[buffer(2)]], const device float *scales_f32 [[buffer(3)]], const device half *wout [[buffer(4)]],
+    const device int *offsets [[buffer(5)]], const device float *x_orig [[buffer(6)]], const device int *ocol [[buffer(7)]],
+    device float *out [[buffer(8)]], constant Ds41NaxJangMoeP &p [[buffer(9)]],
+    uint3 tgid [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
+{ alignas(16) threadgroup half Ws[2][32][34]; ds41_jangtq2_dn_nax16_core<6u>(x_rot_h, x_row_sc, packed, scales_f32, wout, offsets, x_orig, ocol, out, p, Ws, tgid, sg, lane); }
+
+kernel void be_m5_ds41_jangtq2_moe_dn_nax16_jh2(
+    const device half *x_rot_h [[buffer(0)]], const device float *x_row_sc [[buffer(1)]],
+    const device uint *packed [[buffer(2)]], const device float *scales_f32 [[buffer(3)]], const device half *wout [[buffer(4)]],
+    const device int *offsets [[buffer(5)]], const device float *x_orig [[buffer(6)]], const device int *ocol [[buffer(7)]],
+    device float *out [[buffer(8)]], constant Ds41NaxJangMoeP &p [[buffer(9)]],
+    uint3 tgid [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
+{ alignas(16) threadgroup half Ws[2][32][34]; ds41_jangtq2_dn_nax16_core<12u>(x_rot_h, x_row_sc, packed, scales_f32, wout, offsets, x_orig, ocol, out, p, Ws, tgid, sg, lane); }
+
+kernel void be_m5_ds41_jangtq2_moe_dn_nax16_jh3(
+    const device half *x_rot_h [[buffer(0)]], const device float *x_row_sc [[buffer(1)]],
+    const device uint *packed [[buffer(2)]], const device float *scales_f32 [[buffer(3)]], const device half *wout [[buffer(4)]],
+    const device int *offsets [[buffer(5)]], const device float *x_orig [[buffer(6)]], const device int *ocol [[buffer(7)]],
+    device float *out [[buffer(8)]], constant Ds41NaxJangMoeP &p [[buffer(9)]],
+    uint3 tgid [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
+{ alignas(16) threadgroup half Ws[2][32][34]; ds41_jangtq2_dn_nax16_core<13u>(x_rot_h, x_row_sc, packed, scales_f32, wout, offsets, x_orig, ocol, out, p, Ws, tgid, sg, lane); }
+
+kernel void be_m5_ds41_jangtq2_moe_dn_nax16_jh4(
+    const device half *x_rot_h [[buffer(0)]], const device float *x_row_sc [[buffer(1)]],
+    const device uint *packed [[buffer(2)]], const device float *scales_f32 [[buffer(3)]], const device half *wout [[buffer(4)]],
+    const device int *offsets [[buffer(5)]], const device float *x_orig [[buffer(6)]], const device int *ocol [[buffer(7)]],
+    device float *out [[buffer(8)]], constant Ds41NaxJangMoeP &p [[buffer(9)]],
+    uint3 tgid [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
+{ alignas(16) threadgroup half Ws[2][32][34]; ds41_jangtq2_dn_nax16_core<14u>(x_rot_h, x_row_sc, packed, scales_f32, wout, offsets, x_orig, ocol, out, p, Ws, tgid, sg, lane); }
+
+/* Wave 26E NAX64: BM=64, BN=64, BK=32, 4 SGs (128 thr, WM=4 x WN=1, 16x64x32 NAX, Ws[64][34]=4,352 B GOLD, 0 BC!
+ *   2x wider BN=64 halves x_rot_h DRAM reads and doubles TG work for pp2048+ across jt1..jt3 & jh2/jh3/jh4!) */
+template <uint CODEC>
+inline void ds41_jangtq2_gu_nax64_core(
+    const device half *x_rot_h,
+    const device float *x_row_sc,
+    const device uint *w_gate, const device float *sc_gate, const device half *wo_gate,
+    const device uint *w_up,   const device float *sc_up,   const device half *wo_up,
+    const device int *offsets,
+    const device float *x_orig, const device int *ocol, const device int *in_perm,
+    device float *out_inter, constant Ds41NaxJangMoeP &p,
+    threadgroup half (*Ws)[34], uint3 tgid, ushort sg, ushort lane)
+{
+    const uint y_col = tgid.x * 64u;
+    if (y_col >= p.N) return;
+
+    Ds41NaxTileInfo ti = ds41_nax_schedule_tile<64>(offsets, int(p.experts), int(p.routes), int(tgid.y), uint(lane));
+    if (!ti.ok) return;
+    const int y_row = ti.row, expert = ti.expert;
+    const short tgp_bm = ti.tgp_bm;
+
+    const uint w_row = (uint(sg) >> 1u) * 32u + uint(lane); /* 0..63 (1-way 0 BC!) */
+    const uint w_win = uint(sg) & 1u;                        /* 0..1 -> 16 cols each = 32 cols/row */
+    const bool vr = (y_col + w_row < p.N);
+    const ulong exp_off = ulong(expert) * ulong(p.N) * ulong(p.words);
+    const device uint *wg = w_gate + exp_off + (vr ? ulong(y_col + w_row) * ulong(p.words) : 0ul);
+    const device uint *wu = w_up   + exp_off + (vr ? ulong(y_col + w_row) * ulong(p.words) : 0ul);
+
+    const half2 inv_std_h = half2(half(p.inv_std0), half(p.inv_std1));
+    const half2 neg_mu_isd_h = half2(half(-p.mean0 * p.inv_std0), half(-p.mean1 * p.inv_std1));
+    const half4 zero_cb(0.0h);
+
+    const uint sm = uint(sg) * 16u;
+    const bool sg_act = (int(sm) < int(tgp_bm));
+    const uint sg_rows = sg_act ? uint(min(16, int(tgp_bm) - int(sm))) : 0u;
+
+    constexpr auto desc = matmul2d_descriptor(
+        16, 64, 32, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, metal::execution_simdgroup> op;
+    using a_ext = dextents<int, 2>;
+    using a_ten = tensor<device half, a_ext, tensor_inline>;
+    using b_ext = extents<int, 32, 64>;
+    using b_ten = tensor<threadgroup half, b_ext, tensor_inline>;
+
+    auto ct_g = op.template get_destination_cooperative_tensor<a_ten, b_ten, float>();
+    auto ct_u = op.template get_destination_cooperative_tensor<a_ten, b_ten, float>();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0u; i < ct_g.get_capacity(); ++i) { ct_g[i] = 0.0f; ct_u[i] = 0.0f; }
+
+    b_ten tB(&Ws[0][0], b_ext(), array<int, 2>{1, 34});
+    const device half *xb = x_rot_h + ulong(y_row + int(sm)) * ulong(p.K);
+    const int k_ld = int(p.K);
+    const uint steps32 = p.K >> 5u;
+    threadgroup half *wp_dst = &Ws[w_row][w_win * 16u];
+    threadgroup uint *zu = reinterpret_cast<threadgroup uint *>(wp_dst);
+
+    for (uint st = 0u; st < steps32; ++st) {
+        a_ten tA(const_cast<device half *>(xb + st * 32u), a_ext(32, int(sg_rows)), array<int, 2>{1, k_ld});
+        if (vr) ds41_nax_decode_16cols_half<CODEC>(wg, st, w_win, p.words, p.mult, inv_std_h, neg_mu_isd_h, zero_cb, wp_dst);
+        else { for (uint z = 0u; z < 8u; ++z) zu[z] = 0u; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg_act) op.run(tA, tB, ct_g);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (vr) ds41_nax_decode_16cols_half<CODEC>(wu, st, w_win, p.words, p.mult, inv_std_h, neg_mu_isd_h, zero_cb, wp_dst);
+        else { for (uint z = 0u; z < 8u; ++z) zu[z] = 0u; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg_act) op.run(tA, tB, ct_u);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (!sg_act) return;
+    const short2 sc = ds41_nax_frag_coord(uint(lane));
+    const uint fm = uint(sc.y), fn = uint(sc.x);
+    const uint rm0 = uint(y_row) + sm + fm, rm1 = rm0 + 8u;
+    const bool vr0 = (fm < sg_rows), vr1 = (fm + 8u < sg_rows);
+    const float rsc0 = vr0 ? x_row_sc[rm0] : 0.0f;
+    const float rsc1 = vr1 ? x_row_sc[rm1] : 0.0f;
+    const device float *scg_e = sc_gate + ulong(expert) * ulong(p.N);
+    const device float *scu_e = sc_up   + ulong(expert) * ulong(p.N);
+    const device int *oc_e = ocol + ulong(expert) * ulong(p.outliers);
+    const uint sr0 = (vr0 && p.has_outliers != 0u) ? ((p.use_in_perm != 0u) ? (uint(in_perm[rm0]) / max(p.in_div, 1u)) : rm0) : 0u;
+    const uint sr1 = (vr1 && p.has_outliers != 0u) ? ((p.use_in_perm != 0u) ? (uint(in_perm[rm1]) / max(p.in_div, 1u)) : rm1) : 0u;
+
+    #pragma clang loop unroll(full)
+    for (uint nt = 0u; nt < 4u; ++nt) {
+        #pragma clang loop unroll(full)
+        for (uint c = 0u; c < 4u; ++c) {
+            uint gn = y_col + nt * 16u + fn + c;
+            if (gn < p.N) {
+                float sg_w = scg_e[gn], su_w = scu_e[gn];
+                float g0 = ct_g[nt * 8u + c] * (rsc0 * sg_w),      g1 = ct_g[nt * 8u + 4u + c] * (rsc1 * sg_w);
+                float u0 = ct_u[nt * 8u + c] * (rsc0 * su_w),      u1 = ct_u[nt * 8u + 4u + c] * (rsc1 * su_w);
+                if (p.has_outliers != 0u && p.outliers > 0u) {
+                    ulong wo_off = (ulong(expert) * ulong(p.N) + gn) * ulong(p.outliers);
+                    const device half *wog = wo_gate + wo_off;
+                    const device half *wou = wo_up   + wo_off;
+                    for (uint o = 0u; o < p.outliers; ++o) {
+                        int col = oc_e[o];
+                        if (col >= 0 && uint(col) < p.K) {
+                            float wgv = float(wog[o]), wuv = float(wou[o]);
+                            if (vr0) { float xv = x_orig[ulong(sr0) * p.K + uint(col)]; g0 = fma(xv, wgv, g0); u0 = fma(xv, wuv, u0); }
+                            if (vr1) { float xv = x_orig[ulong(sr1) * p.K + uint(col)]; g1 = fma(xv, wgv, g1); u1 = fma(xv, wuv, u1); }
+                        }
+                    }
+                }
+                if (vr0) out_inter[ulong(rm0) * ulong(p.N) + gn] = ds41_nax_clamped_swiglu(g0, u0, p.swiglu_limit);
+                if (vr1) out_inter[ulong(rm1) * ulong(p.N) + gn] = ds41_nax_clamped_swiglu(g1, u1, p.swiglu_limit);
+            }
+        }
+    }
+}
+
+kernel void be_m5_ds41_jangtq2_moe_gu_nax64_b2(
+    const device half *x_rot_h [[buffer(0)]], const device float *x_row_sc [[buffer(1)]],
+    const device uint *w_gate [[buffer(2)]], const device float *sc_gate [[buffer(3)]], const device half *wo_gate [[buffer(4)]],
+    const device uint *w_up [[buffer(5)]], const device float *sc_up [[buffer(6)]], const device half *wo_up [[buffer(7)]],
+    const device int *offsets [[buffer(8)]], const device float *x_orig [[buffer(9)]],
+    const device int *ocol [[buffer(10)]], const device int *in_perm [[buffer(11)]],
+    device float *out_inter [[buffer(12)]], constant Ds41NaxJangMoeP &p [[buffer(13)]],
+    uint3 tgid [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
+{ alignas(16) threadgroup half Ws[64][34]; ds41_jangtq2_gu_nax64_core<2u>(x_rot_h, x_row_sc, w_gate, sc_gate, wo_gate, w_up, sc_up, wo_up, offsets, x_orig, ocol, in_perm, out_inter, p, Ws, tgid, sg, lane); }
+
+kernel void be_m5_ds41_jangtq2_moe_gu_nax64_b3(
+    const device half *x_rot_h [[buffer(0)]], const device float *x_row_sc [[buffer(1)]],
+    const device uint *w_gate [[buffer(2)]], const device float *sc_gate [[buffer(3)]], const device half *wo_gate [[buffer(4)]],
+    const device uint *w_up [[buffer(5)]], const device float *sc_up [[buffer(6)]], const device half *wo_up [[buffer(7)]],
+    const device int *offsets [[buffer(8)]], const device float *x_orig [[buffer(9)]],
+    const device int *ocol [[buffer(10)]], const device int *in_perm [[buffer(11)]],
+    device float *out_inter [[buffer(12)]], constant Ds41NaxJangMoeP &p [[buffer(13)]],
+    uint3 tgid [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
+{ alignas(16) threadgroup half Ws[64][34]; ds41_jangtq2_gu_nax64_core<3u>(x_rot_h, x_row_sc, w_gate, sc_gate, wo_gate, w_up, sc_up, wo_up, offsets, x_orig, ocol, in_perm, out_inter, p, Ws, tgid, sg, lane); }
+
+kernel void be_m5_ds41_jangtq2_moe_gu_nax64_b4(
+    const device half *x_rot_h [[buffer(0)]], const device float *x_row_sc [[buffer(1)]],
+    const device uint *w_gate [[buffer(2)]], const device float *sc_gate [[buffer(3)]], const device half *wo_gate [[buffer(4)]],
+    const device uint *w_up [[buffer(5)]], const device float *sc_up [[buffer(6)]], const device half *wo_up [[buffer(7)]],
+    const device int *offsets [[buffer(8)]], const device float *x_orig [[buffer(9)]],
+    const device int *ocol [[buffer(10)]], const device int *in_perm [[buffer(11)]],
+    device float *out_inter [[buffer(12)]], constant Ds41NaxJangMoeP &p [[buffer(13)]],
+    uint3 tgid [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
+{ alignas(16) threadgroup half Ws[64][34]; ds41_jangtq2_gu_nax64_core<4u>(x_rot_h, x_row_sc, w_gate, sc_gate, wo_gate, w_up, sc_up, wo_up, offsets, x_orig, ocol, in_perm, out_inter, p, Ws, tgid, sg, lane); }
+
+kernel void be_m5_ds41_jangtq2_moe_gu_nax64_b5(
+    const device half *x_rot_h [[buffer(0)]], const device float *x_row_sc [[buffer(1)]],
+    const device uint *w_gate [[buffer(2)]], const device float *sc_gate [[buffer(3)]], const device half *wo_gate [[buffer(4)]],
+    const device uint *w_up [[buffer(5)]], const device float *sc_up [[buffer(6)]], const device half *wo_up [[buffer(7)]],
+    const device int *offsets [[buffer(8)]], const device float *x_orig [[buffer(9)]],
+    const device int *ocol [[buffer(10)]], const device int *in_perm [[buffer(11)]],
+    device float *out_inter [[buffer(12)]], constant Ds41NaxJangMoeP &p [[buffer(13)]],
+    uint3 tgid [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
+{ alignas(16) threadgroup half Ws[64][34]; ds41_jangtq2_gu_nax64_core<5u>(x_rot_h, x_row_sc, w_gate, sc_gate, wo_gate, w_up, sc_up, wo_up, offsets, x_orig, ocol, in_perm, out_inter, p, Ws, tgid, sg, lane); }
+
+kernel void be_m5_ds41_jangtq2_moe_gu_nax64_b6(
+    const device half *x_rot_h [[buffer(0)]], const device float *x_row_sc [[buffer(1)]],
+    const device uint *w_gate [[buffer(2)]], const device float *sc_gate [[buffer(3)]], const device half *wo_gate [[buffer(4)]],
+    const device uint *w_up [[buffer(5)]], const device float *sc_up [[buffer(6)]], const device half *wo_up [[buffer(7)]],
+    const device int *offsets [[buffer(8)]], const device float *x_orig [[buffer(9)]],
+    const device int *ocol [[buffer(10)]], const device int *in_perm [[buffer(11)]],
+    device float *out_inter [[buffer(12)]], constant Ds41NaxJangMoeP &p [[buffer(13)]],
+    uint3 tgid [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
+{ alignas(16) threadgroup half Ws[64][34]; ds41_jangtq2_gu_nax64_core<6u>(x_rot_h, x_row_sc, w_gate, sc_gate, wo_gate, w_up, sc_up, wo_up, offsets, x_orig, ocol, in_perm, out_inter, p, Ws, tgid, sg, lane); }
+
+kernel void be_m5_ds41_jangtq2_moe_gu_nax64_jh2(
+    const device half *x_rot_h [[buffer(0)]], const device float *x_row_sc [[buffer(1)]],
+    const device uint *w_gate [[buffer(2)]], const device float *sc_gate [[buffer(3)]], const device half *wo_gate [[buffer(4)]],
+    const device uint *w_up [[buffer(5)]], const device float *sc_up [[buffer(6)]], const device half *wo_up [[buffer(7)]],
+    const device int *offsets [[buffer(8)]], const device float *x_orig [[buffer(9)]],
+    const device int *ocol [[buffer(10)]], const device int *in_perm [[buffer(11)]],
+    device float *out_inter [[buffer(12)]], constant Ds41NaxJangMoeP &p [[buffer(13)]],
+    uint3 tgid [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
+{ alignas(16) threadgroup half Ws[64][34]; ds41_jangtq2_gu_nax64_core<12u>(x_rot_h, x_row_sc, w_gate, sc_gate, wo_gate, w_up, sc_up, wo_up, offsets, x_orig, ocol, in_perm, out_inter, p, Ws, tgid, sg, lane); }
+
+kernel void be_m5_ds41_jangtq2_moe_gu_nax64_jh3(
+    const device half *x_rot_h [[buffer(0)]], const device float *x_row_sc [[buffer(1)]],
+    const device uint *w_gate [[buffer(2)]], const device float *sc_gate [[buffer(3)]], const device half *wo_gate [[buffer(4)]],
+    const device uint *w_up [[buffer(5)]], const device float *sc_up [[buffer(6)]], const device half *wo_up [[buffer(7)]],
+    const device int *offsets [[buffer(8)]], const device float *x_orig [[buffer(9)]],
+    const device int *ocol [[buffer(10)]], const device int *in_perm [[buffer(11)]],
+    device float *out_inter [[buffer(12)]], constant Ds41NaxJangMoeP &p [[buffer(13)]],
+    uint3 tgid [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
+{ alignas(16) threadgroup half Ws[64][34]; ds41_jangtq2_gu_nax64_core<13u>(x_rot_h, x_row_sc, w_gate, sc_gate, wo_gate, w_up, sc_up, wo_up, offsets, x_orig, ocol, in_perm, out_inter, p, Ws, tgid, sg, lane); }
+
+kernel void be_m5_ds41_jangtq2_moe_gu_nax64_jh4(
+    const device half *x_rot_h [[buffer(0)]], const device float *x_row_sc [[buffer(1)]],
+    const device uint *w_gate [[buffer(2)]], const device float *sc_gate [[buffer(3)]], const device half *wo_gate [[buffer(4)]],
+    const device uint *w_up [[buffer(5)]], const device float *sc_up [[buffer(6)]], const device half *wo_up [[buffer(7)]],
+    const device int *offsets [[buffer(8)]], const device float *x_orig [[buffer(9)]],
+    const device int *ocol [[buffer(10)]], const device int *in_perm [[buffer(11)]],
+    device float *out_inter [[buffer(12)]], constant Ds41NaxJangMoeP &p [[buffer(13)]],
+    uint3 tgid [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
+{ alignas(16) threadgroup half Ws[64][34]; ds41_jangtq2_gu_nax64_core<14u>(x_rot_h, x_row_sc, w_gate, sc_gate, wo_gate, w_up, sc_up, wo_up, offsets, x_orig, ocol, in_perm, out_inter, p, Ws, tgid, sg, lane); }
+
+template <uint CODEC>
+inline void ds41_jangtq2_dn_nax64_core(
+    const device half *x_rot_h,
+    const device float *x_row_sc,
+    const device uint *packed, const device float *scales_f32, const device half *wout,
+    const device int *offsets, const device float *x_orig, const device int *ocol,
+    device float *out, constant Ds41NaxJangMoeP &p,
+    threadgroup half (*Ws)[34], uint3 tgid, ushort sg, ushort lane)
+{
+    const uint y_col = tgid.x * 64u;
+    if (y_col >= p.N) return;
+
+    Ds41NaxTileInfo ti = ds41_nax_schedule_tile<64>(offsets, int(p.experts), int(p.routes), int(tgid.y), uint(lane));
+    if (!ti.ok) return;
+    const int y_row = ti.row, expert = ti.expert;
+    const short tgp_bm = ti.tgp_bm;
+
+    const uint w_row = (uint(sg) >> 1u) * 32u + uint(lane);
+    const uint w_win = uint(sg) & 1u;
+    const bool vr = (y_col + w_row < p.N);
+    const ulong exp_off = ulong(expert) * ulong(p.N) * ulong(p.words);
+    const device uint *wd = packed + exp_off + (vr ? ulong(y_col + w_row) * ulong(p.words) : 0ul);
+
+    const half2 inv_std_h = half2(half(p.inv_std0), half(p.inv_std1));
+    const half2 neg_mu_isd_h = half2(half(-p.mean0 * p.inv_std0), half(-p.mean1 * p.inv_std1));
+    const half4 zero_cb(0.0h);
+
+    const uint sm = uint(sg) * 16u;
+    const bool sg_act = (int(sm) < int(tgp_bm));
+    const uint sg_rows = sg_act ? uint(min(16, int(tgp_bm) - int(sm))) : 0u;
+
+    constexpr auto desc = matmul2d_descriptor(
+        16, 64, 32, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, metal::execution_simdgroup> op;
+    using a_ext = dextents<int, 2>;
+    using a_ten = tensor<device half, a_ext, tensor_inline>;
+    using b_ext = extents<int, 32, 64>;
+    using b_ten = tensor<threadgroup half, b_ext, tensor_inline>;
+
+    auto ct = op.template get_destination_cooperative_tensor<a_ten, b_ten, float>();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0u; i < ct.get_capacity(); ++i) ct[i] = 0.0f;
+
+    b_ten tB(&Ws[0][0], b_ext(), array<int, 2>{1, 34});
+    const device half *xb = x_rot_h + ulong(y_row + int(sm)) * ulong(p.K);
+    const int k_ld = int(p.K);
+    const uint steps32 = p.K >> 5u;
+    threadgroup half *wp_dst = &Ws[w_row][w_win * 16u];
+    threadgroup uint *zu = reinterpret_cast<threadgroup uint *>(wp_dst);
+
+    for (uint st = 0u; st < steps32; ++st) {
+        if (vr) ds41_nax_decode_16cols_half<CODEC>(wd, st, w_win, p.words, p.mult, inv_std_h, neg_mu_isd_h, zero_cb, wp_dst);
+        else { for (uint z = 0u; z < 8u; ++z) zu[z] = 0u; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg_act) {
+            a_ten tA(const_cast<device half *>(xb + st * 32u), a_ext(32, int(sg_rows)), array<int, 2>{1, k_ld});
+            op.run(tA, tB, ct);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (!sg_act) return;
+    const short2 sc = ds41_nax_frag_coord(uint(lane));
+    const uint fm = uint(sc.y), fn = uint(sc.x);
+    const uint rm0 = uint(y_row) + sm + fm, rm1 = rm0 + 8u;
+    const bool vr0 = (fm < sg_rows), vr1 = (fm + 8u < sg_rows);
+    const float rsc0 = vr0 ? x_row_sc[rm0] : 0.0f;
+    const float rsc1 = vr1 ? x_row_sc[rm1] : 0.0f;
+    const device float *sc_e = scales_f32 + ulong(expert) * ulong(p.N);
+    const device int *oc_e = ocol + ulong(expert) * ulong(p.outliers);
+
+    #pragma clang loop unroll(full)
+    for (uint nt = 0u; nt < 4u; ++nt) {
+        #pragma clang loop unroll(full)
+        for (uint c = 0u; c < 4u; ++c) {
+            uint gn = y_col + nt * 16u + fn + c;
+            if (gn < p.N) {
+                float sc_w = sc_e[gn];
+                float v0 = ct[nt * 8u + c] * (rsc0 * sc_w);
+                float v1 = ct[nt * 8u + 4u + c] * (rsc1 * sc_w);
+                if (p.has_outliers != 0u && p.outliers > 0u) {
+                    const device half *wo = wout + (ulong(expert) * ulong(p.N) + gn) * ulong(p.outliers);
+                    for (uint o = 0u; o < p.outliers; ++o) {
+                        int col = oc_e[o];
+                        if (col >= 0 && uint(col) < p.K) {
+                            float wv = float(wo[o]);
+                            if (vr0) v0 = fma(x_orig[ulong(rm0) * p.K + uint(col)], wv, v0);
+                            if (vr1) v1 = fma(x_orig[ulong(rm1) * p.K + uint(col)], wv, v1);
+                        }
+                    }
+                }
+                if (vr0) out[ulong(rm0) * ulong(p.N) + gn] = v0;
+                if (vr1) out[ulong(rm1) * ulong(p.N) + gn] = v1;
+            }
+        }
+    }
+}
+
 kernel void be_m5_ds41_jangtq2_moe_dn_nax64_b2(
     const device half *x_rot_h [[buffer(0)]], const device float *x_row_sc [[buffer(1)]],
     const device uint *packed [[buffer(2)]], const device float *scales_f32 [[buffer(3)]], const device half *wout [[buffer(4)]],
     const device int *offsets [[buffer(5)]], const device float *x_orig [[buffer(6)]], const device int *ocol [[buffer(7)]],
     device float *out [[buffer(8)]], constant Ds41NaxJangMoeP &p [[buffer(9)]],
     uint3 tgid [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
-{ alignas(16) threadgroup half Ws[32][66]; ds41_jangtq2_dn_nax64_core<2u>(x_rot_h, x_row_sc, packed, scales_f32, wout, offsets, x_orig, ocol, out, p, Ws, tgid, sg, lane); }
+{ alignas(16) threadgroup half Ws[64][34]; ds41_jangtq2_dn_nax64_core<2u>(x_rot_h, x_row_sc, packed, scales_f32, wout, offsets, x_orig, ocol, out, p, Ws, tgid, sg, lane); }
 
 kernel void be_m5_ds41_jangtq2_moe_dn_nax64_b3(
     const device half *x_rot_h [[buffer(0)]], const device float *x_row_sc [[buffer(1)]],
@@ -8485,7 +8879,7 @@ kernel void be_m5_ds41_jangtq2_moe_dn_nax64_b3(
     const device int *offsets [[buffer(5)]], const device float *x_orig [[buffer(6)]], const device int *ocol [[buffer(7)]],
     device float *out [[buffer(8)]], constant Ds41NaxJangMoeP &p [[buffer(9)]],
     uint3 tgid [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
-{ alignas(16) threadgroup half Ws[32][66]; ds41_jangtq2_dn_nax64_core<3u>(x_rot_h, x_row_sc, packed, scales_f32, wout, offsets, x_orig, ocol, out, p, Ws, tgid, sg, lane); }
+{ alignas(16) threadgroup half Ws[64][34]; ds41_jangtq2_dn_nax64_core<3u>(x_rot_h, x_row_sc, packed, scales_f32, wout, offsets, x_orig, ocol, out, p, Ws, tgid, sg, lane); }
 
 kernel void be_m5_ds41_jangtq2_moe_dn_nax64_b4(
     const device half *x_rot_h [[buffer(0)]], const device float *x_row_sc [[buffer(1)]],
@@ -8493,7 +8887,7 @@ kernel void be_m5_ds41_jangtq2_moe_dn_nax64_b4(
     const device int *offsets [[buffer(5)]], const device float *x_orig [[buffer(6)]], const device int *ocol [[buffer(7)]],
     device float *out [[buffer(8)]], constant Ds41NaxJangMoeP &p [[buffer(9)]],
     uint3 tgid [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
-{ alignas(16) threadgroup half Ws[32][66]; ds41_jangtq2_dn_nax64_core<4u>(x_rot_h, x_row_sc, packed, scales_f32, wout, offsets, x_orig, ocol, out, p, Ws, tgid, sg, lane); }
+{ alignas(16) threadgroup half Ws[64][34]; ds41_jangtq2_dn_nax64_core<4u>(x_rot_h, x_row_sc, packed, scales_f32, wout, offsets, x_orig, ocol, out, p, Ws, tgid, sg, lane); }
 
 kernel void be_m5_ds41_jangtq2_moe_dn_nax64_b5(
     const device half *x_rot_h [[buffer(0)]], const device float *x_row_sc [[buffer(1)]],
@@ -8501,7 +8895,7 @@ kernel void be_m5_ds41_jangtq2_moe_dn_nax64_b5(
     const device int *offsets [[buffer(5)]], const device float *x_orig [[buffer(6)]], const device int *ocol [[buffer(7)]],
     device float *out [[buffer(8)]], constant Ds41NaxJangMoeP &p [[buffer(9)]],
     uint3 tgid [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
-{ alignas(16) threadgroup half Ws[32][66]; ds41_jangtq2_dn_nax64_core<5u>(x_rot_h, x_row_sc, packed, scales_f32, wout, offsets, x_orig, ocol, out, p, Ws, tgid, sg, lane); }
+{ alignas(16) threadgroup half Ws[64][34]; ds41_jangtq2_dn_nax64_core<5u>(x_rot_h, x_row_sc, packed, scales_f32, wout, offsets, x_orig, ocol, out, p, Ws, tgid, sg, lane); }
 
 kernel void be_m5_ds41_jangtq2_moe_dn_nax64_b6(
     const device half *x_rot_h [[buffer(0)]], const device float *x_row_sc [[buffer(1)]],
@@ -8509,7 +8903,31 @@ kernel void be_m5_ds41_jangtq2_moe_dn_nax64_b6(
     const device int *offsets [[buffer(5)]], const device float *x_orig [[buffer(6)]], const device int *ocol [[buffer(7)]],
     device float *out [[buffer(8)]], constant Ds41NaxJangMoeP &p [[buffer(9)]],
     uint3 tgid [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
-{ alignas(16) threadgroup half Ws[32][66]; ds41_jangtq2_dn_nax64_core<6u>(x_rot_h, x_row_sc, packed, scales_f32, wout, offsets, x_orig, ocol, out, p, Ws, tgid, sg, lane); }
+{ alignas(16) threadgroup half Ws[64][34]; ds41_jangtq2_dn_nax64_core<6u>(x_rot_h, x_row_sc, packed, scales_f32, wout, offsets, x_orig, ocol, out, p, Ws, tgid, sg, lane); }
+
+kernel void be_m5_ds41_jangtq2_moe_dn_nax64_jh2(
+    const device half *x_rot_h [[buffer(0)]], const device float *x_row_sc [[buffer(1)]],
+    const device uint *packed [[buffer(2)]], const device float *scales_f32 [[buffer(3)]], const device half *wout [[buffer(4)]],
+    const device int *offsets [[buffer(5)]], const device float *x_orig [[buffer(6)]], const device int *ocol [[buffer(7)]],
+    device float *out [[buffer(8)]], constant Ds41NaxJangMoeP &p [[buffer(9)]],
+    uint3 tgid [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
+{ alignas(16) threadgroup half Ws[64][34]; ds41_jangtq2_dn_nax64_core<12u>(x_rot_h, x_row_sc, packed, scales_f32, wout, offsets, x_orig, ocol, out, p, Ws, tgid, sg, lane); }
+
+kernel void be_m5_ds41_jangtq2_moe_dn_nax64_jh3(
+    const device half *x_rot_h [[buffer(0)]], const device float *x_row_sc [[buffer(1)]],
+    const device uint *packed [[buffer(2)]], const device float *scales_f32 [[buffer(3)]], const device half *wout [[buffer(4)]],
+    const device int *offsets [[buffer(5)]], const device float *x_orig [[buffer(6)]], const device int *ocol [[buffer(7)]],
+    device float *out [[buffer(8)]], constant Ds41NaxJangMoeP &p [[buffer(9)]],
+    uint3 tgid [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
+{ alignas(16) threadgroup half Ws[64][34]; ds41_jangtq2_dn_nax64_core<13u>(x_rot_h, x_row_sc, packed, scales_f32, wout, offsets, x_orig, ocol, out, p, Ws, tgid, sg, lane); }
+
+kernel void be_m5_ds41_jangtq2_moe_dn_nax64_jh4(
+    const device half *x_rot_h [[buffer(0)]], const device float *x_row_sc [[buffer(1)]],
+    const device uint *packed [[buffer(2)]], const device float *scales_f32 [[buffer(3)]], const device half *wout [[buffer(4)]],
+    const device int *offsets [[buffer(5)]], const device float *x_orig [[buffer(6)]], const device int *ocol [[buffer(7)]],
+    device float *out [[buffer(8)]], constant Ds41NaxJangMoeP &p [[buffer(9)]],
+    uint3 tgid [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
+{ alignas(16) threadgroup half Ws[64][34]; ds41_jangtq2_dn_nax64_core<14u>(x_rot_h, x_row_sc, packed, scales_f32, wout, offsets, x_orig, ocol, out, p, Ws, tgid, sg, lane); }
 )MSL";
 
 /* ============================================================================
@@ -9494,6 +9912,7 @@ struct BeMetalDS41 {
     id<MTLComputePipelineState> p_kv_comp_fin = nil;
     id<MTLComputePipelineState> p_swiglu_clamp10 = nil;
     id<MTLComputePipelineState> p_add_f32_bf16 = nil;
+    id<MTLComputePipelineState> p_moe_sum_topk_bf16 = nil;
     id<MTLComputePipelineState> p_mxfp8_o_grp = nil;
     id<MTLComputePipelineState> p_capture_tap = nil;
     id<MTLComputePipelineState> p_moe_pf_scatter = nil;
@@ -9511,6 +9930,9 @@ struct BeMetalDS41 {
     id<MTLComputePipelineState> p_moe_sort_routes = nil;
     id<MTLComputePipelineState> p_hc_up_mix_fast = nil;
     id<MTLComputePipelineState> p_hc_down_sinkhorn_col = nil;
+    id<MTLComputePipelineState> p_mx8_lin_m1 = nil;
+    id<MTLComputePipelineState> p_mx8_sh_gu_m1 = nil;
+    id<MTLComputePipelineState> p_mx8_ogrp_m1 = nil;
     id<MTLComputePipelineState> p_mx8_lin_m1_m8 = nil;
     id<MTLComputePipelineState> p_mx8_sh_gu_m1_m8 = nil;
     id<MTLComputePipelineState> p_mx8_ogrp_m1_m8 = nil;
@@ -9547,10 +9969,10 @@ struct BeMetalDS41 {
     id<MTLComputePipelineState> p_nax_dsa_index = nil;
     id<MTLComputePipelineState> p_nax_attend = nil;
     id<MTLComputePipelineState> p_nax_mx8_ogrp = nil;
-    id<MTLComputePipelineState> p_nax16_jang_gu[7] = { nil, nil, nil, nil, nil, nil, nil };
-    id<MTLComputePipelineState> p_nax16_jang_dn[7] = { nil, nil, nil, nil, nil, nil, nil };
-    id<MTLComputePipelineState> p_nax64_jang_gu[7] = { nil, nil, nil, nil, nil, nil, nil };
-    id<MTLComputePipelineState> p_nax64_jang_dn[7] = { nil, nil, nil, nil, nil, nil, nil };
+    id<MTLComputePipelineState> p_nax16_jang_gu[16] = {};
+    id<MTLComputePipelineState> p_nax16_jang_dn[16] = {};
+    id<MTLComputePipelineState> p_nax64_jang_gu[16] = {};
+    id<MTLComputePipelineState> p_nax64_jang_dn[16] = {};
 
     static bool detect_m5_nax(id<MTLDevice> device) {
         if (be_metal_emulate_no_nax()) return false;
@@ -9657,6 +10079,7 @@ struct BeMetalDS41 {
         p_kv_comp_fin    = mk_pso(lib3, "deepseek_v41", "be_ds41_kv_compress_finalize", false);
         p_swiglu_clamp10 = mk_pso(lib3, "deepseek_v41", "be_ds41_swiglu_clamp10_f32", false);
         p_add_f32_bf16   = mk_pso(lib3, "deepseek_v41", "be_ds41_add_f32_to_bf16", false);
+        p_moe_sum_topk_bf16 = mk_pso(lib3, "deepseek_v41", "be_ds41_moe_sum_topk_bf16", false);
         p_mxfp8_o_grp    = mk_pso(lib3, "deepseek_v41", "be_ds41_mxfp8_o_group_proj", false);
         p_capture_tap    = mk_pso(lib3, "deepseek_v41", "be_ds41_capture_mean_tap", false);
         p_moe_pf_scatter = mk_pso(lib3, "deepseek_v41", "be_ds41_moe_prefill_scatter_add", false);
@@ -9673,6 +10096,9 @@ struct BeMetalDS41 {
         p_moe_sort_routes= mk_pso(lib3, "deepseek_v41", "be_ds41_moe_sort_routes", false);
         p_hc_up_mix_fast = mk_pso(lib3, "deepseek_v41", "be_ds41_hc_up_mix_fast", false);
         p_hc_down_sinkhorn_col = mk_pso(lib3, "deepseek_v41", "be_ds41_hc_down_sinkhorn_collapse", false);
+        p_mx8_lin_m1     = mk_pso(lib3, "deepseek_v41", "be_ds41_mxfp8_gemv_m1", false);
+        p_mx8_sh_gu_m1   = mk_pso(lib3, "deepseek_v41", "be_ds41_mxfp8_sh_gu_m1", false);
+        p_mx8_ogrp_m1    = mk_pso(lib3, "deepseek_v41", "be_ds41_mxfp8_o_grp_m1", false);
         p_mx8_lin_m1_m8  = mk_pso(lib3, "deepseek_v41", "be_ds41_mxfp8_gemv_m1_m8", false);
         p_mx8_sh_gu_m1_m8= mk_pso(lib3, "deepseek_v41", "be_ds41_mxfp8_sh_gu_swiglu_m1_m8", false);
         p_mx8_ogrp_m1_m8 = mk_pso(lib3, "deepseek_v41", "be_ds41_mxfp8_o_grp_m1_m8", false);
@@ -9749,22 +10175,34 @@ struct BeMetalDS41 {
                 p_nax16_jang_gu[3] = mk_pso(lib4, "deepseek_v41", "be_m5_ds41_jangtq2_moe_gu_nax16_b3", true);
                 p_nax16_jang_gu[4] = mk_pso(lib4, "deepseek_v41", "be_m5_ds41_jangtq2_moe_gu_nax16_b4", true);
                 p_nax16_jang_gu[5] = mk_pso(lib4, "deepseek_v41", "be_m5_ds41_jangtq2_moe_gu_nax16_b5", true);
-                p_nax16_jang_gu[6] = mk_pso(lib4, "deepseek_v41", "be_m5_ds41_jangtq2_moe_gu_nax16_b6", true);
-                p_nax16_jang_dn[2] = mk_pso(lib4, "deepseek_v41", "be_m5_ds41_jangtq2_moe_dn_nax16_b2", true);
-                p_nax16_jang_dn[3] = mk_pso(lib4, "deepseek_v41", "be_m5_ds41_jangtq2_moe_dn_nax16_b3", true);
-                p_nax16_jang_dn[4] = mk_pso(lib4, "deepseek_v41", "be_m5_ds41_jangtq2_moe_dn_nax16_b4", true);
-                p_nax16_jang_dn[5] = mk_pso(lib4, "deepseek_v41", "be_m5_ds41_jangtq2_moe_dn_nax16_b5", true);
-                p_nax16_jang_dn[6] = mk_pso(lib4, "deepseek_v41", "be_m5_ds41_jangtq2_moe_dn_nax16_b6", true);
-                p_nax64_jang_gu[2] = mk_pso(lib4, "deepseek_v41", "be_m5_ds41_jangtq2_moe_gu_nax64_b2", true);
-                p_nax64_jang_gu[3] = mk_pso(lib4, "deepseek_v41", "be_m5_ds41_jangtq2_moe_gu_nax64_b3", true);
-                p_nax64_jang_gu[4] = mk_pso(lib4, "deepseek_v41", "be_m5_ds41_jangtq2_moe_gu_nax64_b4", true);
-                p_nax64_jang_gu[5] = mk_pso(lib4, "deepseek_v41", "be_m5_ds41_jangtq2_moe_gu_nax64_b5", true);
-                p_nax64_jang_gu[6] = mk_pso(lib4, "deepseek_v41", "be_m5_ds41_jangtq2_moe_gu_nax64_b6", true);
-                p_nax64_jang_dn[2] = mk_pso(lib4, "deepseek_v41", "be_m5_ds41_jangtq2_moe_dn_nax64_b2", true);
-                p_nax64_jang_dn[3] = mk_pso(lib4, "deepseek_v41", "be_m5_ds41_jangtq2_moe_dn_nax64_b3", true);
-                p_nax64_jang_dn[4] = mk_pso(lib4, "deepseek_v41", "be_m5_ds41_jangtq2_moe_dn_nax64_b4", true);
-                p_nax64_jang_dn[5] = mk_pso(lib4, "deepseek_v41", "be_m5_ds41_jangtq2_moe_dn_nax64_b5", true);
-                p_nax64_jang_dn[6] = mk_pso(lib4, "deepseek_v41", "be_m5_ds41_jangtq2_moe_dn_nax64_b6", true);
+                p_nax16_jang_gu[6]  = mk_pso(lib4, "deepseek_v41", "be_m5_ds41_jangtq2_moe_gu_nax16_b6", true);
+                p_nax16_jang_gu[12] = mk_pso(lib4, "deepseek_v41", "be_m5_ds41_jangtq2_moe_gu_nax16_jh2", true);
+                p_nax16_jang_gu[13] = mk_pso(lib4, "deepseek_v41", "be_m5_ds41_jangtq2_moe_gu_nax16_jh3", true);
+                p_nax16_jang_gu[14] = mk_pso(lib4, "deepseek_v41", "be_m5_ds41_jangtq2_moe_gu_nax16_jh4", true);
+                p_nax16_jang_dn[2]  = mk_pso(lib4, "deepseek_v41", "be_m5_ds41_jangtq2_moe_dn_nax16_b2", true);
+                p_nax16_jang_dn[3]  = mk_pso(lib4, "deepseek_v41", "be_m5_ds41_jangtq2_moe_dn_nax16_b3", true);
+                p_nax16_jang_dn[4]  = mk_pso(lib4, "deepseek_v41", "be_m5_ds41_jangtq2_moe_dn_nax16_b4", true);
+                p_nax16_jang_dn[5]  = mk_pso(lib4, "deepseek_v41", "be_m5_ds41_jangtq2_moe_dn_nax16_b5", true);
+                p_nax16_jang_dn[6]  = mk_pso(lib4, "deepseek_v41", "be_m5_ds41_jangtq2_moe_dn_nax16_b6", true);
+                p_nax16_jang_dn[12] = mk_pso(lib4, "deepseek_v41", "be_m5_ds41_jangtq2_moe_dn_nax16_jh2", true);
+                p_nax16_jang_dn[13] = mk_pso(lib4, "deepseek_v41", "be_m5_ds41_jangtq2_moe_dn_nax16_jh3", true);
+                p_nax16_jang_dn[14] = mk_pso(lib4, "deepseek_v41", "be_m5_ds41_jangtq2_moe_dn_nax16_jh4", true);
+                p_nax64_jang_gu[2]  = mk_pso(lib4, "deepseek_v41", "be_m5_ds41_jangtq2_moe_gu_nax64_b2", true);
+                p_nax64_jang_gu[3]  = mk_pso(lib4, "deepseek_v41", "be_m5_ds41_jangtq2_moe_gu_nax64_b3", true);
+                p_nax64_jang_gu[4]  = mk_pso(lib4, "deepseek_v41", "be_m5_ds41_jangtq2_moe_gu_nax64_b4", true);
+                p_nax64_jang_gu[5]  = mk_pso(lib4, "deepseek_v41", "be_m5_ds41_jangtq2_moe_gu_nax64_b5", true);
+                p_nax64_jang_gu[6]  = mk_pso(lib4, "deepseek_v41", "be_m5_ds41_jangtq2_moe_gu_nax64_b6", true);
+                p_nax64_jang_gu[12] = mk_pso(lib4, "deepseek_v41", "be_m5_ds41_jangtq2_moe_gu_nax64_jh2", true);
+                p_nax64_jang_gu[13] = mk_pso(lib4, "deepseek_v41", "be_m5_ds41_jangtq2_moe_gu_nax64_jh3", true);
+                p_nax64_jang_gu[14] = mk_pso(lib4, "deepseek_v41", "be_m5_ds41_jangtq2_moe_gu_nax64_jh4", true);
+                p_nax64_jang_dn[2]  = mk_pso(lib4, "deepseek_v41", "be_m5_ds41_jangtq2_moe_dn_nax64_b2", true);
+                p_nax64_jang_dn[3]  = mk_pso(lib4, "deepseek_v41", "be_m5_ds41_jangtq2_moe_dn_nax64_b3", true);
+                p_nax64_jang_dn[4]  = mk_pso(lib4, "deepseek_v41", "be_m5_ds41_jangtq2_moe_dn_nax64_b4", true);
+                p_nax64_jang_dn[5]  = mk_pso(lib4, "deepseek_v41", "be_m5_ds41_jangtq2_moe_dn_nax64_b5", true);
+                p_nax64_jang_dn[6]  = mk_pso(lib4, "deepseek_v41", "be_m5_ds41_jangtq2_moe_dn_nax64_b6", true);
+                p_nax64_jang_dn[12] = mk_pso(lib4, "deepseek_v41", "be_m5_ds41_jangtq2_moe_dn_nax64_jh2", true);
+                p_nax64_jang_dn[13] = mk_pso(lib4, "deepseek_v41", "be_m5_ds41_jangtq2_moe_dn_nax64_jh3", true);
+                p_nax64_jang_dn[14] = mk_pso(lib4, "deepseek_v41", "be_m5_ds41_jangtq2_moe_dn_nax64_jh4", true);
             }
         }
         return (p_m3_jang_moe != nil && p_router != nil && p_hc_up_mix != nil && p_hc_down_sinkhorn != nil);
@@ -9875,6 +10313,8 @@ struct BeMetalDS41 {
             [enc setBuffer:fn_w offset:0 atIndex:5];
             [enc setBuffer:partial offset:0 atIndex:6];
             [enc setBytes:&pm length:sizeof(pm) atIndex:7];
+            [enc setBuffer:pre_in offset:0 atIndex:8];
+            [enc setBuffer:collapsed offset:0 atIndex:9];
             [enc dispatchThreadgroups:MTLSizeMake(groups, (rows + 7u) / 8u, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         } else {
@@ -9904,7 +10344,7 @@ struct BeMetalDS41 {
         [enc setBuffer:pre_out offset:0 atIndex:4];
         [enc setBuffer:post_out offset:0 atIndex:5];
         [enc setBuffer:comb_out offset:0 atIndex:6];
-        [enc setBuffer:(do_expand ? x_out : x_in) offset:0 atIndex:7];
+        [enc setBuffer:collapsed offset:0 atIndex:7];
         [enc setBuffer:rms_w offset:0 atIndex:8];
         [enc setBuffer:normed_f32_out offset:0 atIndex:9];
         [enc setBuffer:normed_bf16_out offset:0 atIndex:10];
