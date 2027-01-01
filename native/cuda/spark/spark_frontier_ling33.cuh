@@ -964,14 +964,17 @@ static inline void l33_run_i4_q8(
         const float*   xs = x_sc + static_cast<size_t>(m0) * n_g64;
         float*         yo = y    + static_cast<size_t>(m0) * m.N;
         if (mc == 1u) {
-            bloodengine::spark::ling33::k_l33_i4_g32_gemv_q8<1><<<grid, 256, 0, stream>>>(
-                m.d_w, m.d_s, xq, xs, yo, mc, m.N, m.K);
+            bloodengine::spark::ling33::l33_launch_pdl(
+                stream, dim3(grid), dim3(256u), 0, true,
+                bloodengine::spark::ling33::k_l33_i4_g32_gemv_q8<1>, m.d_w, m.d_s, xq, xs, yo, mc, m.N, m.K);
         } else if (mc <= 4u) {
-            bloodengine::spark::ling33::k_l33_i4_g32_gemv_q8<4><<<grid, 256, 0, stream>>>(
-                m.d_w, m.d_s, xq, xs, yo, mc, m.N, m.K);
+            bloodengine::spark::ling33::l33_launch_pdl(
+                stream, dim3(grid), dim3(256u), 0, true,
+                bloodengine::spark::ling33::k_l33_i4_g32_gemv_q8<4>, m.d_w, m.d_s, xq, xs, yo, mc, m.N, m.K);
         } else {
-            bloodengine::spark::ling33::k_l33_i4_g32_gemv_q8<8><<<grid, 256, 0, stream>>>(
-                m.d_w, m.d_s, xq, xs, yo, mc, m.N, m.K);
+            bloodengine::spark::ling33::l33_launch_pdl(
+                stream, dim3(grid), dim3(256u), 0, true,
+                bloodengine::spark::ling33::k_l33_i4_g32_gemv_q8<8>, m.d_w, m.d_s, xq, xs, yo, mc, m.N, m.K);
         }
     }
 }
@@ -2470,8 +2473,9 @@ struct Ling33Runtime {
     float*   d_dsp_act = nullptr;       /* [B_pad, max_dsp_mlp_i] */
     float*   d_dsp_base_logits = nullptr; /* [B, vocab_loc] */
     float*   d_dsp_confs = nullptr;     /* [B] */
-    int32_t* d_dsp_ids = nullptr;       /* [B] */
-    int32_t* d_dsp_prev_tok = nullptr;  /* [1] */
+    int32_t* d_dsp_meta_buf = nullptr;  /* [3 + B] contiguous: [0]=pos, [1]=kv_len, [2]=prev_tok, [3..]=ids[0..B-1] (single 16B H2D!) */
+    int32_t* d_dsp_ids = nullptr;       /* alias -> d_dsp_meta_buf + 3 */
+    int32_t* d_dsp_prev_tok = nullptr;  /* alias -> d_dsp_meta_buf + 2 */
     int32_t* d_dsp_out_ids = nullptr;   /* [B] */
 
     bloodengine::spark::moe3d::Moe3DScratch dsp_moe_sc{};
@@ -3634,8 +3638,9 @@ struct Ling33Runtime {
         l33_cuda_free_null(d_dsp_blk_c_kv); l33_cuda_free_null(d_dsp_blk_k_pe); l33_cuda_free_null(d_dsp_g); l33_cuda_free_null(d_dsp_o_heads);
         l33_cuda_free_null(d_dsp_gate); l33_cuda_free_null(d_dsp_up); l33_cuda_free_null(d_dsp_act);
         l33_cuda_free_null(d_dsp_base_logits); l33_cuda_free_null(d_dsp_confs);
-        l33_cuda_free_null(d_dsp_ids); l33_cuda_free_null(d_dsp_prev_tok); l33_cuda_free_null(d_dsp_out_ids);
-        l33_cuda_free_null(d_dsp_pos_dev); l33_cuda_free_null(d_dsp_kvlen_dev); l33_cuda_free_null(d_dsp_commit_pos);
+        l33_cuda_free_null(d_dsp_meta_buf);
+        d_dsp_ids = nullptr; d_dsp_prev_tok = nullptr; d_dsp_pos_dev = nullptr; d_dsp_kvlen_dev = nullptr;
+        l33_cuda_free_null(d_dsp_out_ids); l33_cuda_free_null(d_dsp_commit_pos);
         if (h_dsp_conf_pin) { cudaFreeHost(h_dsp_conf_pin); h_dsp_conf_pin = nullptr; }
         frontier_free_moe3d_scratch(dsp_moe_sc);
         dsp_cap_rg = dsp_cap_ru = dsp_cap_act = dsp_cap_ar = dsp_cap_ut = dsp_cap_ids = 0u;
@@ -3829,7 +3834,8 @@ struct Ling33Runtime {
                                ? l33_probe_mat_rows(dts, l0_attn + ".q_b_proj", num_heads * kMlaQkHead)
                                : l33_probe_mat_rows(dts, l0_attn + ".q_proj", num_heads * kMlaQkHead);
         dsp_num_heads = (qb_rows > 0u && (qb_rows % kMlaQkHead) == 0u) ? (qb_rows / kMlaQkHead) : num_heads;
-        if (!l33_tp_partition(dsp_num_heads, 1u, tp_rank, tp_ws, dsp_head_start, dsp_h_loc)) return false;
+        const uint32_t dsp_h_align = ((dsp_num_heads & 1u) == 0u && tp_ws > 1u && (dsp_num_heads / 2u) >= tp_ws) ? 2u : 1u;
+        if (!l33_tp_partition(dsp_num_heads, dsp_h_align, tp_rank, tp_ws, dsp_head_start, dsp_h_loc)) return false;
 
         uint64_t dsp_w_bytes = 0u;
         uint64_t dsp_kv_bytes = 0u;
@@ -4169,12 +4175,22 @@ struct Ling33Runtime {
                 if (!sp.empty()) {
                     const uint32_t sh_i = l33_probe_mat_rows(dts, sp + ".gate_proj", exp_inter);
                     max_dsp_mlp_i = std::max(max_dsp_mlp_i, sh_i);
-                    const bool sh_can_tp = (tp_ws == 1u) || (((sh_i % tp_ws) == 0u) && (((sh_i / tp_ws) % 64u) == 0u) &&
-                        (!dts.has(sp + ".down_proj.jt_packed") || (((sh_i / tp_ws) % 128u) == 0u)));
+                    const uint32_t min_sh_align = dts.has(sp + ".down_proj.jt_packed") ? 128u : 64u;
+                    uint32_t sh_off = 0u, sh_loc = sh_i;
+                    bool sh_can_tp = false;
+                    if (tp_ws == 1u) {
+                        sh_can_tp = true;
+                    } else if ((sh_i % tp_ws) == 0u && ((sh_i / tp_ws) % min_sh_align) == 0u) {
+                        sh_loc = sh_i / tp_ws;
+                        sh_off = tp_rank * sh_loc;
+                        sh_can_tp = true;
+                    } else {
+                        const uint32_t sh_blk = ((sh_i % 128u) == 0u) ? 128u : min_sh_align;
+                        sh_can_tp = ((sh_i % sh_blk) == 0u) &&
+                                    l33_tp_partition(sh_i, sh_blk, tp_rank, tp_ws, sh_off, sh_loc) && (sh_loc > 0u);
+                    }
                     dl.has_shared = true;
                     if (sh_can_tp) {
-                        const uint32_t sh_loc = sh_i / tp_ws;
-                        const uint32_t sh_off = tp_rank * sh_loc;
                         if (!l33_load_mat_slice(dts, sp + ".gate_proj", sh_off, sh_loc, H, 0u, H, 0u, dl.shared_gate, dsp_w_bytes, false, tp_rank) ||
                             !l33_load_mat_slice(dts, sp + ".up_proj",   sh_off, sh_loc, H, 0u, H, 0u, dl.shared_up,   dsp_w_bytes, false, tp_rank) ||
                             !l33_load_mat_slice(dts, sp + ".down_proj", 0u, H, sh_i, sh_off, sh_loc, 0u, dl.shared_down, dsp_w_bytes, false, tp_rank)) {
@@ -4300,11 +4316,8 @@ struct Ling33Runtime {
             l33_cuda_malloc(d_dsp_act,         static_cast<size_t>(B_pad) * max_dsp_mlp_i) &&
             l33_cuda_malloc(d_dsp_base_logits, static_cast<size_t>(dsp_block_size) * dsp_vocab_loc) &&
             l33_cuda_malloc(d_dsp_confs,       static_cast<size_t>(dsp_block_size)) &&
-            l33_cuda_malloc(d_dsp_ids,         static_cast<size_t>(dsp_block_size)) &&
-            l33_cuda_malloc(d_dsp_prev_tok,    1ULL) &&
+            l33_cuda_malloc(d_dsp_meta_buf,    static_cast<size_t>(3u + dsp_block_size)) &&
             l33_cuda_malloc(d_dsp_out_ids,     static_cast<size_t>(dsp_block_size)) &&
-            l33_cuda_malloc(d_dsp_pos_dev,     1ULL) &&
-            l33_cuda_malloc(d_dsp_kvlen_dev,   1ULL) &&
             l33_cuda_malloc(d_dsp_commit_pos,  1ULL) &&
             l33_cuda_malloc(d_dsp_mk_part_val, 194ULL) &&
             l33_cuda_malloc(d_dsp_mk_part_id,  192ULL) &&
@@ -4314,6 +4327,10 @@ struct Ling33Runtime {
             free_dspark_gpu();
             return false;
         }
+        d_dsp_pos_dev   = d_dsp_meta_buf + 0u;
+        d_dsp_kvlen_dev = d_dsp_meta_buf + 1u;
+        d_dsp_prev_tok  = d_dsp_meta_buf + 2u;
+        d_dsp_ids       = d_dsp_meta_buf + 3u;
         /* Pre-initialize d_dsp_ids[1..B-1] = dsp_mask_tok ONCE (only slot 0 is updated per propose!) */
         {
             int32_t h_init_ids[16]{};
@@ -4425,7 +4442,9 @@ struct Ling33Runtime {
         }
         mla_scale = kMlaScale;
         const uint32_t dense_align = ((dense_inter % 128u) == 0u) ? 128u : (((dense_inter % 64u) == 0u) ? 64u : 1u);
-        if (!l33_tp_partition(num_heads, 1u, tp_rank, tp_ws, head_start, H_loc) ||
+        /* Even-head alignment keeps MLA q_b_proj (H_loc * 192) 100% 128-block aligned across TP=3 (22/22/20)! */
+        const uint32_t head_align  = ((num_heads & 1u) == 0u && tp_ws > 1u && (num_heads / 2u) >= tp_ws) ? 2u : 1u;
+        if (!l33_tp_partition(num_heads, head_align, tp_rank, tp_ws, head_start, H_loc) ||
             !l33_tp_partition(dense_inter, dense_align, tp_rank, tp_ws, dense_inter_start, dense_inter_loc)) {
             fprintf(stderr, "[spark_ling33] unsupported TP=%u for heads=%u dense_inter=%u\n", tp_ws, num_heads, dense_inter);
             return false;
@@ -4938,12 +4957,22 @@ struct Ling33Runtime {
                     : (has_any_matrix(ts, mp + ".shared_expert.gate_proj") ? (mp + ".shared_expert") : "");
                 if (!sp.empty()) {
                     const uint32_t sh_i = l33_probe_mat_rows(ts, sp + ".gate_proj", kMoeSharedInter);
-                    const bool sh_can_tp = (tp_ws == 1u) || (((sh_i % tp_ws) == 0u) && (((sh_i / tp_ws) % 64u) == 0u) &&
-                        (!ts.has(sp + ".down_proj.jt_packed") || (((sh_i / tp_ws) % 128u) == 0u)));
+                    const uint32_t min_sh_align = ts.has(sp + ".down_proj.jt_packed") ? 128u : 64u;
+                    uint32_t sh_off = 0u, sh_loc = sh_i;
+                    bool sh_can_tp = false;
+                    if (tp_ws == 1u) {
+                        sh_can_tp = true;
+                    } else if ((sh_i % tp_ws) == 0u && ((sh_i / tp_ws) % min_sh_align) == 0u) {
+                        sh_loc = sh_i / tp_ws;
+                        sh_off = tp_rank * sh_loc;
+                        sh_can_tp = true;
+                    } else {
+                        const uint32_t sh_blk = ((sh_i % 128u) == 0u) ? 128u : min_sh_align;
+                        sh_can_tp = ((sh_i % sh_blk) == 0u) &&
+                                    l33_tp_partition(sh_i, sh_blk, tp_rank, tp_ws, sh_off, sh_loc) && (sh_loc > 0u);
+                    }
                     L.has_shared = true;
                     if (sh_can_tp) {
-                        const uint32_t sh_loc = sh_i / tp_ws;
-                        const uint32_t sh_off = tp_rank * sh_loc;
                         if (!l33_load_mat_slice(ts, sp + ".gate_proj", sh_off, sh_loc, H, 0u, H, e->opts.weight_mode, L.shared_gate, tot_bytes, false, tp_rank) ||
                             !l33_load_mat_slice(ts, sp + ".up_proj",   sh_off, sh_loc, H, 0u, H, e->opts.weight_mode, L.shared_up,   tot_bytes, false, tp_rank) ||
                             !l33_load_mat_slice(ts, sp + ".down_proj", 0u, H, sh_i, sh_off, sh_loc, e->opts.weight_mode, L.shared_down, tot_bytes, false, tp_rank)) {
@@ -6655,31 +6684,38 @@ struct Ling33Runtime {
             const float* h_pre_s = d_dsp_h + static_cast<size_t>(s) * H;
             if (use_pruned_mk) {
                 if (s >= 1u && dsp_has_conf && dsp_conf_thresh > 0.0f) {
-                    k_l33_dspark_confidence_step<<<1, 256, 0, e->stream>>>(
+                    l33_launch_pdl(e->stream, dim3(1u), dim3(256u), 0, true,
+                        k_l33_dspark_confidence_step,
                         h_pre_s, d_dsp_prev_tok, d_dsp_markov_w1, d_dsp_conf_w, dsp_conf_b,
                         d_dsp_confs + s, V, H, dsp_markov_rank);
                     e->cur_launches++;
                 }
                 constexpr uint32_t kMkParts = 192u;
-                k_l33_dspark_markov_seed<<<1, 256, 0, e->stream>>>(
+                l33_launch_pdl(e->stream, dim3(1u), dim3(256u), 0, true,
+                    k_l33_dspark_markov_seed,
                     slot_logits, d_dsp_prev_tok, d_dsp_markov_w1, d_dsp_markov_w2,
                     d_dsp_mk_part_val, dsp_vocab_loc, V, dsp_markov_rank);
-                k_l33_dspark_markov_argmax_pruned<<<kMkParts, 256, 0, e->stream>>>(
+                l33_launch_pdl(e->stream, dim3(kMkParts), dim3(256u), 0, true,
+                    k_l33_dspark_markov_argmax_pruned,
                     slot_logits, d_dsp_prev_tok, d_dsp_markov_w1, d_dsp_markov_w2, d_dsp_markov_w2_l2,
                     d_dsp_mk_part_val, d_dsp_mk_part_id, dsp_vocab_loc, V, dsp_markov_rank);
                 if (sharded_b16) {
-                    k_l33_dspark_markov_argmax_reduce<<<1, 256, 0, e->stream>>>(
-                        d_dsp_mk_part_val, d_dsp_mk_part_id, nullptr, e->d_argmax_pairs,
-                        kMkParts, tp_rank, tp_ws);
+                    l33_launch_pdl(e->stream, dim3(1u), dim3(256u), 0, true,
+                        k_l33_dspark_markov_argmax_reduce,
+                        d_dsp_mk_part_val, d_dsp_mk_part_id, static_cast<int32_t*>(nullptr), e->d_argmax_pairs,
+                        kMkParts, tp_rank, tp_ws, static_cast<int32_t*>(nullptr));
                     if (!check_roce_rc(e, be_roce_argmax_allgather_u64(
                             e->roce, e->d_argmax_pairs, d_dsp_prev_tok, 1u, e->stream), "dsp_argmax")) {
                         return false;
                     }
-                    e->cur_launches += 4u;
+                    k_l33rt_record_slot_tok<<<1, 1, 0, e->stream>>>(d_dsp_prev_tok, d_dsp_out_ids, s);
+                    e->cur_launches += 5u;
                 } else {
-                    k_l33_dspark_markov_argmax_reduce<<<1, 256, 0, e->stream>>>(
-                        d_dsp_mk_part_val, d_dsp_mk_part_id, d_dsp_prev_tok, nullptr,
-                        kMkParts, 0u, 1u);
+                    /* Fused slot write directly into d_dsp_out_ids + s (eliminates k_l33rt_record_slot_tok launch!) */
+                    l33_launch_pdl(e->stream, dim3(1u), dim3(256u), 0, true,
+                        k_l33_dspark_markov_argmax_reduce,
+                        d_dsp_mk_part_val, d_dsp_mk_part_id, d_dsp_prev_tok, static_cast<uint64_t*>(nullptr),
+                        kMkParts, 0u, 1u, d_dsp_out_ids + s);
                     e->cur_launches += 3u;
                 }
             } else {
@@ -6710,9 +6746,9 @@ struct Ling33Runtime {
                     k_eng_argmax_f32<<<1, 256, 0, e->stream>>>(slot_logits, dsp_vocab_loc, d_dsp_prev_tok);
                     e->cur_launches++;
                 }
+                k_l33rt_record_slot_tok<<<1, 1, 0, e->stream>>>(d_dsp_prev_tok, d_dsp_out_ids, s);
+                e->cur_launches++;
             }
-            k_l33rt_record_slot_tok<<<1, 1, 0, e->stream>>>(d_dsp_prev_tok, d_dsp_out_ids, s);
-            e->cur_launches++;
         }
         return true;
     }
@@ -6734,14 +6770,12 @@ struct Ling33Runtime {
                                    (d_dsp_pos_dev != nullptr) && (d_dsp_kvlen_dev != nullptr) &&
                                    (h_l33_pin != nullptr);
 
-        /* 1. Upload only slot 0 anchor + prev_tok + dynamic pos/kv_len (d_dsp_ids[1..B-1] pre-init to gMASK!) */
-        h_l33_pin[1] = anchor_tok;
-        h_l33_pin[2] = static_cast<int32_t>(pos);
-        h_l33_pin[3] = static_cast<int32_t>(kv_len);
-        cudaMemcpyAsync(d_dsp_ids,       &h_l33_pin[1], sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
-        cudaMemcpyAsync(d_dsp_prev_tok,  &h_l33_pin[1], sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
-        cudaMemcpyAsync(d_dsp_pos_dev,   &h_l33_pin[2], sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
-        cudaMemcpyAsync(d_dsp_kvlen_dev, &h_l33_pin[3], sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
+        /* 1. Single 16-byte packed H2D DMA for [pos, kv_len, prev_tok, ids[0]] (ids[1..B-1] pre-init to gMASK!) */
+        h_l33_pin[24] = static_cast<int32_t>(pos);
+        h_l33_pin[25] = static_cast<int32_t>(kv_len);
+        h_l33_pin[26] = anchor_tok;
+        h_l33_pin[27] = anchor_tok;
+        cudaMemcpyAsync(d_dsp_meta_buf, &h_l33_pin[24], 4ULL * sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
 
         if (graph_allowed) {
             if (!dsp_graph_warm[n_slots]) {

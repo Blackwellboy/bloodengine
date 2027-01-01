@@ -320,6 +320,35 @@ static __device__ __forceinline__ float l33_e2m1_nib_to_f32(uint32_t nib) {
     return __uint_as_float(bits);
 }
 
+/* Blackwell hardware 8x E2M1 -> 8x FP32 unpack (cvt.rn.f16x2.e2m1x2 on sm_100+; exact 0-ULP match to nib decode!). */
+static __device__ __forceinline__ void l33_e2m1x8_to_f32x8(uint32_t w4b, float (&wf)[8]) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+    uint4 h;
+    asm("{ .reg .b8 b0, b1, b2, b3;\n"
+        "  mov.b32 {b0, b1, b2, b3}, %4;\n"
+        "  cvt.rn.f16x2.e2m1x2 %0, b0;\n"
+        "  cvt.rn.f16x2.e2m1x2 %1, b1;\n"
+        "  cvt.rn.f16x2.e2m1x2 %2, b2;\n"
+        "  cvt.rn.f16x2.e2m1x2 %3, b3; }\n"
+        : "=r"(h.x), "=r"(h.y), "=r"(h.z), "=r"(h.w) : "r"(w4b));
+    const float2 p0 = __half22float2(*reinterpret_cast<const __half2*>(&h.x));
+    const float2 p1 = __half22float2(*reinterpret_cast<const __half2*>(&h.y));
+    const float2 p2 = __half22float2(*reinterpret_cast<const __half2*>(&h.z));
+    const float2 p3 = __half22float2(*reinterpret_cast<const __half2*>(&h.w));
+    wf[0] = p0.x; wf[1] = p0.y; wf[2] = p1.x; wf[3] = p1.y;
+    wf[4] = p2.x; wf[5] = p2.y; wf[6] = p3.x; wf[7] = p3.y;
+#else
+    wf[0] = l33_e2m1_nib_to_f32(w4b);
+    wf[1] = l33_e2m1_nib_to_f32(w4b >> 4u);
+    wf[2] = l33_e2m1_nib_to_f32(w4b >> 8u);
+    wf[3] = l33_e2m1_nib_to_f32(w4b >> 12u);
+    wf[4] = l33_e2m1_nib_to_f32(w4b >> 16u);
+    wf[5] = l33_e2m1_nib_to_f32(w4b >> 20u);
+    wf[6] = l33_e2m1_nib_to_f32(w4b >> 24u);
+    wf[7] = l33_e2m1_nib_to_f32(w4b >> 28u);
+#endif
+}
+
 static __device__ __forceinline__ float l33_ue8m0_bits_to_f32(uint8_t e) {
     if (e == 255u) return __uint_as_float(0x7FC00000u);
     if (e == 0u)   return __uint_as_float(0x00400000u);
@@ -3160,70 +3189,72 @@ void k_l33_i4_g32_gemv_q8(
     uint32_t M, uint32_t N, uint32_t K)
 {
     static_assert(MB == 1 || MB == 4 || MB == 8, "MB must be 1, 4, or 8");
+    BE_PDL_ENTRY();
     const uint32_t tid   = threadIdx.x;
     const uint32_t hw    = tid >> 4u;
     const uint32_t hlane = tid & 15u;
     const uint32_t row   = blockIdx.x * 16u + hw;
-    if (blockIdx.x * 16u >= N || M == 0u) return;
+    if (blockIdx.x * 16u < N && M > 0u) {
+        const uint32_t safe_row = (row < N) ? row : (N - 1u);
+        const uint32_t n_g32 = K >> 5u;
+        const uint32_t n_g64 = K >> 6u;
+        const uint4* w4 = reinterpret_cast<const uint4*>(w_i4 + static_cast<size_t>(safe_row) * (K >> 3u));
+        const __nv_bfloat16* sr = s_i4 + static_cast<size_t>(safe_row) * n_g32;
+        const int4* x_i4 = reinterpret_cast<const int4*>(x_q8);
 
-    const uint32_t safe_row = (row < N) ? row : (N - 1u);
-    const uint32_t n_g32 = K >> 5u;
-    const uint32_t n_g64 = K >> 6u;
-    const uint4* w4 = reinterpret_cast<const uint4*>(w_i4 + static_cast<size_t>(safe_row) * (K >> 3u));
-    const __nv_bfloat16* sr = s_i4 + static_cast<size_t>(safe_row) * n_g32;
-    const int4* x_i4 = reinterpret_cast<const int4*>(x_q8);
-
-    float acc[MB];
+        float acc[MB];
 #pragma unroll
-    for (int u = 0; u < MB; ++u) acc[u] = 0.0f;
+        for (int u = 0; u < MB; ++u) acc[u] = 0.0f;
 
-    auto dot_u32_i4 = [](uint32_t pk, int32_t xa, int32_t xb, int& dot, int& xsum) {
-        const int32_t q_lo = static_cast<int32_t>(
-            (pk & 0xFu) | (((pk >> 4u) & 0xFu) << 8u) |
-            (((pk >> 8u) & 0xFu) << 16u) | (((pk >> 12u) & 0xFu) << 24u));
-        const int32_t q_hi = static_cast<int32_t>(
-            ((pk >> 16u) & 0xFu) | (((pk >> 20u) & 0xFu) << 8u) |
-            (((pk >> 24u) & 0xFu) << 16u) | (((pk >> 28u) & 0xFu) << 24u));
-        dot  = __dp4a(q_lo, xa, dot);
-        dot  = __dp4a(q_hi, xb, dot);
-        xsum = __dp4a(0x01010101, xa, xsum);
-        xsum = __dp4a(0x01010101, xb, xsum);
-    };
+        auto dot_u32_i4 = [](uint32_t pk, int32_t xa, int32_t xb, int& dot, int& xsum) {
+            const int32_t q_lo = static_cast<int32_t>(
+                (pk & 0xFu) | (((pk >> 4u) & 0xFu) << 8u) |
+                (((pk >> 8u) & 0xFu) << 16u) | (((pk >> 12u) & 0xFu) << 24u));
+            const int32_t q_hi = static_cast<int32_t>(
+                ((pk >> 16u) & 0xFu) | (((pk >> 20u) & 0xFu) << 8u) |
+                (((pk >> 24u) & 0xFu) << 16u) | (((pk >> 28u) & 0xFu) << 24u));
+            dot  = __dp4a(q_lo, xa, dot);
+            dot  = __dp4a(q_hi, xb, dot);
+            xsum = __dp4a(0x01010101, xa, xsum);
+            xsum = __dp4a(0x01010101, xb, xsum);
+        };
 
-    for (uint32_t g0 = 0u; g0 < n_g32; g0 += 16u) {
-        const uint32_t g = g0 + hlane;
-        if (g < n_g32) {
-            const uint4 wv = l33_ld_stream_u4(&w4[g]);
-            const float sc = __bfloat162float(__ldg(&sr[g]));
-            const uint32_t g64 = g >> 1u;
+        for (uint32_t g0 = 0u; g0 < n_g32; g0 += 16u) {
+            const uint32_t g = g0 + hlane;
+            if (g < n_g32) {
+                const uint4 wv = l33_ld_stream_u4(&w4[g]);
+                const float sc = __bfloat162float(__ldg(&sr[g]));
+                const uint32_t g64 = g >> 1u;
 #pragma unroll
-            for (int u = 0; u < MB; ++u) {
-                if (static_cast<uint32_t>(u) < M) {
-                    const size_t xb = (static_cast<size_t>(u) * n_g32 + g) * 2ULL;
-                    const int4 x0 = __ldg(&x_i4[xb + 0u]);
-                    const int4 x1 = __ldg(&x_i4[xb + 1u]);
-                    int dot = 0, xsum = 0;
-                    dot_u32_i4(wv.x, x0.x, x0.y, dot, xsum);
-                    dot_u32_i4(wv.y, x0.z, x0.w, dot, xsum);
-                    dot_u32_i4(wv.z, x1.x, x1.y, dot, xsum);
-                    dot_u32_i4(wv.w, x1.z, x1.w, dot, xsum);
-                    const float xsc = __ldg(&x_sc[static_cast<size_t>(u) * n_g64 + g64]);
-                    acc[u] = fmaf(static_cast<float>(dot - 8 * xsum), sc * xsc, acc[u]);
+                for (int u = 0; u < MB; ++u) {
+                    if (static_cast<uint32_t>(u) < M) {
+                        const size_t xb = (static_cast<size_t>(u) * n_g32 + g) * 2ULL;
+                        const int4 x0 = __ldg(&x_i4[xb + 0u]);
+                        const int4 x1 = __ldg(&x_i4[xb + 1u]);
+                        int dot = 0, xsum = 0;
+                        dot_u32_i4(wv.x, x0.x, x0.y, dot, xsum);
+                        dot_u32_i4(wv.y, x0.z, x0.w, dot, xsum);
+                        dot_u32_i4(wv.z, x1.x, x1.y, dot, xsum);
+                        dot_u32_i4(wv.w, x1.z, x1.w, dot, xsum);
+                        const float xsc = __ldg(&x_sc[static_cast<size_t>(u) * n_g64 + g64]);
+                        acc[u] = fmaf(static_cast<float>(dot - 8 * xsum), sc * xsc, acc[u]);
+                    }
                 }
             }
         }
-    }
 #pragma unroll
-    for (int u = 0; u < MB; ++u) {
-        float v = acc[u];
-        v += __shfl_xor_sync(0xFFFFFFFFu, v, 8);
-        v += __shfl_xor_sync(0xFFFFFFFFu, v, 4);
-        v += __shfl_xor_sync(0xFFFFFFFFu, v, 2);
-        v += __shfl_xor_sync(0xFFFFFFFFu, v, 1);
-        if (row < N && hlane == 0u && static_cast<uint32_t>(u) < M) {
-            y_out[static_cast<size_t>(u) * N + row] = v;
+        for (int u = 0; u < MB; ++u) {
+            float v = acc[u];
+            v += __shfl_xor_sync(0xFFFFFFFFu, v, 8);
+            v += __shfl_xor_sync(0xFFFFFFFFu, v, 4);
+            v += __shfl_xor_sync(0xFFFFFFFFu, v, 2);
+            v += __shfl_xor_sync(0xFFFFFFFFu, v, 1);
+            if (row < N && hlane == 0u && static_cast<uint32_t>(u) < M) {
+                y_out[static_cast<size_t>(u) * N + row] = v;
+            }
         }
     }
+    BE_PDL_TAIL();
 }
 
 /* ============================================================================
@@ -4282,6 +4313,7 @@ void k_l33_dspark_confidence_step(
     float*               __restrict__ conf_out,
     uint32_t vocab_full, uint32_t hidden, uint32_t rank)
 {
+    BE_PDL_ENTRY();
     const uint32_t tid = threadIdx.x;
     int32_t pt = prev_tok[0];
     if (pt < 0 || static_cast<uint32_t>(pt) >= vocab_full) pt = 0;
@@ -4295,6 +4327,7 @@ void k_l33_dspark_confidence_step(
     }
     const float tot = l33_block_sum_256(acc) + conf_b;
     if (tid == 0u) conf_out[0] = l33_sigmoid_f32(tot);
+    BE_PDL_TAIL();
 }
 
 __global__ __launch_bounds__(256, 1)
@@ -4306,6 +4339,7 @@ void k_l33_dspark_markov_seed(
     float*               __restrict__ part_val,
     uint32_t vocab_loc, uint32_t vocab_full, uint32_t rank)
 {
+    BE_PDL_ENTRY();
     __shared__ __align__(16) float s_emb[kDsparkMarkovRank];
     __shared__ float   s_v[8];
     __shared__ int32_t s_i[8];
@@ -4369,6 +4403,7 @@ void k_l33_dspark_markov_seed(
             part_val[193] = sqrtf(fmaxf(emb_sq, 0.0f)) * 1.0005f;
         }
     }
+    BE_PDL_TAIL();
 }
 
 __global__ __launch_bounds__(256, 4)
@@ -4382,6 +4417,7 @@ void k_l33_dspark_markov_argmax_pruned(
     int32_t*             __restrict__ part_id,
     uint32_t vocab_loc, uint32_t vocab_full, uint32_t rank)
 {
+    BE_PDL_ENTRY();
     __shared__ __align__(16) float s_emb[kDsparkMarkovRank];
     __shared__ float   s_wv[8];
     __shared__ int32_t s_wi[8];
@@ -4456,6 +4492,7 @@ void k_l33_dspark_markov_argmax_pruned(
             part_id [blockIdx.x] = bi;
         }
     }
+    BE_PDL_TAIL();
 }
 
 __global__ __launch_bounds__(256, 1)
@@ -4464,8 +4501,10 @@ void k_l33_dspark_markov_argmax_reduce(
     const int32_t* __restrict__ part_id,
     int32_t*       __restrict__ out_tok,
     uint64_t*      __restrict__ out_b16_u64,
-    uint32_t n_parts, uint32_t tp_rank, uint32_t tp_ws)
+    uint32_t n_parts, uint32_t tp_rank, uint32_t tp_ws,
+    int32_t*       __restrict__ out_slot_dst = nullptr)
 {
+    BE_PDL_ENTRY();
     const uint32_t tid  = threadIdx.x;
     const uint32_t warp = tid >> 5u;
     const uint32_t lane = tid & 31u;
@@ -4502,8 +4541,12 @@ void k_l33_dspark_markov_argmax_reduce(
             if (out_tok != nullptr) {
                 out_tok[0] = static_cast<int32_t>(global_id);
             }
+            if (out_slot_dst != nullptr) {
+                out_slot_dst[0] = static_cast<int32_t>(global_id);
+            }
         }
     }
+    BE_PDL_TAIL();
 }
 
 /* ============================================================================
@@ -4595,6 +4638,7 @@ void k_l33_kda6_fp8_pb128_pdl(
 
             if (aligned16 && k16 > 0u) {
                 const uint4* w_u4 = reinterpret_cast<const uint4*>(w_row);
+                const bool x_vec4 = ((K & 3u) == 0u) && ((reinterpret_cast<uintptr_t>(x_in) & 15ULL) == 0ULL);
 #pragma unroll 1
                 for (uint32_t c16 = lane; c16 < k16; c16 += 32u) {
                     const uint32_t col0 = c16 << 4u;
@@ -4610,10 +4654,18 @@ void k_l33_kda6_fp8_pb128_pdl(
                             const uint32_t mu = (static_cast<uint32_t>(u) < m_cnt) ? (m0 + static_cast<uint32_t>(u)) : m0;
                             const float* xr = x_in + static_cast<size_t>(mu) * K + col;
                             float p = 0.0f;
-                            p = fmaf(d.x, __ldg(&xr[0]), p);
-                            p = fmaf(d.y, __ldg(&xr[1]), p);
-                            p = fmaf(d.z, __ldg(&xr[2]), p);
-                            p = fmaf(d.w, __ldg(&xr[3]), p);
+                            if (x_vec4) {
+                                const float4 xv = __ldg(reinterpret_cast<const float4*>(xr));
+                                p = fmaf(d.x, xv.x, p);
+                                p = fmaf(d.y, xv.y, p);
+                                p = fmaf(d.z, xv.z, p);
+                                p = fmaf(d.w, xv.w, p);
+                            } else {
+                                p = fmaf(d.x, __ldg(&xr[0]), p);
+                                p = fmaf(d.y, __ldg(&xr[1]), p);
+                                p = fmaf(d.z, __ldg(&xr[2]), p);
+                                p = fmaf(d.w, __ldg(&xr[3]), p);
+                            }
                             acc[u] = fmaf(p, sc, acc[u]);
                         }
                     }
@@ -4945,6 +4997,7 @@ void k_l33_kda6_nvfp4_pdl(
             if (vec32) {
                 const uint4* w4 = reinterpret_cast<const uint4*>(wr);
                 const uint32_t n32 = K >> 5u;
+                const bool x_vec4 = ((reinterpret_cast<uintptr_t>(x_in) & 15ULL) == 0ULL);
 #pragma unroll 1
                 for (uint32_t i32 = lane; i32 < n32; i32 += 32u) {
                     const uint4 v = l33_ld_stream_u4(&w4[i32]);
@@ -4961,28 +5014,27 @@ void k_l33_kda6_nvfp4_pdl(
                     for (uint32_t wi = 0u; wi < 4u; ++wi) {
                         const uint32_t ww = (wi == 0u) ? v.x : ((wi == 1u) ? v.y : ((wi == 2u) ? v.z : v.w));
                         const float sc = (wi < 2u) ? s0 : s1;
-                        const float d0 = l33_e2m1_nib_to_f32(ww);
-                        const float d1 = l33_e2m1_nib_to_f32(ww >> 4u);
-                        const float d2 = l33_e2m1_nib_to_f32(ww >> 8u);
-                        const float d3 = l33_e2m1_nib_to_f32(ww >> 12u);
-                        const float d4 = l33_e2m1_nib_to_f32(ww >> 16u);
-                        const float d5 = l33_e2m1_nib_to_f32(ww >> 20u);
-                        const float d6 = l33_e2m1_nib_to_f32(ww >> 24u);
-                        const float d7 = l33_e2m1_nib_to_f32(ww >> 28u);
+                        float wf[8];
+                        l33_e2m1x8_to_f32x8(ww, wf);
                         const uint32_t col = base + (wi << 3u);
 #pragma unroll
                         for (int u = 0; u < MB; ++u) {
                             const uint32_t mu = (static_cast<uint32_t>(u) < m_cnt) ? (m0 + static_cast<uint32_t>(u)) : m0;
                             const float* xr = x_in + static_cast<size_t>(mu) * K + col;
                             float p = 0.0f;
-                            p = fmaf(d0, __ldg(&xr[0]), p);
-                            p = fmaf(d1, __ldg(&xr[1]), p);
-                            p = fmaf(d2, __ldg(&xr[2]), p);
-                            p = fmaf(d3, __ldg(&xr[3]), p);
-                            p = fmaf(d4, __ldg(&xr[4]), p);
-                            p = fmaf(d5, __ldg(&xr[5]), p);
-                            p = fmaf(d6, __ldg(&xr[6]), p);
-                            p = fmaf(d7, __ldg(&xr[7]), p);
+                            if (x_vec4) {
+                                const float4 x0 = __ldg(reinterpret_cast<const float4*>(xr));
+                                const float4 x1 = __ldg(reinterpret_cast<const float4*>(xr + 4u));
+                                p = fmaf(wf[0], x0.x, p); p = fmaf(wf[1], x0.y, p);
+                                p = fmaf(wf[2], x0.z, p); p = fmaf(wf[3], x0.w, p);
+                                p = fmaf(wf[4], x1.x, p); p = fmaf(wf[5], x1.y, p);
+                                p = fmaf(wf[6], x1.z, p); p = fmaf(wf[7], x1.w, p);
+                            } else {
+                                p = fmaf(wf[0], __ldg(&xr[0]), p); p = fmaf(wf[1], __ldg(&xr[1]), p);
+                                p = fmaf(wf[2], __ldg(&xr[2]), p); p = fmaf(wf[3], __ldg(&xr[3]), p);
+                                p = fmaf(wf[4], __ldg(&xr[4]), p); p = fmaf(wf[5], __ldg(&xr[5]), p);
+                                p = fmaf(wf[6], __ldg(&xr[6]), p); p = fmaf(wf[7], __ldg(&xr[7]), p);
+                            }
                             acc[u] = fmaf(p, sc, acc[u]);
                         }
                     }
@@ -5054,7 +5106,7 @@ struct L33Kda6Mxfp8Params {
 };
 
 template <int MB>
-__global__ __launch_bounds__(256, (MB <= 4) ? 4 : 2)
+__global__ __launch_bounds__(256, 2)
 void k_l33_kda6_mxfp8_pdl(
     L33Kda6Mxfp8Params mp,
     const float* __restrict__ x_in,
@@ -5092,29 +5144,32 @@ void k_l33_kda6_mxfp8_pdl(
 
             if (aligned16 && k16 > 0u) {
                 const uint4* w_u4 = reinterpret_cast<const uint4*>(wr);
+                const bool x_vec4 = ((K & 3u) == 0u) && ((reinterpret_cast<uintptr_t>(x_in) & 15ULL) == 0ULL);
 #pragma unroll 1
                 for (uint32_t c16 = lane; c16 < k16; c16 += 32u) {
-                    const uint32_t col = c16 << 4u;
+                    const uint32_t col0 = c16 << 4u;
                     const uint4  wv = l33_ld_stream_u4(&w_u4[c16]);
                     const float  sc = l33_ue8m0_bits_to_f32(__ldg(&sr[c16 >> 1u]));
-                    const float4 d0 = l33_fp8x4_to_f4(wv.x);
-                    const float4 d1 = l33_fp8x4_to_f4(wv.y);
-                    const float4 d2 = l33_fp8x4_to_f4(wv.z);
-                    const float4 d3 = l33_fp8x4_to_f4(wv.w);
+#pragma unroll 1
+                    for (uint32_t wi = 0u; wi < 4u; ++wi) {
+                        const uint32_t ww = (wi == 0u) ? wv.x : ((wi == 1u) ? wv.y : ((wi == 2u) ? wv.z : wv.w));
+                        const float4 d = l33_fp8x4_to_f4(ww);
+                        const uint32_t col = col0 + (wi << 2u);
 #pragma unroll
-                    for (int u = 0; u < MB; ++u) {
-                        const uint32_t mu = (static_cast<uint32_t>(u) < m_cnt) ? (m0 + static_cast<uint32_t>(u)) : m0;
-                        const float* xr = x_in + static_cast<size_t>(mu) * K + col;
-                        float p = 0.0f;
-                        p = fmaf(d0.x, __ldg(&xr[ 0]), p); p = fmaf(d0.y, __ldg(&xr[ 1]), p);
-                        p = fmaf(d0.z, __ldg(&xr[ 2]), p); p = fmaf(d0.w, __ldg(&xr[ 3]), p);
-                        p = fmaf(d1.x, __ldg(&xr[ 4]), p); p = fmaf(d1.y, __ldg(&xr[ 5]), p);
-                        p = fmaf(d1.z, __ldg(&xr[ 6]), p); p = fmaf(d1.w, __ldg(&xr[ 7]), p);
-                        p = fmaf(d2.x, __ldg(&xr[ 8]), p); p = fmaf(d2.y, __ldg(&xr[ 9]), p);
-                        p = fmaf(d2.z, __ldg(&xr[10]), p); p = fmaf(d2.w, __ldg(&xr[11]), p);
-                        p = fmaf(d3.x, __ldg(&xr[12]), p); p = fmaf(d3.y, __ldg(&xr[13]), p);
-                        p = fmaf(d3.z, __ldg(&xr[14]), p); p = fmaf(d3.w, __ldg(&xr[15]), p);
-                        acc[u] = fmaf(p, sc, acc[u]);
+                        for (int u = 0; u < MB; ++u) {
+                            const uint32_t mu = (static_cast<uint32_t>(u) < m_cnt) ? (m0 + static_cast<uint32_t>(u)) : m0;
+                            const float* xr = x_in + static_cast<size_t>(mu) * K + col;
+                            float p = 0.0f;
+                            if (x_vec4) {
+                                const float4 xv = __ldg(reinterpret_cast<const float4*>(xr));
+                                p = fmaf(d.x, xv.x, p); p = fmaf(d.y, xv.y, p);
+                                p = fmaf(d.z, xv.z, p); p = fmaf(d.w, xv.w, p);
+                            } else {
+                                p = fmaf(d.x, __ldg(&xr[0]), p); p = fmaf(d.y, __ldg(&xr[1]), p);
+                                p = fmaf(d.z, __ldg(&xr[2]), p); p = fmaf(d.w, __ldg(&xr[3]), p);
+                            }
+                            acc[u] = fmaf(p, sc, acc[u]);
+                        }
                     }
                 }
                 for (uint32_t col = (k16 << 4u) + lane; col < K; col += 32u) {
@@ -5579,6 +5634,7 @@ static __device__ __forceinline__ float l33_strata_dot_row(
     uint32_t row, uint32_t K, const float* __restrict__ xr, uint32_t lane)
 {
     float acc = 0.0f;
+    const bool x_vec4 = ((K & 3u) == 0u) && ((reinterpret_cast<uintptr_t>(xr) & 15ULL) == 0ULL);
     if (codec == kL33StrataCodecNvfp4) {
         const uint32_t bpr = (K + 1u) >> 1u;
         const uint32_t gpr = (K + 15u) >> 4u;
@@ -5594,15 +5650,27 @@ static __device__ __forceinline__ float l33_strata_dot_row(
                 const float s0 = l33_ue4m3_bits_to_f32(__ldg(&sr[i32 * 2u + 0u]));
                 const float s1 = l33_ue4m3_bits_to_f32(__ldg(&sr[i32 * 2u + 1u]));
                 const uint32_t base = i32 << 5u;
+                float wf[8];
                 float p0 = 0.0f, p1 = 0.0f;
+                auto dot8 = [&](uint32_t ww, uint32_t off, float p_in) -> float {
+                    l33_e2m1x8_to_f32x8(ww, wf);
+                    if (x_vec4) {
+                        const float4 x0 = __ldg(reinterpret_cast<const float4*>(xr + off));
+                        const float4 x1 = __ldg(reinterpret_cast<const float4*>(xr + off + 4u));
+                        p_in = fmaf(wf[0], x0.x, p_in); p_in = fmaf(wf[1], x0.y, p_in);
+                        p_in = fmaf(wf[2], x0.z, p_in); p_in = fmaf(wf[3], x0.w, p_in);
+                        p_in = fmaf(wf[4], x1.x, p_in); p_in = fmaf(wf[5], x1.y, p_in);
+                        p_in = fmaf(wf[6], x1.z, p_in); p_in = fmaf(wf[7], x1.w, p_in);
+                    } else {
 #pragma unroll
-                for (uint32_t k = 0u; k < 8u; ++k) p0 = fmaf(l33_e2m1_nib_to_f32(v.x >> (k * 4u)), __ldg(&xr[base + k]), p0);
-#pragma unroll
-                for (uint32_t k = 0u; k < 8u; ++k) p0 = fmaf(l33_e2m1_nib_to_f32(v.y >> (k * 4u)), __ldg(&xr[base + 8u + k]), p0);
-#pragma unroll
-                for (uint32_t k = 0u; k < 8u; ++k) p1 = fmaf(l33_e2m1_nib_to_f32(v.z >> (k * 4u)), __ldg(&xr[base + 16u + k]), p1);
-#pragma unroll
-                for (uint32_t k = 0u; k < 8u; ++k) p1 = fmaf(l33_e2m1_nib_to_f32(v.w >> (k * 4u)), __ldg(&xr[base + 24u + k]), p1);
+                        for (uint32_t k = 0u; k < 8u; ++k) p_in = fmaf(wf[k], __ldg(&xr[off + k]), p_in);
+                    }
+                    return p_in;
+                };
+                p0 = dot8(v.x, base +  0u, p0);
+                p0 = dot8(v.y, base +  8u, p0);
+                p1 = dot8(v.z, base + 16u, p1);
+                p1 = dot8(v.w, base + 24u, p1);
                 acc = fmaf(p1, s1, fmaf(p0, s0, acc));
             }
         } else {
@@ -5631,14 +5699,25 @@ static __device__ __forceinline__ float l33_strata_dot_row(
                 const float4 d3 = l33_fp8x4_to_f4(wv.w);
                 const uint32_t base = c16 << 4u;
                 float p = 0.0f;
-                p = fmaf(d0.x, __ldg(&xr[base +  0u]), p); p = fmaf(d0.y, __ldg(&xr[base +  1u]), p);
-                p = fmaf(d0.z, __ldg(&xr[base +  2u]), p); p = fmaf(d0.w, __ldg(&xr[base +  3u]), p);
-                p = fmaf(d1.x, __ldg(&xr[base +  4u]), p); p = fmaf(d1.y, __ldg(&xr[base +  5u]), p);
-                p = fmaf(d1.z, __ldg(&xr[base +  6u]), p); p = fmaf(d1.w, __ldg(&xr[base +  7u]), p);
-                p = fmaf(d2.x, __ldg(&xr[base +  8u]), p); p = fmaf(d2.y, __ldg(&xr[base +  9u]), p);
-                p = fmaf(d2.z, __ldg(&xr[base + 10u]), p); p = fmaf(d2.w, __ldg(&xr[base + 11u]), p);
-                p = fmaf(d3.x, __ldg(&xr[base + 12u]), p); p = fmaf(d3.y, __ldg(&xr[base + 13u]), p);
-                p = fmaf(d3.z, __ldg(&xr[base + 14u]), p); p = fmaf(d3.w, __ldg(&xr[base + 15u]), p);
+                if (x_vec4) {
+                    const float4 x0 = __ldg(reinterpret_cast<const float4*>(xr + base +  0u));
+                    const float4 x1 = __ldg(reinterpret_cast<const float4*>(xr + base +  4u));
+                    const float4 x2 = __ldg(reinterpret_cast<const float4*>(xr + base +  8u));
+                    const float4 x3 = __ldg(reinterpret_cast<const float4*>(xr + base + 12u));
+                    p = fmaf(d0.x, x0.x, p); p = fmaf(d0.y, x0.y, p); p = fmaf(d0.z, x0.z, p); p = fmaf(d0.w, x0.w, p);
+                    p = fmaf(d1.x, x1.x, p); p = fmaf(d1.y, x1.y, p); p = fmaf(d1.z, x1.z, p); p = fmaf(d1.w, x1.w, p);
+                    p = fmaf(d2.x, x2.x, p); p = fmaf(d2.y, x2.y, p); p = fmaf(d2.z, x2.z, p); p = fmaf(d2.w, x2.w, p);
+                    p = fmaf(d3.x, x3.x, p); p = fmaf(d3.y, x3.y, p); p = fmaf(d3.z, x3.z, p); p = fmaf(d3.w, x3.w, p);
+                } else {
+                    p = fmaf(d0.x, __ldg(&xr[base +  0u]), p); p = fmaf(d0.y, __ldg(&xr[base +  1u]), p);
+                    p = fmaf(d0.z, __ldg(&xr[base +  2u]), p); p = fmaf(d0.w, __ldg(&xr[base +  3u]), p);
+                    p = fmaf(d1.x, __ldg(&xr[base +  4u]), p); p = fmaf(d1.y, __ldg(&xr[base +  5u]), p);
+                    p = fmaf(d1.z, __ldg(&xr[base +  6u]), p); p = fmaf(d1.w, __ldg(&xr[base +  7u]), p);
+                    p = fmaf(d2.x, __ldg(&xr[base +  8u]), p); p = fmaf(d2.y, __ldg(&xr[base +  9u]), p);
+                    p = fmaf(d2.z, __ldg(&xr[base + 10u]), p); p = fmaf(d2.w, __ldg(&xr[base + 11u]), p);
+                    p = fmaf(d3.x, __ldg(&xr[base + 12u]), p); p = fmaf(d3.y, __ldg(&xr[base + 13u]), p);
+                    p = fmaf(d3.z, __ldg(&xr[base + 14u]), p); p = fmaf(d3.w, __ldg(&xr[base + 15u]), p);
+                }
                 acc = fmaf(p, sc, acc);
             }
             for (uint32_t c = (k16 << 4u) + lane; c < K; c += 32u) {
@@ -5661,14 +5740,27 @@ static __device__ __forceinline__ float l33_strata_dot_row(
             for (uint32_t c8 = lane; c8 < k8; c8 += 32u) {
                 const uint4 v = l33_ld_stream_u4(&w4[c8]);
                 const uint32_t base = c8 << 3u;
-                acc = fmaf(__uint_as_float((v.x & 0xFFFFu) << 16u), __ldg(&xr[base + 0u]), acc);
-                acc = fmaf(__uint_as_float(v.x & 0xFFFF0000u),      __ldg(&xr[base + 1u]), acc);
-                acc = fmaf(__uint_as_float((v.y & 0xFFFFu) << 16u), __ldg(&xr[base + 2u]), acc);
-                acc = fmaf(__uint_as_float(v.y & 0xFFFF0000u),      __ldg(&xr[base + 3u]), acc);
-                acc = fmaf(__uint_as_float((v.z & 0xFFFFu) << 16u), __ldg(&xr[base + 4u]), acc);
-                acc = fmaf(__uint_as_float(v.z & 0xFFFF0000u),      __ldg(&xr[base + 5u]), acc);
-                acc = fmaf(__uint_as_float((v.w & 0xFFFFu) << 16u), __ldg(&xr[base + 6u]), acc);
-                acc = fmaf(__uint_as_float(v.w & 0xFFFF0000u),      __ldg(&xr[base + 7u]), acc);
+                if (x_vec4) {
+                    const float4 x0 = __ldg(reinterpret_cast<const float4*>(xr + base + 0u));
+                    const float4 x1 = __ldg(reinterpret_cast<const float4*>(xr + base + 4u));
+                    acc = fmaf(__uint_as_float((v.x & 0xFFFFu) << 16u), x0.x, acc);
+                    acc = fmaf(__uint_as_float(v.x & 0xFFFF0000u),      x0.y, acc);
+                    acc = fmaf(__uint_as_float((v.y & 0xFFFFu) << 16u), x0.z, acc);
+                    acc = fmaf(__uint_as_float(v.y & 0xFFFF0000u),      x0.w, acc);
+                    acc = fmaf(__uint_as_float((v.z & 0xFFFFu) << 16u), x1.x, acc);
+                    acc = fmaf(__uint_as_float(v.z & 0xFFFF0000u),      x1.y, acc);
+                    acc = fmaf(__uint_as_float((v.w & 0xFFFFu) << 16u), x1.z, acc);
+                    acc = fmaf(__uint_as_float(v.w & 0xFFFF0000u),      x1.w, acc);
+                } else {
+                    acc = fmaf(__uint_as_float((v.x & 0xFFFFu) << 16u), __ldg(&xr[base + 0u]), acc);
+                    acc = fmaf(__uint_as_float(v.x & 0xFFFF0000u),      __ldg(&xr[base + 1u]), acc);
+                    acc = fmaf(__uint_as_float((v.y & 0xFFFFu) << 16u), __ldg(&xr[base + 2u]), acc);
+                    acc = fmaf(__uint_as_float(v.y & 0xFFFF0000u),      __ldg(&xr[base + 3u]), acc);
+                    acc = fmaf(__uint_as_float((v.z & 0xFFFFu) << 16u), __ldg(&xr[base + 4u]), acc);
+                    acc = fmaf(__uint_as_float(v.z & 0xFFFF0000u),      __ldg(&xr[base + 5u]), acc);
+                    acc = fmaf(__uint_as_float((v.w & 0xFFFFu) << 16u), __ldg(&xr[base + 6u]), acc);
+                    acc = fmaf(__uint_as_float(v.w & 0xFFFF0000u),      __ldg(&xr[base + 7u]), acc);
+                }
             }
             for (uint32_t c = (k8 << 3u) + lane; c < K; c += 32u) {
                 acc = fmaf(__bfloat162float(__ldg(&wr[c])), __ldg(&xr[c]), acc);
@@ -5702,6 +5794,113 @@ static __device__ __forceinline__ float l33_strata_dot_row(
     }
 }
 
+/* Single-pass fused Gate+Up row dot (reads x_in ONCE via float4 LDG.128, exact 0-ULP match to l33_strata_dot_row!). */
+static __device__ __forceinline__ void l33_strata_dot_row_pair(
+    const L33StrataSlotLayout& layout, const uint8_t* slot_base,
+    uint32_t row, uint32_t K, const float* __restrict__ xr, uint32_t lane,
+    float& out_g, float& out_u)
+{
+    const bool x_vec4 = ((K & 3u) == 0u) && ((reinterpret_cast<uintptr_t>(xr) & 15ULL) == 0ULL);
+    if (layout.codec == kL33StrataCodecNvfp4 && (K & 31u) == 0u && x_vec4) {
+        const uint32_t bpr = K >> 1u;
+        const uint32_t gpr = K >> 4u;
+        const uint8_t* gwr = slot_base + layout.off_gw + static_cast<size_t>(row) * bpr;
+        const uint8_t* uwr = slot_base + layout.off_uw + static_cast<size_t>(row) * bpr;
+        if (((reinterpret_cast<uintptr_t>(gwr) & 15ULL) == 0ULL) &&
+            ((reinterpret_cast<uintptr_t>(uwr) & 15ULL) == 0ULL)) {
+            const uint4* gw4 = reinterpret_cast<const uint4*>(gwr);
+            const uint4* uw4 = reinterpret_cast<const uint4*>(uwr);
+            const uint8_t* gsr = slot_base + layout.off_gs + static_cast<size_t>(row) * gpr;
+            const uint8_t* usr = slot_base + layout.off_us + static_cast<size_t>(row) * gpr;
+            const float gmult_g = l33_strata_read_nvfp4_gmult(slot_base, layout.off_gb, layout.invert_global_scale);
+            const float gmult_u = l33_strata_read_nvfp4_gmult(slot_base, layout.off_ub, layout.invert_global_scale);
+            const uint32_t n32 = K >> 5u;
+            float acc_g = 0.0f, acc_u = 0.0f;
+#pragma unroll 1
+            for (uint32_t i32 = lane; i32 < n32; i32 += 32u) {
+                const uint4 gv = l33_ld_stream_u4(&gw4[i32]);
+                const uint4 uv = l33_ld_stream_u4(&uw4[i32]);
+                const float gs0 = l33_ue4m3_bits_to_f32(__ldg(&gsr[i32 * 2u + 0u]));
+                const float gs1 = l33_ue4m3_bits_to_f32(__ldg(&gsr[i32 * 2u + 1u]));
+                const float us0 = l33_ue4m3_bits_to_f32(__ldg(&usr[i32 * 2u + 0u]));
+                const float us1 = l33_ue4m3_bits_to_f32(__ldg(&usr[i32 * 2u + 1u]));
+                const uint32_t base = i32 << 5u;
+                float gp0 = 0.0f, gp1 = 0.0f, up0 = 0.0f, up1 = 0.0f;
+                float wf[8];
+                auto dot8_pair = [&](uint32_t gww, uint32_t uww, uint32_t off, float& gp, float& up) {
+                    const float4 x0 = __ldg(reinterpret_cast<const float4*>(xr + off));
+                    const float4 x1 = __ldg(reinterpret_cast<const float4*>(xr + off + 4u));
+                    l33_e2m1x8_to_f32x8(gww, wf);
+                    gp = fmaf(wf[0], x0.x, gp); gp = fmaf(wf[1], x0.y, gp); gp = fmaf(wf[2], x0.z, gp); gp = fmaf(wf[3], x0.w, gp);
+                    gp = fmaf(wf[4], x1.x, gp); gp = fmaf(wf[5], x1.y, gp); gp = fmaf(wf[6], x1.z, gp); gp = fmaf(wf[7], x1.w, gp);
+                    l33_e2m1x8_to_f32x8(uww, wf);
+                    up = fmaf(wf[0], x0.x, up); up = fmaf(wf[1], x0.y, up); up = fmaf(wf[2], x0.z, up); up = fmaf(wf[3], x0.w, up);
+                    up = fmaf(wf[4], x1.x, up); up = fmaf(wf[5], x1.y, up); up = fmaf(wf[6], x1.z, up); up = fmaf(wf[7], x1.w, up);
+                };
+                dot8_pair(gv.x, uv.x, base +  0u, gp0, up0);
+                dot8_pair(gv.y, uv.y, base +  8u, gp0, up0);
+                dot8_pair(gv.z, uv.z, base + 16u, gp1, up1);
+                dot8_pair(gv.w, uv.w, base + 24u, gp1, up1);
+                acc_g = fmaf(gp1, gs1, fmaf(gp0, gs0, acc_g));
+                acc_u = fmaf(up1, us1, fmaf(up0, us0, acc_u));
+            }
+            out_g = l33_warp_sum(acc_g) * gmult_g;
+            out_u = l33_warp_sum(acc_u) * gmult_u;
+            return;
+        }
+    } else if (layout.codec == kL33StrataCodecMxfp8 && (K & 15u) == 0u && x_vec4) {
+        const uint32_t gpr = (K + 31u) >> 5u;
+        const uint8_t* gwr = slot_base + layout.off_gw + static_cast<size_t>(row) * K;
+        const uint8_t* uwr = slot_base + layout.off_uw + static_cast<size_t>(row) * K;
+        if (((reinterpret_cast<uintptr_t>(gwr) & 15ULL) == 0ULL) &&
+            ((reinterpret_cast<uintptr_t>(uwr) & 15ULL) == 0ULL)) {
+            const uint4* gw4 = reinterpret_cast<const uint4*>(gwr);
+            const uint4* uw4 = reinterpret_cast<const uint4*>(uwr);
+            const uint8_t* gsr = slot_base + layout.off_gs + static_cast<size_t>(row) * gpr;
+            const uint8_t* usr = slot_base + layout.off_us + static_cast<size_t>(row) * gpr;
+            const uint32_t k16 = K >> 4u;
+            float acc_g = 0.0f, acc_u = 0.0f;
+#pragma unroll 1
+            for (uint32_t c16 = lane; c16 < k16; c16 += 32u) {
+                const uint4 gv = l33_ld_stream_u4(&gw4[c16]);
+                const uint4 uv = l33_ld_stream_u4(&uw4[c16]);
+                const float gsc = l33_ue8m0_bits_to_f32(__ldg(&gsr[c16 >> 1u]));
+                const float usc = l33_ue8m0_bits_to_f32(__ldg(&usr[c16 >> 1u]));
+                const uint32_t base = c16 << 4u;
+                const float4 x0 = __ldg(reinterpret_cast<const float4*>(xr + base +  0u));
+                const float4 x1 = __ldg(reinterpret_cast<const float4*>(xr + base +  4u));
+                const float4 x2 = __ldg(reinterpret_cast<const float4*>(xr + base +  8u));
+                const float4 x3 = __ldg(reinterpret_cast<const float4*>(xr + base + 12u));
+                const float4 gd0 = l33_fp8x4_to_f4(gv.x), gd1 = l33_fp8x4_to_f4(gv.y);
+                const float4 gd2 = l33_fp8x4_to_f4(gv.z), gd3 = l33_fp8x4_to_f4(gv.w);
+                float pg = 0.0f;
+                pg = fmaf(gd0.x, x0.x, pg); pg = fmaf(gd0.y, x0.y, pg); pg = fmaf(gd0.z, x0.z, pg); pg = fmaf(gd0.w, x0.w, pg);
+                pg = fmaf(gd1.x, x1.x, pg); pg = fmaf(gd1.y, x1.y, pg); pg = fmaf(gd1.z, x1.z, pg); pg = fmaf(gd1.w, x1.w, pg);
+                pg = fmaf(gd2.x, x2.x, pg); pg = fmaf(gd2.y, x2.y, pg); pg = fmaf(gd2.z, x2.z, pg); pg = fmaf(gd2.w, x2.w, pg);
+                pg = fmaf(gd3.x, x3.x, pg); pg = fmaf(gd3.y, x3.y, pg); pg = fmaf(gd3.z, x3.z, pg); pg = fmaf(gd3.w, x3.w, pg);
+                acc_g = fmaf(pg, gsc, acc_g);
+                const float4 ud0 = l33_fp8x4_to_f4(uv.x), ud1 = l33_fp8x4_to_f4(uv.y);
+                const float4 ud2 = l33_fp8x4_to_f4(uv.z), ud3 = l33_fp8x4_to_f4(uv.w);
+                float pu = 0.0f;
+                pu = fmaf(ud0.x, x0.x, pu); pu = fmaf(ud0.y, x0.y, pu); pu = fmaf(ud0.z, x0.z, pu); pu = fmaf(ud0.w, x0.w, pu);
+                pu = fmaf(ud1.x, x1.x, pu); pu = fmaf(ud1.y, x1.y, pu); pu = fmaf(ud1.z, x1.z, pu); pu = fmaf(ud1.w, x1.w, pu);
+                pu = fmaf(ud2.x, x2.x, pu); pu = fmaf(ud2.y, x2.y, pu); pu = fmaf(ud2.z, x2.z, pu); pu = fmaf(ud2.w, x2.w, pu);
+                pu = fmaf(ud3.x, x3.x, pu); pu = fmaf(ud3.y, x3.y, pu); pu = fmaf(ud3.z, x3.z, pu); pu = fmaf(ud3.w, x3.w, pu);
+                acc_u = fmaf(pu, usc, acc_u);
+            }
+            out_g = l33_warp_sum(acc_g);
+            out_u = l33_warp_sum(acc_u);
+            return;
+        }
+    }
+    out_g = l33_strata_dot_row(
+        layout.codec, layout.bits, layout.gs, layout.wpr_gu, layout.invert_global_scale,
+        slot_base, layout.off_gw, layout.off_gs, layout.off_gb, row, K, xr, lane);
+    out_u = l33_strata_dot_row(
+        layout.codec, layout.bits, layout.gs, layout.wpr_gu, layout.invert_global_scale,
+        slot_base, layout.off_uw, layout.off_us, layout.off_ub, row, K, xr, lane);
+}
+
 /* Strata GPU Slot-Indirect Gate + Up + Clamped SwiGLU (L0..63 limit=0.0f, L64..71 POST-SiLU limit=10.0f).
  * Grid: dim3((I_loc + 7) >> 3, M * top_k), Block: 256 (8 warps x 32 lanes). Strict single-exit PDL. */
 __global__ __launch_bounds__(256, 4)
@@ -5723,12 +5922,8 @@ void k_l33_strata_moe_gu_act_pdl(
         if (slot_base != nullptr) {
             const uint32_t m = ms / top_k;
             const float* xr = x_in + static_cast<size_t>(m) * layout.H;
-            const float ag = l33_strata_dot_row(
-                layout.codec, layout.bits, layout.gs, layout.wpr_gu, layout.invert_global_scale,
-                slot_base, layout.off_gw, layout.off_gs, layout.off_gb, row, layout.H, xr, lane);
-            const float au = l33_strata_dot_row(
-                layout.codec, layout.bits, layout.gs, layout.wpr_gu, layout.invert_global_scale,
-                slot_base, layout.off_uw, layout.off_us, layout.off_ub, row, layout.H, xr, lane);
+            float ag = 0.0f, au = 0.0f;
+            l33_strata_dot_row_pair(layout, slot_base, row, layout.H, xr, lane, ag, au);
             outv = l33_clamped_swiglu_f32(ag, au, swiglu_limit);
         }
         if (lane == 0u) {
