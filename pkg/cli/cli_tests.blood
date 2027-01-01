@@ -978,3 +978,11 @@ test "wave21e-live-bug1: --max-context auto preserves 0u32 in BeRuntimeConfigV2 
         }
     }
 }
+
+test "serve: a named context stays the limit when the engine holds more, and shrinks when it holds less" {
+    assert context_to_serve(256u32, 673u32) == 256u32
+    assert context_to_serve(16384u32, 8192u32) == 8192u32
+    assert context_to_serve(0u32, 8192u32) == 8192u32
+    assert context_to_serve(4096u32, 0u32) == 4096u32
+    assert context_to_serve(0u32, 0u32) == 0u32
+}
