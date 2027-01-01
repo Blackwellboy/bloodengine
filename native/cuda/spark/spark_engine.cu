@@ -2218,6 +2218,9 @@ struct be_engine {
     static constexpr uint32_t kProfMaxMarks = 8192u;
     bool prof_enabled = false;
     bool prof_in_verify = false;
+    /* Up to 16 rows and 16 heads per K/V head, four rows share one read of the K/V cache on the
+     * tensor cores (k_tc_sdpa_tiles_part_d128). BE_ATTN_TILES=0 turns it off. */
+    bool attn_tiles = true;
     std::vector<cudaEvent_t> prof_evs;
     uint8_t prof_mark_bkt[kProfMaxMarks]{};
     uint32_t prof_num_marks = 0;
@@ -4171,7 +4174,12 @@ static bool forward_causal_internal(
                             using namespace bloodengine::spark::prefill;
                             const uint32_t gqa = e->q_heads_loc / e->kv_heads_loc;
                             const uint32_t h_tiles = (gqa + 15u) >> 4u;
-                            if (HD == 128u) {
+                            if (HD == 128u && e->attn_tiles && gqa >= 16u && (gqa & 15u) == 0u) {
+                                k_tc_sdpa_tiles_part_d128<true><<<dim3(num_splits, e->kv_heads_loc * h_tiles, (M + 6u) >> 2u), 128, 0, e->stream>>>(
+                                    e->d_q, lk_cache, lk_scale, lv_cache, lv_scale, sbuf,
+                                    M, e->q_heads_loc, e->kv_heads_loc, start_pos, d_start_pos,
+                                    max_seq, slot, attn_scale, e->attn_softcap, win, num_splits);
+                            } else if (HD == 128u) {
                                 k_mega_sdpa_splitkv_part_d128<true><<<dim3(num_splits, e->kv_heads_loc * h_tiles, M), 256, 0, e->stream>>>(
                                     e->d_q, lk_cache, lk_scale, lv_cache, lv_scale, sbuf,
                                     M, e->q_heads_loc, e->kv_heads_loc, start_pos, d_start_pos,
@@ -4215,10 +4223,17 @@ static bool forward_causal_internal(
                             using namespace bloodengine::spark::prefill;
                             const uint32_t gqa = e->q_heads_loc / e->kv_heads_loc;
                             const uint32_t h_tiles = (gqa + 15u) >> 4u;
-                            k_mega_sdpa_splitkv_part_d128<false><<<dim3(num_splits, e->kv_heads_loc * h_tiles, M), 256, 0, e->stream>>>(
-                                e->d_q, lk_cache, nullptr, lv_cache, nullptr, sbuf,
-                                M, e->q_heads_loc, e->kv_heads_loc, start_pos, d_start_pos,
-                                max_seq, slot, attn_scale, e->attn_softcap, win, num_splits);
+                            if (e->attn_tiles && gqa >= 16u && (gqa & 15u) == 0u) {
+                                k_tc_sdpa_tiles_part_d128<false><<<dim3(num_splits, e->kv_heads_loc * h_tiles, (M + 6u) >> 2u), 128, 0, e->stream>>>(
+                                    e->d_q, lk_cache, nullptr, lv_cache, nullptr, sbuf,
+                                    M, e->q_heads_loc, e->kv_heads_loc, start_pos, d_start_pos,
+                                    max_seq, slot, attn_scale, e->attn_softcap, win, num_splits);
+                            } else {
+                                k_mega_sdpa_splitkv_part_d128<false><<<dim3(num_splits, e->kv_heads_loc * h_tiles, M), 256, 0, e->stream>>>(
+                                    e->d_q, lk_cache, nullptr, lv_cache, nullptr, sbuf,
+                                    M, e->q_heads_loc, e->kv_heads_loc, start_pos, d_start_pos,
+                                    max_seq, slot, attn_scale, e->attn_softcap, win, num_splits);
+                            }
                             k_mega_sdpa_splitkv_merge<<<(M * e->q_heads_loc + 7u) >> 3u, 256, 0, e->stream>>>(
                                 sbuf, gate_ptr, e->d_attn, M, e->q_heads_loc, HD, num_splits);
                             e->cur_launches += 2u;
@@ -5176,6 +5191,7 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
     }
 #endif
     uint32_t target_chunk = (e->opts.tp_world_size >= 3u) ? 8192u : ((e->opts.tp_world_size == 2u) ? 4096u : 2048u);
+    if (const char* v = std::getenv("BE_ATTN_TILES")) e->attn_tiles = strcmp(v, "0") != 0;
     if (const char* pce = std::getenv("BE_PREFILL_CHUNK")) {
         long v = std::strtol(pce, nullptr, 10);
         if (v >= 256 && v <= 16384) target_chunk = static_cast<uint32_t>((v + 15) & ~15);
