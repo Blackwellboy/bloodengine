@@ -798,7 +798,16 @@ test "DeepSeek-V4.1 split rules keep the space on its word and cut like HF" {
 
 test "a split rule nobody knows leaves the text whole" {
     assert classify_hf_split_regex("[a-c]+") == .ScalarRanges { ranges: [(97u32, 99u32)] }
+    assert classify_hf_split_regex("[a-z&&b-y]+") == .Literal { needle: "" }
     assert classify_hf_split_regex("[^a-c]+") == .Literal { needle: "" }
     assert classify_hf_split_regex("(?:foo|bar)") == .Literal { needle: "" }
     assert classify_hf_split_regex("\\s+") == .WhitespaceRun
+}
+
+test "DeepSeek-V4.1 scanner does not merge Private Use scalars with trailing newlines" {
+    let .Ok(tok) = parse_tokenizer_json("{\"model\":{\"type\":\"BPE\",\"ignore_merges\":true,\"vocab\":{\"a\":1},\"merges\":[]},\"pre_tokenizer\":{\"type\":\"Sequence\",\"pretokenizers\":[{\"type\":\"Split\",\"pattern\":{\"Regex\":\"[!\\\"#$$%&'()*+,\\\\-./:;<=>?@\\\\[\\\\\\\\\\\\]^_`{|}~][A-Za-z]+|[^\\r\\n\\\\p{L}\\\\p{P}\\\\p{S}]?[\\\\p{L}\\\\p{M}]+| ?[\\\\p{P}\\\\p{S}]+[\\r\\n]*|\\\\s*[\\r\\n]+|\\\\s+(?!\\\\S)|\\\\s+\"},\"behavior\":\"Isolated\",\"invert\":false}]},\"decoder\":{\"type\":\"ByteLevel\"}}") else {
+        assert false
+        return
+    }
+    assert pretokenize_chunks(tok.pre_tokenizer, "\u{E000}\n") == ["\u{E000}", "\n"]
 }

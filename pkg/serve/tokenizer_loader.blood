@@ -214,7 +214,7 @@ priv fn parse_split_behavior_str(s: str) -> TokenizerSplitBehavior {
 
 /// Ranges of a regex that is one plain character class, `[a-bc-d]+`. `.None` for anything else.
 priv fn parse_scalar_class_regex(rx: str) -> Option<Vec<(u32, u32)>> {
-    if !rx.starts_with("[") || !rx.ends_with("]+") || rx.len() < 4u64 {
+    if !rx.starts_with("[") || !rx.ends_with("]+") || rx.len() < 4u64 || rx.contains("&&") {
         return .None
     }
     let raw: [u8] = rx
@@ -1922,13 +1922,29 @@ priv fn scan_deepseek_v3_regex_into(text: str, mut out: Vec<str>) {
     }
 }
 
+/// Private Use (`Co`) and Unicode noncharacters (`Cn` sentinel ranges) that `is_unicode_punct_or_symbol`
+/// does not filter out, but `[\p{P}\p{S}]` must never match.
+@inline
+priv fn is_unicode_private_or_nonchar(cp: u32) -> bool {
+    (cp >= 0xE000u32 && cp <= 0xF8FFu32)
+        || (cp >= 0xFDD0u32 && cp <= 0xFDEFu32)
+        || (cp & 0xFFFFu32) >= 0xFFFEu32
+        || (cp >= 0xF0000u32 && cp <= 0xFFFFDu32)
+        || (cp >= 0x100000u32 && cp <= 0x10FFFDu32)
+}
+
+@inline
+priv fn is_deepseek_punct_or_symbol(cp: u32) -> bool {
+    is_unicode_punct_or_symbol(cp) && !is_unicode_format(cp) && !is_unicode_private_or_nonchar(cp)
+}
+
 /// End of the DeepSeek-V3 match that starts at `pos`, or `pos` if there is none.
 priv fn match_deepseek_v3_at(raw: [u8], pos: u64) -> u64 {
     let n = raw.len()
     let dec0 = decode_utf8_scalar_at(raw, pos)
     let cp0 = dec0.0
     let after = pos + dec0.1
-    let sym0 = is_unicode_punct_or_symbol(cp0) && !is_unicode_format(cp0)
+    let sym0 = is_deepseek_punct_or_symbol(cp0)
 
     // 1. one ASCII punctuation mark and the ASCII letters behind it
     if sym0 && cp0 < 0x80u32 {
@@ -1962,7 +1978,7 @@ priv fn match_deepseek_v3_at(raw: [u8], pos: u64) -> u64 {
     let end = marks
     while end < n {
         let d = decode_utf8_scalar_at(raw, end)
-        if !is_unicode_punct_or_symbol(d.0) || is_unicode_format(d.0) {
+        if !is_deepseek_punct_or_symbol(d.0) {
             break
         }
         end += d.1
