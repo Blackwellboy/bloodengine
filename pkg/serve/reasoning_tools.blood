@@ -3587,6 +3587,47 @@ priv fn parse_minicpm5_function_xml_calls(body: str, schemas: [ToolSchemaDef]) -
     (out, rejected)
 }
 
+/// `name<arg_key>k</arg_key><arg_value>v</arg_value>..`, with `suffix` (Hy4.1: ":opensource") in every tag.
+priv fn parse_arg_tag_body(t: str, suffix: str, schemas: [ToolSchemaDef]) -> Option<ParsedToolCall> {
+    let key_open = "<arg_key${suffix}>"
+    let key_close = "</arg_key${suffix}>"
+    let val_open = "<arg_value${suffix}>"
+    let val_close = "</arg_value${suffix}>"
+    let first_tag = t.find(key_open) catch { NotFound { .. } => { return .None } }
+    let fn_name = strip_opensource_suffix(t[0u64..first_tag])
+    if fn_name.is_empty() {
+        return .None
+    }
+    let pairs: Vec<(str, str, ParamSchemaType)> = []
+    let cur: u64 = first_tag
+    while cur < t.len() {
+        let k_open_opt = opt_find_from(t, key_open, cur)
+        let .Some(ko) = k_open_opt else { break }
+        let ks = ko + key_open.len()
+        let kc = t.find_from(key_close, ks) catch { NotFound { .. } => { return .None } }
+        let key = t[ks..kc].trim()
+        let vo = t.find_from(val_open, kc + key_close.len()) catch { NotFound { .. } => { return .None } }
+        let vs = vo + val_open.len()
+        let .Some(vc) = find_structural_xml_param_close(t, val_open, val_close, vs, [key_open.clone(), "</tool_call${suffix}>"]) else {
+            return .None
+        }
+        let declared_ty = lookup_param_schema_type(schemas, fn_name, key)
+        // GLM-4 `<arg_value>{{ v }}</arg_value>` has NO template framing newlines: preserve `.String` values 100% verbatim!
+        let val = if declared_ty == .String {
+            t[vs..vc].clone()
+        } else {
+            strip_single_framing_newlines(t[vs..vc])
+        }
+        pairs.push((key, val, declared_ty))
+        cur = vc + val_close.len()
+    }
+    let built = build_json_object_with_schema(fn_name, pairs, schemas)
+    if contains_unquoted_non_finite_json(built.0) {
+        return .None
+    }
+    return .Some(ParsedToolCall { name: fn_name, arguments_json: built.0, argument_order: built.1 })
+}
+
 /// Parse GLM / Spark2.5 XML `<arg_key>k</arg_key><arg_value>v</arg_value>` (preserving `.String` parameter
 /// leading & trailing newlines verbatim, rejecting unquoted `NaN`/`Infinity`, and supporting zero-arg declared tools!).
 priv fn parse_glm_tool_body(body: str, schemas: [ToolSchemaDef], allowed_names: [str]) -> Option<ParsedToolCall> {
@@ -3595,39 +3636,7 @@ priv fn parse_glm_tool_body(body: str, schemas: [ToolSchemaDef], allowed_names: 
         return .None
     }
     if t.contains("<arg_key>") {
-        let first_tag = t.find("<arg_key>") catch { NotFound { .. } => { return .None } }
-        let fn_name = strip_opensource_suffix(t[0u64..first_tag])
-        if fn_name.is_empty() {
-            return .None
-        }
-        let pairs: Vec<(str, str, ParamSchemaType)> = []
-        let cur: u64 = first_tag
-        while cur < t.len() {
-            let k_open_opt = opt_find_from(t, "<arg_key>", cur)
-            let .Some(ko) = k_open_opt else { break }
-            let ks = ko + 9u64
-            let kc = t.find_from("</arg_key>", ks) catch { NotFound { .. } => { return .None } }
-            let key = t[ks..kc].trim()
-            let vo = t.find_from("<arg_value>", kc + 10u64) catch { NotFound { .. } => { return .None } }
-            let vs = vo + 11u64
-            let .Some(vc) = find_structural_xml_param_close(t, "<arg_value>", "</arg_value>", vs, ["<arg_key>", "</tool_call>"]) else {
-                return .None
-            }
-            let declared_ty = lookup_param_schema_type(schemas, fn_name, key)
-            // GLM-4 `<arg_value>{{ v }}</arg_value>` has NO template framing newlines: preserve `.String` values 100% verbatim!
-            let val = if declared_ty == .String {
-                t[vs..vc].clone()
-            } else {
-                strip_single_framing_newlines(t[vs..vc])
-            }
-            pairs.push((key, val, declared_ty))
-            cur = vc + 12u64
-        }
-        let built = build_json_object_with_schema(fn_name, pairs, schemas)
-        if contains_unquoted_non_finite_json(built.0) {
-            return .None
-        }
-        return .Some(ParsedToolCall { name: fn_name, arguments_json: built.0, argument_order: built.1 })
+        return parse_arg_tag_body(t, "", schemas)
     }
 
     let nl_opt = opt_find(t, "\n")
@@ -4427,12 +4436,12 @@ priv fn parse_hunyuan_tool_body(
     if t.is_empty() {
         return ([], 1u32)
     }
-    // Hy4.1 writes `name<arg_key:opensource>k</arg_key:opensource><arg_value:opensource>v</arg_value:opensource>`,
-    // GLM's form with a suffix on every tag.
-    if t.contains("<arg_key:opensource>") && !t.contains("<tool_call:opensource>") && !t.contains("<tool_call>") {
-        let glm = t.replace("<arg_key:opensource>", "<arg_key>").replace("</arg_key:opensource>", "</arg_key>")
-            .replace("<arg_value:opensource>", "<arg_value>").replace("</arg_value:opensource>", "</arg_value>")
-        if parse_glm_tool_body(glm, schemas, allowed_names) is .Some(c) { return ([c], 0u32) }
+    // Hy4.1 writes `name<arg_key:opensource>k</arg_key:opensource><arg_value:opensource>v</arg_value:opensource>`.
+    // Only the first tag decides: the same tags inside an argument or a JSON string are text.
+    if !t.starts_with("{") && !t.starts_with("[") && opt_find(t, "<") is .Some(lt)
+        && t[lt..].starts_with("<arg_key:opensource>")
+    {
+        if parse_arg_tag_body(t, ":opensource", schemas) is .Some(c) { return ([c], 0u32) }
         return ([], 1u32)
     }
     // Check nested `<tool_call>...</tool_call>` or `<tool_call:opensource>...</tool_call:opensource>` children inside `<tool_calls>`!
@@ -4451,7 +4460,10 @@ priv fn parse_hunyuan_tool_body(
                 _ => .None,
             }
             let .Some((op, olen, ctag)) = next_hit else { break }
-            let .Some(cp) = opt_find_from(t, ctag, op + olen) else {
+            // A whole call quoted in an argument has its own closing tag.
+            let otag = t[op..(op + olen)]
+            let paired = find_structural_close_tag(t, otag, ctag, op + olen, false)
+            let .Some(cp) = if paired is .Some(_) { paired } else { opt_find_from(t, ctag, op + olen) } else {
                 rej += 1u32
                 break
             }

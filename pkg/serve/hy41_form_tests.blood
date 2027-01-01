@@ -53,3 +53,24 @@ test "hy4.1 tool calls with one tag per argument are read, whole and in 1-byte p
     let d = whole.feed(text)
     assert d.tool_calls.len() == 3u64 && d.tool_calls[0].arguments_json == calls[0].arguments_json
 }
+
+test "hy4.1 tags inside an argument or a JSON string stay as they are" {
+    let quoted = "x = \"<arg_key:opensource>k</arg_key:opensource>\""
+    let call = "<tool_call:opensource>run<arg_key:opensource>c</arg_key:opensource><arg_value:opensource>1</arg_value:opensource></tool_call:opensource>"
+    for value in [quoted.clone(), call] {
+        let text = "<tool_calls:opensource><tool_call:opensource>write_file<arg_key:opensource>text</arg_key:opensource><arg_value:opensource>${value}</arg_value:opensource><arg_key:opensource>path</arg_key:opensource><arg_value:opensource>a.py</arg_value:opensource></tool_call:opensource></tool_calls:opensource>"
+        let want = "{\"text\":${std.json.encode(value)},\"path\":\"a.py\"}"
+        let (_, calls, rejected, _) = feed_tool_1byte(true, text)
+        assert rejected == 0u32 && calls.len() == 1u64
+        assert calls[0].name == "write_file" && calls[0].arguments_json == want
+        let whole = StreamingToolParser.new(true)
+        let d = whole.feed(text)
+        assert d.tool_calls.len() == 1u64 && d.tool_calls[0].arguments_json == want
+    }
+
+    // The older JSON form with the same text in a string.
+    let json = "<tool_calls:opensource>{\"name\": \"write_file\", \"arguments\": {\"text\": ${std.json.encode(quoted)}}}</tool_calls:opensource>"
+    let (_, old, rejected, _) = feed_tool_1byte(true, json)
+    assert rejected == 0u32 && old.len() == 1u64
+    assert old[0].name == "write_file" && old[0].arguments_json.contains(quoted.replace("\"", "\\\""))
+}
