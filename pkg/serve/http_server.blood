@@ -5966,6 +5966,9 @@ priv fn apply_ollama_keep_alive_unload_with(
                 unload_model: true,
             })
             state.engine_handle = 0u64
+            if on_engine(.PhysFootprint) is .Footprint { bytes } {
+                state.last_phys_footprint_bytes = bytes
+            }
         }
     }
 }

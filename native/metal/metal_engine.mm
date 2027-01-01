@@ -22863,6 +22863,19 @@ kernel void be_m5_qmm_nax_64x64(
 
         /* Pre-wire model/KV/scratch via MTLResidencySet ONLY within safe_wired_ceiling (16/24 GB wired-limit safety!). */
         const uint64_t host_ram_bytes = be_host_physical_ram_bytes();
+        /* Pre-allocate Bonsai Ternary26 INT8 NAX scratch ONCE to max K across all layers before
+         * building model_rset so unretained command buffers NEVER see a mid-CB scratch realloc UAF! */
+        uint32_t max_k_t26 = 0u;
+        for (const auto& ly : layers) {
+            auto chk_t26 = [&](const MetalMatrix& m) { if (m.kind == 25u && m.K > max_k_t26) max_k_t26 = m.K; };
+            chk_t26(ly.q); chk_t26(ly.k); chk_t26(ly.v); chk_t26(ly.o);
+            chk_t26(ly.gate); chk_t26(ly.up); chk_t26(ly.down);
+            chk_t26(ly.gdn_qkv); chk_t26(ly.gdn_z); chk_t26(ly.gdn_a); chk_t26(ly.gdn_b); chk_t26(ly.gdn_out);
+            chk_t26(ly.sc_in); chk_t26(ly.sc_out);
+        }
+        if (max_k_t26 > 0u && ff_ctx.has_nax) {
+            (void)ff_ctx.ensure_ternary26_scratch(max_m, std::max(max_k_t26, max_k_nax));
+        }
         const uint64_t safe_wired_ceiling = (uint64_t)((double)ws_bytes * 0.55);
         const bool allow_rset = (host_ram_bytes == 0ULL || host_ram_bytes > (25ULL << 30)) &&
                                 (tot_bytes <= safe_wired_ceiling) &&
@@ -22953,6 +22966,8 @@ kernel void be_m5_qmm_nax_64x64(
                     b_ink_msgs, b_ink_res, b_ink_r, b_ink_sinks, b_ink_dyn
                 };
                 for (id<MTLBuffer> sb : scratch_all) add_b(sb);
+                if (ff_ctx.t26_xi8_buf) add_b(ff_ctx.t26_xi8_buf);
+                if (ff_ctx.t26_xsc_buf) add_b(ff_ctx.t26_xsc_buf);
                 if (df2.loaded) df2.add_to_rset(model_rset);
                 [model_rset commit];
                 [model_rset requestResidency];
@@ -24213,12 +24228,43 @@ kernel void be_m5_qmm_nax_64x64(
                 [enc setBytes:&fp length:sizeof(fp) atIndex:3];
                 [enc dispatchThreadgroups:MTLSizeMake((w.N + 7u) / 8u, M, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
             } else if (w.kind == 25u && ff_ctx.p_t26_gemv_m3 != nil) {
-                /* Bonsai-2.5 Ternary26 live wiring: engage Wave 27B INT8 NAX (1.77x, 63.07 TOPS!) via ff_ctx.enc_ternary26! */
-                if (x_off == 0u && y_off == 0u && !strict_m1_parity) {
-                    ff_ctx.enc_ternary26(enc, w.w, w.s, x, y, M, w.N, w.K, w.gs, BE_FF_T26_MODE_T5B, w.bits == 1u);
+                /* Bonsai-2.5 Ternary26 live wiring: engage Wave 27B INT8 NAX (63+ TOPS!) with
+                 * pre-allocated UAF-free scratch + shared-input ac.hit_i8 activation-quant cache reuse! */
+                uint32_t pm = BE_FF_T26_MODE_T5B;
+                uint32_t bpg = w.wpr ? w.wpr : be_ff_ternary26_bytes_per_group(w.gs, pm);
+                const bool t26_i8_nax_ok = (!strict_m1_parity && M >= 8u && ff_ctx.has_nax &&
+                                            ff_ctx.p_t26_quant_x_nax != nil && ff_ctx.p_t26_gemm_i8_nax != nil &&
+                                            (((w.gs == 128u) && (bpg == 26u) && ((w.K & 127u) == 0u)) ||
+                                             ((w.gs == 64u)  && (bpg == 13u))));
+                if (t26_i8_nax_ok) {
+                    id<MTLBuffer> t26_xi8 = ff_ctx.t26_xi8_buf;
+                    id<MTLBuffer> t26_xsc = ff_ctx.t26_xsc_buf;
+                    bool q_ready = (t26_xi8 != nil && t26_xsc != nil && ac.hit_i8(x, x_off, M, w.K, 6u));
+                    if (q_ready) {
+                        if (ac.i8_data != nil) t26_xi8 = ac.i8_data;
+                        if (ac.i8_scales != nil) t26_xsc = ac.i8_scales;
+                    } else if (ff_ctx.enc_ternary26_quant_x(enc, x, x_off, M, w.K)) {
+                        conc_barrier(enc);
+                        t26_xi8 = ff_ctx.t26_xi8_buf;
+                        t26_xsc = ff_ctx.t26_xsc_buf;
+                        ac.set_i8(x, x_off, M, w.K, 6u, t26_xi8, t26_xsc);
+                        q_ready = true;
+                    }
+                    if (q_ready && t26_xi8 != nil && t26_xsc != nil) {
+                        ff_ctx.enc_ternary26_gemm_prequant(enc, w.w, w.s, t26_xi8, t26_xsc, y, y_off,
+                                                           M, w.N, w.K, w.gs, pm, w.bits == 1u);
+                    } else {
+                        struct { uint32_t M, N, K, gs, pm, bpg, bf16; } tp = {
+                            M, w.N, w.K, w.gs, pm, bpg, (w.bits == 1u) ? 1u : 0u
+                        };
+                        [enc setComputePipelineState:(ff_ctx.p_t26_gemm_nax ? ff_ctx.p_t26_gemm_nax : ff_ctx.p_t26_gemm_m3)];
+                        [enc setBuffer:w.w offset:0 atIndex:0]; [enc setBuffer:w.s offset:0 atIndex:1];
+                        [enc setBuffer:x offset:x_off atIndex:2]; [enc setBuffer:y offset:y_off atIndex:3];
+                        [enc setBytes:&tp length:sizeof(tp) atIndex:4];
+                        [enc dispatchThreadgroups:MTLSizeMake((w.N + 63u) / 64u, (M + (ff_ctx.p_t26_gemm_nax ? 63u : 31u)) / (ff_ctx.p_t26_gemm_nax ? 64u : 32u), 1)
+                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    }
                 } else {
-                    uint32_t pm = BE_FF_T26_MODE_T5B;
-                    uint32_t bpg = w.wpr ? w.wpr : be_ff_ternary26_bytes_per_group(w.gs, pm);
                     struct { uint32_t M, N, K, gs, pm, bpg, bf16; } tp = {
                         M, w.N, w.K, w.gs, pm, bpg, (w.bits == 1u) ? 1u : 0u
                     };
@@ -35695,6 +35741,7 @@ kernel void be_m5_qmm_nax_64x64(
             uint32_t v2_sess_pos = 0u;
             uint32_t v2_save_pos = 0u;
             uint32_t v2_last_lcp_saved_pos = 0u;
+            bool v2_explicit_saved_this_turn = false;
             bool v2_loaded_pfx_explicit = false;
             bool v2_df_ready = true;
             bool v2_mtp_ready = true;
@@ -35737,7 +35784,8 @@ kernel void be_m5_qmm_nax_64x64(
                 }
             };
             auto v2_flush_slot0_lcp_checkpoint = [&]() {
-                if ((use_ram_cache || has_scache) && v2_sess_pos > v2_last_lcp_saved_pos &&
+                if (!v2_explicit_saved_this_turn &&
+                    (use_ram_cache || has_scache) && v2_sess_pos > v2_last_lcp_saved_pos &&
                     v2_sess_tokens.size() == (size_t)v2_sess_pos && v2_sess_pos > 1u) {
                     double sms = 0.0;
                     const bool can_df_save = spec_on && v2_df_ready && (df2.loaded || dspark.loaded);
@@ -35794,25 +35842,65 @@ kernel void be_m5_qmm_nax_64x64(
                     sample_temp = 0.0f;
                     sample_top_p = 1.0f;
                     if (cur_op == BE_V2_OP_UNLOAD) {
-                        /* P0-9: Real GPU unload (keep_alive=0) — drain async I/O and release Metal buffers cleanly! */
-                        if (has_mflash_async) mflash_async.drain_all();
-                        if (has_mflash_recycler) mflash_recycler.drain_all();
-                        ram_cache.purge_all();
-                        v2_staged_pfx.reset();
-                        v2_staged_df_pfx.reset();
-                        v2_sessions.clear();
-                        std::fill(v2_slot_owner.begin(), v2_slot_owner.end(), 0ULL);
-                        v2_logits_row_map.clear();
-                        v2_sess_tokens.clear();
-                        v2_active_sess = 0ULL; v2_sess_pos = 0u; v2_save_pos = 0u; v2_last_lcp_saved_pos = 0u;
-                        v2_loaded_pfx_explicit = false; v2_df_ready = false; v2_mtp_ready = false;
-                        layers.clear();
-                        emb = MetalMatrix{}; head = MetalMatrix{};
-                        df2 = BeMetalDFlash2Drafter{}; dspark = BeMetalDSpark{}; mtp = BeMetalNativeMtp{};
-                        vit = BeMetalVitEncoder{}; audio_tower = BeMetalAudioTower{};
-                        b_x = nil; b_norm = nil; b_q = nil; b_k = nil; b_v = nil; b_ag = nil;
-                        b_attn = nil; b_o = nil; b_gate = nil; b_up = nil; b_act = nil; b_down = nil; b_log = nil;
-                        kv_bytes = 0ULL;
+                        /* P0-9: Real GPU unload (keep_alive=0) — detach MTLResidencySet first so ARC
+                         * actually frees all pinned Metal weight/KV/scratch allocations cleanly! */
+                        @autoreleasepool {
+                            if (has_mflash_async) mflash_async.drain_all();
+                            if (has_mflash_recycler) mflash_recycler.drain_all();
+                            if (model_rset) {
+                                if (@available(macOS 15.0, *)) {
+                                    [queue removeResidencySet:model_rset];
+                                    [model_rset endResidency];
+                                    [model_rset removeAllAllocations];
+                                    [model_rset commit];
+                                }
+                                model_rset = nil;
+                                rset_active = false;
+                            }
+                            ram_cache.purge_all();
+                            v2_staged_pfx.reset();
+                            v2_staged_df_pfx.reset();
+                            v2_sessions.clear();
+                            std::fill(v2_slot_owner.begin(), v2_slot_owner.end(), 0ULL);
+                            v2_logits_row_map.clear();
+                            v2_sess_tokens.clear();
+                            v2_active_sess = 0ULL; v2_sess_pos = 0u; v2_save_pos = 0u; v2_last_lcp_saved_pos = 0u;
+                            v2_explicit_saved_this_turn = false;
+                            v2_loaded_pfx_explicit = false; v2_df_ready = false; v2_mtp_ready = false;
+                            layers.clear();
+                            emb = MetalMatrix{}; head = MetalMatrix{};
+                            df2 = BeMetalDFlash2Drafter{}; dspark = BeMetalDSpark{}; mtp = BeMetalNativeMtp{};
+                            mtp_proxy2 = BeMtpProxy2Head{};
+                            vit = BeMetalVitEncoder{}; audio_tower = BeMetalAudioTower{};
+                            ff_ctx.release_scratch();
+                            b_ids = nil; b_argm = nil; b_tok_hist = nil; b_moe_ids = nil; b_moe_w = nil;
+                            b_x = nil; b_norm = nil; b_q = nil; b_k = nil; b_v = nil; b_ag = nil;
+                            b_attn = nil; b_o = nil; b_gate = nil; b_up = nil; b_act = nil; b_down = nil;
+                            b_xhad = nil; b_exl3_yh = nil; b_x_row_sc = nil; b_w_row_sc = nil; b_wu_row_sc = nil;
+                            b_jt_rg = nil; b_jt_ru = nil; b_sg = nil;
+                            b_hc = nil; b_hc_u = nil; b_hc_ub = nil; b_hc_m = nil; b_hc_low = nil; b_hc_alp = nil;
+                            b_hc_low_bf = nil; b_hc_low_i8 = nil; b_hc_low_sb = nil;
+                            b_ple_emb = nil; b_ple_k = nil; b_ple_v = nil;
+                            b_vram_tree_parent = nil; b_vram_slot_ids = nil; b_vram_slot_hist4 = nil;
+                            b_log = nil; b_sk_part = nil; b_sdpa_split = nil;
+                            b_tq4_parts = nil; b_tq4_sums = nil; b_tq4_maxs = nil; b_q_half = nil;
+                            b_kv_tmp_k = nil; b_kv_tmp_v = nil; b_kv_tmp_ks = nil; b_kv_tmp_vs = nil;
+                            b_hc_post = nil; b_hc_comb = nil; b_msa_iq = nil; b_msa_sel = nil;
+                            b_exl3_m_mid = nil; b_spec_draft_ids = nil;
+                            b_nax_x = nil; b_nax_w = nil; b_nax_xi8 = nil; b_nax_xsb = nil;
+                            b_nax_act_i8 = nil; b_nax_act_sb = nil;
+                            b_gdn_conv = nil; b_gdn_qkn = nil; b_gdn_yraw = nil; b_gdn_tinv = nil;
+                            b_gdn_qkt = nil; b_gdn_gam = nil; b_gdn_beta = nil;
+                            b_g4_pli = nil; b_g4_pli_proj = nil; b_g4_pli_tmp = nil;
+                            b_moe_ids_bat = nil; b_moe_w_bat = nil; b_moe_stoks = nil; b_moe_inv = nil;
+                            b_moe_tiles = nil; b_moe_ntiles = nil;
+                            b_moe_act_i8 = nil; b_moe_act_sb = nil; b_moe_act_f32 = nil; b_moe_sdn = nil;
+                            b_moe_rot_gi8 = nil; b_moe_rot_gsb = nil; b_moe_rot_ui8 = nil; b_moe_rot_usb = nil;
+                            b_ink_blocks = nil; b_ink_stk = nil; b_ink_pre_h = nil; b_ink_pre_b = nil;
+                            b_ink_prev_b = nil; b_ink_qkv_in = nil; b_ink_qkv_n = nil; b_ink_msgs = nil;
+                            b_ink_res = nil; b_ink_r = nil; b_ink_sinks = nil; b_ink_dyn = nil;
+                            kv_bytes = 0ULL;
+                        }
                         v2_bridge->unloaded.store(true, std::memory_order_release);
                         memset(&v2_bridge->out_stats, 0, sizeof(v2_bridge->out_stats));
                         v2_bridge->out_stats.status_code = BE_OK;
@@ -35833,6 +35921,7 @@ kernel void be_m5_qmm_nax_64x64(
                                     v2_sess_pos = 0u;
                                     v2_save_pos = 0u;
                                     v2_last_lcp_saved_pos = 0u;
+                                    v2_explicit_saved_this_turn = false;
                                     v2_loaded_pfx_explicit = false;
                                     v2_sess_tokens.clear();
                                 }
@@ -35851,6 +35940,7 @@ kernel void be_m5_qmm_nax_64x64(
                             v2_sess_pos = 0u;
                             v2_save_pos = 0u;
                             v2_last_lcp_saved_pos = 0u;
+                            v2_explicit_saved_this_turn = false;
                             v2_loaded_pfx_explicit = false;
                             v2_df_ready = true;
                             v2_sess_tokens.clear();
@@ -35879,6 +35969,7 @@ kernel void be_m5_qmm_nax_64x64(
                         v2_sess_pos = 0u;
                         v2_save_pos = 0u;
                         v2_last_lcp_saved_pos = 0u;
+                        v2_explicit_saved_this_turn = false;
                         v2_loaded_pfx_explicit = false;
                         v2_df_ready = true;
                         v2_mtp_ready = true;
@@ -36053,6 +36144,7 @@ kernel void be_m5_qmm_nax_64x64(
                                 uint32_t hit_before = 0u;
                                 size_t lcp_ssd_rd_bytes = 0u;
                                 bool explicit_delta = (!bypass_rd && v2_loaded_pfx_explicit && sid == v2_active_sess);
+                                v2_explicit_saved_this_turn = false;
                                 if (explicit_delta) {
                                     hit_before = v2_sess_pos;
                                     v2_loaded_pfx_explicit = false;
@@ -36913,7 +37005,10 @@ kernel void be_m5_qmm_nax_64x64(
                                 if (has_scache && !pay_ptr->empty()) {
                                     ssd_ok = (be_ssd_cache_put_tagged_flags(&scache, k_hash, 0ULL, n_tok, eff_v2_tag, k_lo, k_hi,
                                                                             pay_ptr->data(), pay_ptr->size(), 0u, ssd_put_flags) == 0);
-                                    if (ssd_ok) written_b += pay_ptr->size();
+                                    if (ssd_ok) {
+                                        written_b += pay_ptr->size();
+                                        if (save_sl == 0u) v2_explicit_saved_this_turn = true;
+                                    }
                                 }
                                 if (use_ram_cache && !pay_ptr->empty()) {
                                     std::vector<int32_t> dummy_t(n_tok, 0);

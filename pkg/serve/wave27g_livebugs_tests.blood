@@ -1116,9 +1116,12 @@ test "wave27h_v2_prefix_controls_and_ollama_gpu_unload" {
     }
     assert r2.status == 200u16 && pf_bypass
 
-    // 3. Ollama keep_alive: 0 triggers native GPU unload (ResetSession { unload_model: true }) & clears handle!
+    // 3. Ollama keep_alive: 0 triggers native GPU unload (ResetSession { unload_model: true }),
+    //    refreshes PhysFootprint for /health, & clears handle!
     let saw_unload = false
     let unload_handle: u64 = 0u64
+    let saw_fp_refresh = false
+    st.last_phys_footprint_bytes = 25_000_000_000u64
     let r3 = dispatch_http_request_with(
         mut st,
         make_test_http_req(
@@ -1137,9 +1140,14 @@ test "wave27h_v2_prefix_controls_and_ollama_gpu_unload" {
                 }
                 .Reset { code: 0i32 }
             },
+            .PhysFootprint => {
+                saw_fp_refresh = true
+                .Footprint { bytes: 120_000_000u64 }
+            },
             _ => .Reset { code: 0i32 },
         }
     }
     assert r3.status == 200u16 && saw_unload && unload_handle == 2780u64
+    assert saw_fp_refresh && st.last_phys_footprint_bytes == 120_000_000u64
     assert st.engine_handle == 0u64 && st.server_state == "unloaded"
 }

@@ -8774,6 +8774,38 @@ struct BeFrontierFamiliesCtx {
     id<MTLBuffer> t26_xsc_buf = nil;
     size_t t26_xi8_cap = 0u;
     size_t t26_xsc_cap = 0u;
+    /* Retain any superseded scratch buffers until CB completion / unload to prevent unretained-CB UAF! */
+    std::vector<id<MTLBuffer>> t26_retired_bufs;
+
+    bool ensure_ternary26_scratch(uint32_t max_m, uint32_t max_k) {
+        if (!dev || max_m == 0u || max_k == 0u) return false;
+        uint32_t m_pad = (max_m + 31u) & ~31u;
+        size_t need_xi8 = (size_t)m_pad * (size_t)max_k;
+        size_t need_xsc = (size_t)m_pad * sizeof(float);
+        if (need_xi8 > t26_xi8_cap || !t26_xi8_buf) {
+            if (t26_xi8_buf) t26_retired_bufs.push_back(t26_xi8_buf);
+            t26_xi8_buf = [dev newBufferWithLength:need_xi8 options:MTLResourceStorageModePrivate];
+            t26_xi8_cap = t26_xi8_buf ? need_xi8 : 0u;
+        }
+        if (need_xsc > t26_xsc_cap || !t26_xsc_buf) {
+            if (t26_xsc_buf) t26_retired_bufs.push_back(t26_xsc_buf);
+            t26_xsc_buf = [dev newBufferWithLength:need_xsc options:MTLResourceStorageModePrivate];
+            t26_xsc_cap = t26_xsc_buf ? need_xsc : 0u;
+        }
+        return (t26_xi8_buf != nil && t26_xsc_buf != nil);
+    }
+
+    void reclaim_retired_scratch() {
+        t26_retired_bufs.clear();
+    }
+
+    void release_scratch() {
+        t26_xi8_buf = nil;
+        t26_xsc_buf = nil;
+        t26_xi8_cap = 0u;
+        t26_xsc_cap = 0u;
+        t26_retired_bufs.clear();
+    }
 
     /* Subsystem 9: JANGTQ / .qbits */
     id<MTLComputePipelineState> p_jangtq_gemv_m3 = nil;
@@ -9504,18 +9536,8 @@ struct BeFrontierFamiliesCtx {
             [enc dispatchThreadgroups:MTLSizeMake((N + 15u) / 16u, M, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         } else if (i8_nax_ok && dev != nil) {
-            uint32_t m_pad = (M + 31u) & ~31u;
-            size_t need_xi8 = (size_t)m_pad * (size_t)K;
-            size_t need_xsc = (size_t)m_pad * sizeof(float);
-            if (need_xi8 > t26_xi8_cap || !t26_xi8_buf) {
-                t26_xi8_buf = [dev newBufferWithLength:need_xi8 options:MTLResourceStorageModePrivate];
-                t26_xi8_cap = t26_xi8_buf ? need_xi8 : 0u;
-            }
-            if (need_xsc > t26_xsc_cap || !t26_xsc_buf) {
-                t26_xsc_buf = [dev newBufferWithLength:need_xsc options:MTLResourceStorageModePrivate];
-                t26_xsc_cap = t26_xsc_buf ? need_xsc : 0u;
-            }
-            if (t26_xi8_buf && t26_xsc_buf) {
+            if (ensure_ternary26_scratch(M, K)) {
+                uint32_t m_pad = (M + 31u) & ~31u;
                 struct { uint32_t M, K, M_pad; } qxp = { M, K, m_pad };
                 [enc setComputePipelineState:p_t26_quant_x_nax];
                 [enc setBuffer:x offset:0 atIndex:0];
@@ -9563,6 +9585,43 @@ struct BeFrontierFamiliesCtx {
             [enc dispatchThreadgroups:MTLSizeMake((N + 63u) / 64u, (M + 31u) / 32u, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         }
+    }
+
+    /* Two-step Ternary26 INT8 NAX helpers allowing shared-input activation-quant cache reuse (zero UAF). */
+    bool enc_ternary26_quant_x(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> x, uint32_t x_off,
+                               uint32_t M, uint32_t K) {
+        if (!has_nax || !p_t26_quant_x_nax || !ensure_ternary26_scratch(M, K)) return false;
+        uint32_t m_pad = (M + 31u) & ~31u;
+        struct { uint32_t M, K, M_pad; } qxp = { M, K, m_pad };
+        [enc setComputePipelineState:p_t26_quant_x_nax];
+        [enc setBuffer:x offset:x_off atIndex:0];
+        [enc setBuffer:t26_xi8_buf offset:0 atIndex:1];
+        [enc setBuffer:t26_xsc_buf offset:0 atIndex:2];
+        [enc setBytes:&qxp length:sizeof(qxp) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(m_pad, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        return true;
+    }
+
+    void enc_ternary26_gemm_prequant(id<MTLComputeCommandEncoder> enc,
+                                     id<MTLBuffer> w_packed, id<MTLBuffer> scales,
+                                     id<MTLBuffer> xi8, id<MTLBuffer> xsc,
+                                     id<MTLBuffer> y, uint32_t y_off,
+                                     uint32_t M, uint32_t N, uint32_t K,
+                                     uint32_t gs, uint32_t pack_mode, bool scales_bf16) {
+        uint32_t bpg = be_ff_ternary26_bytes_per_group(gs, pack_mode);
+        struct { uint32_t M, N, K, gs, pm, bpg, bf16; } pr = {
+            M, N, K, gs, pack_mode, bpg, scales_bf16 ? 1u : 0u
+        };
+        [enc setComputePipelineState:p_t26_gemm_i8_nax];
+        [enc setBuffer:w_packed offset:0 atIndex:0];
+        [enc setBuffer:scales offset:0 atIndex:1];
+        [enc setBuffer:xi8 offset:0 atIndex:2];
+        [enc setBuffer:xsc offset:0 atIndex:3];
+        [enc setBuffer:y offset:y_off atIndex:4];
+        [enc setBytes:&pr length:sizeof(pr) atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake((N + 63u) / 64u, (M + 127u) / 128u, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     }
 
     /* 9. JANGTQ / .qbits Mixed-Precision GEMV / GEMM */
