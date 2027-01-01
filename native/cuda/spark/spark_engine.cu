@@ -3054,6 +3054,15 @@ static bool df2_load(be_engine* e, const std::string& mpath, bool is_gguf, uint6
     }
     df2.reset_active_vocab();
     df2.weight_bytes = df_bytes;
+    // Ties a saved window to this drafter's config and files. Zero means the files can't be told apart.
+    df2.checkpoint = dts.dio.fds.empty() ? 0u : be_ssd_fnv1a_64(cfg_txt.data(), cfg_txt.size());
+    for (const auto& entry : dts.dio.fds) {
+        struct stat st{};
+        if (!entry.second.version || fstat(entry.second.fd, &st) ||
+            entry.second.version != DioSliceCache::file_version(st)) { df2.checkpoint = 0u; break; }
+        const uint64_t part[] = { be_ssd_fnv1a_64(entry.first.data(), entry.first.size()), entry.second.version };
+        df2.checkpoint ^= be_ssd_fnv1a_64(part, sizeof(part));
+    }
     tot_bytes += df_bytes;
     fprintf(stderr, "[spark_dflash2] loaded %uL tp=%u/%u block=%u taps=%u sel=%u (%u-bit) active_v=%u %.2f GiB from %s\n",
             df2.num_layers, rk, ws, df2.block_size, n_taps, df2.has_selector ? df2.selector_rank : 0u,
@@ -7321,10 +7330,10 @@ struct Df2PrefixHeader {
     uint32_t kv_cap;
     uint32_t sliding_window;
     uint32_t seq_len;        /* logical kv_len restored (matches target start_pos) */
-    uint32_t rows_saved;     /* min(seq_len, kv_cap) */
+    uint32_t rows_saved;     /* df2_prefix_rows(seq_len) */
     uint64_t payload_bytes;
     uint64_t model;          /* target prefix_model (checkpoint + TP rank/world_size) */
-    uint64_t df2_sig;        /* drafter geometry + weight_bytes + TP signature */
+    uint64_t df2_sig;        /* drafter checkpoint, geometry and TP split */
     uint64_t tokens;         /* 128-bit prefix token hash matching SsdKvHeader */
     uint64_t tokens_hi;
     uint64_t checksum;
@@ -7337,6 +7346,7 @@ static uint64_t df2_prefix_sig(const bloodengine::spark::dflash2::SparkDFlash2Dr
     uint32_t rope_bits = 0u;
     memcpy(&rope_bits, &df2.rope_theta, sizeof(rope_bits));
     const uint64_t meta[] = {
+        df2.checkpoint,
         df2.weight_bytes,
         df2.num_layers,
         df2.hidden_size,
@@ -7352,14 +7362,20 @@ static uint64_t df2_prefix_sig(const bloodengine::spark::dflash2::SparkDFlash2Dr
     return be_ssd_fnv1a_64(meta, sizeof(meta));
 }
 
+// The prompt's last token is always run again, so the drafter looks at window - 1 saved positions.
+// Older ring rows can hold another request's data and are left out.
+static uint32_t df2_prefix_rows(const bloodengine::spark::dflash2::SparkDFlash2Drafter& df2, uint32_t seq) {
+    return df2.sliding_window ? std::min(seq, df2.sliding_window - 1u) : 0u;
+}
+
 static size_t df2_prefix_bytes(const be_engine* e, uint32_t seq) {
-    if (!e || !e->prefix_model || !e->df2.loaded || seq == 0u || seq > e->opts.max_seq_len) return 0;
+    if (!e || !e->prefix_model || !e->df2.loaded || !e->df2.checkpoint || seq == 0u || seq > e->opts.max_seq_len) return 0;
     const auto& df2 = e->df2;
     if (df2.num_layers == 0u || df2.kv_heads_loc == 0u || df2.head_dim == 0u ||
         df2.kv_cap == 0u || df2.kv_cap < df2.sliding_window || df2.layers.size() != df2.num_layers) {
         return 0;
     }
-    const uint32_t rows = std::min(seq, df2.kv_cap);
+    const uint32_t rows = df2_prefix_rows(df2, seq);
     return static_cast<size_t>(df2.num_layers) * 2u * static_cast<size_t>(df2.kv_heads_loc)
          * static_cast<size_t>(rows) * static_cast<size_t>(df2.head_dim) * sizeof(__nv_bfloat16);
 }
@@ -7370,27 +7386,24 @@ static bool copy_df2_prefix(be_engine* e, uint32_t seq, uint8_t* host, bool rest
     if (df2.layers.size() != df2.num_layers || df2.kv_heads_loc == 0u || df2.head_dim == 0u || df2.kv_cap == 0u) {
         return false;
     }
-    const uint32_t rows = std::min(seq, df2.kv_cap);
+    const uint32_t rows = df2_prefix_rows(df2, seq);
+    const uint32_t first = (seq - rows) % df2.kv_cap;
+    const uint32_t part[2] = { std::min(rows, df2.kv_cap - first), rows - std::min(rows, df2.kv_cap - first) };
     const size_t row_bytes = static_cast<size_t>(df2.head_dim) * sizeof(__nv_bfloat16);
     const size_t head_stride = static_cast<size_t>(df2.kv_cap) * row_bytes;
-    const size_t copy_bytes = static_cast<size_t>(rows) * row_bytes;
     for (auto& L : df2.layers) {
         if (!L.d_k_cache || !L.d_v_cache) return false;
         auto xfer = [&](void* base) {
             uint8_t* dev = static_cast<uint8_t*>(base);
-            if (rows == df2.kv_cap) {
-                const size_t total = static_cast<size_t>(df2.kv_heads_loc) * head_stride;
-                auto rc = restore ? cudaMemcpy(dev, host, total, cudaMemcpyHostToDevice)
-                                  : cudaMemcpy(host, dev, total, cudaMemcpyDeviceToHost);
-                host += total;
-                return rc == cudaSuccess;
-            }
             for (uint32_t kh = 0u; kh < df2.kv_heads_loc; ++kh) {
-                uint8_t* hdev = dev + static_cast<size_t>(kh) * head_stride;
-                auto rc = restore ? cudaMemcpy(hdev, host, copy_bytes, cudaMemcpyHostToDevice)
-                                  : cudaMemcpy(host, hdev, copy_bytes, cudaMemcpyDeviceToHost);
-                host += copy_bytes;
-                if (rc != cudaSuccess) return false;
+                for (uint32_t i = 0u; i < 2u; ++i) {
+                    if (!part[i]) continue;
+                    uint8_t* at = dev + static_cast<size_t>(kh) * head_stride + (i ? 0u : first * row_bytes);
+                    const size_t n = part[i] * row_bytes;
+                    if ((restore ? cudaMemcpy(at, host, n, cudaMemcpyHostToDevice)
+                                 : cudaMemcpy(host, at, n, cudaMemcpyDeviceToHost)) != cudaSuccess) return false;
+                    host += n;
+                }
             }
             return true;
         };
@@ -7417,7 +7430,7 @@ static int32_t save_df2_prefix_file(be_engine* e, const char* path, uint32_t seq
     hdr->kv_cap = e->df2.kv_cap;
     hdr->sliding_window = e->df2.sliding_window;
     hdr->seq_len = seq_len;
-    hdr->rows_saved = std::min(seq_len, e->df2.kv_cap);
+    hdr->rows_saved = df2_prefix_rows(e->df2, seq_len);
     hdr->payload_bytes = pay;
     hdr->model = e->prefix_model;
     hdr->df2_sig = df2_prefix_sig(e->df2);
@@ -7456,7 +7469,7 @@ static int32_t load_df2_prefix_file(be_engine* e, const char* path, uint32_t exp
     const Df2PrefixHeader* hdr = static_cast<const Df2PrefixHeader*>(buf);
     uint64_t exp_tok_lo = 0, exp_tok_hi = 0;
     be_ssd_hash_tokens_128(prompt, expected_seq, e->prefix_model, &exp_tok_lo, &exp_tok_hi);
-    const uint32_t want_rows = std::min(expected_seq, e->df2.kv_cap);
+    const uint32_t want_rows = df2_prefix_rows(e->df2, expected_seq);
     if (hdr->magic != 0x42454431u || hdr->model != e->prefix_model ||
         hdr->df2_sig != df2_prefix_sig(e->df2) ||
         hdr->num_layers != e->df2.num_layers || hdr->kv_heads_loc != e->df2.kv_heads_loc ||
@@ -7648,11 +7661,14 @@ extern "C" int32_t be_engine_generate(
         auto t0 = std::chrono::steady_clock::now();
         std::vector<uint8_t> buf(pay);
         if (copy_prefix(e, seq, buf.data(), false)) {
-            (void)be_ssd_cache_put_tagged(&e->ssd_cache, pfx_key, parent_key, seq,
-                                          e->prefix_model, pfx_tok_lo, pfx_tok_hi, buf.data(), pay, 0u);
-            if (use_df2 && df2_prefix_on) {
+            const bool saved = be_ssd_cache_put_tagged(&e->ssd_cache, pfx_key, parent_key, seq,
+                                          e->prefix_model, pfx_tok_lo, pfx_tok_hi, buf.data(), pay, 0u) == 0;
+            if (saved && use_df2 && df2_prefix_on) {
                 const size_t df2_pay = df2_prefix_bytes(e, seq);
-                if (df2_pay > 0u) {
+                // The second entry must not push out the prompt it belongs to.
+                const uint64_t both = be_ssd_align_up(sizeof(be_ssd_entry_hdr_t) + pay) +
+                                      be_ssd_align_up(sizeof(be_ssd_entry_hdr_t) + df2_pay);
+                if (df2_pay > 0u && both <= e->ssd_cache.low_watermark_bytes) {
                     std::vector<uint8_t> df2_buf(df2_pay);
                     if (copy_df2_prefix(e, seq, df2_buf.data(), false)) {
                         constexpr uint64_t kDf2Salt = 0x4446324B56504658ULL;

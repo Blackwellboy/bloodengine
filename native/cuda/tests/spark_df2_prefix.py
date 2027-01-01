@@ -29,6 +29,10 @@ static void mock_df2_commit_taps(be_engine* e, uint32_t M_taps) {
     auto& df2 = e->df2;
     if (g_commit_calls == 0) g_first_commit_kv_len = df2.kv_len;
     ++g_commit_calls;
+    if (M_taps > df2.sliding_window) {  // like the real commit, which leaves older rows alone
+        df2.kv_len += M_taps - df2.sliding_window;
+        M_taps = df2.sliding_window;
+    }
     for (uint32_t m = 0u; m < M_taps; ++m) {
         const uint32_t pos = df2.kv_len + m;
         const uint32_t slot = pos % df2.kv_cap;
@@ -80,6 +84,7 @@ static void mock_df2_propose(be_engine* e, int32_t, uint32_t K, std::vector<int3
         e->df2.vocab_size = e->info.vocab_size;
         e->df2.vocab_loc = e->info.vocab_size;
         e->df2.weight_bytes = 1234567ULL;
+        e->df2.checkpoint = 42ULL;
         e->df2.layers.resize(e->df2.num_layers);
         const size_t bytes = static_cast<size_t>(e->df2.kv_heads_loc) * kv_cap * e->df2.head_dim * sizeof(uint16_t);
         for (auto& L : e->df2.layers) {
@@ -175,6 +180,14 @@ static void mock_df2_propose(be_engine* e, int32_t, uint32_t K, std::vector<int3
         assert(st.prefix_hit_tokens == 23 && g_propose_calls == 0);
         e->df2.weight_bytes = saved_wb;
 
+        // Another drafter of the same shape and size is refused too.
+        e->df2.checkpoint = 43ULL;
+        clear_df2_kv();
+        g_commit_calls = g_propose_calls = 0;
+        assert(be_engine_generate(e, prompt, 24, 6, -1, 1, pfx, tokens, &out_len, &st) == BE_OK);
+        assert(st.prefix_hit_tokens == 23 && g_propose_calls == 0);
+        e->df2.checkpoint = 42ULL;
+
         // Corrupt 1 payload byte in sidecar -> checksum rejects, target prefix still hits, DFlash2 cleanly OFF.
         {
             FILE* f = fopen(sidecar.c_str(), "r+b");
@@ -220,6 +233,23 @@ static void mock_df2_propose(be_engine* e, int32_t, uint32_t K, std::vector<int3
         g_first_propose_kv_len = 0;
         assert(be_engine_generate(e, prompt, 50, 6, -1, 1, pfx, tokens, &out_len, &st) == BE_OK);
         assert(st.prefix_hit_tokens == 49 && g_first_propose_kv_len == 50 && g_propose_calls >= 1);
+
+        // Rows outside the window must not reach the file: it is the same whatever the ring held before.
+        std::vector<char> files[2];
+        for (int fill = 0; fill < 2; ++fill) {
+            ::unlink(pfx);
+            const size_t bytes = static_cast<size_t>(e->df2.kv_heads_loc) * e->df2.kv_cap * e->df2.head_dim * 2u;
+            for (auto& L : e->df2.layers) {
+                memset(L.d_k_cache, fill ? 0x5A : 0, bytes);
+                memset(L.d_v_cache, fill ? 0x5A : 0, bytes);
+            }
+            assert(be_engine_generate(e, prompt, 50, 1, -1, 1, pfx, tokens, &out_len, &st) == BE_OK);
+            FILE* f = fopen(sidecar.c_str(), "rb");
+            assert(f != nullptr);
+            for (int c; (c = fgetc(f)) != EOF;) files[fill].push_back(static_cast<char>(c));
+            fclose(f);
+        }
+        assert(!files[0].empty() && files[0] == files[1]);
     } else {
         // 5. SSD Pool path (e->has_ssd_cache == true) with BE_DF2_PREFIX=1!
         setenv("BE_DF2_PREFIX", "1", 1);
@@ -234,6 +264,21 @@ static void mock_df2_propose(be_engine* e, int32_t, uint32_t K, std::vector<int3
         assert(be_engine_generate(e, prompt, 24, 6, -1, 1, nullptr, tokens, &out_len, &st) == BE_OK);
         assert(st.prefix_hit_tokens == 23 && g_first_commit_kv_len == 23 && g_first_propose_kv_len == 24 && g_propose_calls >= 1);
         verify_ring_positions(0u, 24u);
+
+        // 6. A pool with room for the prompt but not for both entries keeps the prompt.
+        unsetenv("BE_DF2_PREFIX");
+        for (int i = 0; i < 64; ++i) prompt[i] = (i % 5) + 2;
+        be_ssd_cache_stats_t before{}, after{};
+        be_ssd_cache_get_stats(&e->ssd_cache, &before);
+        assert(be_engine_generate(e, prompt, 24, 6, -1, 1, nullptr, tokens, &out_len, &st) == BE_OK);
+        be_ssd_cache_get_stats(&e->ssd_cache, &after);
+        e->ssd_cache.budget_bytes = e->ssd_cache.low_watermark_bytes = after.used_bytes - before.used_bytes + 4095u;
+        setenv("BE_DF2_PREFIX", "1", 1);
+        for (int i = 0; i < 64; ++i) prompt[i] = (i % 3) + 3;
+        assert(be_engine_generate(e, prompt, 24, 6, -1, 1, nullptr, tokens, &out_len, &st) == BE_OK);
+        assert(st.prefix_hit_tokens == 0);
+        assert(be_engine_generate(e, prompt, 24, 6, -1, 1, nullptr, tokens, &out_len, &st) == BE_OK);
+        assert(st.prefix_hit_tokens == 23);
     }
     e->df2.destroy();
 """
@@ -366,6 +411,7 @@ static void mock_tp_propose(be_engine*, int32_t, uint32_t K, std::vector<int32_t
     e->df2.vocab_size = e->info.vocab_size;
     e->df2.vocab_loc = e->info.vocab_size;
     e->df2.weight_bytes = 9999ULL;
+    e->df2.checkpoint = 42ULL;
     e->df2.layers.resize(2);
     const size_t bytes = 1u * 32u * 8u * sizeof(uint16_t);
     for (auto& L : e->df2.layers) {

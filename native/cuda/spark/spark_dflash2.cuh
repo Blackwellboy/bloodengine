@@ -1092,6 +1092,7 @@ struct SparkDFlash2Drafter {
     __nv_bfloat16* d_succ_cb = nullptr;
     std::vector<SparkDFlash2Layer> layers;
     uint64_t       weight_bytes = 0;
+    uint64_t       checkpoint = 0;  // config and weight files, for saved windows
 
     /* Runtime state & GPU buffers */
     uint32_t       kv_len = 0;
