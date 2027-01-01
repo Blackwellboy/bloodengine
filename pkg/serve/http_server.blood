@@ -5446,7 +5446,7 @@ priv fn execute_live_turn_seeded_with(
     let prompt_ids = encode_prompt_ids_with_bos(state, rendered_prompt)
     let prompt_tokens = prompt_ids.len().to_u32()
     let eff_ctx = effective_max_context(state, parsed)
-    if prompt_tokens > eff_ctx {
+    if prompt_tokens >= eff_ctx {
         return .Err(.ContextLengthExceeded {
             prompt_tokens: prompt_tokens,
             max_context: eff_ctx,
@@ -6577,7 +6577,7 @@ priv fn handle_chat_completions(
 
     if state.has_live_engine() {
         if parsed.explicit_prompt_tokens is .Some(exp_pt) {
-            if exp_pt > eff_ctx {
+            if exp_pt >= eff_ctx {
                 return error_door_response(.OpenAi, .ContextLengthExceeded {
                     prompt_tokens: exp_pt,
                     max_context: eff_ctx,
@@ -6773,7 +6773,7 @@ priv fn handle_chat_completions(
     }
 
     // No live engine attached: reject fake logprobs (501) and missing engine (503) unless `allow_stub_placeholders` (`--smoke`)!
-    if prompt_tokens > eff_ctx {
+    if prompt_tokens >= eff_ctx {
         return error_door_response(.OpenAi, .PromptTooLong {
             prompt_tokens: prompt_tokens,
             max_context: eff_ctx,
@@ -6933,7 +6933,7 @@ priv fn handle_responses(
 
     if state.has_live_engine() {
         if parsed.explicit_prompt_tokens is .Some(exp_pt) {
-            if exp_pt > eff_ctx {
+            if exp_pt >= eff_ctx {
                 return error_door_response(.Responses, .ContextLengthExceeded {
                     prompt_tokens: exp_pt,
                     max_context: eff_ctx,
@@ -7074,7 +7074,7 @@ priv fn handle_responses(
         return json_response(200u16, body)
     }
 
-    if prompt_tokens > eff_ctx {
+    if prompt_tokens >= eff_ctx {
         return error_door_response(.Responses, .PromptTooLong {
             prompt_tokens: prompt_tokens,
             max_context: eff_ctx,
@@ -7180,7 +7180,7 @@ priv fn handle_completions(
 
     if state.has_live_engine() {
         if parsed.explicit_prompt_tokens is .Some(exp_pt) {
-            if exp_pt > eff_ctx {
+            if exp_pt >= eff_ctx {
                 return error_door_response(.OpenAi, .ContextLengthExceeded {
                     prompt_tokens: exp_pt,
                     max_context: eff_ctx,
@@ -7301,7 +7301,7 @@ priv fn handle_completions(
         return json_response(200u16, body)
     }
 
-    if prompt_tokens > eff_ctx {
+    if prompt_tokens >= eff_ctx {
         return error_door_response(.OpenAi, .PromptTooLong {
             prompt_tokens: prompt_tokens,
             max_context: eff_ctx,
@@ -7412,7 +7412,7 @@ priv fn handle_anthropic_messages(
 
     if state.has_live_engine() {
         if parsed.explicit_prompt_tokens is .Some(exp_pt) {
-            if exp_pt > eff_ctx {
+            if exp_pt >= eff_ctx {
                 return error_door_response(.Anthropic, .ContextLengthExceeded {
                     prompt_tokens: exp_pt,
                     max_context: eff_ctx,
@@ -7571,7 +7571,7 @@ priv fn handle_anthropic_messages(
         return json_response(200u16, body)
     }
 
-    if prompt_tokens > eff_ctx {
+    if prompt_tokens >= eff_ctx {
         return error_door_response(.Anthropic, .PromptTooLong {
             prompt_tokens: prompt_tokens,
             max_context: eff_ctx,
@@ -9660,7 +9660,7 @@ priv fn try_stream_live_tcp_request(
     let model = if parsed.model.is_empty() { state.config.model_id.clone() } else { parsed.model.clone() }
     let eff_ctx = effective_max_context(state, parsed)
     if parsed.explicit_prompt_tokens is .Some(exp_pt) {
-        if exp_pt > eff_ctx {
+        if exp_pt >= eff_ctx {
             return false
         }
     }
@@ -9672,7 +9672,7 @@ priv fn try_stream_live_tcp_request(
     let prompt_ids = encode_prompt_ids_with_bos(state, rendered_prompt)
     let prompt_tokens = prompt_ids.len().to_u32()
     // Exact tokenized prompt-length guard BEFORE sending HTTP 200 SSE headers!
-    if prompt_tokens > eff_ctx {
+    if prompt_tokens >= eff_ctx {
         return false
     }
 
@@ -11946,7 +11946,7 @@ priv fn try_admit_streaming_request_into_batch(
     let model = if parsed.model.is_empty() { state.config.model_id.clone() } else { parsed.model.clone() }
     let eff_ctx = effective_max_context(state, parsed)
     if parsed.explicit_prompt_tokens is .Some(exp_pt) {
-        if exp_pt > eff_ctx {
+        if exp_pt >= eff_ctx {
             return false
         }
     }
@@ -11960,7 +11960,7 @@ priv fn try_admit_streaming_request_into_batch(
     let has_tok = !state.tokenizers.is_empty()
     let prompt_ids = encode_prompt_ids_with_bos(state, rendered_prompt)
     let prompt_tokens = prompt_ids.len().to_u32()
-    if prompt_tokens > eff_ctx {
+    if prompt_tokens >= eff_ctx {
         return false
     }
 

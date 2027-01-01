@@ -7044,6 +7044,36 @@ test "serve: the context the engine really holds replaces the configured one in 
     assert r_over.status == 400u16 && std.text.from_utf8_lossy(r_over.body).contains("context_length_exceeded")
 }
 
+test "serve: a prompt that fills the whole context gets a 400, one token less is read" {
+    let needs: u32 = 0u32
+    for extra in [0u32, 1u32] {
+        let state = HttpServerState.new(HttpServerConfig { model_id: "ctx-full", model_arch: "qwen3", max_context: 4096u32, prefix_cache_mode: "off" })
+        state.attach_live_engine(1842u64)
+        if needs > 0u32 { state.set_max_context(needs + extra) }
+        let body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":1,\"temperature\":0}"
+        for round in 0u32..2u32 {
+            let r = dispatch_http_request_with(mut state, make_test_http_req(.Post, "/v1/chat/completions", body, [], true)) { cmd =>
+                match cmd {
+                    .IsAvailable { .. } => .Avail { ok: true },
+                    .Prefill { prompt_ids, .. } => {
+                        needs = prompt_ids.len().to_u32()
+                        .Prefill { res: LivePrefillResult { ok: true, first_token: 65i32, stats: LiveStepTelemetry.zero() } }
+                    },
+                    _ => .Reset { code: 0i32 },
+                }
+            }
+            if round == 0u32 && extra == 0u32 {
+                assert r.status == 200u16
+                state.set_max_context(needs)
+            } else if extra == 0u32 {
+                assert r.status == 400u16 && std.text.from_utf8_lossy(r.body).contains("context_length_exceeded")
+            } else {
+                assert r.status == 200u16
+            }
+        }
+    }
+}
+
 test "wave18c-p4: exact tokenized overlong-prompt 400 (buffered + TCP), zero 'ok' fallback on live engine error, >32-bit max_tokens clamp, empty messages 400 & silent-thinking TCP disconnect cancel" {
     // 1. Exact tokenized `prompt_ids.len() > max_context` returns HTTP 400 (`context_length_exceeded`)
     //    BEFORE sending HTTP 200 SSE headers, even when rough `est_tokens` (`len / 4`) is `< max_context`!
