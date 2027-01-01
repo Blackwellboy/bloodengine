@@ -265,7 +265,7 @@ def instrument_frontier_stubs(source):
             f"template <class... A> bool {prop}(A&&...) {{ return false; }}",
             f"bool {prop}(be_engine*, int32_t, uint32_t, uint32_t, std::vector<int32_t>& out) {{ out = {{2, 3}}; return true; }}",
         )
-        block = block.replace("template <class... A> uint32_t choose_spec_depth(A&&...) { return 0u; }",
+        block = block.replace("uint32_t choose_spec_depth(uint32_t budget, uint32_t) const { return budget > 1u ? 1u : 0u; }",
                               "uint32_t choose_spec_depth(uint32_t budget, uint32_t) { return budget; }")
         source = source[:idx] + block + source[end:]
     return source
