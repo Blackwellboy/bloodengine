@@ -2530,6 +2530,8 @@ pub struct ToolParamSchema {
     pub name: str,
     pub param_type: ParamSchemaType,
     pub nullable: bool = false,
+    /// The schema allows more than one type, `param_type` is only the first of them.
+    pub several_types: bool = false,
 }
 
 /// Declared tool definition used for schema-first XML coercion, runtime arg validation, and canonicalization.
@@ -5874,7 +5876,7 @@ priv fn validate_tool_call_against_schema(
                         return false
                     }
                 } else {
-                    let ty_ok = match p.param_type {
+                    let ty_ok = p.several_types || match p.param_type {
                         .String => vk == .Str,
                         .Boolean => vk == .Bool,
                         .Integer => {

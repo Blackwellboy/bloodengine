@@ -2625,6 +2625,42 @@ priv fn infer_param_schema_type_from_cursor(
     ("any", .Any, nullable)
 }
 
+/// `"type": ["string", "integer"]`, `anyOf` and `oneOf` with more than one type besides null. A `$ref` isn't followed
+/// and counts as several.
+priv fn schema_allows_several_types(prop_cur: std.json.Cursor, depth: u32) -> bool {
+    if depth > 8u32 { return true }
+    if (prop_cur.kind() catch { std.json.Bad { .. } => .Null }) != .Object { return false }
+    if (prop_cur.opt_field("$$ref") catch { std.json.Bad { .. } => .None }).is_some() { return true }
+    if (prop_cur.opt_field("type") catch { std.json.Bad { .. } => .None }) is .Some(tc) {
+        if (tc.kind() catch { std.json.Bad { .. } => .Null }) != .Array { return false }
+        let types: u32 = 0u32
+        let it = tc
+        while true {
+            let .Some(el) = (it.next_elem() catch { std.json.Bad { .. } => .None }) else { break }
+            if json_as_str_or_empty(el) != "null" { types += 1u32 }
+        }
+        return types > 1u32
+    }
+    for key in ["anyOf", "oneOf"] {
+        let .Some(arr) = (prop_cur.opt_field(key) catch { std.json.Bad { .. } => .None }) else { continue }
+        if (arr.kind() catch { std.json.Bad { .. } => .Null }) != .Array { continue }
+        let types: u32 = 0u32
+        let it = arr
+        while true {
+            let .Some(el) = (it.next_elem() catch { std.json.Bad { .. } => .None }) else { break }
+            if (el.kind() catch { std.json.Bad { .. } => .Null }) == .Object
+                && (el.opt_str("type") catch { std.json.Bad { .. } => .None }) is .Some(ts)
+            {
+                if ts == "null" { continue }
+            }
+            if schema_allows_several_types(el, depth + 1u32) { return true }
+            types += 1u32
+        }
+        if types > 1u32 { return true }
+    }
+    false
+}
+
 priv fn parse_declared_tools_array(
     tarr: std.json.Cursor,
     mut declared_tools: Vec<str>,
@@ -2652,6 +2688,12 @@ priv fn parse_declared_tools_array(
             tc
         }
         let fn_name_opt = fn_cur.opt_field("name") catch { std.json.Bad { .. } => .None }
+        // `web_search`, `local_shell` and the like run on OpenAI's side and have no name. Codex sends them along with
+        // its own functions, so they are left out and the request goes on.
+        let tool_type = json_str_or_empty(tc, "type")
+        if fn_name_opt.is_none() && !tool_type.is_empty() && tool_type != "function" {
+            continue
+        }
         let .Some(fn_nc) = fn_name_opt else {
             return .Err(.InvalidRequest { param: "tools.name", message: "each tool definition must include a non-empty string name" })
         }
@@ -2737,6 +2779,7 @@ priv fn parse_declared_tools_array(
                             name: pname,
                             param_type: p_schema_ty,
                             nullable: p_nullable,
+                            several_types: schema_allows_several_types(pcur, 0u32),
                         })
                     }
                 }
