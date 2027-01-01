@@ -13,16 +13,22 @@
  *      - Opt-in `--expert-ram-mb` warm RAM tier for discrete-VRAM hosts (GB300 / RTX PRO 6000).
  *      - Advisory only: NEVER refuses a model load, gracefully falling back to streaming minimum.
  *   3. W-TinyLFU + GDSF Hybrid Eviction & Admission Policy (`BeStrataPolicy`):
+ *      - Shared Global Cross-Layer/Cross-Request Hot Pool (`global_shared_pool = true` default)
+ *        dynamically shifting hot slots toward high-skew layers across B=1..128 concurrent
+ *        requests (with optional rigid equal per-layer partitioning for A/B comparison).
  *      - 4-row 2-bit Count-Min Sketch with SWAR periodic halving (`0x5555...`) for scan resistance.
  *      - Protected vs Probation residency segments + O(log N) lazy-versioned GDSF min-heaps
  *        (`clock_L + freq * load_cost_us / max(size_kb, 1)`).
  *      - Per-layer and per-expert pinning (`pin_layer` / `pin_expert`) with eviction immunity.
+ *      - Prefill Routing Warmup (`warm_from_prefill_histogram`): ingests prefill routing histograms
+ *        to immediately warm the hottest (layer, expert) slots via batched IORING_OP_READ_FIXED.
  *   4. Zero-Sync GPU Residency Table (`h_slot_table` + optional `d_slot_table` `[L * E]`):
  *      - O(K) lock-free `resolve_batch` returning hot slot indices (`>= 0`) or misses (`-1`).
- *   5. `BeStrataLookaheadRouter` Async Prefetch Queue:
- *      - Single-layer (`L+1`) and multi-layer (`L+1..L+2`) lookahead filtering already-resident
- *        experts and overlapping NVMe reads via raw Linux `io_uring` (`IORING_OP_READ_FIXED`,
- *        `STATX_DIOALIGN` 512 B `O_DIRECT`, `COOP_TASKRUN`, safe poll timeout + cancel + retire)
+ *   5. `BeStrataLookaheadRouter` Deterministic L+2 Dual-Stage Lookahead Prefetch Queue:
+ *      - Explicit 2-layer-ahead lookahead (`submit_lookahead_l2`, 2x compute-overlap window)
+ *        supporting BOTH direct L+2 router-projected IDs AND zero-alloc online `(L, e_L) -> L+2`
+ *        co-activation transitions, plus L+1 Markov & multi-layer windows via batched raw Linux
+ *        `io_uring` (`IORING_OP_READ_FIXED`, `STATX_DIOALIGN` 512 B `O_DIRECT`, `COOP_TASKRUN`)
  *        or async `pread` worker fallback (`F_NOCACHE` + `F_RDAHEAD=0` / `POSIX_FADV_DONTNEED`).
  *      - `collect_prefetches(layer)` promotes ready prefetches directly into VRAM hot slots with
  *        zero extra disk I/O.
@@ -281,19 +287,21 @@ enum class BeStrataHostArch : uint8_t {
 };
 
 struct BeStrataBudgetRequest {
-    BeStrataHostArch host_arch          = BeStrataHostArch::GB10_UMA;
-    uint32_t         num_layers         = 0u;
-    uint32_t         experts_per_layer  = 0u;
-    uint32_t         top_k              = 1u;
-    uint32_t         pinned_experts     = 0u;
-    uint64_t         total_expert_bytes = 0u;
-    uint32_t         max_expert_bytes   = 0u;
-    uint32_t         avg_expert_bytes   = 0u;
-    uint64_t         vram_budget_bytes  = 0u;
-    uint64_t         opt_in_ram_bytes   = 0u;
-    bool             allow_ram_on_uma   = false;
-    uint32_t         prefetch_slots     = 0u;
-    uint64_t         uma_headroom_bytes = 6ULL << 30;
+    BeStrataHostArch host_arch               = BeStrataHostArch::GB10_UMA;
+    uint32_t         num_layers              = 0u;
+    uint32_t         experts_per_layer       = 0u;
+    uint32_t         top_k                   = 1u;
+    uint32_t         pinned_experts          = 0u;
+    uint64_t         total_expert_bytes      = 0u;
+    uint32_t         max_expert_bytes        = 0u;
+    uint32_t         avg_expert_bytes        = 0u;
+    uint64_t         vram_budget_bytes       = 0u;
+    uint64_t         opt_in_ram_bytes        = 0u;
+    bool             allow_ram_on_uma        = false;
+    uint32_t         prefetch_slots          = 0u;
+    uint64_t         uma_headroom_bytes      = 6ULL << 30;
+    bool             global_shared_pool      = true;
+    uint32_t         max_concurrent_requests = 128u;
 };
 
 struct BeStrataBudgetPlan {
@@ -314,6 +322,8 @@ struct BeStrataBudgetPlan {
     uint64_t nvme_cold_bytes       = 0u;
     uint32_t total_experts         = 0u;
     char     advisory_note[256]    = {};
+    bool     global_shared_pool    = true;
+    uint32_t per_layer_slot_quota  = 0u;
 };
 
 inline BeStrataBudgetPlan be_strata_plan_budget(const BeStrataBudgetRequest& req) noexcept {
@@ -446,6 +456,13 @@ inline BeStrataBudgetPlan be_strata_plan_budget(const BeStrataBudgetRequest& req
               static_cast<uint64_t>((req.avg_expert_bytes > 0u) ? req.avg_expert_bytes : raw_max_bytes);
     const uint64_t resident_cap_bytes = plan.vram_bytes_planned + plan.ram_bytes_planned;
     plan.nvme_cold_bytes = (model_bytes > resident_cap_bytes) ? (model_bytes - resident_cap_bytes) : 0u;
+
+    plan.global_shared_pool = req.global_shared_pool;
+    if (!req.global_shared_pool && req.num_layers > 0u && plan.hot_slots >= req.num_layers) {
+        plan.per_layer_slot_quota = plan.hot_slots / req.num_layers;
+    } else {
+        plan.per_layer_slot_quota = 0u;
+    }
 
     return plan;
 }
@@ -601,22 +618,27 @@ struct BeStrataPolicy {
         }
     };
 
-    uint32_t                     num_layers        = 0u;
-    uint32_t                     experts_per_layer = 0u;
-    uint32_t                     hot_slots         = 0u;
-    uint32_t                     protected_cap     = 0u;
-    uint32_t                     probation_cap     = 0u;
-    uint32_t                     probation_count   = 0u;
-    uint32_t                     protected_count   = 0u;
-    uint32_t                     pinned_count      = 0u;
-    uint64_t                     tick              = 0u;
-    double                       clock_L           = 0.0;
+    uint32_t                     num_layers         = 0u;
+    uint32_t                     experts_per_layer  = 0u;
+    uint32_t                     hot_slots          = 0u;
+    uint32_t                     protected_cap      = 0u;
+    uint32_t                     probation_cap      = 0u;
+    uint32_t                     probation_count    = 0u;
+    uint32_t                     protected_count    = 0u;
+    uint32_t                     pinned_count       = 0u;
+    uint64_t                     tick               = 0u;
+    double                       clock_L            = 0.0;
+    bool                         global_shared_pool = true;
+    uint32_t                     per_layer_quota    = 0u;
     BeStrataCms2Bit              cms;
     std::vector<BeStrataSlotMeta> slots;
     std::vector<uint32_t>        free_slots;
     std::vector<HeapEntry>       probation_heap;
     std::vector<HeapEntry>       protected_heap;
     std::vector<uint8_t>         pinned_mask;
+    std::vector<uint32_t>        layer_slot_begin;
+    std::vector<uint32_t>        layer_slot_end;
+    std::vector<uint32_t>        layer_resident_counts;
 
     static inline double compute_gdsf_score(
         double base_clock_L, uint32_t freq, double load_cost_us, uint32_t size_bytes
@@ -626,7 +648,13 @@ struct BeStrataPolicy {
         return base_clock_L + (eff_freq * load_cost_us) / size_kb;
     }
 
-    void init(uint32_t layers, uint32_t experts_per_l, uint32_t num_hot_slots, uint32_t prot_slots = 0u) {
+    void init(
+        uint32_t layers,
+        uint32_t experts_per_l,
+        uint32_t num_hot_slots,
+        uint32_t prot_slots = 0u,
+        bool     use_global_shared_pool = true
+    ) {
         num_layers        = layers;
         experts_per_layer = experts_per_l;
         hot_slots         = (num_hot_slots > 0u) ? num_hot_slots : 1u;
@@ -645,6 +673,24 @@ struct BeStrataPolicy {
         tick            = 0u;
         clock_L         = 0.0;
 
+        /* Unified cross-layer/cross-request hot pool (default) vs rigid equal per-layer partition. */
+        global_shared_pool = use_global_shared_pool || (layers == 0u) || (hot_slots < layers);
+        per_layer_quota    = (!global_shared_pool && layers > 0u) ? (hot_slots / layers) : 0u;
+        layer_slot_begin.assign(layers, 0u);
+        layer_slot_end.assign(layers, hot_slots);
+        layer_resident_counts.assign(layers, 0u);
+        if (!global_shared_pool && layers > 0u) {
+            const uint32_t base = hot_slots / layers;
+            const uint32_t rem  = hot_slots % layers;
+            uint32_t cur = 0u;
+            for (uint32_t l = 0u; l < layers; ++l) {
+                const uint32_t cnt = base + ((l < rem) ? 1u : 0u);
+                layer_slot_begin[l] = cur;
+                layer_slot_end[l]   = cur + cnt;
+                cur += cnt;
+            }
+        }
+
         const uint32_t total_exp = std::max<uint32_t>(hot_slots, layers * experts_per_l);
         const uint64_t reset_thr = std::max<uint64_t>(512ULL, static_cast<uint64_t>(hot_slots) * 16ULL);
         cms.init(total_exp, reset_thr);
@@ -660,6 +706,48 @@ struct BeStrataPolicy {
         probation_heap.reserve(hot_slots * 2u + 16u);
         protected_heap.reserve(hot_slots * 2u + 16u);
         pinned_mask.assign(static_cast<size_t>(layers) * experts_per_l, 0u);
+    }
+
+    uint32_t layer_resident_count(uint32_t layer_idx) const noexcept {
+        return (layer_idx < layer_resident_counts.size()) ? layer_resident_counts[layer_idx] : 0u;
+    }
+
+    uint32_t layer_partition_capacity(uint32_t layer_idx) const noexcept {
+        if (global_shared_pool) return hot_slots;
+        if (layer_idx >= layer_slot_begin.size()) return 0u;
+        return layer_slot_end[layer_idx] - layer_slot_begin[layer_idx];
+    }
+
+    bool has_free_slot_for(uint32_t layer_idx) const noexcept {
+        if (global_shared_pool) return !free_slots.empty();
+        if (layer_idx >= layer_slot_begin.size()) return false;
+        const uint32_t beg = layer_slot_begin[layer_idx];
+        const uint32_t end = layer_slot_end[layer_idx];
+        for (uint32_t i = beg; i < end; ++i) {
+            if (!slots[i].occupied) return true;
+        }
+        return false;
+    }
+
+    int32_t find_partition_victim(uint32_t layer_idx, BeStrataSegment seg) const noexcept {
+        if (layer_idx >= layer_slot_begin.size()) return BE_STRATA_SLOT_MISS;
+        const uint32_t beg = layer_slot_begin[layer_idx];
+        const uint32_t end = layer_slot_end[layer_idx];
+        int32_t best = BE_STRATA_SLOT_MISS;
+        double best_score = std::numeric_limits<double>::infinity();
+        uint64_t best_tick = UINT64_MAX;
+        for (uint32_t i = beg; i < end; ++i) {
+            const BeStrataSlotMeta& s = slots[i];
+            if (!s.occupied || s.pinned || s.batch_locked || s.segment != seg) continue;
+            if (best == BE_STRATA_SLOT_MISS ||
+                s.gdsf_score < best_score ||
+                (s.gdsf_score == best_score && s.last_tick < best_tick)) {
+                best       = static_cast<int32_t>(i);
+                best_score = s.gdsf_score;
+                best_tick  = s.last_tick;
+            }
+        }
+        return best;
     }
 
     size_t flat_index(uint32_t layer_idx, uint32_t expert_idx) const noexcept {
@@ -859,17 +947,45 @@ struct BeStrataPolicy {
         push_heap_entry(slot_idx);
 
         /* Enforce protected segment cap by demoting lowest-GDSF protected slot to probation. */
-        const uint32_t eff_prot_cap = effective_protected_cap();
-        while (protected_count > eff_prot_cap) {
-            const int32_t dem_idx = peek_victim_in(BeStrataSegment::PROTECTED);
-            if (dem_idx == BE_STRATA_SLOT_MISS) break;
-            BeStrataSlotMeta& d = slots[static_cast<uint32_t>(dem_idx)];
-            --protected_count;
-            d.segment = BeStrataSegment::PROBATION;
-            ++probation_count;
-            ++d.version;
-            push_heap_entry(static_cast<uint32_t>(dem_idx));
-            if (out_demoted) *out_demoted = true;
+        if (global_shared_pool) {
+            const uint32_t eff_prot_cap = effective_protected_cap();
+            while (protected_count > eff_prot_cap) {
+                const int32_t dem_idx = peek_victim_in(BeStrataSegment::PROTECTED);
+                if (dem_idx == BE_STRATA_SLOT_MISS) break;
+                BeStrataSlotMeta& d = slots[static_cast<uint32_t>(dem_idx)];
+                --protected_count;
+                d.segment = BeStrataSegment::PROBATION;
+                ++probation_count;
+                ++d.version;
+                push_heap_entry(static_cast<uint32_t>(dem_idx));
+                if (out_demoted) *out_demoted = true;
+            }
+        } else if (s.layer_idx < layer_slot_begin.size()) {
+            const uint32_t beg = layer_slot_begin[s.layer_idx];
+            const uint32_t end = layer_slot_end[s.layer_idx];
+            uint32_t part_unpinned = 0u;
+            uint32_t part_prot = 0u;
+            for (uint32_t i = beg; i < end; ++i) {
+                if (!slots[i].pinned) ++part_unpinned;
+                if (slots[i].occupied && !slots[i].pinned && slots[i].segment == BeStrataSegment::PROTECTED) {
+                    ++part_prot;
+                }
+            }
+            const uint32_t part_prot_cap = (part_unpinned <= 1u)
+                ? part_unpinned
+                : std::min<uint32_t>(part_unpinned - 1u, std::max<uint32_t>(1u, (part_unpinned * 80u) / 100u));
+            while (part_prot > part_prot_cap) {
+                const int32_t dem_idx = find_partition_victim(s.layer_idx, BeStrataSegment::PROTECTED);
+                if (dem_idx == BE_STRATA_SLOT_MISS) break;
+                BeStrataSlotMeta& d = slots[static_cast<uint32_t>(dem_idx)];
+                if (protected_count > 0u) --protected_count;
+                --part_prot;
+                d.segment = BeStrataSegment::PROBATION;
+                ++probation_count;
+                ++d.version;
+                push_heap_entry(static_cast<uint32_t>(dem_idx));
+                if (out_demoted) *out_demoted = true;
+            }
         }
         return promoted;
     }
@@ -900,10 +1016,26 @@ struct BeStrataPolicy {
             }
         }
 
-        /* Case 1: Free slot available -> admit immediately. */
-        if (!free_slots.empty()) {
-            const uint32_t sidx = free_slots.back();
-            free_slots.pop_back();
+        /* Case 1: Free slot available (global pool OR rigid per-layer partition) -> admit immediately. */
+        int32_t free_sidx = BE_STRATA_SLOT_MISS;
+        if (global_shared_pool) {
+            if (!free_slots.empty()) {
+                free_sidx = static_cast<int32_t>(free_slots.back());
+                free_slots.pop_back();
+            }
+        } else if (layer_idx < layer_slot_begin.size()) {
+            const uint32_t beg = layer_slot_begin[layer_idx];
+            const uint32_t end = layer_slot_end[layer_idx];
+            for (uint32_t i = beg; i < end; ++i) {
+                if (!slots[i].occupied) {
+                    free_sidx = static_cast<int32_t>(i);
+                    break;
+                }
+            }
+        }
+
+        if (free_sidx != BE_STRATA_SLOT_MISS) {
+            const uint32_t sidx = static_cast<uint32_t>(free_sidx);
             BeStrataSlotMeta& s = slots[sidx];
             s.key          = key;
             s.layer_idx    = layer_idx;
@@ -915,6 +1047,9 @@ struct BeStrataPolicy {
             s.occupied     = true;
             s.gdsf_score   = compute_gdsf_score(clock_L, s.freq, s.load_cost_us, s.size_bytes);
             ++s.version;
+            if (layer_idx < layer_resident_counts.size()) {
+                ++layer_resident_counts[layer_idx];
+            }
 
             if (want_pin) {
                 s.pinned  = true;
@@ -943,8 +1078,12 @@ struct BeStrataPolicy {
          *   PROTECTED victims so stale old working sets (phase shift) and lower-value-density
          *   huge experts (GDSF) cleanly yield to proven hotter/higher-value-density experts! */
         const uint8_t cand_est = cms.estimate(key);
-        const int32_t prob_vic = peek_victim_in(BeStrataSegment::PROBATION);
-        const int32_t prot_vic = peek_victim_in(BeStrataSegment::PROTECTED);
+        const int32_t prob_vic = global_shared_pool
+            ? peek_victim_in(BeStrataSegment::PROBATION)
+            : find_partition_victim(layer_idx, BeStrataSegment::PROBATION);
+        const int32_t prot_vic = global_shared_pool
+            ? peek_victim_in(BeStrataSegment::PROTECTED)
+            : find_partition_victim(layer_idx, BeStrataSegment::PROTECTED);
         int32_t vic_idx = prob_vic;
         if (vic_idx == BE_STRATA_SLOT_MISS) {
             vic_idx = prot_vic;
@@ -995,6 +1134,13 @@ struct BeStrataPolicy {
         res.evicted_key    = vic.key;
         res.evicted_layer  = vic.layer_idx;
         res.evicted_expert = vic.expert_idx;
+
+        if (vic.layer_idx < layer_resident_counts.size() && layer_resident_counts[vic.layer_idx] > 0u) {
+            --layer_resident_counts[vic.layer_idx];
+        }
+        if (layer_idx < layer_resident_counts.size()) {
+            ++layer_resident_counts[layer_idx];
+        }
 
         if (vic.gdsf_score > clock_L) {
             clock_L = vic.gdsf_score;
@@ -1250,17 +1396,27 @@ struct BeStrataUringCtx {
     struct io_uring_cqe* cqes           = nullptr;
     void*                reg_buf        = nullptr;
     size_t               reg_buf_sz     = 0u;
+    void*                reg_hot_buf    = nullptr;
+    size_t               reg_hot_buf_sz = 0u;
     uint32_t             inflight_ops   = 0u;
     bool                 fixed_bufs     = false;
+    bool                 fixed_hot_buf  = false;
     bool                 retired        = false;
     int                  timeout_ms     = 15000;
 
-    bool init(uint32_t qdepth, void* external_staging_buf, size_t external_staging_sz) noexcept {
+    bool init(
+        uint32_t qdepth,
+        void*    external_staging_buf,
+        size_t   external_staging_sz,
+        void*    external_hot_buf = nullptr,
+        size_t   external_hot_sz  = 0u
+    ) noexcept {
         destroy();
-        retired      = false;
-        fixed_bufs   = false;
-        inflight_ops = 0u;
-        timeout_ms   = 15000;
+        retired       = false;
+        fixed_bufs    = false;
+        fixed_hot_buf = false;
+        inflight_ops  = 0u;
+        timeout_ms    = 15000;
         if (const char* env = getenv("BE_STRATA_TIMEOUT_MS")) {
             const int v = atoi(env);
             if (v > 0) timeout_ms = v;
@@ -1315,13 +1471,28 @@ struct BeStrataUringCtx {
         cq_mask  = reinterpret_cast<uint32_t*>(cb + p.cq_off.ring_mask);
         cqes     = reinterpret_cast<struct io_uring_cqe*>(cb + p.cq_off.cqes);
 
-        reg_buf    = external_staging_buf;
-        reg_buf_sz = external_staging_sz;
+        reg_buf        = external_staging_buf;
+        reg_buf_sz     = external_staging_sz;
+        reg_hot_buf    = external_hot_buf;
+        reg_hot_buf_sz = external_hot_sz;
         if (reg_buf && reg_buf_sz > 0u) {
-            struct iovec iov;
-            iov.iov_base = reg_buf;
-            iov.iov_len  = reg_buf_sz;
-            fixed_bufs = (::syscall(__NR_io_uring_register, fd, IORING_REGISTER_BUFFERS, &iov, 1u) == 0);
+            if (reg_hot_buf && reg_hot_buf_sz > 0u) {
+                struct iovec iovs[2];
+                iovs[0].iov_base = reg_buf;
+                iovs[0].iov_len  = reg_buf_sz;
+                iovs[1].iov_base = reg_hot_buf;
+                iovs[1].iov_len  = reg_hot_buf_sz;
+                if (::syscall(__NR_io_uring_register, fd, IORING_REGISTER_BUFFERS, iovs, 2u) == 0) {
+                    fixed_bufs    = true;
+                    fixed_hot_buf = true;
+                }
+            }
+            if (!fixed_bufs) {
+                struct iovec iov;
+                iov.iov_base = reg_buf;
+                iov.iov_len  = reg_buf_sz;
+                fixed_bufs = (::syscall(__NR_io_uring_register, fd, IORING_REGISTER_BUFFERS, &iov, 1u) == 0);
+            }
         }
         return true;
     }
@@ -1329,10 +1500,13 @@ struct BeStrataUringCtx {
     void destroy() noexcept {
         if (!retired && fd >= 0 && fixed_bufs) {
             (void)::syscall(__NR_io_uring_register, fd, IORING_UNREGISTER_BUFFERS, nullptr, 0u);
-            fixed_bufs = false;
+            fixed_bufs    = false;
+            fixed_hot_buf = false;
         }
-        reg_buf    = nullptr;
-        reg_buf_sz = 0u;
+        reg_buf        = nullptr;
+        reg_buf_sz     = 0u;
+        reg_hot_buf    = nullptr;
+        reg_hot_buf_sz = 0u;
         if (sqes) { ::munmap(sqes, sqes_sz); sqes = nullptr; }
         if (cq_ptr && cq_ptr != sq_ptr) { ::munmap(cq_ptr, cq_map_sz); }
         if (sq_ptr) { ::munmap(sq_ptr, sq_map_sz); }
@@ -1398,14 +1572,27 @@ struct BeStrataUringCtx {
         inflight_ops = 0u;
     }
 
-    bool buf_in_registered_slab(const void* ptr, size_t len) const noexcept {
-        if (!fixed_bufs || !reg_buf || !ptr) return false;
-        const uintptr_t base = reinterpret_cast<uintptr_t>(reg_buf);
+    bool find_registered_buf_index(const void* ptr, size_t len, uint16_t* out_idx) const noexcept {
+        if (!fixed_bufs || !ptr) return false;
         const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
-        return addr >= base && (addr - base) + len <= reg_buf_sz;
+        if (reg_buf && reg_buf_sz > 0u) {
+            const uintptr_t base = reinterpret_cast<uintptr_t>(reg_buf);
+            if (addr >= base && (addr - base) + len <= reg_buf_sz) {
+                if (out_idx) *out_idx = 0u;
+                return true;
+            }
+        }
+        if (fixed_hot_buf && reg_hot_buf && reg_hot_buf_sz > 0u) {
+            const uintptr_t base = reinterpret_cast<uintptr_t>(reg_hot_buf);
+            if (addr >= base && (addr - base) + len <= reg_hot_buf_sz) {
+                if (out_idx) *out_idx = 1u;
+                return true;
+            }
+        }
+        return false;
     }
 
-    bool submit_read_async(
+    bool queue_read_sqe(
         int file_fd, uint64_t file_off, uint32_t read_len, void* dst_buf, uint64_t user_tag
     ) noexcept {
         if (retired || fd < 0 || file_fd < 0 || !dst_buf || read_len == 0u) return false;
@@ -1418,29 +1605,43 @@ struct BeStrataUringCtx {
         const uint32_t idx  = tail & mask;
         struct io_uring_sqe& sqe = sqes[idx];
         memset(&sqe, 0, sizeof(sqe));
-        const bool use_fixed = buf_in_registered_slab(dst_buf, read_len);
+        uint16_t bidx = 0u;
+        const bool use_fixed = find_registered_buf_index(dst_buf, read_len, &bidx);
         sqe.opcode    = use_fixed ? IORING_OP_READ_FIXED : IORING_OP_READ;
         sqe.fd        = file_fd;
         sqe.off       = file_off;
         sqe.addr      = reinterpret_cast<uint64_t>(dst_buf);
         sqe.len       = read_len;
-        sqe.buf_index = 0u;
+        sqe.buf_index = bidx;
         sqe.user_data = user_tag;
         sq_array[idx] = idx;
         std::atomic_thread_fence(std::memory_order_release);
         *sq_tail = tail + 1u;
+        return true;
+    }
 
-        while (true) {
-            const long sr = ::syscall(__NR_io_uring_enter, fd, 1u, 0u, 0u, nullptr, 0);
+    bool submit_queued_sqes(uint32_t count) noexcept {
+        if (retired || fd < 0 || count == 0u) return count == 0u;
+        uint32_t remaining = count;
+        while (remaining > 0u) {
+            const long sr = ::syscall(__NR_io_uring_enter, fd, remaining, 0u, 0u, nullptr, 0);
             if (sr < 0 && errno == EINTR) continue;
             if (sr <= 0) {
-                cancel_and_retire(inflight_ops + 1u);
+                cancel_and_retire(inflight_ops + (count - remaining));
                 return false;
             }
-            break;
+            const uint32_t sub = static_cast<uint32_t>(sr);
+            inflight_ops += sub;
+            remaining = (sub >= remaining) ? 0u : (remaining - sub);
         }
-        ++inflight_ops;
         return true;
+    }
+
+    bool submit_read_async(
+        int file_fd, uint64_t file_off, uint32_t read_len, void* dst_buf, uint64_t user_tag
+    ) noexcept {
+        if (!queue_read_sqe(file_fd, file_off, read_len, dst_buf, user_tag)) return false;
+        return submit_queued_sqes(1u);
     }
 
     template <typename CompleteFn>
@@ -1518,9 +1719,14 @@ struct BeStrataStats {
     uint64_t current_vram_bytes    = 0u;
     uint64_t current_ram_bytes     = 0u;
     uint64_t current_staging_bytes = 0u;
-    uint32_t dio_align             = BE_STRATA_DEFAULT_DIO_ALIGN;
-    uint32_t uring_enabled         = 0u;
-    double   page_cache_delta_mb   = 0.0;
+    uint32_t dio_align                = BE_STRATA_DEFAULT_DIO_ALIGN;
+    uint32_t uring_enabled            = 0u;
+    double   page_cache_delta_mb      = 0.0;
+    uint64_t prefill_warmed_slots     = 0u;
+    uint64_t prefill_warm_uring_ops   = 0u;
+    uint64_t l2_direct_enqueued       = 0u;
+    uint64_t l2_coact_enqueued        = 0u;
+    uint32_t global_shared_pool       = 1u;
 
     double hit_rate() const noexcept {
         return lookups ? (static_cast<double>(hot_hits + ram_hits) / static_cast<double>(lookups)) : 0.0;
@@ -1542,6 +1748,14 @@ struct BeStrataLookaheadTarget {
     uint32_t layer_idx  = 0u;
     uint32_t expert_idx = 0u;
     float    confidence = 1.0f;
+};
+
+struct BeStrataPrefillWarmupResult {
+    uint32_t candidates_considered = 0u;
+    uint32_t warmed_slots          = 0u;
+    uint32_t already_resident      = 0u;
+    uint32_t uring_batched_reads   = 0u;
+    uint64_t bytes_loaded          = 0u;
 };
 
 using BeStrataDeviceSyncFn = void (*)(
@@ -1668,7 +1882,10 @@ struct BeStrataStore {
     std::mutex                       worker_mu;
     std::condition_variable          worker_cv;
     std::condition_variable          done_cv;
-    std::deque<uint32_t>             worker_queue;
+    std::vector<uint32_t>            worker_ring;
+    uint32_t                         wq_head              = 0u;
+    uint32_t                         wq_tail              = 0u;
+    uint32_t                         wq_count             = 0u;
     std::thread                      worker_thread;
     alignas(4096) uint8_t            worker_bounce[16384] = {};
 
@@ -1772,7 +1989,7 @@ struct BeStrataStore {
         if (worker_started) {
             std::unique_lock<std::mutex> lk(worker_mu);
             done_cv.wait(lk, [this]() {
-                if (!worker_queue.empty()) return false;
+                if (wq_count > 0u) return false;
                 for (const auto& st : staging_slots) {
                     if (st.state == StagingState::IN_FLIGHT_WORKER) return false;
                 }
@@ -1793,7 +2010,14 @@ struct BeStrataStore {
         }
         worker_started = false;
         worker_stop    = false;
-        worker_queue.clear();
+        wq_head = wq_tail = wq_count = 0u;
+    }
+
+    void worker_push_locked(uint32_t sidx) noexcept {
+        if (worker_ring.empty() || wq_count >= worker_ring.size()) return;
+        worker_ring[wq_tail] = sidx;
+        wq_tail = (wq_tail + 1u) % static_cast<uint32_t>(worker_ring.size());
+        ++wq_count;
     }
 
     void worker_loop() {
@@ -1801,10 +2025,11 @@ struct BeStrataStore {
             uint32_t sidx = 0u;
             {
                 std::unique_lock<std::mutex> lk(worker_mu);
-                worker_cv.wait(lk, [this]() { return worker_stop || !worker_queue.empty(); });
-                if (worker_stop && worker_queue.empty()) return;
-                sidx = worker_queue.front();
-                worker_queue.pop_front();
+                worker_cv.wait(lk, [this]() { return worker_stop || wq_count > 0u; });
+                if (worker_stop && wq_count == 0u) return;
+                sidx = worker_ring[wq_head];
+                wq_head = (wq_head + 1u) % static_cast<uint32_t>(worker_ring.size());
+                --wq_count;
             }
 
             StagingSlot& slot = staging_slots[sidx];
@@ -1931,8 +2156,12 @@ struct BeStrataStore {
         descriptors.assign(total_exp, BeStrataExpertDesc{});
         has_descriptor.assign(total_exp, 0u);
         lookahead_hints.assign(layers, std::vector<uint32_t>{});
+        for (uint32_t l = 0u; l < layers; ++l) {
+            lookahead_hints[l].reserve(experts_per_l);
+        }
 
-        evict_policy.init(layers, experts_per_l, plan.hot_slots, plan.protected_slots);
+        evict_policy.init(layers, experts_per_l, plan.hot_slots, plan.protected_slots, plan.global_shared_pool);
+        run_stats.global_shared_pool = evict_policy.global_shared_pool ? 1u : 0u;
 
         /* Allocate prefaulted zero-sync host slot table `[L * E]` initialized to -1. */
         h_slot_table = static_cast<int32_t*>(
@@ -1975,6 +2204,8 @@ struct BeStrataStore {
             run_stats.peak_staging_bytes    = stg_bytes;
         }
         staging_slots.assign(num_prefetch_slots, StagingSlot{});
+        worker_ring.assign(num_prefetch_slots + 1u, 0u);
+        wq_head = wq_tail = wq_count = 0u;
         return 0;
     }
 
@@ -2039,7 +2270,7 @@ struct BeStrataStore {
         if (!run_stats.uring_enabled && shards.back().direct_io && staging_pool_mem &&
             !be_strata_env_truthy("BE_STRATA_NO_URING")) {
             const uint32_t qd = std::max<uint32_t>(32u, num_prefetch_slots * 2u);
-            if (uring.init(qd, staging_pool_mem, staging_pool_mapped)) {
+            if (uring.init(qd, staging_pool_mem, staging_pool_mapped, hot_pool_mem, hot_pool_mapped)) {
                 run_stats.uring_enabled = 1u;
             }
         }
@@ -2114,6 +2345,301 @@ struct BeStrataStore {
         return loaded;
     }
 
+    /* MFlashKV Prefill Routing Warmup: ingests `[num_layers * experts_per_layer]` prefill expert
+     * selection histograms at the end of prefill to immediately warm the hottest `(layer, expert)`
+     * slots in the shared VRAM pool via batched `IORING_OP_READ_FIXED` before decode token 0! */
+    BeStrataPrefillWarmupResult warm_from_prefill_histogram(
+        const uint32_t* histogram_counts,
+        size_t          histogram_len,
+        uint32_t        max_slots_to_warm = 0u
+    ) {
+        BeStrataPrefillWarmupResult res{};
+        if (!histogram_counts || histogram_len == 0u || !h_slot_table || !hot_pool_mem) return res;
+        drain_worker_and_uring();
+
+        const size_t total_exp = static_cast<size_t>(num_layers) * experts_per_layer;
+        const size_t lim = std::min(histogram_len, total_exp);
+
+        struct HistCand {
+            uint32_t count;
+            double   density;
+            uint32_t layer;
+            uint32_t expert;
+        };
+        std::vector<HistCand> cands;
+        cands.reserve(std::min<size_t>(lim, static_cast<size_t>(budget_plan.hot_slots) * 4u + 32u));
+        for (size_t flat = 0u; flat < lim; ++flat) {
+            const uint32_t cnt = histogram_counts[flat];
+            if (cnt == 0u || !has_descriptor[flat]) continue;
+            const BeStrataExpertDesc& d = descriptors[flat];
+            const double size_kb = std::max(static_cast<double>(d.total_bytes) / 1024.0, 1.0);
+            cands.push_back(HistCand{
+                cnt,
+                d.effective_load_cost_us() / size_kb,
+                d.layer_idx,
+                d.expert_idx
+            });
+        }
+        res.candidates_considered = static_cast<uint32_t>(cands.size());
+        if (cands.empty()) return res;
+
+        std::sort(cands.begin(), cands.end(), [](const HistCand& a, const HistCand& b) {
+            if (a.count != b.count) return a.count > b.count;
+            if (a.density != b.density) return a.density > b.density;
+            if (a.layer != b.layer) return a.layer < b.layer;
+            return a.expert < b.expert;
+        });
+
+        const uint32_t unpinned_cap = (budget_plan.hot_slots > evict_policy.pinned_count)
+            ? (budget_plan.hot_slots - evict_policy.pinned_count)
+            : 0u;
+        const uint32_t warm_cap = (max_slots_to_warm > 0u)
+            ? std::min(max_slots_to_warm, unpinned_cap)
+            : unpinned_cap;
+        if (warm_cap == 0u) return res;
+
+        std::vector<uint32_t> layer_budget;
+        if (!evict_policy.global_shared_pool) {
+            layer_budget.resize(num_layers, 0u);
+            for (uint32_t l = 0u; l < num_layers; ++l) {
+                uint32_t pinned_l = 0u;
+                for (uint32_t e = 0u; e < experts_per_layer; ++e) {
+                    if (evict_policy.is_pinned(l, e)) ++pinned_l;
+                }
+                const uint32_t part_cap = evict_policy.layer_partition_capacity(l);
+                layer_budget[l] = (part_cap > pinned_l) ? (part_cap - pinned_l) : 0u;
+            }
+        }
+
+        /* Select top candidates respecting global shared pool or per-layer rigid budget. */
+        std::vector<HistCand> selected;
+        selected.reserve(warm_cap);
+        for (const auto& c : cands) {
+            if (selected.size() >= warm_cap) break;
+            if (evict_policy.is_pinned(c.layer, c.expert)) continue;
+            if (!evict_policy.global_shared_pool) {
+                if (layer_budget[c.layer] == 0u) continue;
+                --layer_budget[c.layer];
+            }
+            selected.push_back(c);
+        }
+
+        BatchLeaseGuard lease(&evict_policy, &ram_meta);
+        /* Lock already-resident selected experts first so later warmup admissions never evict them. */
+        for (const auto& c : selected) {
+            const int32_t cur = h_slot_table[flat_index(c.layer, c.expert)];
+            if (cur >= 0) {
+                lease.lock_hot(cur);
+            }
+        }
+
+        struct WarmJob {
+            uint32_t layer;
+            uint32_t expert;
+            uint32_t hot_slot;
+            uint32_t count;
+            uint64_t head_pad;
+            uint64_t expected_len;
+            bool     io_done;
+            bool     io_ok;
+        };
+        std::vector<WarmJob> jobs;
+        jobs.reserve(selected.size());
+
+        for (const auto& c : selected) {
+            const size_t flat = flat_index(c.layer, c.expert);
+            const uint64_t key = be_strata_make_key(c.layer, c.expert);
+            const int32_t cur = h_slot_table[flat];
+            if (cur >= 0) {
+                /* Already resident: refresh recency & CMS credit so it stays hot for decode token 0. */
+                (void)evict_policy.record_hit(static_cast<uint32_t>(cur), false, nullptr);
+                ++res.already_resident;
+                continue;
+            }
+            /* Seed W-TinyLFU CMS sketch proportionally to prefill histogram popularity (capped at 3). */
+            const uint32_t seed_inc = (c.count >= 4u) ? 2u : ((c.count >= 2u) ? 1u : 0u);
+            for (uint32_t s = 0u; s < seed_inc; ++s) {
+                (void)evict_policy.cms.increment(key);
+            }
+            const BeStrataExpertDesc& desc = descriptors[flat];
+            const BeStrataAdmitResult adm = evict_policy.decide_admission(
+                c.layer, c.expert, desc.total_bytes, desc.effective_load_cost_us(), false, true
+            );
+            if (!adm.admitted || adm.slot_idx < 0) continue;
+            if (adm.evicted) handle_evicted_from_hot(adm);
+            lease.lock_hot(adm.slot_idx);
+            jobs.push_back(WarmJob{
+                c.layer, c.expert, static_cast<uint32_t>(adm.slot_idx), c.count,
+                0u, desc.total_bytes, false, false
+            });
+        }
+
+        if (jobs.empty()) {
+            refresh_page_cache_delta();
+            return res;
+        }
+
+        /* Fast-path batched IORING_OP_READ_FIXED across all eligible single-extent warmup jobs! */
+#if defined(BE_STRATA_HAS_RAW_URING)
+        if (run_stats.uring_enabled && !uring.retired && uring.fd >= 0) {
+            const uint32_t max_wave = uring.fixed_hot_buf
+                ? std::max<uint32_t>(1u, uring.sq_entries / 2u)
+                : num_prefetch_slots;
+            if (!uring.fixed_hot_buf && max_wave > 0u) {
+                std::lock_guard<std::mutex> lk(worker_mu);
+                for (auto& st : staging_slots) st.state = StagingState::FREE;
+            }
+            size_t ji = 0u;
+            while (max_wave > 0u && ji < jobs.size() && run_stats.uring_enabled && !uring.retired) {
+                std::vector<size_t> wave_jobs;
+                std::vector<uint32_t> wave_stg;
+                wave_jobs.reserve(max_wave);
+                wave_stg.reserve(max_wave);
+                uint32_t queued = 0u;
+                while (ji < jobs.size() && queued < max_wave) {
+                    WarmJob& job = jobs[ji];
+                    const BeStrataExpertDesc& desc = descriptors[flat_index(job.layer, job.expert)];
+                    if (desc.extent_count == 1u) {
+                        const BeStrataDiskExtent& ext = desc.extents[0];
+                        if (ext.file_idx < shards.size() && shards[ext.file_idx].direct_io) {
+                            const BeStrataShardFile& sh = shards[ext.file_idx];
+                            const uint64_t align = (sh.dio_align >= 512u) ? sh.dio_align : 512ULL;
+                            const uint64_t mask  = align - 1ULL;
+                            const uint64_t a_off = ext.file_offset & ~mask;
+                            const uint64_t pad   = ext.file_offset - a_off;
+                            const uint64_t a_end = (ext.file_offset + ext.byte_length + mask) & ~mask;
+                            const uint64_t a_len = a_end - a_off;
+                            if (a_len <= budget_plan.slot_stride_bytes) {
+                                void* dst_buf = uring.fixed_hot_buf
+                                    ? static_cast<void*>(hot_slot_ptr_mut(job.hot_slot))
+                                    : static_cast<void*>(staging_slot_ptr_mut(queued));
+                                if (dst_buf && uring.queue_read_sqe(
+                                        sh.fd, a_off, static_cast<uint32_t>(a_len),
+                                        dst_buf, static_cast<uint64_t>(wave_jobs.size()))) {
+                                    job.head_pad     = pad;
+                                    job.expected_len = ext.byte_length;
+                                    wave_jobs.push_back(ji);
+                                    wave_stg.push_back(queued);
+                                    ++queued;
+                                }
+                            }
+                        }
+                    }
+                    ++ji;
+                }
+                if (queued == 0u) break;
+                if (!uring.submit_queued_sqes(queued)) {
+                    run_stats.uring_enabled = 0u;
+                    break;
+                }
+                run_stats.uring_batches++;
+                run_stats.prefill_warm_uring_ops += queued;
+                uint32_t reaped = 0u;
+                while (reaped < queued) {
+                    const bool ok = uring.reap_completions(true, [&](uint64_t tag, int32_t cres) {
+                        ++reaped;
+                        if (tag >= wave_jobs.size()) return;
+                        WarmJob& job = jobs[wave_jobs[static_cast<size_t>(tag)]];
+                        job.io_done = true;
+                        if (cres > 0 && static_cast<uint64_t>(cres) >= job.head_pad + job.expected_len) {
+                            uint8_t* hot_dst = hot_slot_ptr_mut(job.hot_slot);
+                            if (uring.fixed_hot_buf) {
+                                if (job.head_pad > 0u) {
+                                    memmove(hot_dst, hot_dst + job.head_pad,
+                                            static_cast<size_t>(job.expected_len));
+                                }
+                            } else {
+                                const uint8_t* stg = staging_slot_ptr_mut(wave_stg[static_cast<size_t>(tag)]);
+                                memcpy(hot_dst, stg + job.head_pad, static_cast<size_t>(job.expected_len));
+                            }
+                            job.io_ok = true;
+                            run_stats.ssd_reads_issued++;
+                            run_stats.ssd_bytes_read += static_cast<uint64_t>(cres);
+                            res.uring_batched_reads++;
+                        }
+                    });
+                    if (!ok) {
+                        run_stats.uring_enabled = 0u;
+                        break;
+                    }
+                }
+            }
+        }
+#endif
+
+        /* Fallback aligned Direct-I/O pread for multi-extent, macOS, or non-uring jobs. */
+        for (auto& job : jobs) {
+            const BeStrataExpertDesc& desc = descriptors[flat_index(job.layer, job.expert)];
+            if (!job.io_done) {
+                uint8_t* dst = hot_slot_ptr_mut(job.hot_slot);
+                job.io_ok   = read_expert_demand(desc, dst);
+                job.io_done = true;
+            }
+            if (job.io_ok) {
+                update_slot_table(job.layer, job.expert, static_cast<int32_t>(job.hot_slot));
+                /* Promote warmed hot experts into PROTECTED so decode token 0 starts warm. */
+                if (job.count >= 2u) {
+                    (void)evict_policy.record_hit(job.hot_slot, false, nullptr);
+                }
+                run_stats.admissions++;
+                res.warmed_slots++;
+                res.bytes_loaded += desc.total_bytes;
+            }
+        }
+
+        run_stats.prefill_warmed_slots += res.warmed_slots;
+        run_stats.cms_halvings = evict_policy.cms.halvings;
+        refresh_page_cache_delta();
+        return res;
+    }
+
+    /* Multi-request B=1..128 batched materialization sharing the unified global VRAM hot pool.
+     * Coalesces duplicate experts across concurrent requests and holds a single active lease. */
+    int materialize_batched_requests(
+        uint32_t        layer_idx,
+        const uint32_t* req_expert_ids, /* [batch_size * top_k] */
+        uint32_t        batch_size,
+        uint32_t        top_k,
+        int32_t*        out_slots,      /* [batch_size * top_k], optional */
+        const uint8_t** out_ptrs        /* [batch_size * top_k], optional */
+    ) {
+        if (!req_expert_ids || batch_size == 0u || top_k == 0u || layer_idx >= num_layers) return -1;
+        return materialize_batch(layer_idx, req_expert_ids, batch_size * top_k, out_slots, out_ptrs);
+    }
+
+    bool has_inflight_prefetch_for_layer(uint32_t layer_idx) {
+        std::lock_guard<std::mutex> lk(worker_mu);
+        for (const auto& st : staging_slots) {
+            if ((st.state == StagingState::IN_FLIGHT_WORKER ||
+                 st.state == StagingState::IN_FLIGHT_URING) &&
+                st.layer_idx == layer_idx) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    uint32_t count_staged_for_layer(uint32_t layer_idx) {
+        std::lock_guard<std::mutex> lk(worker_mu);
+        uint32_t cnt = 0u;
+        for (const auto& st : staging_slots) {
+            if (st.state != StagingState::FREE &&
+                st.state != StagingState::TRANSIENT_IN_USE &&
+                st.layer_idx == layer_idx) {
+                ++cnt;
+            }
+        }
+        return cnt;
+    }
+
+    uint32_t layer_resident_count(uint32_t layer_idx) const noexcept {
+        return evict_policy.layer_resident_count(layer_idx);
+    }
+
+    bool is_global_shared_pool() const noexcept {
+        return evict_policy.global_shared_pool;
+    }
+
     /* O(K) lock-free batch residency lookup against `h_slot_table[layer * E + expert]`.
      * Writes slot_idx (>= 0) or -1 into `out_slots[i]` (if non-null).
      * Writes missed expert IDs into `out_misses` (if non-null). Returns miss count. */
@@ -2168,7 +2694,8 @@ struct BeStrataStore {
     }
 
     /* Enqueue non-blocking lookahead prefetch reads for target_layer's predicted top-K experts.
-     * Filters out experts already resident in VRAM (`h_slot_table >= 0`) or already staged. */
+     * Filters out experts already resident in VRAM (`h_slot_table >= 0`) or already staged,
+     * batching all eligible Linux `io_uring` IORING_OP_READ_FIXED SQEs into a single enter syscall! */
     uint32_t enqueue_lookahead(
         uint32_t        target_layer,
         const uint32_t* predicted_experts,
@@ -2178,15 +2705,46 @@ struct BeStrataStore {
             return 0u;
         }
         if (target_layer < lookahead_hints.size()) {
-            lookahead_hints[target_layer].assign(predicted_experts, predicted_experts + count);
+            auto& hints = lookahead_hints[target_layer];
+            hints.clear();
+            const uint32_t lim = std::min<uint32_t>(count, static_cast<uint32_t>(hints.capacity()));
+            for (uint32_t i = 0u; i < lim; ++i) hints.push_back(predicted_experts[i]);
         }
-        uint32_t enqueued = 0u;
-        for (uint32_t i = 0u; i < count; ++i) {
-            if (enqueue_single_prefetch(target_layer, predicted_experts[i])) {
-                ++enqueued;
-            }
+        return enqueue_batch_internal(target_layer, predicted_experts, count, nullptr, nullptr);
+    }
+
+    /* Enqueue deterministic L+2 dual-stage lookahead batch (first `direct_count` from direct L+2
+     * projection, next `coact_count` from online co-activation table) with zero heap allocations! */
+    uint32_t enqueue_lookahead_l2_batch(
+        uint32_t        target_layer,
+        const uint32_t* expert_ids,
+        uint32_t        direct_count,
+        uint32_t        coact_count,
+        uint32_t*       out_direct_enq = nullptr,
+        uint32_t*       out_coact_enq  = nullptr
+    ) {
+        if (out_direct_enq) *out_direct_enq = 0u;
+        if (out_coact_enq)  *out_coact_enq  = 0u;
+        const uint32_t total = direct_count + coact_count;
+        if (!expert_ids || total == 0u || target_layer >= num_layers || num_prefetch_slots == 0u) {
+            return 0u;
         }
-        return enqueued;
+        if (target_layer < lookahead_hints.size()) {
+            auto& hints = lookahead_hints[target_layer];
+            hints.clear();
+            const uint32_t lim = std::min<uint32_t>(total, static_cast<uint32_t>(hints.capacity()));
+            for (uint32_t i = 0u; i < lim; ++i) hints.push_back(expert_ids[i]);
+        }
+        uint32_t d_enq = 0u;
+        uint32_t c_enq = 0u;
+        const uint32_t tot = enqueue_batch_internal(
+            target_layer, expert_ids, total, &d_enq, &c_enq, direct_count
+        );
+        run_stats.l2_direct_enqueued += d_enq;
+        run_stats.l2_coact_enqueued  += c_enq;
+        if (out_direct_enq) *out_direct_enq = d_enq;
+        if (out_coact_enq)  *out_coact_enq  = c_enq;
+        return tot;
     }
 
     uint32_t enqueue_lookahead_window(const BeStrataLookaheadTarget* targets, uint32_t count) {
@@ -2338,7 +2896,7 @@ struct BeStrataStore {
              * are never evicted). When promote_into_hot is false (from materialize_batch),
              * scan-rejected prefetches stay READY_PREFETCH in staging for 0-I/O transient use. */
             const bool allow_force = promote_into_hot ||
-                                     (!evict_policy.free_slots.empty()) ||
+                                     evict_policy.has_free_slot_for(st.layer_idx) ||
                                      evict_policy.is_pinned(st.layer_idx, st.expert_idx);
             const BeStrataAdmitResult adm = evict_policy.decide_admission(
                 st.layer_idx, st.expert_idx, st.desc.total_bytes,
@@ -2665,7 +3223,17 @@ private:
                 return static_cast<int32_t>(s);
             }
         }
-        /* 2. Reclaim stale READY_PREFETCH slot belonging to another layer. */
+        /* 2. Prefer reclaiming stale past-layer READY_PREFETCH slot (`layer_idx < preserve_layer`)
+         *    so L+2 lookahead never clobbers L+1 prefetches about to execute! */
+        for (uint32_t s = 0u; s < num_prefetch_slots; ++s) {
+            if (staging_slots[s].state == StagingState::READY_PREFETCH &&
+                staging_slots[s].layer_idx < preserve_layer) {
+                staging_slots[s].state = StagingState::FREE;
+                run_stats.prefetch_dropped++;
+                return static_cast<int32_t>(s);
+            }
+        }
+        /* 3. Last resort: reclaim READY_PREFETCH slot belonging to another layer. */
         for (uint32_t s = 0u; s < num_prefetch_slots; ++s) {
             if (staging_slots[s].state == StagingState::READY_PREFETCH &&
                 staging_slots[s].layer_idx != preserve_layer) {
@@ -2689,98 +3257,166 @@ private:
         return ok;
     }
 
-    bool enqueue_single_prefetch(uint32_t target_layer, uint32_t expert_idx) {
-        if (!valid_coords(target_layer, expert_idx)) return false;
-        const size_t flat = flat_index(target_layer, expert_idx);
-        if (!has_descriptor[flat]) return false;
-        /* Filter out already VRAM-resident experts. */
-        if (h_slot_table[flat] >= 0) return false;
+    uint32_t enqueue_batch_internal(
+        uint32_t        target_layer,
+        const uint32_t* expert_ids,
+        uint32_t        count,
+        uint32_t*       out_direct_enq = nullptr,
+        uint32_t*       out_coact_enq  = nullptr,
+        uint32_t        direct_split   = UINT32_MAX
+    ) {
+        uint32_t enqueued = 0u;
+        uint32_t d_enq = 0u;
+        uint32_t c_enq = 0u;
+#if defined(BE_STRATA_HAS_RAW_URING)
+        uint32_t uring_queued = 0u;
+        uint32_t uring_slots[64];
+        uint32_t uring_is_direct[64];
+#endif
+        for (uint32_t i = 0u; i < count; ++i) {
+            const uint32_t expert_idx = expert_ids[i];
+            const bool is_dir = (i < direct_split);
+            if (!valid_coords(target_layer, expert_idx)) continue;
+            const size_t flat = flat_index(target_layer, expert_idx);
+            if (!has_descriptor[flat]) continue;
+            if (h_slot_table[flat] >= 0) continue;
 
-        /* Filter out experts already queued or ready in staging, and reserve a free slot atomically. */
-        int32_t sidx = -1;
-        {
-            std::lock_guard<std::mutex> lk(worker_mu);
-            for (const auto& st : staging_slots) {
-                if (st.state != StagingState::FREE &&
-                    st.layer_idx == target_layer && st.expert_idx == expert_idx) {
-                    return false;
+            int32_t sidx = -1;
+            {
+                std::lock_guard<std::mutex> lk(worker_mu);
+                bool already_staged = false;
+                for (const auto& st : staging_slots) {
+                    if (st.state != StagingState::FREE &&
+                        st.layer_idx == target_layer && st.expert_idx == expert_idx) {
+                        already_staged = true;
+                        break;
+                    }
                 }
+                if (already_staged) continue;
+                sidx = alloc_free_staging_slot_locked(target_layer);
             }
-            sidx = alloc_free_staging_slot_locked(target_layer);
-        }
-        if (sidx < 0) return false;
+            if (sidx < 0) continue;
 
-        const BeStrataExpertDesc& desc = descriptors[flat];
-        StagingSlot& st = staging_slots[static_cast<size_t>(sidx)];
-        st.layer_idx    = target_layer;
-        st.expert_idx   = expert_idx;
-        st.desc         = desc;
-        st.reads_issued = 0u;
-        st.bytes_read   = 0u;
-        st.io_ok        = false;
+            const BeStrataExpertDesc& desc = descriptors[flat];
+            StagingSlot& st = staging_slots[static_cast<size_t>(sidx)];
+            st.layer_idx    = target_layer;
+            st.expert_idx   = expert_idx;
+            st.desc         = desc;
+            st.reads_issued = 0u;
+            st.bytes_read   = 0u;
+            st.io_ok        = false;
 
 #if defined(BE_STRATA_HAS_RAW_URING)
-        /* Fast-path raw Linux io_uring IORING_OP_READ_FIXED for single-extent aligned fits! */
-        if (run_stats.uring_enabled && !uring.retired && uring.fd >= 0 && desc.extent_count == 1u) {
-            const BeStrataDiskExtent& ext = desc.extents[0];
-            if (ext.file_idx < shards.size() && shards[ext.file_idx].direct_io) {
-                const BeStrataShardFile& sh = shards[ext.file_idx];
-                const uint64_t align = (sh.dio_align >= 512u) ? sh.dio_align : 512ULL;
-                const uint64_t mask  = align - 1ULL;
-                const uint64_t a_off = ext.file_offset & ~mask;
-                const uint64_t pad   = ext.file_offset - a_off;
-                const uint64_t a_end = (ext.file_offset + ext.byte_length + mask) & ~mask;
-                const uint64_t a_len = a_end - a_off;
-                if (a_len <= budget_plan.slot_stride_bytes) {
-                    st.head_pad     = pad;
-                    st.expected_len = ext.byte_length;
-                    st.state        = StagingState::IN_FLIGHT_URING;
-                    if (uring.submit_read_async(
-                            sh.fd, a_off, static_cast<uint32_t>(a_len),
-                            staging_slot_ptr_mut(static_cast<uint32_t>(sidx)),
-                            static_cast<uint64_t>(sidx))) {
-                        run_stats.uring_batches++;
-                        run_stats.prefetch_enqueued++;
-                        return true;
+            if (run_stats.uring_enabled && !uring.retired && uring.fd >= 0 &&
+                desc.extent_count == 1u && uring_queued < 64u) {
+                const BeStrataDiskExtent& ext = desc.extents[0];
+                if (ext.file_idx < shards.size() && shards[ext.file_idx].direct_io) {
+                    const BeStrataShardFile& sh = shards[ext.file_idx];
+                    const uint64_t align = (sh.dio_align >= 512u) ? sh.dio_align : 512ULL;
+                    const uint64_t mask  = align - 1ULL;
+                    const uint64_t a_off = ext.file_offset & ~mask;
+                    const uint64_t pad   = ext.file_offset - a_off;
+                    const uint64_t a_end = (ext.file_offset + ext.byte_length + mask) & ~mask;
+                    const uint64_t a_len = a_end - a_off;
+                    if (a_len <= budget_plan.slot_stride_bytes) {
+                        st.head_pad     = pad;
+                        st.expected_len = ext.byte_length;
+                        st.state        = StagingState::IN_FLIGHT_URING;
+                        if (uring.queue_read_sqe(
+                                sh.fd, a_off, static_cast<uint32_t>(a_len),
+                                staging_slot_ptr_mut(static_cast<uint32_t>(sidx)),
+                                static_cast<uint64_t>(sidx))) {
+                            uring_slots[uring_queued]     = static_cast<uint32_t>(sidx);
+                            uring_is_direct[uring_queued] = is_dir ? 1u : 0u;
+                            ++uring_queued;
+                            continue;
+                        }
+                        st.state = StagingState::FREE;
                     }
-                    run_stats.uring_enabled = 0u;
-                    st.state = StagingState::FREE;
+                }
+            }
+#endif
+            if (async_worker_enabled) {
+                start_worker_if_needed();
+                {
+                    std::lock_guard<std::mutex> lk(worker_mu);
+                    st.state = StagingState::IN_FLIGHT_WORKER;
+                    worker_push_locked(static_cast<uint32_t>(sidx));
+                }
+                worker_cv.notify_one();
+                run_stats.prefetch_enqueued++;
+                ++enqueued;
+                if (is_dir) ++d_enq; else ++c_enq;
+                continue;
+            }
+
+            uint64_t reads = 0u;
+            uint64_t bytes = 0u;
+            st.io_ok = be_strata_read_expert_pread(
+                shards, desc, staging_slot_ptr_mut(static_cast<uint32_t>(sidx)),
+                budget_plan.slot_stride_bytes, demand_bounce_ptr(), demand_bounce_cap(), &reads, &bytes
+            );
+            st.reads_issued = reads;
+            st.bytes_read   = bytes;
+            st.state        = StagingState::READY_PREFETCH;
+            run_stats.prefetch_enqueued++;
+            ++enqueued;
+            if (is_dir) ++d_enq; else ++c_enq;
+        }
+
+#if defined(BE_STRATA_HAS_RAW_URING)
+        if (uring_queued > 0u) {
+            if (uring.submit_queued_sqes(uring_queued)) {
+                run_stats.uring_batches++;
+                run_stats.prefetch_enqueued += uring_queued;
+                enqueued += uring_queued;
+                for (uint32_t k = 0u; k < uring_queued; ++k) {
+                    if (uring_is_direct[k]) ++d_enq; else ++c_enq;
+                }
+            } else {
+                run_stats.uring_enabled = 0u;
+                for (uint32_t k = 0u; k < uring_queued; ++k) {
+                    const uint32_t sidx = uring_slots[k];
+                    StagingSlot& st = staging_slots[sidx];
+                    if (async_worker_enabled) {
+                        start_worker_if_needed();
+                        {
+                            std::lock_guard<std::mutex> lk(worker_mu);
+                            st.state = StagingState::IN_FLIGHT_WORKER;
+                            worker_push_locked(sidx);
+                        }
+                        worker_cv.notify_one();
+                        run_stats.prefetch_enqueued++;
+                        ++enqueued;
+                        if (uring_is_direct[k]) ++d_enq; else ++c_enq;
+                    } else {
+                        st.state = StagingState::FREE;
+                    }
                 }
             }
         }
 #endif
+        if (out_direct_enq) *out_direct_enq = d_enq;
+        if (out_coact_enq)  *out_coact_enq  = c_enq;
+        return enqueued;
+    }
 
-        /* Async pread worker fallback (macOS / multi-extent / tmpfs). */
-        if (async_worker_enabled) {
-            start_worker_if_needed();
-            {
-                std::lock_guard<std::mutex> lk(worker_mu);
-                st.state = StagingState::IN_FLIGHT_WORKER;
-                worker_queue.push_back(static_cast<uint32_t>(sidx));
-            }
-            worker_cv.notify_one();
-            run_stats.prefetch_enqueued++;
-            return true;
-        }
-
-        /* Synchronous fallback if async worker explicitly disabled. */
-        uint64_t reads = 0u;
-        uint64_t bytes = 0u;
-        st.io_ok = be_strata_read_expert_pread(
-            shards, desc, staging_slot_ptr_mut(static_cast<uint32_t>(sidx)),
-            budget_plan.slot_stride_bytes, demand_bounce_ptr(), demand_bounce_cap(), &reads, &bytes
-        );
-        st.reads_issued = reads;
-        st.bytes_read   = bytes;
-        st.state        = StagingState::READY_PREFETCH;
-        run_stats.prefetch_enqueued++;
-        return true;
+    bool enqueue_single_prefetch(uint32_t target_layer, uint32_t expert_idx) {
+        return enqueue_batch_internal(target_layer, &expert_idx, 1u) > 0u;
     }
 };
 
 /* ============================================================================
- * 6. `BeStrataLookaheadRouter` — Predicted + Markov Transition Prefetch Coordinator
+ * 6. `BeStrataLookaheadRouter` — Deterministic L+2 Dual-Stage & Markov Prefetch
  * ============================================================================ */
+
+struct BeStrataL2SubmitResult {
+    uint32_t target_layer    = 0u;
+    uint32_t direct_enqueued = 0u;
+    uint32_t coact_enqueued  = 0u;
+    uint32_t total_enqueued  = 0u;
+    uint32_t overlap_layers  = 2u; /* 2x compute-overlap window: L -> L+2 */
+};
 
 struct BeStrataLookaheadRouter {
     static constexpr uint32_t MAX_TRACKED_NEXT = 8u;
@@ -2791,13 +3427,53 @@ struct BeStrataLookaheadRouter {
         uint8_t  used                          = 0u;
     };
 
-    BeStrataStore*             store             = nullptr;
-    uint32_t                   num_layers        = 0u;
-    uint32_t                   experts_per_layer = 0u;
-    uint32_t                   window_depth      = 2u;
-    std::vector<TransitionRow> transitions;      /* [(L - 1) * E] */
-    std::vector<uint32_t>      prev_layer_ids;
-    uint32_t                   prev_layer_idx    = UINT32_MAX;
+    BeStrataStore*             store                  = nullptr;
+    uint32_t                   num_layers             = 0u;
+    uint32_t                   experts_per_layer      = 0u;
+    uint32_t                   window_depth           = 2u;
+    std::vector<TransitionRow> transitions;           /* L -> L+1: [(L - 1) * E] */
+    std::vector<TransitionRow> transitions_l2;        /* L -> L+2: [(L - 2) * E] */
+    std::vector<uint32_t>      prev_layer_ids;        /* pre-reserved [E], 0 runtime allocs */
+    std::vector<uint32_t>      prev2_layer_ids;       /* pre-reserved [E], 0 runtime allocs */
+    uint32_t                   prev_layer_idx         = UINT32_MAX;
+    uint32_t                   prev2_layer_idx        = UINT32_MAX;
+
+    /* Pre-allocated zero-heap-alloc scratch buffers for online co-activation prediction. */
+    std::vector<uint32_t>      scratch_scores;
+    std::vector<uint32_t>      scratch_touched;
+    std::vector<std::pair<uint32_t, uint32_t>> scratch_ranked;
+    std::vector<uint32_t>      scratch_pred;
+    std::vector<uint8_t>       scratch_seen;
+
+    uint64_t                   l2_transitions_trained = 0u;
+    uint64_t                   l2_submits             = 0u;
+    uint64_t                   l2_direct_enqueued     = 0u;
+    uint64_t                   l2_coact_enqueued      = 0u;
+
+    static inline void update_transition_row(TransitionRow& row, uint32_t dst_e) noexcept {
+        for (uint8_t k = 0u; k < row.used; ++k) {
+            if (row.next_expert[k] == dst_e) {
+                if (row.counts[k] < UINT16_MAX) ++row.counts[k];
+                return;
+            }
+        }
+        if (row.used < MAX_TRACKED_NEXT) {
+            row.next_expert[row.used] = dst_e;
+            row.counts[row.used]      = 1u;
+            ++row.used;
+        } else {
+            uint8_t min_k = 0u;
+            for (uint8_t k = 1u; k < MAX_TRACKED_NEXT; ++k) {
+                if (row.counts[k] < row.counts[min_k]) min_k = k;
+            }
+            if (row.counts[min_k] <= 1u) {
+                row.next_expert[min_k] = dst_e;
+                row.counts[min_k]      = 1u;
+            } else {
+                --row.counts[min_k];
+            }
+        }
+    }
 
     void init(
         BeStrataStore* target_store,
@@ -2805,62 +3481,252 @@ struct BeStrataLookaheadRouter {
         uint32_t       experts_per_l,
         uint32_t       lookahead_window = 2u
     ) {
-        store             = target_store;
-        num_layers        = layers;
-        experts_per_layer = experts_per_l;
-        window_depth      = (lookahead_window > 0u) ? lookahead_window : 1u;
-        prev_layer_idx    = UINT32_MAX;
+        store                  = target_store;
+        num_layers             = layers;
+        experts_per_layer      = experts_per_l;
+        window_depth           = (lookahead_window > 0u) ? lookahead_window : 1u;
+        prev_layer_idx         = UINT32_MAX;
+        prev2_layer_idx        = UINT32_MAX;
+        l2_transitions_trained = 0u;
+        l2_submits             = 0u;
+        l2_direct_enqueued     = 0u;
+        l2_coact_enqueued      = 0u;
+
         prev_layer_ids.clear();
-        const size_t rows = (layers > 1u) ? static_cast<size_t>(layers - 1u) * experts_per_l : 0u;
-        transitions.assign(rows, TransitionRow{});
+        prev_layer_ids.reserve(experts_per_l);
+        prev2_layer_ids.clear();
+        prev2_layer_ids.reserve(experts_per_l);
+
+        const size_t rows_l1 = (layers > 1u) ? static_cast<size_t>(layers - 1u) * experts_per_l : 0u;
+        const size_t rows_l2 = (layers > 2u) ? static_cast<size_t>(layers - 2u) * experts_per_l : 0u;
+        transitions.assign(rows_l1, TransitionRow{});
+        transitions_l2.assign(rows_l2, TransitionRow{});
+
+        scratch_scores.assign(experts_per_l, 0u);
+        scratch_touched.clear();
+        scratch_touched.reserve(experts_per_l);
+        scratch_ranked.clear();
+        scratch_ranked.reserve(experts_per_l);
+        scratch_pred.clear();
+        scratch_pred.reserve(experts_per_l);
+        scratch_seen.assign(experts_per_l, 0u);
     }
 
     void reset_sequence() noexcept {
-        prev_layer_idx = UINT32_MAX;
+        prev_layer_idx  = UINT32_MAX;
+        prev2_layer_idx = UINT32_MAX;
         prev_layer_ids.clear();
+        prev2_layer_ids.clear();
     }
 
-    /* Record layer routing so Markov predictor learns `L -> L+1` co-activation transitions. */
-    void observe_routing(uint32_t layer_idx, const uint32_t* expert_ids, uint32_t count) {
+    /* Direct online training of `(src_layer, e_L) -> (src_layer + 2, e_{L+2})` with 0 heap allocs. */
+    void observe_l2_transition(
+        uint32_t        src_layer,
+        const uint32_t* src_experts,
+        uint32_t        src_count,
+        const uint32_t* dst_l2_experts,
+        uint32_t        dst_l2_count
+    ) noexcept {
+        if (!src_experts || !dst_l2_experts || src_count == 0u || dst_l2_count == 0u) return;
+        if (src_layer + 2u >= num_layers) return;
+        const size_t row_base = static_cast<size_t>(src_layer) * experts_per_layer;
+        for (uint32_t i = 0u; i < src_count; ++i) {
+            const uint32_t src_e = src_experts[i];
+            if (src_e >= experts_per_layer) continue;
+            TransitionRow& row = transitions_l2[row_base + src_e];
+            for (uint32_t j = 0u; j < dst_l2_count; ++j) {
+                const uint32_t dst_e = dst_l2_experts[j];
+                if (dst_e >= experts_per_layer) continue;
+                update_transition_row(row, dst_e);
+                ++l2_transitions_trained;
+            }
+        }
+    }
+
+    /* Record layer routing so online predictors learn BOTH `L -> L+1` AND `L -> L+2` co-activation
+     * transitions during prefill/decode with ZERO heap allocations! */
+    void observe_routing(uint32_t layer_idx, const uint32_t* expert_ids, uint32_t count) noexcept {
         if (!expert_ids || count == 0u || layer_idx >= num_layers) return;
-        if (prev_layer_idx + 1u == layer_idx && prev_layer_idx + 1u < num_layers && !prev_layer_ids.empty()) {
+        if (prev_layer_idx != UINT32_MAX && prev_layer_idx + 1u == layer_idx &&
+            prev_layer_idx + 1u < num_layers && !prev_layer_ids.empty()) {
+            const size_t row_base = static_cast<size_t>(prev_layer_idx) * experts_per_layer;
             for (uint32_t src_e : prev_layer_ids) {
                 if (src_e >= experts_per_layer) continue;
-                TransitionRow& row = transitions[static_cast<size_t>(prev_layer_idx) * experts_per_layer + src_e];
+                TransitionRow& row = transitions[row_base + src_e];
                 for (uint32_t j = 0u; j < count; ++j) {
                     const uint32_t dst_e = expert_ids[j];
-                    if (dst_e >= experts_per_layer) continue;
-                    bool updated = false;
-                    for (uint8_t k = 0u; k < row.used; ++k) {
-                        if (row.next_expert[k] == dst_e) {
-                            if (row.counts[k] < UINT16_MAX) ++row.counts[k];
-                            updated = true;
-                            break;
-                        }
-                    }
-                    if (!updated) {
-                        if (row.used < MAX_TRACKED_NEXT) {
-                            row.next_expert[row.used] = dst_e;
-                            row.counts[row.used]      = 1u;
-                            ++row.used;
-                        } else {
-                            uint8_t min_k = 0u;
-                            for (uint8_t k = 1u; k < MAX_TRACKED_NEXT; ++k) {
-                                if (row.counts[k] < row.counts[min_k]) min_k = k;
-                            }
-                            if (row.counts[min_k] <= 1u) {
-                                row.next_expert[min_k] = dst_e;
-                                row.counts[min_k]      = 1u;
-                            } else {
-                                --row.counts[min_k];
-                            }
-                        }
+                    if (dst_e < experts_per_layer) {
+                        update_transition_row(row, dst_e);
                     }
                 }
             }
         }
+        if (prev2_layer_idx != UINT32_MAX && prev2_layer_idx + 2u == layer_idx &&
+            prev2_layer_idx + 2u < num_layers && !prev2_layer_ids.empty()) {
+            observe_l2_transition(
+                prev2_layer_idx, prev2_layer_ids.data(), static_cast<uint32_t>(prev2_layer_ids.size()),
+                expert_ids, count
+            );
+        }
+
+        prev2_layer_idx = prev_layer_idx;
+        prev2_layer_ids.clear();
+        for (uint32_t e : prev_layer_ids) {
+            if (prev2_layer_ids.size() < prev2_layer_ids.capacity()) prev2_layer_ids.push_back(e);
+        }
         prev_layer_idx = layer_idx;
-        prev_layer_ids.assign(expert_ids, expert_ids + count);
+        prev_layer_ids.clear();
+        const uint32_t lim = std::min<uint32_t>(count, static_cast<uint32_t>(prev_layer_ids.capacity()));
+        for (uint32_t j = 0u; j < lim; ++j) {
+            prev_layer_ids.push_back(expert_ids[j]);
+        }
+    }
+
+    /* Lightweight L+2 router projection on hidden state `x_L` (`W_l2_router` shape `[E, hidden_dim]`)
+     * producing top-K predicted L+2 expert IDs with ZERO heap allocations! */
+    uint32_t predict_l2_from_projection_f32(
+        const float* x_L,
+        const float* W_l2_router,
+        uint32_t     hidden_dim,
+        uint32_t     top_k,
+        uint32_t*    out_expert_ids
+    ) const noexcept {
+        if (!x_L || !W_l2_router || hidden_dim == 0u || top_k == 0u || !out_expert_ids) return 0u;
+        const uint32_t k_lim = std::min<uint32_t>(top_k, std::min<uint32_t>(experts_per_layer, 64u));
+        float    best_vals[64];
+        uint32_t best_ids[64];
+        uint32_t filled = 0u;
+        for (uint32_t e = 0u; e < experts_per_layer; ++e) {
+            const float* w_row = W_l2_router + static_cast<size_t>(e) * hidden_dim;
+            float dot = 0.0f;
+            for (uint32_t d = 0u; d < hidden_dim; ++d) dot += x_L[d] * w_row[d];
+            if (filled < k_lim) {
+                uint32_t pos = filled++;
+                best_vals[pos] = dot;
+                best_ids[pos]  = e;
+                while (pos > 0u && best_vals[pos] > best_vals[pos - 1u]) {
+                    std::swap(best_vals[pos], best_vals[pos - 1u]);
+                    std::swap(best_ids[pos], best_ids[pos - 1u]);
+                    --pos;
+                }
+            } else if (dot > best_vals[k_lim - 1u]) {
+                uint32_t pos = k_lim - 1u;
+                best_vals[pos] = dot;
+                best_ids[pos]  = e;
+                while (pos > 0u && best_vals[pos] > best_vals[pos - 1u]) {
+                    std::swap(best_vals[pos], best_vals[pos - 1u]);
+                    std::swap(best_ids[pos], best_ids[pos - 1u]);
+                    --pos;
+                }
+            }
+        }
+        for (uint32_t i = 0u; i < filled; ++i) out_expert_ids[i] = best_ids[i];
+        return filled;
+    }
+
+    /* Zero-alloc co-activation query: ranks top-K `(L+2, e_{L+2})` given active experts at `current_layer`. */
+    uint32_t predict_l2_coactivation(
+        uint32_t        current_layer,
+        const uint32_t* active_experts,
+        uint32_t        active_count,
+        uint32_t        top_k,
+        uint32_t*       out_predicted_ids
+    ) noexcept {
+        if (!active_experts || active_count == 0u || top_k == 0u || !out_predicted_ids) return 0u;
+        if (current_layer + 2u >= num_layers) return 0u;
+        return rank_from_table_zero_alloc(
+            transitions_l2, current_layer, active_experts, active_count, top_k, out_predicted_ids
+        );
+    }
+
+    /* MFlashKV Deterministic L+2 Dual-Stage Lookahead (2x compute-overlap window = ~1.2 ms):
+     * Enqueues cold L+2 experts in ONE parallel batched io_uring submission supporting BOTH:
+     *   1. Direct L+2 predicted IDs (`direct_l2_ids`, from lightweight L+2 router projection on x_L),
+     *   2. Online co-activation transition table `(L, e_L) -> top-K (L+2, e_{L+2})` (`current_active_ids`),
+     * with ZERO heap allocations on the hot path! */
+    uint32_t submit_lookahead_l2(
+        uint32_t                current_layer,
+        const uint32_t*         direct_l2_ids,
+        uint32_t                direct_l2_count,
+        const uint32_t*         current_active_ids   = nullptr,
+        uint32_t                current_active_count = 0u,
+        uint32_t                coact_top_k          = 0u,
+        BeStrataL2SubmitResult* out_detail           = nullptr
+    ) {
+        BeStrataL2SubmitResult detail{};
+        const uint32_t target_layer = current_layer + 2u;
+        detail.target_layer   = target_layer;
+        detail.overlap_layers = 2u;
+        if (!store || target_layer >= num_layers) {
+            if (out_detail) *out_detail = detail;
+            return 0u;
+        }
+
+        scratch_pred.clear();
+        uint32_t n_direct = 0u;
+        uint32_t n_coact  = 0u;
+
+        /* Stage 1: Direct L+2 predicted expert IDs (deduplicated, 0 heap allocs). */
+        if (direct_l2_ids && direct_l2_count > 0u) {
+            for (uint32_t i = 0u; i < direct_l2_count; ++i) {
+                const uint32_t eid = direct_l2_ids[i];
+                if (eid >= experts_per_layer || scratch_seen[eid]) continue;
+                scratch_seen[eid] = 1u;
+                scratch_pred.push_back(eid);
+                ++n_direct;
+            }
+        }
+
+        /* Stage 2: Online `(L, e_L) -> top-K (L+2, e_{L+2})` co-activation transition table. */
+        if (current_active_ids && current_active_count > 0u && coact_top_k > 0u) {
+            scratch_touched.clear();
+            const size_t row_base = static_cast<size_t>(current_layer) * experts_per_layer;
+            for (uint32_t i = 0u; i < current_active_count; ++i) {
+                const uint32_t src_e = current_active_ids[i];
+                if (src_e >= experts_per_layer) continue;
+                const TransitionRow& row = transitions_l2[row_base + src_e];
+                for (uint8_t k = 0u; k < row.used; ++k) {
+                    const uint32_t dst_e = row.next_expert[k];
+                    if (dst_e >= experts_per_layer) continue;
+                    if (scratch_scores[dst_e] == 0u) scratch_touched.push_back(dst_e);
+                    scratch_scores[dst_e] += row.counts[k];
+                }
+            }
+            scratch_ranked.clear();
+            for (uint32_t dst_e : scratch_touched) {
+                scratch_ranked.push_back({scratch_scores[dst_e], dst_e});
+                scratch_scores[dst_e] = 0u;
+            }
+            std::sort(scratch_ranked.begin(), scratch_ranked.end(),
+                      [](const std::pair<uint32_t, uint32_t>& a,
+                         const std::pair<uint32_t, uint32_t>& b) {
+                          if (a.first != b.first) return a.first > b.first;
+                          return a.second < b.second;
+                      });
+            for (const auto& kv : scratch_ranked) {
+                if (n_coact >= coact_top_k) break;
+                const uint32_t eid = kv.second;
+                if (scratch_seen[eid]) continue;
+                scratch_seen[eid] = 1u;
+                scratch_pred.push_back(eid);
+                ++n_coact;
+            }
+        }
+
+        /* Clear O(K) deduplication markers before dispatch. */
+        for (uint32_t eid : scratch_pred) scratch_seen[eid] = 0u;
+
+        if (!scratch_pred.empty()) {
+            detail.total_enqueued = store->enqueue_lookahead_l2_batch(
+                target_layer, scratch_pred.data(), n_direct, n_coact,
+                &detail.direct_enqueued, &detail.coact_enqueued
+            );
+            ++l2_submits;
+            l2_direct_enqueued += detail.direct_enqueued;
+            l2_coact_enqueued  += detail.coact_enqueued;
+        }
+        if (out_detail) *out_detail = detail;
+        return detail.total_enqueued;
     }
 
     /* Enqueue explicit router-predicted top-K expert IDs for `target_layer`. */
@@ -2889,7 +3755,7 @@ struct BeStrataLookaheadRouter {
         return total;
     }
 
-    /* Predict top-K experts for `current_layer + 1` using learned Markov transitions and enqueue them. */
+    /* Predict top-K experts for `current_layer + 1` using learned Markov transitions (0 heap allocs). */
     uint32_t prefetch_from_markov(
         uint32_t        current_layer,
         const uint32_t* active_experts,
@@ -2899,34 +3765,13 @@ struct BeStrataLookaheadRouter {
         if (!store || !active_experts || active_count == 0u || top_k == 0u) return 0u;
         if (current_layer + 1u >= num_layers) return 0u;
 
-        std::vector<std::pair<uint32_t, uint32_t>> agg; /* (score, expert_idx) */
-        agg.reserve(static_cast<size_t>(active_count) * MAX_TRACKED_NEXT);
-        for (uint32_t i = 0u; i < active_count; ++i) {
-            const uint32_t src_e = active_experts[i];
-            if (src_e >= experts_per_layer) continue;
-            const TransitionRow& row = transitions[static_cast<size_t>(current_layer) * experts_per_layer + src_e];
-            for (uint8_t k = 0u; k < row.used; ++k) {
-                const uint32_t dst_e = row.next_expert[k];
-                const uint32_t wt    = row.counts[k];
-                bool merged = false;
-                for (auto& kv : agg) {
-                    if (kv.second == dst_e) { kv.first += wt; merged = true; break; }
-                }
-                if (!merged) agg.push_back({wt, dst_e});
-            }
-        }
-        if (agg.empty()) return 0u;
-
-        std::sort(agg.begin(), agg.end(), [](const std::pair<uint32_t, uint32_t>& a,
-                                             const std::pair<uint32_t, uint32_t>& b) {
-            if (a.first != b.first) return a.first > b.first;
-            return a.second < b.second;
-        });
-
-        const uint32_t take = static_cast<uint32_t>(std::min<size_t>(agg.size(), top_k));
-        std::vector<uint32_t> pred(take);
-        for (uint32_t i = 0u; i < take; ++i) pred[i] = agg[i].second;
-        return store->enqueue_lookahead(current_layer + 1u, pred.data(), take);
+        scratch_pred.resize(std::min<uint32_t>(top_k, experts_per_layer));
+        const uint32_t take = rank_from_table_zero_alloc(
+            transitions, current_layer, active_experts, active_count,
+            static_cast<uint32_t>(scratch_pred.size()), scratch_pred.data()
+        );
+        if (take == 0u) return 0u;
+        return store->enqueue_lookahead(current_layer + 1u, scratch_pred.data(), take);
     }
 
     uint32_t collect(
@@ -2937,6 +3782,47 @@ struct BeStrataLookaheadRouter {
     ) {
         if (!store) return 0u;
         return store->collect_prefetches(layer_idx, actual_experts, actual_count, promote_into_hot);
+    }
+
+private:
+    uint32_t rank_from_table_zero_alloc(
+        const std::vector<TransitionRow>& table,
+        uint32_t                          src_layer,
+        const uint32_t*                   active_experts,
+        uint32_t                          active_count,
+        uint32_t                          top_k,
+        uint32_t*                         out_ids
+    ) noexcept {
+        scratch_touched.clear();
+        const size_t row_base = static_cast<size_t>(src_layer) * experts_per_layer;
+        if (row_base + experts_per_layer > table.size()) return 0u;
+        for (uint32_t i = 0u; i < active_count; ++i) {
+            const uint32_t src_e = active_experts[i];
+            if (src_e >= experts_per_layer) continue;
+            const TransitionRow& row = table[row_base + src_e];
+            for (uint8_t k = 0u; k < row.used; ++k) {
+                const uint32_t dst_e = row.next_expert[k];
+                if (dst_e >= experts_per_layer) continue;
+                if (scratch_scores[dst_e] == 0u) scratch_touched.push_back(dst_e);
+                scratch_scores[dst_e] += row.counts[k];
+            }
+        }
+        if (scratch_touched.empty()) return 0u;
+        scratch_ranked.clear();
+        for (uint32_t dst_e : scratch_touched) {
+            scratch_ranked.push_back({scratch_scores[dst_e], dst_e});
+            scratch_scores[dst_e] = 0u;
+        }
+        std::sort(scratch_ranked.begin(), scratch_ranked.end(),
+                  [](const std::pair<uint32_t, uint32_t>& a,
+                     const std::pair<uint32_t, uint32_t>& b) {
+                      if (a.first != b.first) return a.first > b.first;
+                      return a.second < b.second;
+                  });
+        const uint32_t take = static_cast<uint32_t>(
+            std::min<size_t>(scratch_ranked.size(), static_cast<size_t>(top_k)));
+        for (uint32_t i = 0u; i < take; ++i) out_ids[i] = scratch_ranked[i].second;
+        return take;
     }
 };
 
