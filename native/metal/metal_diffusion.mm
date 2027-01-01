@@ -5504,6 +5504,18 @@ int main(int argc, char** argv) {
         std::vector<int32_t> ids2 = parse_csv_ids(ids2_str);
         if (height == 0u) height = (pipeline == "wan") ? 128u : 512u;
         if (width == 0u)  width  = (pipeline == "wan") ? 128u : 512u;
+        {
+            const uint32_t fh = height & ~15u, fw = width & ~15u;
+            if (fh == 0u || fw == 0u) {
+                std::fprintf(stderr, "Image size %ux%u is too small: both sides must be at least 16\n", width, height);
+                return 2;
+            }
+            if (fh != height || fw != width) {
+                std::fprintf(stderr, "Image size %ux%u rounded down to %ux%u (multiples of 16)\n", width, height, fw, fh);
+            }
+            height = fh;
+            width  = fw;
+        }
 
         if (pipeline == "flux2") {
             if (txt_len == 0u) txt_len = 64u;
