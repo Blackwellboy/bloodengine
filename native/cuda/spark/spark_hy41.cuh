@@ -7005,6 +7005,7 @@ __global__ __launch_bounds__(256, 4) void k_hy41_dfly_lc_bound_bf16(
         const float tot = s_v[0] + s_v[1] + s_v[2] + s_v[3] + s_v[4] + s_v[5] + s_v[6] + s_v[7];
         s_fnorm = sqrtf(tot);
     }
+    __syncthreads();
 
     /* 2. Find argmax of base_logits[0..v_loc) */
     float bv = -INFINITY;

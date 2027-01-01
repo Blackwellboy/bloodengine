@@ -3779,6 +3779,7 @@ __global__ __launch_bounds__(512, 1) void k_q4_gdn_conv_step_m1(
     if (hi == 0u) s_red[vi][col] = beta * (s_v[vi][col] - (pred_h + s_red[vi][col]));
     __syncthreads();
     const float bdel = s_red[vi][col];
+    __syncthreads();
 
     float y_h = 0.0f;
     #pragma unroll
@@ -6368,6 +6369,7 @@ __global__ __launch_bounds__(256, 4) void k_q4_ple_apply(
         const float inv_k   = sm0[0];
         const float inv_q   = sm1[0];
         const float mean_v2 = sm2[0];
+        __syncthreads();
 
         float dot_acc = 0.0f;
         for (uint32_t d = tid; d < D; d += 256u) {
@@ -6519,6 +6521,7 @@ __global__ __launch_bounds__(256, 4) void k_q4_ple_gate_scale_batched(
     const float inv_k   = sm0[0];
     const float inv_q   = sm1[0];
     const float mean_v2 = sm2[0];
+    __syncthreads();
 
     float dot_acc = 0.0f;
     for (uint32_t d = tid; d < D; d += 256u) {
