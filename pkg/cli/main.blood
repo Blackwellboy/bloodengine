@@ -1747,6 +1747,17 @@ test "a failed engine step keeps its error code" {
     assert failed_step_telemetry(.Internal { code: -10i32 }).status_code == -10i32
 }
 
+priv fn apply_metal_v2_prefix_controls(
+    h: bloodengine.metal.MetalEngineV2Handle,
+    cache_salt_hash: u64,
+    bypass_cache_read: bool,
+) -> bool needs { bloodengine.metal.MetalV2Sys } {
+    match try h.set_prefix_controls(cache_salt_hash, bypass_cache_read) {
+        .Ok(applied) => applied,
+        .Err(_) => false,
+    }
+}
+
 priv fn dispatch_metal_v2_serve_cmd(
     cmd: bloodengine.serve.LiveEngineCmd,
 ) -> bloodengine.serve.LiveEngineReply needs { bloodengine.metal.MetalSys, bloodengine.metal.MetalV2Sys } {
@@ -1756,7 +1767,7 @@ priv fn dispatch_metal_v2_serve_cmd(
         },
         .Prefill { engine_handle, session_id, prompt_ids, cache_salt_hash, bypass_cache_read } => {
             let h = bloodengine.metal.MetalEngineV2Handle.from_raw(engine_handle)
-            let _ = try h.set_prefix_controls(cache_salt_hash, bypass_cache_read)
+            let _ = apply_metal_v2_prefix_controls(h, cache_salt_hash, bypass_cache_read)
             match try h.prefill_ids(session_id, prompt_ids) {
                 .Ok((first_tok, st)) => .Prefill {
                     res: bloodengine.serve.LivePrefillResult {
@@ -1921,7 +1932,7 @@ priv fn dispatch_metal_v2_serve_cmd(
         },
         .SavePrefixSsd { engine_handle, session_id, cache_key_hex, cache_salt_hash } => {
             let h = bloodengine.metal.MetalEngineV2Handle.from_raw(engine_handle)
-            let _ = try h.set_prefix_controls(cache_salt_hash, false)
+            let _ = apply_metal_v2_prefix_controls(h, cache_salt_hash, false)
             match try h.save_prefix_ssd(session_id, cache_key_hex) {
                 .Ok(st) => .SavePrefix {
                     stats: bloodengine.serve.LiveStepTelemetry {
@@ -1955,7 +1966,7 @@ priv fn dispatch_metal_v2_serve_cmd(
         },
         .LoadPrefixSsd { engine_handle, session_id, cache_key_hex, cache_salt_hash } => {
             let h = bloodengine.metal.MetalEngineV2Handle.from_raw(engine_handle)
-            let _ = try h.set_prefix_controls(cache_salt_hash, false)
+            let _ = apply_metal_v2_prefix_controls(h, cache_salt_hash, false)
             match try h.load_prefix_ssd(session_id, cache_key_hex) {
                 .Ok((restored, st)) => .LoadPrefix {
                     res: bloodengine.serve.LivePrefixLoadResult {
