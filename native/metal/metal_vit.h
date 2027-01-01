@@ -150,6 +150,17 @@ kernel void be_vit_linear_bf16_h8x8(
             dw[1] = half4(clamp(float4(vt_bf16(uint16_t(r0.z)), vt_bf16(uint16_t(r0.z >> 16u)), vt_bf16(uint16_t(r0.w)), vt_bf16(uint16_t(r0.w >> 16u))), -65504.0f, 65504.0f));
             dw[2] = half4(clamp(float4(vt_bf16(uint16_t(r1.x)), vt_bf16(uint16_t(r1.x >> 16u)), vt_bf16(uint16_t(r1.y)), vt_bf16(uint16_t(r1.y >> 16u))), -65504.0f, 65504.0f));
             dw[3] = half4(clamp(float4(vt_bf16(uint16_t(r1.z)), vt_bf16(uint16_t(r1.z >> 16u)), vt_bf16(uint16_t(r1.w)), vt_bf16(uint16_t(r1.w >> 16u))), -65504.0f, 65504.0f));
+        } else if (gr < p.N && wk < p.K) {
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < 4u; ++j) {
+                half4 hv(0.0h);
+                uint base = wk + j * 4u;
+                if (base + 0u < p.K) hv.x = half(clamp(vt_bf16(wb[base + 0u]), -65504.0f, 65504.0f));
+                if (base + 1u < p.K) hv.y = half(clamp(vt_bf16(wb[base + 1u]), -65504.0f, 65504.0f));
+                if (base + 2u < p.K) hv.z = half(clamp(vt_bf16(wb[base + 2u]), -65504.0f, 65504.0f));
+                if (base + 3u < p.K) hv.w = half(clamp(vt_bf16(wb[base + 3u]), -65504.0f, 65504.0f));
+                dw[j] = hv;
+            }
         } else {
             dw[0] = half4(0.0h); dw[1] = half4(0.0h); dw[2] = half4(0.0h); dw[3] = half4(0.0h);
         }
@@ -377,6 +388,102 @@ kernel void be_vit_flash_attn_d64_h8x8(
     }
 }
 
+/* 4b. General Bidirectional ViT FlashAttention for arbitrary HD <= 128 (e.g. SigLIP HD=72, 2,112 B <= 8 KiB GOLD, 0 B alloca, MaxT=1024!) */
+kernel void be_vit_flash_attn_gen(
+    device const float *Q [[buffer(0)]],   /* [N, H, HD] */
+    device const float *K [[buffer(1)]],   /* [N, H, HD] */
+    device const float *V [[buffer(2)]],   /* [N, H, HD] */
+    device float *O [[buffer(3)]],         /* [N, H, HD] */
+    constant VitAttnP &p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup half sKV[8][132] __attribute__((aligned(16))); /* 2,112 B <= 8 KiB GOLD! */
+    uint q_idx = tgid.x * 4u + sg;
+    uint h = tgid.y;
+    if (h >= p.H) return;
+    bool q_ok = (q_idx < p.N);
+    uint d0 = lane, d1 = lane + 32u, d2 = lane + 64u, d3 = lane + 96u;
+    bool h0 = (d0 < p.HD), h1 = (d1 < p.HD), h2 = (d2 < p.HD), h3 = (d3 < p.HD);
+    ulong qb = (ulong(min(q_idx, p.N - 1u)) * p.H + h) * p.HD;
+    float q0 = (q_ok && h0) ? Q[qb + d0] : 0.0f;
+    float q1 = (q_ok && h1) ? Q[qb + d1] : 0.0f;
+    float q2 = (q_ok && h2) ? Q[qb + d2] : 0.0f;
+    float q3 = (q_ok && h3) ? Q[qb + d3] : 0.0f;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float m_max = -INFINITY, l_sum = 0.0f;
+
+    for (uint k0 = 0u; k0 < p.N; k0 += 8u) {
+        uint bk = min(8u, p.N - k0);
+        uint tot_el = bk * p.HD;
+        for (uint idx = tid; idx < tot_el; idx += 128u) {
+            uint r = idx / p.HD;
+            uint d = idx - r * p.HD;
+            float kv = K[(ulong(k0 + r) * p.H + h) * p.HD + d];
+            sKV[r][d] = half(clamp(kv, -65504.0f, 65504.0f));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        /* Compute scores for all bk rows while K is resident in sKV, store softmax weights in scalar regs */
+        float sc0 = -INFINITY, sc1 = -INFINITY, sc2 = -INFINITY, sc3 = -INFINITY;
+        float sc4 = -INFINITY, sc5 = -INFINITY, sc6 = -INFINITY, sc7 = -INFINITY;
+        #define VT_GEN_SC(R, OUT_SC) do { \
+            if ((R) < bk && q_ok) { \
+                float dp = 0.0f; \
+                if (h0) dp = fma(q0, float(sKV[(R)][d0]), dp); \
+                if (h1) dp = fma(q1, float(sKV[(R)][d1]), dp); \
+                if (h2) dp = fma(q2, float(sKV[(R)][d2]), dp); \
+                if (h3) dp = fma(q3, float(sKV[(R)][d3]), dp); \
+                (OUT_SC) = simd_sum(dp) * p.scale; \
+            } \
+        } while (0)
+        VT_GEN_SC(0u, sc0); VT_GEN_SC(1u, sc1); VT_GEN_SC(2u, sc2); VT_GEN_SC(3u, sc3);
+        VT_GEN_SC(4u, sc4); VT_GEN_SC(5u, sc5); VT_GEN_SC(6u, sc6); VT_GEN_SC(7u, sc7);
+        #undef VT_GEN_SC
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint idx = tid; idx < tot_el; idx += 128u) {
+            uint r = idx / p.HD;
+            uint d = idx - r * p.HD;
+            float vv = V[(ulong(k0 + r) * p.H + h) * p.HD + d];
+            sKV[r][d] = half(clamp(vv, -65504.0f, 65504.0f));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (q_ok) {
+            float bmax = max(max(max(sc0, sc1), max(sc2, sc3)), max(max(sc4, sc5), max(sc6, sc7)));
+            float nm = max(m_max, bmax);
+            float alp = (m_max == -INFINITY) ? 0.0f : metal::precise::exp(m_max - nm);
+            l_sum *= alp; a0 *= alp; a1 *= alp; a2 *= alp; a3 *= alp;
+            #define VT_GEN_ACC(R, SCV) do { \
+                if ((R) < bk) { \
+                    float pv = metal::precise::exp((SCV) - nm); \
+                    l_sum += pv; \
+                    if (h0) a0 = fma(pv, float(sKV[(R)][d0]), a0); \
+                    if (h1) a1 = fma(pv, float(sKV[(R)][d1]), a1); \
+                    if (h2) a2 = fma(pv, float(sKV[(R)][d2]), a2); \
+                    if (h3) a3 = fma(pv, float(sKV[(R)][d3]), a3); \
+                } \
+            } while (0)
+            VT_GEN_ACC(0u, sc0); VT_GEN_ACC(1u, sc1); VT_GEN_ACC(2u, sc2); VT_GEN_ACC(3u, sc3);
+            VT_GEN_ACC(4u, sc4); VT_GEN_ACC(5u, sc5); VT_GEN_ACC(6u, sc6); VT_GEN_ACC(7u, sc7);
+            #undef VT_GEN_ACC
+            m_max = nm;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (q_ok) {
+        float inv = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+        if (h0) O[qb + d0] = a0 * inv;
+        if (h1) O[qb + d1] = a1 * inv;
+        if (h2) O[qb + d2] = a2 * inv;
+        if (h3) O[qb + d3] = a3 * inv;
+    }
+}
+
 /* 5. Zero-Copy GPU Visual Token Scatter into LLM b_x [M, H_llm] at matching image_token_id positions! */
 struct VitScatterP { uint M; uint H; uint vis_start; uint vis_count; int32_t img_tok_id; };
 kernel void be_vit_scatter_emb(
@@ -409,6 +516,11 @@ struct MetalVitBlock {
 
 struct BeMetalVitEncoder {
     bool loaded = false;
+    bool is_siglip = false;
+    bool use_rope2d = true;
+    bool merger_post_concat_norm = false;
+    bool has_post_ln = false;
+    bool has_two_layer_merger = true;
     uint32_t depth = 0, hidden = 0, inter = 0, num_heads = 0, head_dim = 0;
     uint32_t patch_size = 16, temp_patch = 2, merge_size = 2, out_hidden = 0;
     uint32_t num_pos_emb = 2304, grid_side = 48;
@@ -420,6 +532,7 @@ struct BeMetalVitEncoder {
     id<MTLBuffer> patch_w = nil, patch_b = nil;
     std::vector<float> pos_embed_f32; /* [num_pos_emb, hidden] for fast CPU bilinear grid interp */
     std::vector<MetalVitBlock> blocks;
+    id<MTLBuffer> post_ln_w = nil, post_ln_b = nil;
     id<MTLBuffer> merger_norm_w = nil, merger_norm_b = nil;
     id<MTLBuffer> merger_fc1_w = nil,  merger_fc1_b = nil;
     id<MTLBuffer> merger_fc2_w = nil,  merger_fc2_b = nil;
@@ -429,6 +542,7 @@ struct BeMetalVitEncoder {
     id<MTLComputePipelineState> p_gemm = nil;
     id<MTLComputePipelineState> p_qkv_rope = nil;
     id<MTLComputePipelineState> p_attn_d64 = nil;
+    id<MTLComputePipelineState> p_attn_gen = nil;
     id<MTLComputePipelineState> p_scatter = nil;
 
     static uint64_t fnv1a_mix(uint64_t h, const void* data, size_t len) {
@@ -454,8 +568,9 @@ struct BeMetalVitEncoder {
         p_gemm     = mk("be_vit_linear_bf16_h8x8");
         p_qkv_rope = mk("be_vit_qkv_rope2d");
         p_attn_d64 = mk("be_vit_flash_attn_d64_h8x8");
+        p_attn_gen = mk("be_vit_flash_attn_gen");
         p_scatter  = mk("be_vit_scatter_emb");
-        return (p_ln && p_gemm && p_qkv_rope && p_attn_d64 && p_scatter);
+        return (p_ln && p_gemm && p_qkv_rope && p_attn_d64 && p_attn_gen && p_scatter);
     }
 
     template <typename TensorMap, typename LoadBufFn, typename LoadVecFn, typename ElemFn>
@@ -468,17 +583,104 @@ struct BeMetalVitEncoder {
         uint64_t& tot_bytes)
     {
         std::string vp = ts.count("vision_tower.patch_embed.proj.weight") ? "vision_tower"
-                       : (ts.count("visual.patch_embed.proj.weight") ? "visual" : "");
+                       : (ts.count("visual.patch_embed.proj.weight") ? "visual"
+                       : (ts.count("vpm.embeddings.patch_embedding.weight") ? "vpm" : ""));
         if (vp.empty() || v_depth == 0u || v_hidden == 0u || v_heads == 0u) return false;
         if (!init_pipelines(dev)) return false;
 
+        is_siglip = (vp == "vpm");
+        use_rope2d = !is_siglip;
         depth = v_depth; hidden = v_hidden; inter = v_inter; num_heads = v_heads;
         head_dim = hidden / num_heads;
-        patch_size = v_ps; temp_patch = v_tp; merge_size = v_merge; out_hidden = v_out_h;
+        patch_size = v_ps;
+        temp_patch = is_siglip ? 1u : v_tp;
+        merge_size = v_merge;
+        out_hidden = v_out_h;
         num_pos_emb = v_npos;
-        grid_side = (uint32_t)std::lround(std::sqrt((double)num_pos_emb));
         image_token_id = v_img_tok;
 
+        if (is_siglip) {
+            patch_w = load_bf16_raw("vpm.embeddings.patch_embedding.weight");
+            patch_b = load_f32_vec("vpm.embeddings.patch_embedding.bias");
+            if (!patch_w) return false;
+            if (ts.count("vpm.embeddings.position_embedding.weight")) {
+                read_f32_host("vpm.embeddings.position_embedding.weight", pos_embed_f32);
+                if (hidden > 0u && pos_embed_f32.size() >= hidden) {
+                    num_pos_emb = (uint32_t)(pos_embed_f32.size() / hidden);
+                }
+            }
+            grid_side = (uint32_t)std::lround(std::sqrt((double)num_pos_emb));
+            auto cat3_buf = [&](id<MTLBuffer> a, id<MTLBuffer> b, id<MTLBuffer> c) -> id<MTLBuffer> {
+                if (!a || !b || !c) return nil;
+                size_t la = [a length], lb = [b length], lc = [c length];
+                id<MTLBuffer> out = [dev newBufferWithLength:(la + lb + lc) options:MTLResourceStorageModeShared];
+                if (!out) return nil;
+                uint8_t* dst = (uint8_t*)[out contents];
+                memcpy(dst,           [a contents], la);
+                memcpy(dst + la,      [b contents], lb);
+                memcpy(dst + la + lb, [c contents], lc);
+                return out;
+            };
+            blocks.resize(depth);
+            for (uint32_t li = 0u; li < depth; ++li) {
+                std::string bp = "vpm.encoder.layers." + std::to_string(li);
+                auto& b = blocks[li];
+                b.norm1_w = load_f32_vec(bp + ".layer_norm1.weight");
+                b.norm1_b = load_f32_vec(bp + ".layer_norm1.bias");
+                id<MTLBuffer> qw = load_bf16_raw(bp + ".self_attn.q_proj.weight");
+                id<MTLBuffer> kw = load_bf16_raw(bp + ".self_attn.k_proj.weight");
+                id<MTLBuffer> vw = load_bf16_raw(bp + ".self_attn.v_proj.weight");
+                b.qkv_w = cat3_buf(qw, kw, vw);
+                id<MTLBuffer> qb = load_f32_vec(bp + ".self_attn.q_proj.bias");
+                id<MTLBuffer> kb = load_f32_vec(bp + ".self_attn.k_proj.bias");
+                id<MTLBuffer> vb = load_f32_vec(bp + ".self_attn.v_proj.bias");
+                b.qkv_b = (qb && kb && vb) ? cat3_buf(qb, kb, vb) : nil;
+                b.proj_w  = load_bf16_raw(bp + ".self_attn.out_proj.weight");
+                b.proj_b  = load_f32_vec(bp + ".self_attn.out_proj.bias");
+                b.norm2_w = load_f32_vec(bp + ".layer_norm2.weight");
+                b.norm2_b = load_f32_vec(bp + ".layer_norm2.bias");
+                b.fc1_w   = load_bf16_raw(bp + ".mlp.fc1.weight");
+                b.fc1_b   = load_f32_vec(bp + ".mlp.fc1.bias");
+                b.fc2_w   = load_bf16_raw(bp + ".mlp.fc2.weight");
+                b.fc2_b   = load_f32_vec(bp + ".mlp.fc2.bias");
+                if (!b.qkv_w || !b.proj_w || !b.fc1_w || !b.fc2_w) return false;
+            }
+            if (ts.count("vpm.post_layernorm.weight")) {
+                post_ln_w = load_f32_vec("vpm.post_layernorm.weight");
+                post_ln_b = load_f32_vec("vpm.post_layernorm.bias");
+                has_post_ln = (post_ln_w != nil && post_ln_b != nil);
+            }
+            if (ts.count("merger.mlp.0.linear_1.weight") && ts.count("merger.mlp.0.linear_2.weight")) {
+                merger_post_concat_norm = true;
+                has_two_layer_merger = true;
+                merger_norm_w = load_f32_vec("merger.mlp.0.pre_norm.weight");
+                merger_norm_b = load_f32_vec("merger.mlp.0.pre_norm.bias");
+                merger_fc1_w  = load_bf16_raw("merger.mlp.0.linear_1.weight");
+                merger_fc1_b  = load_f32_vec("merger.mlp.0.linear_1.bias");
+                merger_fc2_w  = load_bf16_raw("merger.mlp.0.linear_2.weight");
+                merger_fc2_b  = load_f32_vec("merger.mlp.0.linear_2.bias");
+                if (!merger_fc1_w || !merger_fc2_w) return false;
+            } else if (ts.count("resampler.kv_proj.weight") || ts.count("resampler.proj.weight") || ts.count("resampler.proj")) {
+                /* MiniCPM-V/o resampler projector fallback (1-layer linear projection into LLM hidden space) */
+                merger_post_concat_norm = false;
+                has_two_layer_merger = false;
+                merge_size = 1u;
+                merger_norm_w = load_f32_vec("resampler.ln_kv.weight");
+                merger_norm_b = load_f32_vec("resampler.ln_kv.bias");
+                merger_fc1_w  = ts.count("resampler.kv_proj.weight") ? load_bf16_raw("resampler.kv_proj.weight")
+                              : (ts.count("resampler.proj.weight") ? load_bf16_raw("resampler.proj.weight")
+                                                                   : load_bf16_raw("resampler.proj"));
+                merger_fc1_b  = load_f32_vec("resampler.kv_proj.bias");
+                if (!merger_fc1_w) return false;
+            } else {
+                return false;
+            }
+            (void)tot_bytes;
+            loaded = true;
+            return true;
+        }
+
+        grid_side = (uint32_t)std::lround(std::sqrt((double)num_pos_emb));
         patch_w = load_bf16_raw(vp + ".patch_embed.proj.weight");
         patch_b = load_f32_vec(vp + ".patch_embed.proj.bias");
         if (!patch_w) return false;
@@ -533,7 +735,7 @@ struct BeMetalVitEncoder {
         const uint32_t vis_toks = n_patches / (merge_size * merge_size);
         const uint32_t patch_dim = temp_patch * patch_size * patch_size * 3u;
 
-        /* 1. Extract patches in exact Qwen3.5 spatial merge order [gh/2, gw/2, 2, 2, tp, ps, ps, 3] + normalize [-1, 1] */
+        /* 1. Extract patches in spatial merge order + normalize [-1, 1] (CHW for SigLIP vpm.*, HWC for Qwen3.5!) */
         std::vector<float> patch_in((size_t)n_patches * patch_dim, 0.0f);
         size_t pi = 0u;
         for (uint32_t bh = 0u; bh < gh / merge_size; ++bh) {
@@ -544,15 +746,28 @@ struct BeMetalVitEncoder {
                         uint32_t px0 = (bw * merge_size + mw) * patch_size;
                         float* dst = patch_in.data() + pi * patch_dim;
                         size_t off = 0u;
-                        for (uint32_t tp = 0u; tp < temp_patch; ++tp) {
-                            for (uint32_t dy = 0u; dy < patch_size; ++dy) {
-                                uint32_t sy = std::min(H_img - 1u, (py0 + dy) * H_img / H_al);
-                                for (uint32_t dx = 0u; dx < patch_size; ++dx) {
-                                    uint32_t sx = std::min(W_img - 1u, (px0 + dx) * W_img / W_al);
-                                    const uint8_t* px = rgb + ((size_t)sy * W_img + sx) * 3u;
-                                    dst[off++] = ((float)px[0] / 255.0f - 0.5f) * 2.0f;
-                                    dst[off++] = ((float)px[1] / 255.0f - 0.5f) * 2.0f;
-                                    dst[off++] = ((float)px[2] / 255.0f - 0.5f) * 2.0f;
+                        if (is_siglip) {
+                            for (uint32_t ch = 0u; ch < 3u; ++ch) {
+                                for (uint32_t dy = 0u; dy < patch_size; ++dy) {
+                                    uint32_t sy = std::min(H_img - 1u, (py0 + dy) * H_img / H_al);
+                                    for (uint32_t dx = 0u; dx < patch_size; ++dx) {
+                                        uint32_t sx = std::min(W_img - 1u, (px0 + dx) * W_img / W_al);
+                                        const uint8_t* px = rgb + ((size_t)sy * W_img + sx) * 3u;
+                                        dst[off++] = ((float)px[ch] / 255.0f - 0.5f) * 2.0f;
+                                    }
+                                }
+                            }
+                        } else {
+                            for (uint32_t tp = 0u; tp < temp_patch; ++tp) {
+                                for (uint32_t dy = 0u; dy < patch_size; ++dy) {
+                                    uint32_t sy = std::min(H_img - 1u, (py0 + dy) * H_img / H_al);
+                                    for (uint32_t dx = 0u; dx < patch_size; ++dx) {
+                                        uint32_t sx = std::min(W_img - 1u, (px0 + dx) * W_img / W_al);
+                                        const uint8_t* px = rgb + ((size_t)sy * W_img + sx) * 3u;
+                                        dst[off++] = ((float)px[0] / 255.0f - 0.5f) * 2.0f;
+                                        dst[off++] = ((float)px[1] / 255.0f - 0.5f) * 2.0f;
+                                        dst[off++] = ((float)px[2] / 255.0f - 0.5f) * 2.0f;
+                                    }
                                 }
                             }
                         }
@@ -562,7 +777,7 @@ struct BeMetalVitEncoder {
             }
         }
 
-        /* 2. Exact bilinear pos_embed interpolation + 2D Vision RoPE cos/sin in merge order */
+        /* 2. Exact bilinear pos_embed interpolation + 2D Vision RoPE cos/sin (identity cos=1, sin=0 for SigLIP) */
         std::vector<float> pos_add((size_t)n_patches * hidden, 0.0f);
         const uint32_t half_d = head_dim >> 1u;
         const uint32_t quarter_d = half_d >> 1u;
@@ -570,7 +785,7 @@ struct BeMetalVitEncoder {
         for (uint32_t i = 0u; i < quarter_d; ++i) {
             inv_freq[i] = 1.0f / powf(10000.0f, (float)(2u * i) / (float)half_d);
         }
-        std::vector<float> cos_t((size_t)n_patches * half_d), sin_t((size_t)n_patches * half_d);
+        std::vector<float> cos_t((size_t)n_patches * half_d, 1.0f), sin_t((size_t)n_patches * half_d, 0.0f);
         pi = 0u;
         for (uint32_t bh = 0u; bh < gh / merge_size; ++bh) {
             for (uint32_t bw = 0u; bw < gw / merge_size; ++bw) {
@@ -578,13 +793,15 @@ struct BeMetalVitEncoder {
                     for (uint32_t mw = 0u; mw < merge_size; ++mw) {
                         uint32_t r = bh * merge_size + mh;
                         uint32_t c = bw * merge_size + mw;
-                        for (uint32_t i = 0u; i < quarter_d; ++i) {
-                            float ah = (float)r * inv_freq[i];
-                            float aw = (float)c * inv_freq[i];
-                            cos_t[pi * half_d + i]             = cosf(ah);
-                            sin_t[pi * half_d + i]             = sinf(ah);
-                            cos_t[pi * half_d + quarter_d + i] = cosf(aw);
-                            sin_t[pi * half_d + quarter_d + i] = sinf(aw);
+                        if (use_rope2d) {
+                            for (uint32_t i = 0u; i < quarter_d; ++i) {
+                                float ah = (float)r * inv_freq[i];
+                                float aw = (float)c * inv_freq[i];
+                                cos_t[pi * half_d + i]             = cosf(ah);
+                                sin_t[pi * half_d + i]             = sinf(ah);
+                                cos_t[pi * half_d + quarter_d + i] = cosf(aw);
+                                sin_t[pi * half_d + quarter_d + i] = sinf(aw);
+                            }
                         }
                         if (pos_embed_f32.size() >= (size_t)grid_side * grid_side * hidden && grid_side > 1u) {
                             float hf = (gh > 1u) ? ((float)r * (float)(grid_side - 1u) / (float)(gh - 1u)) : 0.0f;
@@ -660,11 +877,19 @@ struct BeMetalVitEncoder {
             [enc dispatchThreads:MTLSizeMake(half_d, num_heads, n_patches) threadsPerThreadgroup:MTLSizeMake(std::min(32u, half_d), 1, 1)];
 
             struct { uint32_t N, H, HD; float scale; } ap = { n_patches, num_heads, head_dim, 1.0f / sqrtf((float)head_dim) };
-            [enc setComputePipelineState:p_attn_d64];
-            [enc setBuffer:b_q offset:0 atIndex:0]; [enc setBuffer:b_k offset:0 atIndex:1];
-            [enc setBuffer:b_v offset:0 atIndex:2]; [enc setBuffer:b_ao offset:0 atIndex:3];
-            [enc setBytes:&ap length:sizeof(ap) atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake((n_patches + 15u) / 16u, num_heads, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            if (head_dim == 64u) {
+                [enc setComputePipelineState:p_attn_d64];
+                [enc setBuffer:b_q offset:0 atIndex:0]; [enc setBuffer:b_k offset:0 atIndex:1];
+                [enc setBuffer:b_v offset:0 atIndex:2]; [enc setBuffer:b_ao offset:0 atIndex:3];
+                [enc setBytes:&ap length:sizeof(ap) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake((n_patches + 15u) / 16u, num_heads, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            } else {
+                [enc setComputePipelineState:p_attn_gen];
+                [enc setBuffer:b_q offset:0 atIndex:0]; [enc setBuffer:b_k offset:0 atIndex:1];
+                [enc setBuffer:b_v offset:0 atIndex:2]; [enc setBuffer:b_ao offset:0 atIndex:3];
+                [enc setBytes:&ap length:sizeof(ap) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake((n_patches + 3u) / 4u, num_heads, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
 
             enc_gemm(b_ao, blk.proj_w, blk.proj_b, b_x, n_patches, hidden, hidden, 3u);
 
@@ -678,16 +903,45 @@ struct BeMetalVitEncoder {
             enc_gemm(b_mlp,  blk.fc2_w, blk.fc2_b, b_x,   n_patches, hidden, inter, 3u);
         }
 
-        /* Spatial 2x2 Merger: norm(1024) -> reshape [vis_toks, 4096] -> fc1 + GELU -> fc2 [vis_toks, out_hidden] */
-        struct { uint32_t M, D; float eps; } mlnp = { n_patches, hidden, 1e-6f };
-        [enc setComputePipelineState:p_ln];
-        [enc setBuffer:b_x offset:0 atIndex:0]; [enc setBuffer:merger_norm_w offset:0 atIndex:1];
-        [enc setBuffer:merger_norm_b offset:0 atIndex:2]; [enc setBuffer:b_norm offset:0 atIndex:3];
-        [enc setBytes:&mlnp length:sizeof(mlnp) atIndex:4];
-        [enc dispatchThreadgroups:MTLSizeMake(n_patches, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        /* Optional SigLIP post_layernorm before Merger */
+        id<MTLBuffer> merge_in = b_x;
+        if (has_post_ln && post_ln_w && post_ln_b) {
+            struct { uint32_t M, D; float eps; } plnp = { n_patches, hidden, 1e-6f };
+            [enc setComputePipelineState:p_ln];
+            [enc setBuffer:b_x offset:0 atIndex:0]; [enc setBuffer:post_ln_w offset:0 atIndex:1];
+            [enc setBuffer:post_ln_b offset:0 atIndex:2]; [enc setBuffer:b_norm offset:0 atIndex:3];
+            [enc setBytes:&plnp length:sizeof(plnp) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(n_patches, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            merge_in = b_norm;
+        }
 
-        enc_gemm(b_norm, merger_fc1_w, merger_fc1_b, b_mlp, vis_toks, merge_dim, merge_dim, 2u);
-        enc_gemm(b_mlp,  merger_fc2_w, merger_fc2_b, b_vis_emb, vis_toks, out_hidden, merge_dim, 0u);
+        /* Spatial Merger / Projector */
+        if (merger_norm_w && merger_norm_b) {
+            if (merger_post_concat_norm) {
+                /* Post-2x2-concat LayerNorm [vis_toks, merge_dim] (MiniCPM-o-5.5 merger.mlp.0.pre_norm!) */
+                struct { uint32_t M, D; float eps; } mlnp = { vis_toks, merge_dim, 1e-6f };
+                [enc setComputePipelineState:p_ln];
+                [enc setBuffer:merge_in offset:0 atIndex:0]; [enc setBuffer:merger_norm_w offset:0 atIndex:1];
+                [enc setBuffer:merger_norm_b offset:0 atIndex:2]; [enc setBuffer:b_x offset:0 atIndex:3];
+                [enc setBytes:&mlnp length:sizeof(mlnp) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(vis_toks, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                merge_in = b_x;
+            } else {
+                struct { uint32_t M, D; float eps; } mlnp = { n_patches, hidden, 1e-6f };
+                [enc setComputePipelineState:p_ln];
+                [enc setBuffer:merge_in offset:0 atIndex:0]; [enc setBuffer:merger_norm_w offset:0 atIndex:1];
+                [enc setBuffer:merger_norm_b offset:0 atIndex:2]; [enc setBuffer:b_norm offset:0 atIndex:3];
+                [enc setBytes:&mlnp length:sizeof(mlnp) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(n_patches, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                merge_in = b_norm;
+            }
+        }
+        if (has_two_layer_merger && merger_fc2_w) {
+            enc_gemm(merge_in, merger_fc1_w, merger_fc1_b, b_mlp, vis_toks, merge_dim, merge_dim, 2u);
+            enc_gemm(b_mlp,    merger_fc2_w, merger_fc2_b, b_vis_emb, vis_toks, out_hidden, merge_dim, 0u);
+        } else {
+            enc_gemm(merge_in, merger_fc1_w, merger_fc1_b, b_vis_emb, vis_toks, out_hidden, merge_dim, 0u);
+        }
 
         [enc endEncoding];
         [cb commit];

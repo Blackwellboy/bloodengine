@@ -78,18 +78,21 @@ inline float4 mg_fwht32_f4(float4 v, uint lane) {
     return b * 0.1767766953f;
 }
 inline float mg_fp8_e4m3_to_f32(uint8_t b) {
-    uint s = (uint(b) >> 7u) & 1u;
-    uint e = (uint(b) >> 3u) & 15u;
-    uint m = uint(b) & 7u;
-    float v;
-    if (e == 0u) {
-        v = float(m) * (1.0f / 512.0f);
-    } else if (e == 15u && m == 7u) {
-        v = 0.0f;
-    } else {
-        v = as_type<float>(((e + 120u) << 23u) | (m << 20u));
-    }
-    return s ? -v : v;
+    uint s = (uint(b) & 0x80u) << 24u;
+    uint e = (uint(b) >> 3u) & 0x0Fu;
+    uint m = uint(b) & 0x07u;
+    float norm = as_type<float>(s | ((e + 120u) << 23u) | (m << 20u));
+    float sub  = as_type<float>(s | 0x3F800000u) * (float(m) * (1.0f / 512.0f));
+    float v = (e == 0u) ? sub : norm;
+    return ((uint(b) & 0x7Fu) == 0x7Fu) ? 0.0f : v;
+}
+inline half4 mg_fp8_e4m3x4_to_h4(uchar4 kb) {
+    ushort4 u = ushort4(kb);
+    ushort4 h = ((u & 0x80u) << 8u) | ((u & 0x7Fu) << 7u);
+    return as_type<half4>(select(h, ushort4(0u), (u & 0x7Fu) == 0x7Fu)) * half4(256.0h);
+}
+inline float4 mg_fp8_e4m3x4_to_f4(uchar4 kb) {
+    return float4(mg_fp8_e4m3x4_to_h4(kb));
 }
 inline uint8_t mg_f32_to_fp8_e4m3(float x) {
     uint u = as_type<uint>(x);
@@ -1675,20 +1678,20 @@ kernel void be_m_sdpa_fp8_splitkv_part(
         device const half *ksp = k_scale + kh * gph;
         device const half *vsp = v_scale + kh * gph;
         float d = 0.0f;
-        if (has0) { uchar4 k = kp4[c4_0]; float ks = float(ksp[g0]); d = dot(q0, float4(mg_fp8_e4m3_to_f32(k.x), mg_fp8_e4m3_to_f32(k.y), mg_fp8_e4m3_to_f32(k.z), mg_fp8_e4m3_to_f32(k.w)) * ks); }
-        if (has1) { uchar4 k = kp4[c4_1]; float ks = float(ksp[g1]); d += dot(q1, float4(mg_fp8_e4m3_to_f32(k.x), mg_fp8_e4m3_to_f32(k.y), mg_fp8_e4m3_to_f32(k.z), mg_fp8_e4m3_to_f32(k.w)) * ks); }
-        if (has2) { uchar4 k = kp4[c4_2]; float ks = float(ksp[g2]); d += dot(q2, float4(mg_fp8_e4m3_to_f32(k.x), mg_fp8_e4m3_to_f32(k.y), mg_fp8_e4m3_to_f32(k.z), mg_fp8_e4m3_to_f32(k.w)) * ks); }
-        if (has3) { uchar4 k = kp4[c4_3]; float ks = float(ksp[g3]); d += dot(q3, float4(mg_fp8_e4m3_to_f32(k.x), mg_fp8_e4m3_to_f32(k.y), mg_fp8_e4m3_to_f32(k.z), mg_fp8_e4m3_to_f32(k.w)) * ks); }
+        if (has0) { uchar4 k = kp4[c4_0]; float ks = float(ksp[g0]); d = dot(q0, mg_fp8_e4m3x4_to_f4(k) * ks); }
+        if (has1) { uchar4 k = kp4[c4_1]; float ks = float(ksp[g1]); d += dot(q1, mg_fp8_e4m3x4_to_f4(k) * ks); }
+        if (has2) { uchar4 k = kp4[c4_2]; float ks = float(ksp[g2]); d += dot(q2, mg_fp8_e4m3x4_to_f4(k) * ks); }
+        if (has3) { uchar4 k = kp4[c4_3]; float ks = float(ksp[g3]); d += dot(q3, mg_fp8_e4m3x4_to_f4(k) * ks); }
         float score = simd_sum(d) * p.scale;
         if (p.softcap > 0.0f) score = p.softcap * metal::precise::tanh(score / p.softcap);
         float m_new = max(m_max, score);
         float alpha = (m_max == -INFINITY) ? 0.0f : metal::precise::exp(m_max - m_new);
         float beta  = metal::precise::exp(score - m_new);
         l_sum = fma(l_sum, alpha, beta);
-        if (has0) { uchar4 v = vp4[c4_0]; float vs = beta * float(vsp[g0]); acc0 = fma(acc0, alpha, float4(mg_fp8_e4m3_to_f32(v.x), mg_fp8_e4m3_to_f32(v.y), mg_fp8_e4m3_to_f32(v.z), mg_fp8_e4m3_to_f32(v.w)) * vs); }
-        if (has1) { uchar4 v = vp4[c4_1]; float vs = beta * float(vsp[g1]); acc1 = fma(acc1, alpha, float4(mg_fp8_e4m3_to_f32(v.x), mg_fp8_e4m3_to_f32(v.y), mg_fp8_e4m3_to_f32(v.z), mg_fp8_e4m3_to_f32(v.w)) * vs); }
-        if (has2) { uchar4 v = vp4[c4_2]; float vs = beta * float(vsp[g2]); acc2 = fma(acc2, alpha, float4(mg_fp8_e4m3_to_f32(v.x), mg_fp8_e4m3_to_f32(v.y), mg_fp8_e4m3_to_f32(v.z), mg_fp8_e4m3_to_f32(v.w)) * vs); }
-        if (has3) { uchar4 v = vp4[c4_3]; float vs = beta * float(vsp[g3]); acc3 = fma(acc3, alpha, float4(mg_fp8_e4m3_to_f32(v.x), mg_fp8_e4m3_to_f32(v.y), mg_fp8_e4m3_to_f32(v.z), mg_fp8_e4m3_to_f32(v.w)) * vs); }
+        if (has0) { uchar4 v = vp4[c4_0]; float vs = beta * float(vsp[g0]); acc0 = fma(acc0, alpha, mg_fp8_e4m3x4_to_f4(v) * vs); }
+        if (has1) { uchar4 v = vp4[c4_1]; float vs = beta * float(vsp[g1]); acc1 = fma(acc1, alpha, mg_fp8_e4m3x4_to_f4(v) * vs); }
+        if (has2) { uchar4 v = vp4[c4_2]; float vs = beta * float(vsp[g2]); acc2 = fma(acc2, alpha, mg_fp8_e4m3x4_to_f4(v) * vs); }
+        if (has3) { uchar4 v = vp4[c4_3]; float vs = beta * float(vsp[g3]); acc3 = fma(acc3, alpha, mg_fp8_e4m3x4_to_f4(v) * vs); }
         m_max = m_new;
     }
 
@@ -1726,6 +1729,100 @@ kernel void be_m_sdpa_fp8_splitkv_part(
                                 + *(threadgroup const float4 *)(&sm_o[2][c4_1 * 4u]) * w2 + *(threadgroup const float4 *)(&sm_o[3][c4_1 * 4u]) * w3;
         }
     }
+}
+
+/* Wave 15A-Core: GQA-Grouped Cooperative-Unpack FP8 E4M3 Split-KV FlashDecode (4,096 B <= 8 KiB GOLD, 0 B alloca, MaxT=1024!) */
+kernel void be_m_sdpa_fp8_splitkv_gqa_part(
+    device const float *q [[buffer(0)]],
+    device const uint8_t *k_cache [[buffer(1)]],
+    device const half *k_scale [[buffer(2)]],
+    device const uint8_t *v_cache [[buffer(3)]],
+    device const half *v_scale [[buffer(4)]],
+    device float *split_buf [[buffer(5)]],
+    constant SplitSdpaP &p [[buffer(6)]],
+    constant BeTreeVerifyMeta &tm [[buffer(7)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    uint sp = tgid.x, kvh = tgid.y, m = tgid.z;
+    if (sp >= p.num_splits || kvh >= p.kvh || m >= p.M) return;
+
+    /* Cooperative pre-scaled half4 KV tile: bk=8 when hd<=128, bk=4 when hd<=256 -> 4,096 B total (GOLD!) */
+    threadgroup half sK[1024] __attribute__((aligned(8))); /* 2,048 B */
+    threadgroup half sV[1024] __attribute__((aligned(8))); /* 2,048 B */
+
+    uint gqa = p.qh / p.kvh;
+    uint nthreads = gqa * 32u;
+    uint qh = kvh * gqa + sg;
+    uint gph = p.hd >> 5u;
+    uint hd4 = p.hd >> 2u;
+    uint bk_step  = (p.hd <= 128u) ? 8u : 4u;
+    uint stride_h = (p.hd <= 128u) ? 128u : 256u;
+
+    ulong seq64 = ulong(p.start_pos) + ulong(m) + 1ul;
+    ulong eff64 = ulong(p.start_pos) + ulong((tm.is_tree != 0u) ? tm.depth[m] : m) + 1ul;
+    ulong t0_64 = (p.window > 0u && eff64 > ulong(p.window)) ? (eff64 - ulong(p.window)) : 0ul;
+    ulong bs64  = (p.block_size > 0u) ? ulong(p.block_size) : ((seq64 > t0_64) ? ((seq64 - t0_64 + ulong(p.num_splits) - 1ul) / ulong(p.num_splits)) : 1ul);
+    ulong s_lo64 = t0_64 + ulong(sp) * bs64;
+    ulong s_hi64 = min(seq64, s_lo64 + bs64);
+    uint s_lo = uint(s_lo64);
+    uint s_hi = (s_hi64 > s_lo64) ? uint(s_hi64) : s_lo;
+
+    uint c4_0 = lane, c4_1 = lane + 32u;
+    bool has0 = (c4_0 * 4u < p.hd), has1 = (c4_1 * 4u < p.hd);
+
+    ulong q_off = (ulong(m) * p.qh + qh) * p.hd;
+    device const float4 *qp4 = (device const float4 *)(q + q_off);
+    float4 q0 = has0 ? qp4[c4_0] : float4(0.0f);
+    float4 q1 = has1 ? qp4[c4_1] : float4(0.0f);
+    float4 acc0 = float4(0.0f), acc1 = float4(0.0f);
+    float m_max = -INFINITY, l_sum = 0.0f;
+
+    for (uint tb = s_lo; tb < s_hi; tb += bk_step) {
+        uint bk = min(bk_step, s_hi - tb);
+        uint total_v4 = bk * hd4;
+        /* Cooperatively unpack FP8 E4M3 -> pre-scaled half4 ONCE across all GQA query heads! */
+        for (uint idx = tid; idx < total_v4; idx += nthreads) {
+            uint b = idx / hd4;
+            uint c4 = idx - b * hd4;
+            uint g = c4 >> 3u;
+            ulong kh = ulong(tb + b) * p.kvh + kvh;
+            uint dst_h = b * stride_h + (c4 << 2u);
+            half ks = k_scale[kh * gph + g];
+            half vs = v_scale[kh * gph + g];
+            *(threadgroup half4 *)(&sK[dst_h]) = mg_fp8_e4m3x4_to_h4(*(device const uchar4 *)(k_cache + kh * p.hd + (c4 << 2u))) * ks;
+            *(threadgroup half4 *)(&sV[dst_h]) = mg_fp8_e4m3x4_to_h4(*(device const uchar4 *)(v_cache + kh * p.hd + (c4 << 2u))) * vs;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint b = 0u; b < bk; ++b) {
+            uint t = tb + b;
+            if (tm.is_tree != 0u && t >= p.start_pos && ((tm.anc_mask[m] & (1u << (t - p.start_pos))) == 0u)) continue;
+            uint b_off = b * stride_h;
+            float d = 0.0f;
+            if (has0) d = dot(q0, float4(*(threadgroup const half4 *)(&sK[b_off + (c4_0 << 2u)])));
+            if (has1) d += dot(q1, float4(*(threadgroup const half4 *)(&sK[b_off + (c4_1 << 2u)])));
+            float score = simd_sum(d) * p.scale;
+            if (p.softcap > 0.0f) score = p.softcap * metal::precise::tanh(score / p.softcap);
+            float m_new = max(m_max, score);
+            float alpha = (m_max == -INFINITY) ? 0.0f : metal::precise::exp(m_max - m_new);
+            float beta  = metal::precise::exp(score - m_new);
+            l_sum = fma(l_sum, alpha, beta);
+            if (has0) acc0 = fma(acc0, alpha, float4(*(threadgroup const half4 *)(&sV[b_off + (c4_0 << 2u)])) * beta);
+            if (has1) acc1 = fma(acc1, alpha, float4(*(threadgroup const half4 *)(&sV[b_off + (c4_1 << 2u)])) * beta);
+            m_max = m_new;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    uint stride = p.hd + 4u;
+    device float *dst = split_buf + ((ulong(m) * p.qh + qh) * p.num_splits + sp) * stride;
+    if (lane == 0u) { dst[0] = m_max; dst[1] = l_sum; }
+    device float4 *do4 = (device float4 *)(dst + 4u);
+    if (has0) do4[c4_0] = acc0;
+    if (has1) do4[c4_1] = acc1;
 }
 
 /* Native BF16 KV Cache */
@@ -4391,33 +4488,54 @@ kernel void be_m_gdn_m1_conv_qknorm(
     uint km1 = p.ck - 1u;
     device const float *wc = cw + ulong(c) * p.ck;
     device float *sc = cst + ulong(c) * km1;
-    float w_loc[8], st_loc[8];
-    for (uint k = 0u; k < p.ck && k < 8u; ++k) w_loc[k] = wc[k];
-    for (uint k = 0u; k < km1 && k < 8u; ++k) st_loc[k] = sc[k];
+    /* Pure-register scalar conv weights & state (0 B private alloca, MaxT=1024!) */
+    float w0 = (p.ck > 0u) ? wc[0] : 0.0f, w1 = (p.ck > 1u) ? wc[1] : 0.0f;
+    float w2 = (p.ck > 2u) ? wc[2] : 0.0f, w3 = (p.ck > 3u) ? wc[3] : 0.0f;
+    float w4 = (p.ck > 4u) ? wc[4] : 0.0f, w5 = (p.ck > 5u) ? wc[5] : 0.0f;
+    float w6 = (p.ck > 6u) ? wc[6] : 0.0f, w7 = (p.ck > 7u) ? wc[7] : 0.0f;
+    float s0 = (km1 > 0u) ? sc[0] : 0.0f, s1 = (km1 > 1u) ? sc[1] : 0.0f;
+    float s2 = (km1 > 2u) ? sc[2] : 0.0f, s3 = (km1 > 3u) ? sc[3] : 0.0f;
+    float s4 = (km1 > 4u) ? sc[4] : 0.0f, s5 = (km1 > 5u) ? sc[5] : 0.0f;
+    float s6 = (km1 > 6u) ? sc[6] : 0.0f;
+    float w_cur = (km1 == 0u) ? w0 : ((km1 == 1u) ? w1 : ((km1 == 2u) ? w2 : ((km1 == 3u) ? w3 :
+                  ((km1 == 4u) ? w4 : ((km1 == 5u) ? w5 : ((km1 == 6u) ? w6 : w7))))));
 
     threadgroup float sm[2][4];
     const float q_inv_dk = (h_blk < p.hk) ? rsqrt(float(p.dk)) : 1.0f;
 
     if (tm.is_tree != 0u) {
-        /* Zero-state-write 0-ULP tree causal conv1d along tm.parent[] chain (leaves cst untouched!) */
+        /* Zero-state-write 0-ULP tree causal conv1d along tm.parent[] chain (0 B alloca!) */
         for (uint m = 0u; m < p.M; ++m) {
             float cur = qkv_in[ulong(m) * cdim + c];
-            float tap_v[8];
+            float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f, t4 = 0.0f, t5 = 0.0f, t6 = 0.0f;
             int anc = tm.parent[m];
             uint hist_back = 0u;
             for (uint age = 1u; age <= km1 && age < 8u; ++age) {
                 uint k = km1 - age;
+                float tv;
                 if (anc >= 0) {
-                    tap_v[k] = qkv_in[ulong(uint(anc)) * cdim + c];
+                    tv = qkv_in[ulong(uint(anc)) * cdim + c];
                     anc = tm.parent[uint(anc)];
                 } else {
                     ++hist_back;
-                    tap_v[k] = (hist_back <= km1) ? st_loc[km1 - hist_back] : 0.0f;
+                    uint hi = km1 - hist_back;
+                    tv = (hist_back <= km1)
+                        ? ((hi == 0u) ? s0 : ((hi == 1u) ? s1 : ((hi == 2u) ? s2 : ((hi == 3u) ? s3 :
+                           ((hi == 4u) ? s4 : ((hi == 5u) ? s5 : s6))))))
+                        : 0.0f;
                 }
+                if (k == 0u) t0 = tv; else if (k == 1u) t1 = tv; else if (k == 2u) t2 = tv;
+                else if (k == 3u) t3 = tv; else if (k == 4u) t4 = tv; else if (k == 5u) t5 = tv; else t6 = tv;
             }
             float acc = 0.0f;
-            for (uint k = 0u; k < km1 && k < 8u; ++k) acc = fma(tap_v[k], w_loc[k], acc);
-            acc = fma(cur, w_loc[km1], acc);
+            if (km1 > 0u) acc = fma(t0, w0, acc);
+            if (km1 > 1u) acc = fma(t1, w1, acc);
+            if (km1 > 2u) acc = fma(t2, w2, acc);
+            if (km1 > 3u) acc = fma(t3, w3, acc);
+            if (km1 > 4u) acc = fma(t4, w4, acc);
+            if (km1 > 5u) acc = fma(t5, w5, acc);
+            if (km1 > 6u) acc = fma(t6, w6, acc);
+            acc = fma(cur, w_cur, acc);
             float val = mg_silu(acc);
             if (h_blk < 2u * p.hk) {
                 uint mb = m & 1u;
@@ -4440,12 +4558,14 @@ kernel void be_m_gdn_m1_conv_qknorm(
         uint src_m = (tm.use_path != 0u) ? tm.path_idx[m] : m;
         float cur = qkv_in[ulong(src_m) * cdim + c];
         float acc = 0.0f;
-        for (uint k = 0u; k < km1 && k < 8u; ++k) {
-            acc = fma(st_loc[k], w_loc[k], acc);
-            if (k + 1u < km1) st_loc[k] = st_loc[k + 1u];
-        }
-        acc = fma(cur, w_loc[km1], acc);
-        if (km1 > 0u) st_loc[km1 - 1u] = cur;
+        if (km1 > 0u) { acc = fma(s0, w0, acc); s0 = (km1 == 1u) ? cur : s1; }
+        if (km1 > 1u) { acc = fma(s1, w1, acc); s1 = (km1 == 2u) ? cur : s2; }
+        if (km1 > 2u) { acc = fma(s2, w2, acc); s2 = (km1 == 3u) ? cur : s3; }
+        if (km1 > 3u) { acc = fma(s3, w3, acc); s3 = (km1 == 4u) ? cur : s4; }
+        if (km1 > 4u) { acc = fma(s4, w4, acc); s4 = (km1 == 5u) ? cur : s5; }
+        if (km1 > 5u) { acc = fma(s5, w5, acc); s5 = (km1 == 6u) ? cur : s6; }
+        if (km1 > 6u) { acc = fma(s6, w6, acc); s6 = cur; }
+        acc = fma(cur, w_cur, acc);
         float val = mg_silu(acc);
 
         if (h_blk < 2u * p.hk) {
@@ -4462,7 +4582,13 @@ kernel void be_m_gdn_m1_conv_qknorm(
         }
         qkv_out[ulong(m) * cdim + c] = val;
     }
-    for (uint k = 0u; k < km1 && k < 8u; ++k) sc[k] = st_loc[k];
+    if (km1 > 0u) sc[0] = s0;
+    if (km1 > 1u) sc[1] = s1;
+    if (km1 > 2u) sc[2] = s2;
+    if (km1 > 3u) sc[3] = s3;
+    if (km1 > 4u) sc[4] = s4;
+    if (km1 > 5u) sc[5] = s5;
+    if (km1 > 6u) sc[6] = s6;
 }
 
 /* 7A/7D-GDN-2: 1-SG-per-4-Value-Rows Register-Resident Coalesced M=1..16 GDN Recurrence!
@@ -16202,6 +16328,7 @@ struct BeMetalNaxEngine {
     id<MTLComputePipelineState> p_kv_fp8_write = nil;
     id<MTLComputePipelineState> p_kv_fp8_deq = nil;
     id<MTLComputePipelineState> p_sdpa_fp8_split_part = nil;
+    id<MTLComputePipelineState> p_sdpa_fp8_split_gqa_part = nil;
     id<MTLComputePipelineState> p_kv_bf16_write = nil;
     id<MTLComputePipelineState> p_kv_bf16_deq = nil;
     id<MTLComputePipelineState> p_sdpa_bf16_split_part = nil;
@@ -16377,6 +16504,7 @@ struct BeMetalNaxEngine {
         p_kv_fp8_write            = mk_c("be_m_kv_fp8_write_pair");
         p_kv_fp8_deq              = mk_c("be_m_kv_dequant_fp8_pair");
         p_sdpa_fp8_split_part     = mk_c("be_m_sdpa_fp8_splitkv_part");
+        p_sdpa_fp8_split_gqa_part = mk_c("be_m_sdpa_fp8_splitkv_gqa_part");
         p_kv_bf16_write           = mk_c("be_m_kv_bf16_write_pair");
         p_kv_bf16_deq             = mk_c("be_m_kv_dequant_bf16_pair");
         p_sdpa_bf16_split_part    = mk_c("be_m_sdpa_bf16_splitkv_part");
