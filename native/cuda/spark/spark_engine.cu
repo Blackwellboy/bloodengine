@@ -632,16 +632,60 @@ struct TensorStore {
         for (const auto& name : files) {
             const std::string fp = dir + "/" + name;
             struct stat st{};
-            if (weights && (stat(fp.c_str(), &st) != 0 || !S_ISREG(st.st_mode))) return false;
+            if (stat(fp.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+                if (weights && errno == ENOENT) {
+                    fprintf(stderr, "Spark: warning: model.safetensors.index.json names missing safetensors file %s\n", name.c_str());
+                } else {
+                    fprintf(stderr, "Spark: cannot stat safetensors file %s\n", name.c_str());
+                }
+                return false;
+            }
+            const uint64_t file_size = static_cast<uint64_t>(st.st_size);
+            if (file_size == 0ULL) {
+                fprintf(stderr, "Spark: safetensors file %s is empty\n", name.c_str());
+                return false;
+            }
+            if (file_size < 8ULL) {
+                fprintf(stderr, "Spark: safetensors file %s is truncated (%llu bytes, header length missing)\n",
+                        name.c_str(), static_cast<unsigned long long>(file_size));
+                return false;
+            }
             FILE* f = fopen(fp.c_str(), "rb");
-            if (!f) return false;
+            if (!f) {
+                fprintf(stderr, "Spark: cannot open safetensors file %s\n", name.c_str());
+                return false;
+            }
             uint64_t hlen = 0;
-            if (fread(&hlen, 8, 1, f) != 1 || hlen == 0 || hlen > (128ULL << 20)) { fclose(f); return false; }
+            if (fread(&hlen, 8, 1, f) != 1 || hlen == 0) {
+                fprintf(stderr, "Spark: safetensors file %s has empty or unreadable header length\n", name.c_str());
+                fclose(f);
+                return false;
+            }
+            if (hlen > (128ULL << 20)) {
+                fprintf(stderr, "Spark: safetensors file %s header size %llu exceeds 128 MiB limit\n",
+                        name.c_str(), static_cast<unsigned long long>(hlen));
+                fclose(f);
+                return false;
+            }
+            if (hlen > file_size - 8ULL) {
+                fprintf(stderr, "Spark: safetensors file %s is truncated inside header (need %llu bytes, file has %llu)\n",
+                        name.c_str(), static_cast<unsigned long long>(8ULL + hlen),
+                        static_cast<unsigned long long>(file_size));
+                fclose(f);
+                return false;
+            }
             std::string htxt(hlen, '\0');
-            if (fread(htxt.data(), 1, hlen, f) != hlen) { fclose(f); return false; }
+            if (fread(htxt.data(), 1, hlen, f) != hlen) {
+                fprintf(stderr, "Spark: safetensors file %s short read inside header\n", name.c_str());
+                fclose(f);
+                return false;
+            }
             fclose(f);
             JVal hdr;
-            if (!parse_json(htxt, hdr) || hdr.kind != JVal::JObj) return false;
+            if (!parse_json(htxt, hdr) || hdr.kind != JVal::JObj) {
+                fprintf(stderr, "Spark: safetensors file %s header is not a valid JSON object\n", name.c_str());
+                return false;
+            }
             uint64_t base = 8ULL + hlen;
             for (const auto& kv : hdr.obj) {
                 if (kv.first == "__metadata__" || kv.second.kind != JVal::JObj) continue;
@@ -654,17 +698,39 @@ struct TensorStore {
                 TensorEntry te;
                 te.file = fp;
                 te.dtype = kv.second.get_str("dtype");
-                if (const JVal* sh = kv.second.get("shape")) {
-                    for (const auto& x : sh->arr) te.shape.push_back(static_cast<uint64_t>(llround(x.num)));
+                if (te.dtype.empty()) {
+                    fprintf(stderr, "Spark: safetensors entry %s in %s has empty dtype\n", kv.first.c_str(), name.c_str());
+                    return false;
                 }
-                if (const JVal* ofs = kv.second.get("data_offsets")) {
-                    if (ofs->arr.size() == 2) {
-                        uint64_t s0 = static_cast<uint64_t>(llround(ofs->arr[0].num));
-                        uint64_t s1 = static_cast<uint64_t>(llround(ofs->arr[1].num));
-                        te.data_off = base + s0;
-                        te.byte_len = s1 - s0;
+                if (const JVal* sh = kv.second.get("shape")) {
+                    if (sh->kind != JVal::JArr) return false;
+                    for (const auto& x : sh->arr) {
+                        if (x.kind != JVal::JNum || !std::isfinite(x.num) || x.num < 0.0) {
+                            fprintf(stderr, "Spark: safetensors entry %s in %s has invalid shape\n", kv.first.c_str(), name.c_str());
+                            return false;
+                        }
+                        te.shape.push_back(static_cast<uint64_t>(llround(x.num)));
                     }
                 }
+                const JVal* ofs = kv.second.get("data_offsets");
+                if (!ofs || ofs->kind != JVal::JArr || ofs->arr.size() != 2 ||
+                    ofs->arr[0].kind != JVal::JNum || ofs->arr[1].kind != JVal::JNum ||
+                    !std::isfinite(ofs->arr[0].num) || !std::isfinite(ofs->arr[1].num) ||
+                    ofs->arr[0].num < 0.0 || ofs->arr[1].num < 0.0) {
+                    fprintf(stderr, "Spark: safetensors entry %s in %s has invalid data_offsets\n", kv.first.c_str(), name.c_str());
+                    return false;
+                }
+                uint64_t s0 = static_cast<uint64_t>(llround(ofs->arr[0].num));
+                uint64_t s1 = static_cast<uint64_t>(llround(ofs->arr[1].num));
+                if (s1 < s0 || s0 > file_size - base || s1 > file_size - base) {
+                    fprintf(stderr, "Spark: safetensors entry %s in %s has out-of-bounds data_offsets [%llu, %llu] (payload %llu)\n",
+                            kv.first.c_str(), name.c_str(),
+                            static_cast<unsigned long long>(s0), static_cast<unsigned long long>(s1),
+                            static_cast<unsigned long long>(file_size - base));
+                    return false;
+                }
+                te.data_off = base + s0;
+                te.byte_len = s1 - s0;
                 map[kv.first] = std::move(te);
             }
         }
@@ -710,22 +776,74 @@ struct TensorStore {
     bool index_gguf_file(const std::string& path) {
         is_gguf = true;
         auto index_one_gguf = [&](const std::string& fpath, bool parse_kv) -> bool {
+            struct stat st{};
+            if (stat(fpath.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+                fprintf(stderr, "Spark: cannot stat GGUF file %s\n", fpath.c_str());
+                return false;
+            }
+            const uint64_t file_size = static_cast<uint64_t>(st.st_size);
             FILE* f = fopen(fpath.c_str(), "rb");
-            if (!f) return false;
+            if (!f) {
+                fprintf(stderr, "Spark: cannot open GGUF file %s\n", fpath.c_str());
+                return false;
+            }
             char magic[4]; uint32_t ver = 0; uint64_t n_tensors = 0, n_kv = 0;
-            if (fread(magic, 1, 4, f) != 4 || memcmp(magic, "GGUF", 4) != 0) { fclose(f); return false; }
-            if (fread(&ver, 4, 1, f) != 1 || fread(&n_tensors, 8, 1, f) != 1 || fread(&n_kv, 8, 1, f) != 1) { fclose(f); return false; }
+            if (fread(magic, 1, 4, f) != 4) {
+                fprintf(stderr, "Spark: GGUF file %s is truncated (missing GGUF header magic)\n", fpath.c_str());
+                fclose(f);
+                return false;
+            }
+            if (memcmp(magic, "GGUF", 4) != 0) {
+                fprintf(stderr, "Spark: %s is not a GGUF file (bad magic)\n", fpath.c_str());
+                fclose(f);
+                return false;
+            }
+            if (fread(&ver, 4, 1, f) != 1 || fread(&n_tensors, 8, 1, f) != 1 || fread(&n_kv, 8, 1, f) != 1) {
+                fprintf(stderr, "Spark: GGUF file %s is truncated inside header\n", fpath.c_str());
+                fclose(f);
+                return false;
+            }
+            if (n_tensors > (1ULL << 22) || n_kv > (1ULL << 22)) {
+                fprintf(stderr, "Spark: GGUF file %s header counts out of range (tensors=%llu, kv=%llu)\n",
+                        fpath.c_str(), static_cast<unsigned long long>(n_tensors), static_cast<unsigned long long>(n_kv));
+                fclose(f);
+                return false;
+            }
             uint64_t align = 32;
             for (uint64_t i = 0; i < n_kv; ++i) {
                 uint64_t klen = 0; uint32_t vtype = 0;
-                if (fread(&klen, 8, 1, f) != 1) { fclose(f); return false; }
+                if (fread(&klen, 8, 1, f) != 1 || klen > (1ULL << 20)) {
+                    fprintf(stderr, "Spark: GGUF file %s is truncated or invalid inside header KV table\n", fpath.c_str());
+                    fclose(f);
+                    return false;
+                }
                 std::string key(klen, '\0');
-                if (klen && fread(key.data(), 1, klen, f) != klen) { fclose(f); return false; }
-                if (fread(&vtype, 4, 1, f) != 1) { fclose(f); return false; }
+                if (klen && fread(key.data(), 1, klen, f) != klen) {
+                    fprintf(stderr, "Spark: GGUF file %s is truncated inside header KV key\n", fpath.c_str());
+                    fclose(f);
+                    return false;
+                }
+                if (fread(&vtype, 4, 1, f) != 1) {
+                    fprintf(stderr, "Spark: GGUF file %s is truncated inside header KV type for %s\n", fpath.c_str(), key.c_str());
+                    fclose(f);
+                    return false;
+                }
                 std::string sv; uint64_t uv = 0; double fv = 0.0;
                 std::vector<uint64_t> av;
-                if (!gguf_skip_val(f, vtype, (vtype == 8) ? &sv : nullptr, &uv, &fv, (vtype == 9) ? &av : nullptr)) { fclose(f); return false; }
-                if (key == "general.alignment" && uv > 0) align = uv;
+                if (!gguf_skip_val(f, vtype, (vtype == 8) ? &sv : nullptr, &uv, &fv, (vtype == 9) ? &av : nullptr)) {
+                    fprintf(stderr, "Spark: GGUF file %s is truncated or invalid inside header KV value for %s\n", fpath.c_str(), key.c_str());
+                    fclose(f);
+                    return false;
+                }
+                if (key == "general.alignment" && uv > 0) {
+                    if ((uv & (uv - 1ULL)) != 0ULL || uv > (1ULL << 20)) {
+                        fprintf(stderr, "Spark: GGUF file %s has invalid general.alignment %llu\n",
+                                fpath.c_str(), static_cast<unsigned long long>(uv));
+                        fclose(f);
+                        return false;
+                    }
+                    align = uv;
+                }
                 if (!parse_kv) continue;
                 // A skipped array or nonstandard pattern must suppress schedule inference.
                 if (key.find(".attention.sliding_window") != std::string::npos && vtype != 4 && vtype != 10) {
@@ -746,52 +864,116 @@ struct TensorStore {
             std::vector<RawT> raw(n_tensors);
             for (uint64_t i = 0; i < n_tensors; ++i) {
                 uint64_t nlen = 0; uint32_t nd = 0;
-                if (fread(&nlen, 8, 1, f) != 1) { fclose(f); return false; }
+                if (fread(&nlen, 8, 1, f) != 1 || nlen > (1ULL << 20)) {
+                    fprintf(stderr, "Spark: GGUF file %s is truncated inside tensor header table\n", fpath.c_str());
+                    fclose(f);
+                    return false;
+                }
                 raw[i].name.resize(nlen);
-                if (nlen && fread(raw[i].name.data(), 1, nlen, f) != nlen) { fclose(f); return false; }
-                if (fread(&nd, 4, 1, f) != 1) { fclose(f); return false; }
+                if (nlen && fread(raw[i].name.data(), 1, nlen, f) != nlen) {
+                    fprintf(stderr, "Spark: GGUF file %s is truncated inside tensor name\n", fpath.c_str());
+                    fclose(f);
+                    return false;
+                }
+                if (fread(&nd, 4, 1, f) != 1 || nd > 8u) {
+                    fprintf(stderr, "Spark: GGUF file %s is truncated or has invalid rank for tensor %s\n", fpath.c_str(), raw[i].name.c_str());
+                    fclose(f);
+                    return false;
+                }
                 raw[i].dims.resize(nd);
-                for (uint32_t d = 0; d < nd; ++d) { if (fread(&raw[i].dims[d], 8, 1, f) != 1) { fclose(f); return false; } }
-                if (fread(&raw[i].gtype, 4, 1, f) != 1 || fread(&raw[i].rel_off, 8, 1, f) != 1) { fclose(f); return false; }
+                for (uint32_t d = 0; d < nd; ++d) {
+                    if (fread(&raw[i].dims[d], 8, 1, f) != 1) {
+                        fprintf(stderr, "Spark: GGUF file %s is truncated inside dims of tensor %s\n", fpath.c_str(), raw[i].name.c_str());
+                        fclose(f);
+                        return false;
+                    }
+                }
+                if (fread(&raw[i].gtype, 4, 1, f) != 1 || fread(&raw[i].rel_off, 8, 1, f) != 1) {
+                    fprintf(stderr, "Spark: GGUF file %s is truncated inside metadata of tensor %s\n", fpath.c_str(), raw[i].name.c_str());
+                    fclose(f);
+                    return false;
+                }
             }
-            uint64_t cur = static_cast<uint64_t>(ftell(f));
+            long cur_pos = ftell(f);
             fclose(f);
+            if (cur_pos < 0) {
+                fprintf(stderr, "Spark: failed to determine header size of GGUF file %s\n", fpath.c_str());
+                return false;
+            }
+            uint64_t cur = static_cast<uint64_t>(cur_pos);
+            if (cur > UINT64_MAX - (align - 1ULL)) {
+                fprintf(stderr, "Spark: GGUF file %s header alignment overflow\n", fpath.c_str());
+                return false;
+            }
             uint64_t data_base = (cur + align - 1ULL) & ~(align - 1ULL);
+            if (data_base > file_size) {
+                fprintf(stderr, "Spark: truncated GGUF file %s (data_base %llu > size %llu)\n",
+                        fpath.c_str(), static_cast<unsigned long long>(data_base),
+                        static_cast<unsigned long long>(file_size));
+                return false;
+            }
+            auto checked_bytes = [](uint64_t ne, uint64_t qk, uint64_t bsz, uint64_t& out_bytes) -> bool {
+                if (qk == 0ULL || (ne % qk) != 0ULL) return false;
+                uint64_t nblk = ne / qk;
+                if (bsz > 0ULL && nblk > UINT64_MAX / bsz) return false;
+                out_bytes = nblk * bsz;
+                return true;
+            };
             for (const auto& r : raw) {
                 TensorEntry te;
                 te.file = fpath;
                 /* GGUF stores dims reversed (ne0=K, ne1=N); convert to [N, K] */
                 for (int d = static_cast<int>(r.dims.size()) - 1; d >= 0; --d) te.shape.push_back(r.dims[d]);
                 uint64_t ne = 1;
-                for (auto x : te.shape) ne *= x;
-                if (r.gtype == 0)      { te.dtype = "F32";         te.byte_len = ne * 4; }
-                else if (r.gtype == 1) { te.dtype = "F16";         te.byte_len = ne * 2; }
-                else if (r.gtype == 30){ te.dtype = "BF16";        te.byte_len = ne * 2; }
-                else if (r.gtype == 2) { te.dtype = "GGUF_Q4_0";   te.byte_len = (ne / 32) * 18; }
-                else if (r.gtype == 3) { te.dtype = "GGUF_Q4_1";   te.byte_len = (ne / 32) * 20; }
-                else if (r.gtype == 6) { te.dtype = "GGUF_Q5_0";   te.byte_len = (ne / 32) * 22; }
-                else if (r.gtype == 7) { te.dtype = "GGUF_Q5_1";   te.byte_len = (ne / 32) * 24; }
-                else if (r.gtype == 8) { te.dtype = "GGUF_Q8_0";   te.byte_len = (ne / 32) * 34; }
-                else if (r.gtype == 10){ te.dtype = "GGUF_Q2_K";   te.byte_len = (ne / 256) * 84; }
-                else if (r.gtype == 11){ te.dtype = "GGUF_Q3_K";   te.byte_len = (ne / 256) * 110; }
-                else if (r.gtype == 12){ te.dtype = "GGUF_Q4_K";   te.byte_len = (ne / 256) * 144; }
-                else if (r.gtype == 13){ te.dtype = "GGUF_Q5_K";   te.byte_len = (ne / 256) * 176; }
-                else if (r.gtype == 14){ te.dtype = "GGUF_Q6_K";   te.byte_len = (ne / 256) * 210; }
-                else if (r.gtype == 20){ te.dtype = "GGUF_IQ4_NL"; te.byte_len = (ne / 32) * 18; }
-                else if (r.gtype == 26){ te.dtype = "I32";         te.byte_len = ne * 4; }
-                else if (r.gtype == 27){ te.dtype = "I64";         te.byte_len = ne * 8; }
+                for (auto x : te.shape) {
+                    if (x > 0 && ne > UINT64_MAX / x) {
+                        fprintf(stderr, "Spark: GGUF tensor %s shape overflows 64-bit element count\n", r.name.c_str());
+                        return false;
+                    }
+                    ne *= x;
+                }
+                const bool required_tensor =
+                    (r.name == "output.weight" || r.name == "token_embd.weight" ||
+                     r.name == "output_norm.weight" || r.name.compare(0, 4, "blk.") == 0);
+                bool sz_ok = true;
+                if (r.gtype == 0)      { te.dtype = "F32";         sz_ok = checked_bytes(ne, 1, 4, te.byte_len); }
+                else if (r.gtype == 1) { te.dtype = "F16";         sz_ok = checked_bytes(ne, 1, 2, te.byte_len); }
+                else if (r.gtype == 30){ te.dtype = "BF16";        sz_ok = checked_bytes(ne, 1, 2, te.byte_len); }
+                else if (r.gtype == 2) { te.dtype = "GGUF_Q4_0";   sz_ok = checked_bytes(ne, 32, 18, te.byte_len); }
+                else if (r.gtype == 3) { te.dtype = "GGUF_Q4_1";   sz_ok = checked_bytes(ne, 32, 20, te.byte_len); }
+                else if (r.gtype == 6) { te.dtype = "GGUF_Q5_0";   sz_ok = checked_bytes(ne, 32, 22, te.byte_len); }
+                else if (r.gtype == 7) { te.dtype = "GGUF_Q5_1";   sz_ok = checked_bytes(ne, 32, 24, te.byte_len); }
+                else if (r.gtype == 8) { te.dtype = "GGUF_Q8_0";   sz_ok = checked_bytes(ne, 32, 34, te.byte_len); }
+                else if (r.gtype == 10){ te.dtype = "GGUF_Q2_K";   sz_ok = checked_bytes(ne, 256, 84, te.byte_len); }
+                else if (r.gtype == 11){ te.dtype = "GGUF_Q3_K";   sz_ok = checked_bytes(ne, 256, 110, te.byte_len); }
+                else if (r.gtype == 12){ te.dtype = "GGUF_Q4_K";   sz_ok = checked_bytes(ne, 256, 144, te.byte_len); }
+                else if (r.gtype == 13){ te.dtype = "GGUF_Q5_K";   sz_ok = checked_bytes(ne, 256, 176, te.byte_len); }
+                else if (r.gtype == 14){ te.dtype = "GGUF_Q6_K";   sz_ok = checked_bytes(ne, 256, 210, te.byte_len); }
+                else if (r.gtype == 20){ te.dtype = "GGUF_IQ4_NL"; sz_ok = checked_bytes(ne, 32, 18, te.byte_len); }
+                else if (r.gtype == 26){ te.dtype = "I32";         sz_ok = checked_bytes(ne, 1, 4, te.byte_len); }
+                else if (r.gtype == 27){ te.dtype = "I64";         sz_ok = checked_bytes(ne, 1, 8, te.byte_len); }
                 else {
                     uint32_t qk = 0, bsz = 0;
                     if (be_gguf_ext_geom(r.gtype, &qk, &bsz)) {
                         te.dtype = "GGUF_EXT:" + std::to_string(r.gtype);
-                        te.byte_len = (ne / qk) * bsz;
-                    } else if (r.name == "output.weight") {
-                        // Leaving it out would look like tied embeddings.
-                        fprintf(stderr, "Spark cannot read GGUF type %u of output.weight\n", r.gtype);
+                        sz_ok = checked_bytes(ne, qk, bsz, te.byte_len);
+                    } else if (required_tensor) {
+                        fprintf(stderr, "Spark cannot read GGUF type %u of %s\n", r.gtype, r.name.c_str());
                         return false;
                     } else {
                         continue;
                     }
+                }
+                if (!sz_ok) {
+                    fprintf(stderr, "Spark: invalid GGUF tensor size for %s (type %u)\n", r.name.c_str(), r.gtype);
+                    return false;
+                }
+                if (r.rel_off > file_size - data_base || te.byte_len > (file_size - data_base) - r.rel_off) {
+                    if (required_tensor) {
+                        fprintf(stderr, "Spark: GGUF tensor %s exceeds file size\n", r.name.c_str());
+                        return false;
+                    }
+                    continue;
                 }
                 te.data_off = data_base + r.rel_off;
                 map[r.name] = std::move(te);
@@ -927,14 +1109,30 @@ struct BeMatrix {
 namespace {
 
 static bool load_vec_f32(const TensorStore& ts, const std::string& name, float** out_d, uint32_t* out_len = nullptr, uint64_t* tot_bytes = nullptr,
-                         uint32_t start = 0, uint32_t count = 0) {
+                         uint32_t start = 0, uint32_t count = 0, uint32_t expected_len = 0) {
     const TensorEntry* e = ts.get(name);
     if (!e) { *out_d = nullptr; return false; }
+    if (e->dtype != "F32" && e->dtype != "BF16" && e->dtype != "F16") {
+        fprintf(stderr, "Spark: unsupported dtype '%s' for tensor %s\n", e->dtype.c_str(), name.c_str());
+        throw TensorLoadError{name};
+    }
+    if (expected_len > 0u && e->shape.size() != 1) {
+        fprintf(stderr, "Spark: tensor %s has %zu axes, expected 1\n", name.c_str(), e->shape.size());
+        throw TensorLoadError{name};
+    }
     uint64_t n = 1;
-    for (auto d : e->shape) n *= d;
+    for (auto d : e->shape) {
+        if (d > 0 && n > UINT64_MAX / d) throw TensorLoadError{name};
+        n *= d;
+    }
     const size_t elem = e->dtype == "F32" ? 4u : 2u;
     if (start > n || count > n - start) return false;
     if (count) n = count;
+    if (expected_len > 0u && n != expected_len) {
+        fprintf(stderr, "Spark: tensor %s has %llu elements, expected %u\n",
+                name.c_str(), static_cast<unsigned long long>(n), expected_len);
+        throw TensorLoadError{name};
+    }
     if (uint64_t(start) + n > e->byte_len / elem) throw TensorLoadError{name};
     std::vector<uint8_t> raw(n * elem);
     ts.read_named(name, uint64_t(start) * elem, raw.data(), raw.size());
@@ -950,8 +1148,21 @@ static bool load_vec_f32(const TensorStore& ts, const std::string& name, float**
     } else {
         return false;
     }
-    cudaMalloc(out_d, n * 4);
-    cudaMemcpy(*out_d, f32.data(), n * 4, cudaMemcpyHostToDevice);
+    for (uint64_t i = 0; i < n; ++i) {
+        if (!std::isfinite(f32[i])) {
+            fprintf(stderr, "Spark: non-finite weight value in %s\n", name.c_str());
+            throw TensorLoadError{name};
+        }
+    }
+    if (n > 0) {
+        if (cudaMalloc(out_d, n * 4) != cudaSuccess || !*out_d) {
+            *out_d = nullptr;
+            throw OutOfMemory{name};
+        }
+        cudaMemcpy(*out_d, f32.data(), n * 4, cudaMemcpyHostToDevice);
+    } else {
+        *out_d = nullptr;
+    }
     if (out_len) *out_len = static_cast<uint32_t>(n);
     if (tot_bytes) *tot_bytes += n * 4;
     return true;
@@ -1063,12 +1274,14 @@ static bool read_matrix(
     uint32_t weight_mode, BeMatrix& out, uint64_t& total_bytes, bool allow_bias,
     uint32_t sub_r0, GgufPairedRows pairs, uint32_t sub_c0, uint32_t sub_k_loc)
 {
+    if (full_N == 0u || full_K == 0u) return false;
     uint32_t r0 = 0, n_loc = full_N, c0 = sub_c0, k_loc = (sub_k_loc > 0u) ? sub_k_loc : full_K;
     if (tp_ws > 1u && (shard_mode == 1u || shard_mode == 3u)) {
         n_loc = full_N / tp_ws;
         r0 = (shard_mode == 1u) ? (tp_rank * n_loc) : 0u;
     }
     if (sub_k_loc == 0u && tp_ws > 1u && shard_mode == 2u) { k_loc = full_K / tp_ws; c0 = tp_rank * k_loc; }
+    if (n_loc == 0u || k_loc == 0u) return false;
     const uint32_t base_r = sub_r0 + r0;
     const bool split_k = (k_loc != full_K);
     const bool is_b16_cyclic = (tp_ws > 1u && shard_mode == 3u);
@@ -1136,7 +1349,10 @@ static bool read_matrix(
             load_vec_f32(ts, prefix + ".bias", &db, &blen, &total_bytes);
             if (db && (base_r > 0 || n_loc < blen)) {
                 float* dsub = nullptr;
-                cudaMalloc(&dsub, n_loc * 4);
+                if (cudaMalloc(&dsub, n_loc * 4) != cudaSuccess || !dsub) {
+                    cudaFree(db);
+                    throw OutOfMemory{prefix + ".bias"};
+                }
                 cudaMemcpy(dsub, db + base_r, n_loc * 4, cudaMemcpyDeviceToDevice);
                 cudaFree(db);
                 out.d_bias = dsub;
@@ -1160,9 +1376,13 @@ static bool read_matrix(
     if (ts.has(prefix + ".tq2_packed")) {
         const TensorEntry* pw = ts.get(prefix + ".tq2_packed");
         const TensorEntry* ps = ts.get(prefix + ".tq2_scales");
-        if (!pw || !ps) return false;
+        if (!pw || !ps || pw->shape.size() < 2 || ps->shape.empty()) return false;
+        const uint64_t need_rows = is_b16_cyclic ? (static_cast<uint64_t>(src_row_for(n_loc - 1u)) + 1ULL)
+                                                 : (static_cast<uint64_t>(base_r) + n_loc);
+        if (pw->shape[0] < need_rows || ps->shape[0] < need_rows) return false;
         uint32_t full_words = static_cast<uint32_t>(pw->shape.back());
         uint32_t bits = (full_words * 32u) / full_K;
+        if (bits == 0u || bits > 8u || static_cast<uint64_t>(full_words) * 32ULL != static_cast<uint64_t>(full_K) * bits) return false;
         uint32_t loc_words = (k_loc * bits) / 32u;
         uint32_t word_off  = (c0 * bits) / 32u;
 
@@ -1185,7 +1405,10 @@ static bool read_matrix(
     if (ts.has(prefix + ".jt_packed") && ts.has(prefix + ".jt_scale") && ts.has(prefix + ".jt_su")) {
         const TensorEntry* pw = ts.get(prefix + ".jt_packed");
         const TensorEntry* ps = ts.get(prefix + ".jt_scale");
-        if (!pw || !ps || (k_loc % 128u) != 0u) return false;
+        if (!pw || !ps || pw->shape.size() < 2 || ps->shape.empty() || (k_loc % 128u) != 0u) return false;
+        const uint64_t need_rows = is_b16_cyclic ? (static_cast<uint64_t>(src_row_for(n_loc - 1u)) + 1ULL)
+                                                 : (static_cast<uint64_t>(base_r) + n_loc);
+        if (pw->shape[0] < need_rows || ps->shape[0] < need_rows) return false;
         const uint32_t full_w = static_cast<uint32_t>(pw->shape.back());
         BeJangtParams jp{};
         if (!be_jangt_resolve_rate(full_K, full_w, &jp)) return false;
@@ -1240,16 +1463,29 @@ static bool read_matrix(
         const TensorEntry* ps = ts.get(prefix + ".scales");
         const TensorEntry* pb = ts.get(prefix + ".biases");
         if (!pw || !ps || !pb || pw->dtype != "U32") return false;
+        if (pw->shape.size() != 2 || ps->shape.size() != 2 || pb->shape.size() != 2) {
+            fprintf(stderr, "Spark: affine matrix %s has unexpected axis count (%zu/%zu/%zu, expected 2)\n",
+                    prefix.c_str(), pw->shape.size(), ps->shape.size(), pb->shape.size());
+            throw TensorLoadError{prefix + ".weight"};
+        }
+        if (ps->shape != pb->shape) return false;
+        const uint64_t need_rows = is_b16_cyclic ? (static_cast<uint64_t>(src_row_for(n_loc - 1u)) + 1ULL)
+                                                 : (static_cast<uint64_t>(base_r) + n_loc);
+        if (pw->shape[0] < need_rows || ps->shape[0] < need_rows || pb->shape[0] < need_rows) return false;
         uint32_t full_words = static_cast<uint32_t>(pw->shape.back());
         uint32_t full_g     = static_cast<uint32_t>(ps->shape.back());
-        uint32_t bits = (full_words * 32u) / full_K;
+        if (full_words == 0u || full_g == 0u || full_g > full_K || (full_K % full_g) != 0u) return false;
+        uint32_t bits = static_cast<uint32_t>((static_cast<uint64_t>(full_words) * 32ULL) / full_K);
+        if (bits == 0u || bits > 8u || static_cast<uint64_t>(full_words) * 32ULL != static_cast<uint64_t>(full_K) * bits) return false;
         uint32_t gs   = full_K / full_g;
-        if (split_k && (k_loc % gs || (k_loc * bits) % 32u)) return false;
+        if (gs == 0u || (k_loc % gs) != 0u || (c0 % gs) != 0u) return false;
+        if (split_k && ((k_loc * bits) % 32u || (c0 * bits) % 32u)) return false;
         uint32_t loc_words = (k_loc * bits) / 32u;
         uint32_t word_off  = (c0 * bits) / 32u;
         uint32_t loc_g     = k_loc / gs;
         uint32_t g_off     = c0 / gs;
         const size_t sb_elem = (ps->dtype == "F32") ? 4u : 2u;
+        const size_t bb_elem = (pb->dtype == "F32") ? 4u : 2u;
 
         std::vector<uint32_t> hw(static_cast<size_t>(n_loc) * loc_words);
         std::vector<uint16_t> hs(static_cast<size_t>(n_loc) * loc_g);
@@ -1260,6 +1496,9 @@ static bool read_matrix(
             if (!ts.read_tensor_host(prefix + ".weight", rw) ||
                 !ts.read_tensor_host(prefix + ".scales", rs) ||
                 !ts.read_tensor_host(prefix + ".biases", rb)) return false;
+            if (rw.size() < need_rows * full_words * 4ULL ||
+                rs.size() < need_rows * full_g * sb_elem ||
+                rb.size() < need_rows * full_g * bb_elem) return false;
             const uint32_t* sw = reinterpret_cast<const uint32_t*>(rw.data());
             for (uint32_t r = 0; r < n_loc; ++r) {
                 const uint32_t sr = src_row_for(r);
@@ -1275,14 +1514,23 @@ static bool read_matrix(
                 }
             }
         } else {
-            if (!ts.read_slice(pw->file, pw->data_off + static_cast<uint64_t>(base_r) * full_words * 4, hw.data(), hw.size() * 4)) return false;
+            const uint64_t w_off = static_cast<uint64_t>(base_r) * full_words * 4ULL;
+            const uint64_t w_len = static_cast<uint64_t>(hw.size()) * 4ULL;
+            const uint64_t s_off = static_cast<uint64_t>(base_r) * full_g * sb_elem;
+            const uint64_t s_len = static_cast<uint64_t>(hs.size()) * sb_elem;
+            const uint64_t b_off = static_cast<uint64_t>(base_r) * full_g * bb_elem;
+            const uint64_t b_len = static_cast<uint64_t>(hb.size()) * bb_elem;
+            if (w_off > pw->byte_len || w_len > pw->byte_len - w_off ||
+                s_off > ps->byte_len || s_len > ps->byte_len - s_off ||
+                b_off > pb->byte_len || b_len > pb->byte_len - b_off) return false;
+            if (!ts.read_slice(pw->file, pw->data_off + w_off, hw.data(), static_cast<size_t>(w_len))) return false;
             if (ps->dtype == "BF16" && pb->dtype == "BF16") {
-                if (!ts.read_slice(ps->file, ps->data_off + static_cast<uint64_t>(base_r) * full_g * 2, hs.data(), hs.size() * 2)) return false;
-                if (!ts.read_slice(pb->file, pb->data_off + static_cast<uint64_t>(base_r) * full_g * 2, hb.data(), hb.size() * 2)) return false;
+                if (!ts.read_slice(ps->file, ps->data_off + s_off, hs.data(), static_cast<size_t>(s_len))) return false;
+                if (!ts.read_slice(pb->file, pb->data_off + b_off, hb.data(), static_cast<size_t>(b_len))) return false;
             } else {
-                std::vector<uint8_t> rs(hs.size() * sb_elem), rb(hb.size() * ((pb->dtype == "F32") ? 4u : 2u));
-                if (!ts.read_slice(ps->file, ps->data_off + static_cast<uint64_t>(base_r) * full_g * sb_elem, rs.data(), rs.size())) return false;
-                if (!ts.read_slice(pb->file, pb->data_off + static_cast<uint64_t>(base_r) * full_g * ((pb->dtype == "F32") ? 4u : 2u), rb.data(), rb.size())) return false;
+                std::vector<uint8_t> rs(static_cast<size_t>(s_len)), rb(static_cast<size_t>(b_len));
+                if (!ts.read_slice(ps->file, ps->data_off + s_off, rs.data(), rs.size())) return false;
+                if (!ts.read_slice(pb->file, pb->data_off + b_off, rb.data(), rb.size())) return false;
                 for (size_t i = 0; i < hs.size(); ++i) {
                     hs[i] = host_f32_to_bf16(host_elem_to_f32(rs.data(), ps->dtype, i));
                     hb[i] = host_f32_to_bf16(host_elem_to_f32(rb.data(), pb->dtype, i));
@@ -1307,8 +1555,9 @@ static bool read_matrix(
     if (ts.has(prefix + ".scales") && !ts.has(prefix + ".biases") && ts.has(prefix + ".weight")) {
         const TensorEntry* pw = ts.get(prefix + ".weight");
         const TensorEntry* ps = ts.get(prefix + ".scales");
-        if (pw && ps && ((pw->dtype == "U32" && pw->shape.back() * 8 == full_K) ||
-                         (pw->dtype == "U8" && pw->shape.back() * 2 == full_K)) &&
+        if (pw && ps && pw->shape.size() >= 2 && ps->shape.size() >= 2 &&
+            ((pw->dtype == "U32" && pw->shape.back() * 8 == full_K) ||
+             (pw->dtype == "U8" && pw->shape.back() * 2 == full_K)) &&
             (ps->dtype == "U8" || ps->dtype == "F8_E4M3")) {
             uint32_t full_g = static_cast<uint32_t>(ps->shape.back());
             if (!full_g) return false;
@@ -1331,7 +1580,8 @@ static bool read_matrix(
             }
         }
         /* MLX / OCP MXFP8 (.weight F8_E4M3 or U32 [N, K/4] + .scales U8 [N, K/32] without .biases!) */
-        if (pw && ps && (pw->dtype == "F8_E4M3" || pw->dtype == "U32" || pw->dtype == "U8") &&
+        if (pw && ps && pw->shape.size() >= 2 && ps->shape.size() >= 2 &&
+            (pw->dtype == "F8_E4M3" || pw->dtype == "U32" || pw->dtype == "U8") &&
             (ps->dtype == "U8" || ps->dtype == "F8_E8M0") &&
             ps->shape.back() * 32u == full_K &&
             (pw->dtype == "F8_E4M3" || pw->shape.back() * 4ULL == full_K || pw->shape.back() == full_K)) {
@@ -1901,6 +2151,14 @@ static bool read_matrix(
         return true;
     }
 
+    if (pw->dtype != "F32" && pw->dtype != "BF16" && pw->dtype != "F16") {
+        fprintf(stderr, "Spark: unsupported dtype '%s' for matrix %s\n", pw->dtype.c_str(), wname.c_str());
+        throw TensorLoadError{wname};
+    }
+    if (pw->shape.size() != 2) {
+        fprintf(stderr, "Spark: matrix %s has %zu axes, expected 2\n", wname.c_str(), pw->shape.size());
+        throw TensorLoadError{wname};
+    }
     size_t elem_sz = (pw->dtype == "F32") ? 4 : 2;
     size_t row_bytes = static_cast<size_t>(full_K) * elem_sz;
     size_t loc_rb = static_cast<size_t>(k_loc) * elem_sz;
@@ -1940,7 +2198,16 @@ static bool load_matrix(
 {
     if (!read_matrix(ts, prefix, full_N, full_K, shard_mode, tp_rank, tp_ws, weight_mode, out, total_bytes,
                      allow_bias, sub_r0, pairs, sub_c0, sub_k_loc)) return false;
-    if (!out.d_w) throw OutOfMemory{prefix};
+    const bool need_s = (out.kind == MAT_JANGH2 || out.kind == MAT_JANGT || out.kind == MAT_JANG_AFFINE ||
+                         out.kind == MAT_FP4_MICRO || out.kind == MAT_MXFP8 || out.kind == MAT_NF4 ||
+                         out.kind == MAT_BLOCK_FP8);
+    const bool need_b = (out.kind == MAT_JANG_AFFINE || out.kind == MAT_NF4);
+    const bool need_exl3 = (out.kind == MAT_EXL3);
+    if (!out.d_w || (need_s && !out.d_s) || (need_b && !out.d_b) ||
+        (need_exl3 && (!out.d_exl3_su || !out.d_exl3_sv))) {
+        out.free_gpu();
+        throw OutOfMemory{prefix};
+    }
     return true;
 }
 
@@ -2901,14 +3168,36 @@ static bool df2_load(be_engine* e, const std::string& mpath, bool is_gguf, uint6
 
     auto& df2 = e->df2;
     df2.destroy();
-    df2.num_layers     = static_cast<uint32_t>(cj.get_i64("num_hidden_layers", 5));
-    df2.hidden_size    = static_cast<uint32_t>(cj.get_i64("hidden_size", e->info.hidden_size));
-    df2.inter_size     = static_cast<uint32_t>(cj.get_i64("intermediate_size", e->info.intermediate_size));
-    df2.q_heads        = static_cast<uint32_t>(cj.get_i64("num_attention_heads", 32));
-    df2.kv_heads       = static_cast<uint32_t>(cj.get_i64("num_key_value_heads", 8));
-    df2.head_dim       = static_cast<uint32_t>(cj.get_i64("head_dim", 128));
-    df2.vocab_size     = static_cast<uint32_t>(cj.get_i64("vocab_size", e->info.vocab_size));
-    df2.sliding_window = static_cast<uint32_t>(cj.get_i64("sliding_window", 2048));
+    const int64_t df_layers = cj.get_i64("num_hidden_layers", 5);
+    const int64_t df_hidden = cj.get_i64("hidden_size", e->info.hidden_size);
+    const int64_t df_inter  = cj.get_i64("intermediate_size", e->info.intermediate_size);
+    const int64_t df_qh     = cj.get_i64("num_attention_heads", 32);
+    const int64_t df_kvh    = cj.get_i64("num_key_value_heads", 8);
+    const int64_t df_hd     = cj.get_i64("head_dim", 128);
+    const int64_t df_vocab  = cj.get_i64("vocab_size", e->info.vocab_size);
+    const int64_t df_win    = cj.get_i64("sliding_window", 2048);
+    auto bad_df2 = [&](const char* field, int64_t val) {
+        fprintf(stderr, "Spark: skipping optional draft, invalid %s (%lld) in %s/config.json\n",
+                field, static_cast<long long>(val), ddir.c_str());
+        return false;
+    };
+    if (df_layers <= 0) return bad_df2("num_hidden_layers", df_layers);
+    if (df_hidden <= 0) return bad_df2("hidden_size", df_hidden);
+    if (df_inter  <= 0) return bad_df2("intermediate_size", df_inter);
+    if (df_qh     <= 0) return bad_df2("num_attention_heads", df_qh);
+    if (df_kvh    <= 0) return bad_df2("num_key_value_heads", df_kvh);
+    if (df_hd     <= 0) return bad_df2("head_dim", df_hd);
+    if (df_vocab  <= 0) return bad_df2("vocab_size", df_vocab);
+    if (df_win    <= 0) return bad_df2("sliding_window", df_win);
+
+    df2.num_layers     = static_cast<uint32_t>(df_layers);
+    df2.hidden_size    = static_cast<uint32_t>(df_hidden);
+    df2.inter_size     = static_cast<uint32_t>(df_inter);
+    df2.q_heads        = static_cast<uint32_t>(df_qh);
+    df2.kv_heads       = static_cast<uint32_t>(df_kvh);
+    df2.head_dim       = static_cast<uint32_t>(df_hd);
+    df2.vocab_size     = static_cast<uint32_t>(df_vocab);
+    df2.sliding_window = static_cast<uint32_t>(df_win);
     df2.rms_eps        = static_cast<float>(cj.get_f64("rms_norm_eps", 1e-5));
     df2.rope_theta     = static_cast<float>(cj.get_f64("rope_theta", 500000.0));
     if (const JVal* rp = cj.get("rope_parameters")) {
@@ -2926,11 +3215,19 @@ static bool df2_load(be_engine* e, const std::string& mpath, bool is_gguf, uint6
     df2.softcap_after_corr= false;
     df2.target_layer_ids  = { 1u, 13u, 25u, 37u, 49u };
     if (const JVal* dc = cj.get("dflash_config"); dc && dc->kind == JVal::JObj) {
-        df2.block_size         = static_cast<uint32_t>(dc->get_i64("block_size", 16));
+        const int64_t bs  = dc->get_i64("block_size", 16);
+        const int64_t cks = dc->get_i64("conv_kernel_size", 0);
+        const int64_t cgs = dc->get_i64("conv_group_size", 16);
+        const int64_t sr  = dc->get_i64("selector_rank", 0);
+        if (bs < 2) return bad_df2("block_size", bs);
+        if (cks < 0) return bad_df2("conv_kernel_size", cks);
+        if (cks > 0 && (cgs <= 0 || (df_hidden % cgs) != 0)) return bad_df2("conv_group_size", cgs);
+        if (sr < 0) return bad_df2("selector_rank", sr);
+        df2.block_size         = static_cast<uint32_t>(bs);
         df2.mask_token_id      = static_cast<int32_t>(dc->get_i64("mask_token_id", 201818));
-        df2.conv_kernel_size   = static_cast<uint32_t>(dc->get_i64("conv_kernel_size", 0));
-        df2.conv_group_size    = static_cast<uint32_t>(dc->get_i64("conv_group_size", 16));
-        df2.selector_rank      = static_cast<uint32_t>(dc->get_i64("selector_rank", 0));
+        df2.conv_kernel_size   = static_cast<uint32_t>(cks);
+        df2.conv_group_size    = static_cast<uint32_t>(cgs > 0 ? cgs : 16);
+        df2.selector_rank      = static_cast<uint32_t>(sr);
         // The proposal keeps 16 candidates per position, so the selector cannot look at more.
         df2.selector_top_k     = static_cast<uint32_t>(std::clamp<int64_t>(dc->get_i64("selector_top_k", 16), 1, 16));
         df2.output_mult        = static_cast<float>(dc->get_f64("output_multiplier", 1.0));
@@ -2939,6 +3236,7 @@ static bool df2_load(be_engine* e, const std::string& mpath, bool is_gguf, uint6
         if (const JVal* tl = dc->get("target_layer_ids"); tl && tl->kind == JVal::JArr && !tl->arr.empty()) {
             df2.target_layer_ids.clear();
             for (const auto& v : tl->arr) {
+                if (v.kind != JVal::JNum || !std::isfinite(v.num) || v.num < 0.0) return bad_df2("target_layer_ids", -1);
                 df2.target_layer_ids.push_back(static_cast<uint32_t>(llround(v.num)));
             }
         }
@@ -2946,7 +3244,7 @@ static bool df2_load(be_engine* e, const std::string& mpath, bool is_gguf, uint6
 
     if (df2.num_layers == 0u || df2.head_dim != 128u ||
         df2.hidden_size != e->info.hidden_size || df2.vocab_size != e->info.vocab_size ||
-        df2.kv_heads == 0u || (df2.q_heads % df2.kv_heads) != 0u ||
+        df2.q_heads == 0u || df2.kv_heads == 0u || (df2.q_heads % df2.kv_heads) != 0u ||
         (df2.q_heads % ws) != 0u || (df2.inter_size % ws) != 0u ||
         df2.target_layer_ids.empty() || df2.selector_rank > 256u) {
         return false;
@@ -5121,11 +5419,8 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
     if (e->opts.tp_world_size == 0) e->opts.tp_world_size = 1;
     cudaStreamCreate(&e->stream);
     e->prof_init(e->opts.profile_ms != 0);
-    cudaMalloc(&e->d_iq_grids, sizeof(BeIqGrids));
-    cudaMemcpy(e->d_iq_grids, &kBeHostIqGrids, sizeof(BeIqGrids), cudaMemcpyHostToDevice);
 #ifdef BE_HAS_CUBLASLT
     cublasLtCreate(&e->lt_handle);
-    cudaMalloc(&e->d_lt_ws, 4ULL << 20);
 #endif
 
     /* Zero-Root GB10 UMA Fast-Page Decoy Drain held across RoCE slabs + weights + KV + prewarm, released on return! */
@@ -5192,7 +5487,10 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
     uint64_t kv_tot = 0;
     auto upload_inv_freq = [&](CausalLayer& layer, const std::vector<float>& inv) {
         const size_t bytes = inv.size() * sizeof(float);
-        cudaMalloc(&layer.d_rope_inv_freq, bytes);
+        if (cudaMalloc(&layer.d_rope_inv_freq, bytes) != cudaSuccess || !layer.d_rope_inv_freq) {
+            layer.d_rope_inv_freq = nullptr;
+            throw OutOfMemory{"model.rope_inv_freq"};
+        }
         cudaMemcpy(layer.d_rope_inv_freq, inv.data(), bytes, cudaMemcpyHostToDevice);
         tot_bytes += bytes;
     };
@@ -5245,10 +5543,27 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             arch == "bailingmoe" || arch == "muse-glimmer" || arch == "muse_glimmer";
         snprintf(e->info.arch_name, sizeof(e->info.arch_name), "gguf:%s", arch.c_str());
         snprintf(e->info.quant_summary, sizeof(e->info.quant_summary), "GGUF-native");
-        e->info.num_layers        = static_cast<uint32_t>(ts.gguf_u64_kv[arch + ".block_count"]);
-        e->info.hidden_size       = static_cast<uint32_t>(ts.gguf_u64_kv[arch + ".embedding_length"]);
-        e->info.intermediate_size = static_cast<uint32_t>(ts.gguf_u64_kv[arch + ".feed_forward_length"]);
-        e->info.num_q_heads       = static_cast<uint32_t>(ts.gguf_u64_kv[arch + ".attention.head_count"]);
+        if (arch.empty()) {
+            fprintf(stderr, "Spark: GGUF file %s is missing general.architecture\n", mpath.c_str());
+            return BE_ERR_IO_FAILED;
+        }
+        auto bad_gguf_dim = [&](const std::string& field, uint64_t val) {
+            fprintf(stderr, "Spark: invalid %s (%llu) in GGUF %s\n",
+                    field.c_str(), static_cast<unsigned long long>(val), mpath.c_str());
+            return BE_ERR_INVALID_ARG;
+        };
+        const uint64_t g_layers = ts.gguf_u64_kv[arch + ".block_count"];
+        const uint64_t g_hidden = ts.gguf_u64_kv[arch + ".embedding_length"];
+        const uint64_t g_inter  = ts.gguf_u64_kv[arch + ".feed_forward_length"];
+        const uint64_t g_qheads = ts.gguf_u64_kv[arch + ".attention.head_count"];
+        if (g_layers == 0ULL || g_layers > (1ULL << 20)) return bad_gguf_dim(arch + ".block_count", g_layers);
+        if (g_hidden == 0ULL || g_hidden > (1ULL << 24)) return bad_gguf_dim(arch + ".embedding_length", g_hidden);
+        if (g_inter  == 0ULL || g_inter  > (1ULL << 24)) return bad_gguf_dim(arch + ".feed_forward_length", g_inter);
+        if (g_qheads == 0ULL || g_qheads > (1ULL << 16)) return bad_gguf_dim(arch + ".attention.head_count", g_qheads);
+        e->info.num_layers        = static_cast<uint32_t>(g_layers);
+        e->info.hidden_size       = static_cast<uint32_t>(g_hidden);
+        e->info.intermediate_size = static_cast<uint32_t>(g_inter);
+        e->info.num_q_heads       = static_cast<uint32_t>(g_qheads);
         e->info.num_kv_heads      = static_cast<uint32_t>(ts.gguf_u64_kv[arch + ".attention.head_count_kv"]);
         if (e->info.num_kv_heads == 0 && ts.gguf_u64_arr_kv.count(arch + ".attention.head_count_kv")) {
             for (uint64_t v : ts.gguf_u64_arr_kv[arch + ".attention.head_count_kv"]) {
@@ -5258,8 +5573,10 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
         if (e->info.num_kv_heads == 0) e->info.num_kv_heads = e->info.num_q_heads;
         e->info.head_dim          = static_cast<uint32_t>(ts.gguf_u64_kv[arch + ".attention.key_length"]);
         if (e->info.head_dim == 0) e->info.head_dim = e->info.hidden_size / e->info.num_q_heads;
+        if (e->info.head_dim == 0) return bad_gguf_dim(arch + ".attention.key_length", 0);
         const TensorEntry* emb = ts.get("token_embd.weight");
-        e->info.vocab_size = emb ? static_cast<uint32_t>(emb->shape[0]) : 32000u;
+        e->info.vocab_size = (emb && !emb->shape.empty()) ? static_cast<uint32_t>(emb->shape[0]) : 32000u;
+        if (e->info.vocab_size == 0) return bad_gguf_dim("vocab_size", 0);
         for (const char* key : {"tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id",
                                 "tokenizer.ggml.eom_token_id"}) {
             const auto id = ts.gguf_u64_kv.find(key);
@@ -5538,14 +5855,17 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             std::vector<uint16_t> ebf16(ef32.size());
             for (size_t i = 0; i < ef32.size(); ++i) ebf16[i] = host_f32_to_bf16(ef32[i]);
             e->embed_tokens.kind = MAT_BF16; e->embed_tokens.N = e->info.vocab_size; e->embed_tokens.K = e->info.hidden_size;
-            cudaMalloc(&e->embed_tokens.d_w, ebf16.size() * 2);
+            if (cudaMalloc(&e->embed_tokens.d_w, ebf16.size() * 2) != cudaSuccess || !e->embed_tokens.d_w) {
+                e->embed_tokens.d_w = nullptr;
+                throw OutOfMemory{"token_embd.weight"};
+            }
             cudaMemcpy(e->embed_tokens.d_w, ebf16.data(), ebf16.size() * 2, cudaMemcpyHostToDevice);
             e->embed_tokens.bytes = ebf16.size() * 2; tot_bytes += e->embed_tokens.bytes;
         } else {
             load_matrix(ts, "token_embd", e->info.vocab_size, e->info.hidden_size, 0, 0, 1, 0, e->embed_tokens, tot_bytes, false);
         }
-        if (!load_vec_f32(ts, "output_norm.weight", &e->d_final_norm, nullptr, &tot_bytes)) {
-            load_vec_f32(ts, "token_embd_norm.weight", &e->d_final_norm, nullptr, &tot_bytes);
+        if (!load_vec_f32(ts, "output_norm.weight", &e->d_final_norm, nullptr, &tot_bytes, 0, 0, e->info.hidden_size)) {
+            load_vec_f32(ts, "token_embd_norm.weight", &e->d_final_norm, nullptr, &tot_bytes, 0, 0, e->info.hidden_size);
         }
         if (e->embed_tokens.kind == MAT_NONE) throw TensorLoadError{"token_embd.weight"};
         if (!e->d_final_norm) throw TensorLoadError{"output_norm.weight"};
@@ -5618,15 +5938,16 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                 }
             }
             std::string lp = "blk." + std::to_string(li);
-            load_vec_f32(ts, lp + ".attn_norm.weight", &L.d_in_norm, nullptr, &tot_bytes);
+            const uint32_t norm_h = e->info.hidden_size;
+            load_vec_f32(ts, lp + ".attn_norm.weight", &L.d_in_norm, nullptr, &tot_bytes, 0, 0, norm_h);
             if (ts.has(lp + ".post_attention_norm.weight")) {
                 // Converted Gemma norms already include the unit offset, also in the Q/K and final norms.
                 if (is_gemma) e->rmsnorm_unit_offset = false;
-                load_vec_f32(ts, lp + ".post_attention_norm.weight", &L.d_post_attn_norm, nullptr, &tot_bytes);
-                load_vec_f32(ts, lp + ".ffn_norm.weight",            &L.d_pre_ff_norm, nullptr, &tot_bytes);
-                load_vec_f32(ts, lp + ".post_ffw_norm.weight",       &L.d_post_ff_norm, nullptr, &tot_bytes);
+                load_vec_f32(ts, lp + ".post_attention_norm.weight", &L.d_post_attn_norm, nullptr, &tot_bytes, 0, 0, norm_h);
+                load_vec_f32(ts, lp + ".ffn_norm.weight",            &L.d_pre_ff_norm, nullptr, &tot_bytes, 0, 0, norm_h);
+                load_vec_f32(ts, lp + ".post_ffw_norm.weight",       &L.d_post_ff_norm, nullptr, &tot_bytes, 0, 0, norm_h);
             } else {
-                load_vec_f32(ts, lp + ".ffn_norm.weight",            &L.d_post_attn_norm, nullptr, &tot_bytes);
+                load_vec_f32(ts, lp + ".ffn_norm.weight",            &L.d_post_attn_norm, nullptr, &tot_bytes, 0, 0, norm_h);
             }
 
             if (ts.has(lp + ".shortconv.in_proj.weight")) {
@@ -5637,8 +5958,12 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                 load_matrix(ts, lp + ".shortconv.in_proj",  3u * H, H, 0, 0, 1, 0, L.sc_in_proj, tot_bytes);
                 load_matrix(ts, lp + ".shortconv.out_proj", H, H, 0, 0, 1, 0, L.sc_out_proj, tot_bytes);
                 load_vec_f32(ts, lp + ".shortconv.conv.weight", &L.d_sc_conv_w, nullptr, &tot_bytes);
-                cudaMalloc(&L.d_sc_state, static_cast<size_t>(H) * (L.sc_k - 1u) * 4);
-                cudaMemset(L.d_sc_state, 0, static_cast<size_t>(H) * (L.sc_k - 1u) * 4);
+                const size_t sc_bytes = static_cast<size_t>(H) * (L.sc_k - 1u) * 4;
+                if (sc_bytes && (cudaMalloc(&L.d_sc_state, sc_bytes) != cudaSuccess || !L.d_sc_state)) {
+                    L.d_sc_state = nullptr;
+                    throw OutOfMemory{"model.conv_state"};
+                }
+                cudaMemset(L.d_sc_state, 0, sc_bytes);
             } else {
                 const bool l_paired_qk = paired_qk && (!is_gguf_muse || L.rope_theta > 0.0f);
                 load_vec_f32(ts, lp + ".attn_q_norm.weight", &L.d_q_norm, nullptr, &tot_bytes);
@@ -5698,15 +6023,25 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
         } /* end non-frontier GGUF */
     } else {
         /* Safetensors directory */
+        const std::string cfg_path = mpath + "/config.json";
         std::string cfg_txt;
         JVal root_cfg;
-        if (!read_file_text(mpath + "/config.json", cfg_txt) || !parse_json(cfg_txt, root_cfg)) {
+        if (!read_file_text(cfg_path, cfg_txt)) {
+            fprintf(stderr, "Spark: cannot read %s\n", cfg_path.c_str());
+            return BE_ERR_IO_FAILED;
+        }
+        if (!parse_json(cfg_txt, root_cfg) || root_cfg.kind != JVal::JObj) {
+            fprintf(stderr, "Spark: %s is not a valid JSON object\n", cfg_path.c_str());
             return BE_ERR_IO_FAILED;
         }
         if (!ts.index_safetensors_dir(mpath)) { return BE_ERR_IO_FAILED; }
 
         config_hash = be_ssd_fnv1a_64(cfg_txt.data(), cfg_txt.size());
         const JVal* cfg = root_cfg.has("text_config") ? root_cfg.get("text_config") : &root_cfg;
+        auto bad_cfg_dim = [&](const char* field, int64_t val) {
+            fprintf(stderr, "Spark: invalid %s (%lld) in %s\n", field, static_cast<long long>(val), cfg_path.c_str());
+            return BE_ERR_INVALID_ARG;
+        };
         std::string mt = cfg->get_str("model_type", root_cfg.get_str("model_type", "llama"));
         snprintf(e->info.arch_name, sizeof(e->info.arch_name), "%s", mt.c_str());
 
@@ -5744,13 +6079,25 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             e->is_bert = true;
             ts.find_left_out_files("");
             e->info.is_bert = 1;
-            e->info.num_layers        = static_cast<uint32_t>(cfg->get_i64("num_hidden_layers", 12));
-            e->info.hidden_size       = static_cast<uint32_t>(cfg->get_i64("hidden_size", 384));
-            e->info.intermediate_size = static_cast<uint32_t>(cfg->get_i64("intermediate_size", 1536));
-            e->info.num_q_heads       = static_cast<uint32_t>(cfg->get_i64("num_attention_heads", 12));
+            const int64_t b_layers = cfg->get_i64("num_hidden_layers", 12);
+            const int64_t b_hidden = cfg->get_i64("hidden_size", 384);
+            const int64_t b_inter  = cfg->get_i64("intermediate_size", 1536);
+            const int64_t b_heads  = cfg->get_i64("num_attention_heads", 12);
+            const int64_t b_vocab  = cfg->get_i64("vocab_size", 30522);
+            if (b_layers <= 0) return bad_cfg_dim("num_hidden_layers", b_layers);
+            if (b_hidden <= 0) return bad_cfg_dim("hidden_size", b_hidden);
+            if (b_inter  <= 0) return bad_cfg_dim("intermediate_size", b_inter);
+            if (b_heads  <= 0) return bad_cfg_dim("num_attention_heads", b_heads);
+            if (b_vocab  <= 0) return bad_cfg_dim("vocab_size", b_vocab);
+            const int64_t b_hd = b_hidden / b_heads;
+            if (b_hd <= 0) return bad_cfg_dim("head_dim", b_hd);
+            e->info.num_layers        = static_cast<uint32_t>(b_layers);
+            e->info.hidden_size       = static_cast<uint32_t>(b_hidden);
+            e->info.intermediate_size = static_cast<uint32_t>(b_inter);
+            e->info.num_q_heads       = static_cast<uint32_t>(b_heads);
             e->info.num_kv_heads      = e->info.num_q_heads;
-            e->info.head_dim          = e->info.hidden_size / e->info.num_q_heads;
-            e->info.vocab_size        = static_cast<uint32_t>(cfg->get_i64("vocab_size", 30522));
+            e->info.head_dim          = static_cast<uint32_t>(b_hd);
+            e->info.vocab_size        = static_cast<uint32_t>(b_vocab);
             e->rms_eps                = static_cast<float>(cfg->get_f64("layer_norm_eps", 1e-12));
             snprintf(e->info.quant_summary, sizeof(e->info.quant_summary), "F32");
 
@@ -5782,15 +6129,31 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             }
         } else {
             /* Causal LLM (Llama, Qwen2/3, Qwen3-MoE, Qwen3.5 GDN, Gemma-2/3, Muse-Glimmer, LFM2/2.5) */
-            e->info.num_layers        = static_cast<uint32_t>(cfg->get_i64("num_hidden_layers", 1));
-            e->info.hidden_size       = static_cast<uint32_t>(cfg->get_i64("hidden_size", 1024));
-            e->info.intermediate_size = static_cast<uint32_t>(cfg->get_i64("intermediate_size", e->info.hidden_size * 4));
-            // Gemma 3 configs leave out every value that equals its default in transformers.
             const bool is_gemma3 = mt == "gemma3" || mt == "gemma3_text";
-            e->info.num_q_heads       = static_cast<uint32_t>(cfg->get_i64("num_attention_heads", is_gemma3 ? 8 : 16));
-            e->info.num_kv_heads      = static_cast<uint32_t>(cfg->get_i64("num_key_value_heads", is_gemma3 ? 4 : e->info.num_q_heads));
-            e->info.head_dim          = static_cast<uint32_t>(cfg->get_i64("head_dim", is_gemma3 ? 256 : e->info.hidden_size / e->info.num_q_heads));
-            e->info.vocab_size        = static_cast<uint32_t>(cfg->get_i64("vocab_size", is_gemma3 ? 262208 : 32000));
+            const int64_t c_layers = cfg->get_i64("num_hidden_layers", 1);
+            const int64_t c_hidden = cfg->get_i64("hidden_size", 1024);
+            if (c_layers <= 0) return bad_cfg_dim("num_hidden_layers", c_layers);
+            if (c_hidden <= 0) return bad_cfg_dim("hidden_size", c_hidden);
+            const int64_t c_inter  = cfg->get_i64("intermediate_size", c_hidden * 4);
+            const int64_t c_qheads = cfg->get_i64("num_attention_heads", is_gemma3 ? 8 : 16);
+            if (c_inter  <= 0) return bad_cfg_dim("intermediate_size", c_inter);
+            if (c_qheads <= 0) return bad_cfg_dim("num_attention_heads", c_qheads);
+            const int64_t c_kvheads = cfg->get_i64("num_key_value_heads", is_gemma3 ? 4 : c_qheads);
+            if (c_kvheads <= 0) return bad_cfg_dim("num_key_value_heads", c_kvheads);
+            const int64_t c_hdim = cfg->has("head_dim")
+                ? cfg->get_i64("head_dim", 0)
+                : (is_gemma3 ? 256 : (c_hidden / c_qheads));
+            if (c_hdim <= 0) return bad_cfg_dim("head_dim", c_hdim);
+            const int64_t c_vocab = cfg->get_i64("vocab_size", is_gemma3 ? 262208 : 32000);
+            if (c_vocab <= 0) return bad_cfg_dim("vocab_size", c_vocab);
+
+            e->info.num_layers        = static_cast<uint32_t>(c_layers);
+            e->info.hidden_size       = static_cast<uint32_t>(c_hidden);
+            e->info.intermediate_size = static_cast<uint32_t>(c_inter);
+            e->info.num_q_heads       = static_cast<uint32_t>(c_qheads);
+            e->info.num_kv_heads      = static_cast<uint32_t>(c_kvheads);
+            e->info.head_dim          = static_cast<uint32_t>(c_hdim);
+            e->info.vocab_size        = static_cast<uint32_t>(c_vocab);
             std::string generation_text;
             JVal generation;
             if (read_file_text(mpath + "/generation_config.json", generation_text) &&
@@ -6040,8 +6403,8 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
 
             load_matrix(ts, mpref + "embed_tokens", e->info.vocab_size, e->info.hidden_size, 0, 0, 1, 0, e->embed_tokens, tot_bytes, false);
             if (!ts.has(mpref + "norm.weight") && !ts.has(mpref + "embedding_norm.weight")) ts.find_unindexed(mpref + "norm.weight");
-            if (!load_vec_f32(ts, mpref + "norm.weight", &e->d_final_norm, nullptr, &tot_bytes)) {
-                load_vec_f32(ts, mpref + "embedding_norm.weight", &e->d_final_norm, nullptr, &tot_bytes);
+            if (!load_vec_f32(ts, mpref + "norm.weight", &e->d_final_norm, nullptr, &tot_bytes, 0, 0, e->info.hidden_size)) {
+                load_vec_f32(ts, mpref + "embedding_norm.weight", &e->d_final_norm, nullptr, &tot_bytes, 0, 0, e->info.hidden_size);
             }
             ts.require(e->embed_tokens.kind != MAT_NONE, "embed_tokens.");
             ts.require(e->d_final_norm != nullptr, mpref + "norm.weight");
@@ -6050,16 +6413,23 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             if (e->embed_tokens.kind == MAT_NONE) throw TensorLoadError{mpref + "embed_tokens.weight"};
             if (!e->d_final_norm) throw TensorLoadError{mpref + "norm.weight"};
             // The setting can stand outside text_config, and Gemma shares the embeddings without naming it.
+            const bool has_tie_cfg = cfg->has("tie_word_embeddings") || root_cfg.has("tie_word_embeddings");
             const bool tied = cfg->get_bool("tie_word_embeddings", root_cfg.get_bool("tie_word_embeddings", is_gemma));
             ts.require(tied || has_any_matrix(ts, hpref + "lm_head"), "lm_head.");
-            if (!e->tie_embeddings && has_any_matrix(ts, hpref + "lm_head")) {
+            if (has_tie_cfg && !tied && !has_any_matrix(ts, hpref + "lm_head")) {
+                throw TensorLoadError{hpref + "lm_head.weight"};
+            }
+            if (!tied && has_any_matrix(ts, hpref + "lm_head")) {
                 const bool shard_lm = (e->opts.tp_world_size > 1u) &&
                     ((e->info.vocab_size % (16u * e->opts.tp_world_size)) == 0u) &&
                     !ts.has(hpref + "lm_head.trellis");
                 e->lm_head_sharded_b16 = shard_lm;
-                load_matrix(ts, hpref + "lm_head", e->info.vocab_size, e->info.hidden_size,
-                            shard_lm ? 3u : 0u, shard_lm ? e->opts.tp_rank : 0u, shard_lm ? e->opts.tp_world_size : 1u,
-                            0, e->lm_head, tot_bytes, false);
+                if (!load_matrix(ts, hpref + "lm_head", e->info.vocab_size, e->info.hidden_size,
+                                 shard_lm ? 3u : 0u, shard_lm ? e->opts.tp_rank : 0u, shard_lm ? e->opts.tp_world_size : 1u,
+                                 0, e->lm_head, tot_bytes, false)) {
+                    throw TensorLoadError{hpref + "lm_head.weight"};
+                }
+                e->tie_embeddings = false;
             } else {
                 e->tie_embeddings = true;
             }
@@ -6139,14 +6509,27 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                 /* Norms */
                 if (!ts.has(lp + ".operator_norm.weight") && !ts.has(lp + ".input_layernorm.weight")) ts.find_unindexed(lp + ".input_layernorm.weight");
                 if (!ts.has(lp + ".ffn_norm.weight") && !ts.has(lp + ".post_attention_layernorm.weight")) ts.find_unindexed(lp + ".post_attention_layernorm.weight");
-                if (!load_vec_f32(ts, lp + ".input_layernorm.weight", &L.d_in_norm, nullptr, &tot_bytes)) {
-                    load_vec_f32(ts, lp + ".operator_norm.weight", &L.d_in_norm, nullptr, &tot_bytes);
+                if (!load_vec_f32(ts, lp + ".input_layernorm.weight", &L.d_in_norm, nullptr, &tot_bytes, 0, 0, e->info.hidden_size)) {
+                    load_vec_f32(ts, lp + ".operator_norm.weight", &L.d_in_norm, nullptr, &tot_bytes, 0, 0, e->info.hidden_size);
                 }
-                if (!load_vec_f32(ts, lp + ".post_attention_layernorm.weight", &L.d_post_attn_norm, nullptr, &tot_bytes)) {
-                    load_vec_f32(ts, lp + ".ffn_norm.weight", &L.d_post_attn_norm, nullptr, &tot_bytes);
+                if (!load_vec_f32(ts, lp + ".post_attention_layernorm.weight", &L.d_post_attn_norm, nullptr, &tot_bytes, 0, 0, e->info.hidden_size)) {
+                    load_vec_f32(ts, lp + ".ffn_norm.weight", &L.d_post_attn_norm, nullptr, &tot_bytes, 0, 0, e->info.hidden_size);
                 }
-                load_vec_f32(ts, lp + ".pre_feedforward_layernorm.weight",  &L.d_pre_ff_norm, nullptr, &tot_bytes);
-                load_vec_f32(ts, lp + ".post_feedforward_layernorm.weight", &L.d_post_ff_norm, nullptr, &tot_bytes);
+                load_vec_f32(ts, lp + ".pre_feedforward_layernorm.weight",  &L.d_pre_ff_norm, nullptr, &tot_bytes, 0, 0, e->info.hidden_size);
+                load_vec_f32(ts, lp + ".post_feedforward_layernorm.weight", &L.d_post_ff_norm, nullptr, &tot_bytes, 0, 0, e->info.hidden_size);
+                const bool no_in_norm = (mt == "olmo" || mt == "olmo2" || mt == "olmo3");
+                const bool no_post_attn_norm = (mt == "olmo" || mt == "cohere" || mt == "cohere2" ||
+                                                mt == "gpt_neox" || mt == "falcon" || mt == "phi");
+                if (!no_in_norm && !L.d_in_norm) {
+                    const std::string want = is_lfm2 ? (lp + ".operator_norm.weight") : (lp + ".input_layernorm.weight");
+                    fprintf(stderr, "Spark: missing required layer norm %s\n", want.c_str());
+                    throw TensorLoadError{want};
+                }
+                if (!no_post_attn_norm && !L.d_post_attn_norm) {
+                    const std::string want = is_lfm2 ? (lp + ".ffn_norm.weight") : (lp + ".post_attention_layernorm.weight");
+                    fprintf(stderr, "Spark: missing required layer norm %s\n", want.c_str());
+                    throw TensorLoadError{want};
+                }
 
                 uint32_t H = e->info.hidden_size, HD = e->info.head_dim;
                 if (L.kind == LAYER_SHORTCONV) {
@@ -6155,8 +6538,12 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                     load_matrix(ts, lp + ".conv.in_proj", 3u * H, H, 0, 0, 1, e->opts.weight_mode, L.sc_in_proj, tot_bytes);
                     load_matrix(ts, lp + ".conv.out_proj", H, H, 0, 0, 1, e->opts.weight_mode, L.sc_out_proj, tot_bytes);
                     load_vec_f32(ts, lp + ".conv.conv.weight", &L.d_sc_conv_w, nullptr, &tot_bytes);
-                    cudaMalloc(&L.d_sc_state, static_cast<size_t>(H) * (L.sc_k - 1u) * 4);
-                    cudaMemset(L.d_sc_state, 0, static_cast<size_t>(H) * (L.sc_k - 1u) * 4);
+                    const size_t sc_bytes = static_cast<size_t>(H) * (L.sc_k - 1u) * 4;
+                    if (sc_bytes && (cudaMalloc(&L.d_sc_state, sc_bytes) != cudaSuccess || !L.d_sc_state)) {
+                        L.d_sc_state = nullptr;
+                        throw OutOfMemory{"model.conv_state"};
+                    }
+                    cudaMemset(L.d_sc_state, 0, sc_bytes);
                 } else if (L.kind == LAYER_GDN) {
                     L.o_needs_allreduce = false;
                     L.gdn_hk = static_cast<uint32_t>(cfg->get_i64("linear_num_key_heads", 16));
@@ -6176,10 +6563,14 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                     load_vec_f32(ts, gp + ".A_log",         &L.d_gdn_a_log, nullptr, &tot_bytes);
                     load_vec_f32(ts, gp + ".dt_bias",       &L.d_gdn_dt_bias, nullptr, &tot_bytes);
                     load_vec_f32(ts, gp + ".norm.weight",   &L.d_gdn_norm_w, nullptr, &tot_bytes);
-                    cudaMalloc(&L.d_gdn_conv_st, static_cast<size_t>(conv_dim) * (L.gdn_conv_k - 1u) * 4);
-                    cudaMemset(L.d_gdn_conv_st, 0, static_cast<size_t>(conv_dim) * (L.gdn_conv_k - 1u) * 4);
-                    cudaMalloc(&L.d_gdn_ssm_st, static_cast<size_t>(L.gdn_hv) * L.gdn_dk * L.gdn_dv * 4);
-                    cudaMemset(L.d_gdn_ssm_st, 0, static_cast<size_t>(L.gdn_hv) * L.gdn_dk * L.gdn_dv * 4);
+                    const size_t gc_bytes = static_cast<size_t>(conv_dim) * (L.gdn_conv_k - 1u) * 4;
+                    const size_t gs_bytes = static_cast<size_t>(L.gdn_hv) * L.gdn_dk * L.gdn_dv * 4;
+                    if ((gc_bytes && (cudaMalloc(&L.d_gdn_conv_st, gc_bytes) != cudaSuccess || !L.d_gdn_conv_st)) ||
+                        (gs_bytes && (cudaMalloc(&L.d_gdn_ssm_st, gs_bytes) != cudaSuccess || !L.d_gdn_ssm_st))) {
+                        throw OutOfMemory{"model.gdn_state"};
+                    }
+                    cudaMemset(L.d_gdn_conv_st, 0, gc_bytes);
+                    cudaMemset(L.d_gdn_ssm_st, 0, gs_bytes);
                 } else if (L.kind == LAYER_MLA) {
                     std::string ap = lp + ".self_attn";
                     uint32_t q_dim = e->info.num_q_heads * HD;
@@ -6257,7 +6648,9 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                     if (L.moe_router.kind == MAT_JANG_AFFINE) {
                         __nv_bfloat16* d_rbf = nullptr;
                         size_t tot_r = static_cast<size_t>(e->info.num_experts) * H;
-                        cudaMalloc(&d_rbf, tot_r * 2);
+                        if (cudaMalloc(&d_rbf, tot_r * 2) != cudaSuccess || !d_rbf) {
+                            throw OutOfMemory{mp + ".gate"};
+                        }
                         k_eng_dequant_affine_to_bf16<<<static_cast<unsigned>((tot_r + 255) / 256), 256>>>(
                             reinterpret_cast<const uint32_t*>(L.moe_router.d_w),
                             reinterpret_cast<const __nv_bfloat16*>(L.moe_router.d_s),
@@ -6353,9 +6746,14 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                                 hb[i] = host_f32_to_bf16(host_elem_to_f32(rb.data(), pb->dtype, i));
                             }
                         }
-                        cudaMalloc(out_q, rw.size());  cudaMemcpy(*out_q, rw.data(), rw.size(),  cudaMemcpyHostToDevice);
-                        cudaMalloc(out_s, sg_cnt * 2); cudaMemcpy(*out_s, hs.data(), sg_cnt * 2, cudaMemcpyHostToDevice);
-                        cudaMalloc(out_b, sg_cnt * 2); cudaMemcpy(*out_b, hb.data(), sg_cnt * 2, cudaMemcpyHostToDevice);
+                        if (cudaMalloc(out_q, rw.size()) != cudaSuccess || !*out_q ||
+                            cudaMalloc(out_s, sg_cnt * 2) != cudaSuccess || !*out_s ||
+                            cudaMalloc(out_b, sg_cnt * 2) != cudaSuccess || !*out_b) {
+                            throw OutOfMemory{spref};
+                        }
+                        cudaMemcpy(*out_q, rw.data(), rw.size(),  cudaMemcpyHostToDevice);
+                        cudaMemcpy(*out_s, hs.data(), sg_cnt * 2, cudaMemcpyHostToDevice);
+                        cudaMemcpy(*out_b, hb.data(), sg_cnt * 2, cudaMemcpyHostToDevice);
                         tot_bytes += rw.size() + sg_cnt * 4;
                         return true;
                     };
@@ -6401,9 +6799,11 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                             }
                             L.moe_exp_kind = ek;
                             L.moe_inter_loc = L.exp_gate[0].N;
-                            cudaMalloc(&L.d_exp_gate_w, e->info.num_experts * sizeof(void*));
-                            cudaMalloc(&L.d_exp_up_w,   e->info.num_experts * sizeof(void*));
-                            cudaMalloc(&L.d_exp_down_w, e->info.num_experts * sizeof(void*));
+                            if (cudaMalloc(&L.d_exp_gate_w, e->info.num_experts * sizeof(void*)) != cudaSuccess || !L.d_exp_gate_w ||
+                                cudaMalloc(&L.d_exp_up_w,   e->info.num_experts * sizeof(void*)) != cudaSuccess || !L.d_exp_up_w ||
+                                cudaMalloc(&L.d_exp_down_w, e->info.num_experts * sizeof(void*)) != cudaSuccess || !L.d_exp_down_w) {
+                                throw OutOfMemory{mp};
+                            }
                             cudaMemcpy(L.d_exp_gate_w, hg.data(), e->info.num_experts * sizeof(void*), cudaMemcpyHostToDevice);
                             cudaMemcpy(L.d_exp_up_w,   hu.data(), e->info.num_experts * sizeof(void*), cudaMemcpyHostToDevice);
                             cudaMemcpy(L.d_exp_down_w, hd.data(), e->info.num_experts * sizeof(void*), cudaMemcpyHostToDevice);
@@ -6421,9 +6821,17 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                             size_t gu_sb = static_cast<size_t>(ei_loc) * (L.exp_gate[0].K / L.moe_gs) * 2;
                             size_t dn_wb = static_cast<size_t>(h_loc)  * L.moe_dn_wpr * 4;
                             size_t dn_sb = static_cast<size_t>(h_loc)  * (L.exp_down[0].K / L.moe_gs) * 2;
-                            cudaMalloc(&L.d_moe_gate_q, E * gu_wb); cudaMalloc(&L.d_moe_gate_s, E * gu_sb); cudaMalloc(&L.d_moe_gate_b, E * gu_sb);
-                            cudaMalloc(&L.d_moe_up_q,   E * gu_wb); cudaMalloc(&L.d_moe_up_s,   E * gu_sb); cudaMalloc(&L.d_moe_up_b,   E * gu_sb);
-                            cudaMalloc(&L.d_moe_down_q, E * dn_wb); cudaMalloc(&L.d_moe_down_s, E * dn_sb); cudaMalloc(&L.d_moe_down_b, E * dn_sb);
+                            if (cudaMalloc(&L.d_moe_gate_q, E * gu_wb) != cudaSuccess || !L.d_moe_gate_q ||
+                                cudaMalloc(&L.d_moe_gate_s, E * gu_sb) != cudaSuccess || !L.d_moe_gate_s ||
+                                cudaMalloc(&L.d_moe_gate_b, E * gu_sb) != cudaSuccess || !L.d_moe_gate_b ||
+                                cudaMalloc(&L.d_moe_up_q,   E * gu_wb) != cudaSuccess || !L.d_moe_up_q ||
+                                cudaMalloc(&L.d_moe_up_s,   E * gu_sb) != cudaSuccess || !L.d_moe_up_s ||
+                                cudaMalloc(&L.d_moe_up_b,   E * gu_sb) != cudaSuccess || !L.d_moe_up_b ||
+                                cudaMalloc(&L.d_moe_down_q, E * dn_wb) != cudaSuccess || !L.d_moe_down_q ||
+                                cudaMalloc(&L.d_moe_down_s, E * dn_sb) != cudaSuccess || !L.d_moe_down_s ||
+                                cudaMalloc(&L.d_moe_down_b, E * dn_sb) != cudaSuccess || !L.d_moe_down_b) {
+                                throw OutOfMemory{mp};
+                            }
                             for (uint32_t ex = 0; ex < E; ++ex) {
                                 cudaMemcpy(reinterpret_cast<uint8_t*>(L.d_moe_gate_q) + ex * gu_wb, L.exp_gate[ex].d_w, gu_wb, cudaMemcpyDeviceToDevice);
                                 cudaMemcpy(reinterpret_cast<uint8_t*>(L.d_moe_gate_s) + ex * gu_sb, L.exp_gate[ex].d_s, gu_sb, cudaMemcpyDeviceToDevice);
@@ -6557,13 +6965,29 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                 cudaMemset(L.d_k_scale, 0, grps * 4); cudaMemset(L.d_v_scale, 0, grps * 4);
                 L.kv_layer_bytes = 2 * (grps * 16 + grps * 4);
             }
-            if (L.kv_layer_bytes && (!L.d_k_cache || !L.d_v_cache))
+            if (L.kv_layer_bytes &&
+                (!L.d_k_cache || !L.d_v_cache ||
+                 (e->opts.kv_mode != BE_KV_BF16 && (!L.d_k_scale || !L.d_v_scale))))
                 throw OutOfMemory{"a context of " + std::to_string(seq) + " tokens"};
             kv_tot += L.kv_layer_bytes;
         }
     }
 
     /* Allocate Zero-Copy M_PAD=8 Scratch Buffers */
+    auto alloc_scratch = [](auto** p, size_t bytes) {
+        if (bytes == 0) return;
+        if (cudaMalloc(p, bytes) != cudaSuccess || !*p) {
+            *p = nullptr;
+            throw OutOfMemory{"scratch buffers"};
+        }
+    };
+    auto alloc_host_pin = [](auto** p, size_t bytes) {
+        if (bytes == 0) return;
+        if (cudaHostAlloc(p, bytes, cudaHostAllocDefault) != cudaSuccess || !*p) {
+            *p = nullptr;
+            throw OutOfMemory{"scratch buffers"};
+        }
+    };
     uint32_t max_moe_act = 0;
     for (const auto& L : e->layers) {
         if (L.is_moe) max_moe_act = std::max(max_moe_act, std::max(e->info.top_k, 1u) * L.moe_inter_loc);
@@ -6576,36 +7000,36 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
     uint32_t max_i = std::max(std::max(e->inter_loc, e->info.intermediate_size), std::max(std::max(e->vis_inter, max_q), max_moe_act));
     uint32_t alloc_m = (std::max(e->max_m, 17u) + 15u) & ~15u;
     e->alloc_m_rows = alloc_m;
-    cudaMalloc(&e->d_tok_in, alloc_m * 4);
-    cudaMalloc(&e->d_pos_dev, 4);
-    cudaMalloc(&e->d_argmax, 32u * 4);
-    cudaMalloc(&e->d_argmax_pairs, 32u * sizeof(uint64_t));
-    cudaMalloc(&e->d_x,     static_cast<size_t>(alloc_m) * max_h * 4);
-    cudaMalloc(&e->d_x_bf16, static_cast<size_t>(alloc_m) * max_h * 2);
-    cudaMalloc(&e->d_norm,  static_cast<size_t>(alloc_m) * max_h * 4);
-    cudaMalloc(&e->d_q,     static_cast<size_t>(alloc_m) * max_q * 4);
-    cudaMalloc(&e->d_k,     static_cast<size_t>(alloc_m) * max_q * 4);
-    cudaMalloc(&e->d_v,     static_cast<size_t>(alloc_m) * max_q * 4);
-    cudaMalloc(&e->d_agate, static_cast<size_t>(alloc_m) * max_q * 4);
-    cudaMalloc(&e->d_attn,  static_cast<size_t>(alloc_m) * max_q * 4);
-    cudaMalloc(&e->d_o,     static_cast<size_t>(alloc_m) * max_h * 4);
-    cudaMalloc(&e->d_gate,  static_cast<size_t>(alloc_m) * max_i * 4);
-    cudaMalloc(&e->d_up,    static_cast<size_t>(alloc_m) * max_i * 4);
-    cudaMalloc(&e->d_act,   static_cast<size_t>(alloc_m) * max_i * 4);
-    cudaMalloc(&e->d_down,  static_cast<size_t>(alloc_m) * max_h * 4);
-    cudaMalloc(&e->d_xhad,  static_cast<size_t>(alloc_m) * std::max<uint32_t>(std::max(max_h, max_i), 5u * max_h / std::max(1u, e->opts.tp_world_size)) * 4);
+    alloc_scratch(&e->d_tok_in, alloc_m * 4);
+    alloc_scratch(&e->d_pos_dev, 4);
+    alloc_scratch(&e->d_argmax, 32u * 4);
+    alloc_scratch(&e->d_argmax_pairs, 32u * sizeof(uint64_t));
+    alloc_scratch(&e->d_x,     static_cast<size_t>(alloc_m) * max_h * 4);
+    alloc_scratch(&e->d_x_bf16, static_cast<size_t>(alloc_m) * max_h * 2);
+    alloc_scratch(&e->d_norm,  static_cast<size_t>(alloc_m) * max_h * 4);
+    alloc_scratch(&e->d_q,     static_cast<size_t>(alloc_m) * max_q * 4);
+    alloc_scratch(&e->d_k,     static_cast<size_t>(alloc_m) * max_q * 4);
+    alloc_scratch(&e->d_v,     static_cast<size_t>(alloc_m) * max_q * 4);
+    alloc_scratch(&e->d_agate, static_cast<size_t>(alloc_m) * max_q * 4);
+    alloc_scratch(&e->d_attn,  static_cast<size_t>(alloc_m) * max_q * 4);
+    alloc_scratch(&e->d_o,     static_cast<size_t>(alloc_m) * max_h * 4);
+    alloc_scratch(&e->d_gate,  static_cast<size_t>(alloc_m) * max_i * 4);
+    alloc_scratch(&e->d_up,    static_cast<size_t>(alloc_m) * max_i * 4);
+    alloc_scratch(&e->d_act,   static_cast<size_t>(alloc_m) * max_i * 4);
+    alloc_scratch(&e->d_down,  static_cast<size_t>(alloc_m) * max_h * 4);
+    alloc_scratch(&e->d_xhad,  static_cast<size_t>(alloc_m) * std::max<uint32_t>(std::max(max_h, max_i), 5u * max_h / std::max(1u, e->opts.tp_world_size)) * 4);
     /* Unified M=1..16 DP4A Q8-g64 & GGUF Q8-g32 scratch (< 2 MiB, covers H, inter_loc, and DFlash2 5*H tap fc!) */
     e->xq8_max_k    = std::max<uint32_t>(std::max(max_h, max_i), 6u * max_h);
     e->act_q8_max_k = std::max<uint32_t>(max_h, max_i);
     {
         const uint32_t xg = bloodengine::spark::dp4a::dp4a_q8_g64_groups(e->xq8_max_k);
         const uint32_t ag = bloodengine::spark::dp4a::dp4a_q8_g64_groups(e->act_q8_max_k);
-        cudaMalloc(&e->d_xq8,     16ULL * static_cast<size_t>(xg) * 64ULL);
-        cudaMalloc(&e->d_xsc,     16ULL * static_cast<size_t>(xg) * 2ULL * sizeof(float));
-        cudaMalloc(&e->d_xsum,    16ULL * static_cast<size_t>(xg) * 2ULL * sizeof(float));
-        cudaMalloc(&e->d_act_q8,  16ULL * static_cast<size_t>(ag) * 64ULL);
-        cudaMalloc(&e->d_act_sc,  16ULL * static_cast<size_t>(ag) * 2ULL * sizeof(float));
-        cudaMalloc(&e->d_act_sum, 16ULL * static_cast<size_t>(ag) * 2ULL * sizeof(float));
+        alloc_scratch(&e->d_xq8,     16ULL * static_cast<size_t>(xg) * 64ULL);
+        alloc_scratch(&e->d_xsc,     16ULL * static_cast<size_t>(xg) * 2ULL * sizeof(float));
+        alloc_scratch(&e->d_xsum,    16ULL * static_cast<size_t>(xg) * 2ULL * sizeof(float));
+        alloc_scratch(&e->d_act_q8,  16ULL * static_cast<size_t>(ag) * 64ULL);
+        alloc_scratch(&e->d_act_sc,  16ULL * static_cast<size_t>(ag) * 2ULL * sizeof(float));
+        alloc_scratch(&e->d_act_sum, 16ULL * static_cast<size_t>(ag) * 2ULL * sizeof(float));
     }
     {
         uint32_t max_exl3_npad = 0u;
@@ -6623,15 +7047,20 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
         if (e->frontier_kind == 1u && max_exl3_npad < 8192u) max_exl3_npad = 8192u;
         if (max_exl3_npad > 0u) {
             e->exl3_yh_cap = 16ULL * static_cast<size_t>(max_exl3_npad);
-            cudaMalloc(&e->d_exl3_yh, e->exl3_yh_cap * sizeof(float));
+            alloc_scratch(&e->d_exl3_yh, e->exl3_yh_cap * sizeof(float));
         }
     }
-    cudaHostAlloc(&e->h_tok_pin, 32u * sizeof(int32_t), cudaHostAllocDefault);
-    cudaHostAlloc(&e->h_pos_pin, 4u  * sizeof(int32_t), cudaHostAllocDefault);
-    cudaHostAlloc(&e->h_out_pin, 32u * sizeof(int32_t), cudaHostAllocDefault);
+    alloc_host_pin(&e->h_tok_pin, 32u * sizeof(int32_t));
+    alloc_host_pin(&e->h_pos_pin, 4u  * sizeof(int32_t));
+    alloc_host_pin(&e->h_out_pin, 32u * sizeof(int32_t));
+    alloc_scratch(&e->d_iq_grids, sizeof(BeIqGrids));
+    cudaMemcpy(e->d_iq_grids, &kBeHostIqGrids, sizeof(BeIqGrids), cudaMemcpyHostToDevice);
+#ifdef BE_HAS_CUBLASLT
+    alloc_scratch(&e->d_lt_ws, 4ULL << 20);
+#endif
     {
         std::vector<float> h_unit(256u, e->rmsnorm_unit_offset ? 0.0f : 1.0f);
-        cudaMalloc(&e->d_unit_norm, 256u * sizeof(float));
+        alloc_scratch(&e->d_unit_norm, 256u * sizeof(float));
         cudaMemcpy(e->d_unit_norm, h_unit.data(), 256u * sizeof(float), cudaMemcpyHostToDevice);
     }
 #ifdef BE_HAS_CUBLASLT
@@ -6640,19 +7069,19 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
         (void)e->fp8_pf.ensure_split_buf(16ULL * e->q_heads_loc * pre_splits * (2u + e->info.head_dim));
     }
 #endif
-    cudaMalloc(&e->d_logits, 32ULL * static_cast<size_t>(std::max(e->info.vocab_size, 1u)) * 4);
+    alloc_scratch(&e->d_logits, 32ULL * static_cast<size_t>(std::max(e->info.vocab_size, 1u)) * 4);
     if (e->info.num_experts > 0) {
-        cudaMalloc(&e->d_moe_logits, static_cast<size_t>(alloc_m) * e->info.num_experts * 4);
-        cudaMalloc(&e->d_moe_ids,    static_cast<size_t>(alloc_m) * std::max<uint32_t>(e->info.top_k, 32u) * 4);
-        cudaMalloc(&e->d_moe_w,      static_cast<size_t>(alloc_m) * std::max<uint32_t>(e->info.top_k, 32u) * 4);
+        alloc_scratch(&e->d_moe_logits, static_cast<size_t>(alloc_m) * e->info.num_experts * 4);
+        alloc_scratch(&e->d_moe_ids,    static_cast<size_t>(alloc_m) * std::max<uint32_t>(e->info.top_k, 32u) * 4);
+        alloc_scratch(&e->d_moe_w,      static_cast<size_t>(alloc_m) * std::max<uint32_t>(e->info.top_k, 32u) * 4);
     }
     /* cuBLASLt BF16 prefill scratch (up to 64M elements = 128 MB max weight tile) */
     size_t max_w_elems = static_cast<size_t>(max_i) * max_h;
     if (max_w_elems > (64ULL << 20)) max_w_elems = 64ULL << 20;
     e->bf16_x_cap = static_cast<size_t>(alloc_m) * std::max(max_h, max_i);
     e->bf16_w_cap = max_w_elems;
-    cudaMalloc(&e->d_bf16_x, e->bf16_x_cap * 2);
-    cudaMalloc(&e->d_bf16_w, max_w_elems * 2);
+    alloc_scratch(&e->d_bf16_x, e->bf16_x_cap * 2);
+    alloc_scratch(&e->d_bf16_w, max_w_elems * 2);
 
     /* Build 0-ULP 8-Band Cauchy-Schwarz Certified Shortlist LM Head (held under BeFastPageGuard!).
      * Auto-enabled for large dense BF16 LM heads (3.3x faster); for quantized Affine LM heads,
