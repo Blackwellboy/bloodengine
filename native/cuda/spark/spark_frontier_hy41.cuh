@@ -1757,7 +1757,29 @@ struct Hy41Runtime {
     }
 
     /* -------- Native GPU EXL3 Linear & Fused Gate+Up+SwiGLU Dispatchers -------- */
+    // Target and DFly captures share these addresses. Include both sets of
+    // projections before the first capture, even if it starts with one row.
+    bool reserve_exl3_graph_scratch() {
+        size_t x = 0, act = 0, y = 0;
+        auto include = [&](const BeMatrix& gate, const BeMatrix& down, bool same_su) {
+            if (!same_su || gate.kind != MAT_EXL3) return;
+            x = std::max<size_t>(x, gate.K);
+            act = std::max<size_t>(act, gate.exl3_n_pad);
+            if (down.kind == MAT_EXL3) y = std::max<size_t>(y, down.exl3_n_pad);
+        };
+        for (const auto& L : layers) {
+            include(L.gate_proj, L.down_proj, L.exl3_l0_same_su);
+            include(L.sh_gate, L.sh_down, L.exl3_sh_same_su);
+        }
+        for (const auto& L : dfly.layers) include(L.gate_proj, L.down_proj, L.exl3_gu_same_su);
+        return ensure_exl3_small_scratch(16u * x, 16u * act, 16u * y);
+    }
+
     bool ensure_exl3_small_scratch(size_t need_xrot, size_t need_act, size_t need_yh) {
+        // A larger grouped prefill can still replace captured storage.
+        if ((d_exl3_xrot && need_xrot > cap_exl3_xrot) ||
+            (d_exl3_act && need_act > cap_exl3_act) ||
+            (d_exl3_yh && need_yh > cap_exl3_yh)) invalidate_graphs();
         auto grow = [](float*& p, size_t& cap, size_t need) -> bool {
             if (need <= cap) return true;
             if (p) { cudaFree(p); p = nullptr; cap = 0u; }
@@ -3974,6 +3996,11 @@ struct Hy41Runtime {
             }
         }
 #endif
+        if (use_hy41_graphs && !reserve_exl3_graph_scratch()) {
+            (void)cudaGetLastError();
+            use_hy41_graphs = false;
+            fprintf(stderr, "[Hy41] EXL3 graph scratch unavailable, using eager steps\n");
+        }
         return true;
     }
 

@@ -1714,7 +1714,7 @@ struct Glm54Runtime {
     float*   d_exl3_moe_y    = nullptr;
     int32_t* d_exl3_moe_toks = nullptr;
     float*   d_exl3_moe_wts  = nullptr;
-    size_t   exl3_moe_x_cap  = 0u, exl3_moe_gu_cap = 0u, exl3_moe_y_cap = 0u, exl3_moe_tok_cap = 0u;
+    size_t   exl3_moe_x_cap  = 0u, exl3_moe_g_cap = 0u, exl3_moe_u_cap = 0u, exl3_moe_y_cap = 0u, exl3_moe_tok_cap = 0u;
 
     /* Backbone CUDA Graphs for M=1..16 x logits_mode(0=none, 1=last, 2=all_M) x idx_sparse(0/1) x cert_on(0/1) */
     static constexpr uint32_t kMaxGraphM = 16u;
@@ -3474,8 +3474,8 @@ struct Glm54Runtime {
             exl3_moe_tok_cap = tot_loc;
         }
         grow_f(d_exl3_moe_x, exl3_moe_x_cap, static_cast<size_t>(max_me) * K_in);
-        grow_f(d_exl3_moe_g, exl3_moe_gu_cap, static_cast<size_t>(max_me) * I_loc);
-        grow_f(d_exl3_moe_u, exl3_moe_gu_cap, static_cast<size_t>(max_me) * I_loc);
+        grow_f(d_exl3_moe_g, exl3_moe_g_cap, static_cast<size_t>(max_me) * I_loc);
+        grow_f(d_exl3_moe_u, exl3_moe_u_cap, static_cast<size_t>(max_me) * I_loc);
         grow_f(d_exl3_moe_y, exl3_moe_y_cap, static_cast<size_t>(max_me) * H_out);
 
         cudaMemcpyAsync(d_exl3_moe_toks, h_toks.data(), tot_loc * sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
@@ -4832,7 +4832,7 @@ struct Glm54Runtime {
         cf(d_roce_rs_f32); cf(d_roce_ag_loc_bf16); cf(d_roce_ag_full_bf16);
         cf(d_exl3_moe_x); cf(d_exl3_moe_g); cf(d_exl3_moe_u); cf(d_exl3_moe_y);
         cf(d_exl3_moe_toks); cf(d_exl3_moe_wts);
-        exl3_moe_x_cap = exl3_moe_gu_cap = exl3_moe_y_cap = exl3_moe_tok_cap = 0u;
+        exl3_moe_x_cap = exl3_moe_g_cap = exl3_moe_u_cap = exl3_moe_y_cap = exl3_moe_tok_cap = 0u;
         cert_head_checked = false;
 
         cf(d_cycle_in); cf(d_beta); cf(d_qkv_a); cf(d_qkv_in_slice);
