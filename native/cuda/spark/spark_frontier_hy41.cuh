@@ -520,6 +520,10 @@ struct Hy41Runtime {
         BeMatrix lat_down_proj;              /* [1536, 3072] */
         BeMatrix lat_up_proj;                /* [3072, 1536] */
         Moe3DProj moe_gate, moe_up, moe_down;
+        float*   d_moe_down_exp_max = nullptr; /* [E] cached per-expert max(|w|) for FP8 deterministic MoE prefill */
+        float*   d_moe_gate_amax    = nullptr; /* [E, I] cached per-row max(|w|) (eliminates 75MB/L wsc scan!) */
+        float*   d_moe_up_amax      = nullptr; /* [E, I] cached per-row max(|w|) */
+        float*   d_moe_down_amax    = nullptr; /* [E, H] cached per-row max(|w|) */
         BeMatrix sh_gate, sh_up, sh_down;
 
         /* Post-MLP Sandwich Norm (`post_fc2_norm` on L0, `combine_output_norm` on L1..41) */
@@ -863,6 +867,7 @@ struct Hy41Runtime {
     size_t   cap_moe3d_det_slots = 0u;
     uint32_t cap_moe3d_det_m     = 0u;
     Moe3DScratch moe_sc{};
+    bloodengine::spark::hy41::Hy41AffineFp8MoeScratch affine_fp8_sc{};
     size_t cap_rg = 0, cap_ru = 0, cap_act = 0, cap_ar = 0, cap_ut = 0, cap_ids = 0;
 
     Hy41Runtime() = default;
@@ -2594,6 +2599,70 @@ struct Hy41Runtime {
             ensure_mla_fp8_scratch(pre_m);
         }
 
+        /* Wave 20D: Precompute per-row max(|w|) [E, N] & per-expert max(|w|) [E] ONCE for Affine 3D MoE layers!
+         * Saves ~9.2 GB of redundant scale/bias DRAM scans across 41 layers on every prefill (advisory: falls back to on-the-fly if OOM). */
+        {
+            namespace m3 = bloodengine::spark::moe3d;
+            auto mk_af_desc = [](const Moe3DProj& p) -> hy::Hy41AffineProjDesc {
+                hy::Hy41AffineProjDesc d{};
+                d.d_w        = reinterpret_cast<const uint32_t*>(p.d_w);
+                d.d_s        = reinterpret_cast<const __nv_bfloat16*>(p.d_s);
+                d.d_b        = reinterpret_cast<const __nv_bfloat16*>(p.d_b);
+                d.E          = p.E;
+                d.N          = p.N;
+                d.K          = p.K;
+                d.bits       = p.bits;
+                d.gs         = p.gs;
+                d.wpr        = p.eff_wpr();
+                d.row_offset = p.row_offset;
+                d.stride_n   = p.eff_stride_n();
+                return d;
+            };
+            bool any_precomp = false;
+            for (auto& L : layers) {
+                if (!L.is_moe) continue;
+                if (L.moe_gate.kind != m3::MOE3D_AFFINE || L.moe_up.kind != m3::MOE3D_AFFINE || L.moe_down.kind != m3::MOE3D_AFFINE) continue;
+                if (!L.moe_gate.d_w || !L.moe_gate.d_s || !L.moe_up.d_w || !L.moe_up.d_s || !L.moe_down.d_w || !L.moe_down.d_s) continue;
+                if (L.moe_gate.E == 0u || L.moe_down.E == 0u) continue;
+                const size_t gb = static_cast<size_t>(L.moe_gate.E) * L.moe_gate.N * sizeof(float);
+                const size_t ub = static_cast<size_t>(L.moe_up.E)   * L.moe_up.N   * sizeof(float);
+                const size_t db = static_cast<size_t>(L.moe_down.E) * L.moe_down.N * sizeof(float);
+                const size_t eb = static_cast<size_t>(L.moe_down.E) * sizeof(float);
+                if (cudaMalloc(&L.d_moe_down_exp_max, eb) == cudaSuccess) tot_bytes += eb;
+                else L.d_moe_down_exp_max = nullptr;
+                if (cudaMalloc(&L.d_moe_gate_amax, gb) == cudaSuccess) {
+                    (void)hy::hy41_launch_pdl(e->stream, dim3(L.moe_gate.E), dim3(256u), 0u, true,
+                                              hy::k_hy41_affine_precompute_row_amax, mk_af_desc(L.moe_gate), L.d_moe_gate_amax, static_cast<float*>(nullptr));
+                    tot_bytes += gb;
+                    any_precomp = true;
+                } else {
+                    L.d_moe_gate_amax = nullptr;
+                }
+                if (cudaMalloc(&L.d_moe_up_amax, ub) == cudaSuccess) {
+                    (void)hy::hy41_launch_pdl(e->stream, dim3(L.moe_up.E), dim3(256u), 0u, true,
+                                              hy::k_hy41_affine_precompute_row_amax, mk_af_desc(L.moe_up), L.d_moe_up_amax, static_cast<float*>(nullptr));
+                    tot_bytes += ub;
+                    any_precomp = true;
+                } else {
+                    L.d_moe_up_amax = nullptr;
+                }
+                if (cudaMalloc(&L.d_moe_down_amax, db) == cudaSuccess) {
+                    (void)hy::hy41_launch_pdl(e->stream, dim3(L.moe_down.E), dim3(256u), 0u, true,
+                                              hy::k_hy41_affine_precompute_row_amax, mk_af_desc(L.moe_down), L.d_moe_down_amax, L.d_moe_down_exp_max);
+                    tot_bytes += db;
+                    any_precomp = true;
+                } else {
+                    L.d_moe_down_amax = nullptr;
+                    if (L.d_moe_down_exp_max != nullptr) {
+                        (void)hy::hy41_launch_pdl(e->stream, dim3(L.moe_down.E), dim3(256u), 0u, true,
+                                                  hy::k_hy41_affine_compute_exp_max, mk_af_desc(L.moe_down), L.d_moe_down_exp_max);
+                        any_precomp = true;
+                    }
+                }
+            }
+            if (any_precomp) cudaStreamSynchronize(e->stream);
+        }
+
         /* Load Real 119 GiB NVMe / Partial-RAM / VRAM Engram (`L = 1, 11, 21, 31`) */
         load_engram(e, ts, c, root_cfg, mpath, mpref, wmode, tot_bytes);
         if (any_engram_active) ensure_engram_scratch(16u);
@@ -3270,8 +3339,8 @@ struct Hy41Runtime {
                         cudaMemcpyAsync(d_eng_rows, h_eng_rows[eslot].data() + static_cast<size_t>(m_beg) * hy::kEngramHeads,
                                         static_cast<size_t>(valid_loc) * hy::kEngramHeads * sizeof(uint32_t),
                                         cudaMemcpyHostToDevice, e->stream);
-                        hy::k_hy41_engram_vram_gather_norm_bf16<<<dim3(hy::kEngramHeads, valid_loc), 128, 0, e->stream>>>(
-                            ES.reader.d_vram, d_eng_rows, ES.d_head_norms, d_eng_norm_b, valid_loc, ES.reader.total_rows);
+                        hy::launch_hy41_engram_vram_gather_norm_bf16(
+                            ES.reader.d_vram, d_eng_rows, ES.d_head_norms, d_eng_norm_b, valid_loc, ES.reader.total_rows, e->stream);
                         e->cur_launches++;
                     }
                 } else if (eng_owner[eslot] >= 0) {
@@ -3293,8 +3362,8 @@ struct Hy41Runtime {
                         return false;
                     }
                     if (valid_loc > 0u) {
-                        hy::k_hy41_engram_per_head_norm_bf16<<<dim3(hy::kEngramHeads, valid_loc), 128, 0, e->stream>>>(
-                            d_eng_bf16 + static_cast<size_t>(m_beg) * hy::kEngramDim, ES.d_head_norms, d_eng_norm_b, valid_loc);
+                        hy::launch_hy41_engram_per_head_norm_bf16(
+                            d_eng_bf16 + static_cast<size_t>(m_beg) * hy::kEngramDim, ES.d_head_norms, d_eng_norm_b, valid_loc, e->stream);
                         e->cur_launches += 2u;
                     }
                 } else {
@@ -3307,20 +3376,20 @@ struct Hy41Runtime {
                                         h_eng_bf16_pin[eslot] + static_cast<size_t>(m_beg) * hy::kEngramDim,
                                         static_cast<size_t>(valid_loc) * hy::kEngramDim * sizeof(__nv_bfloat16),
                                         cudaMemcpyHostToDevice, e->stream);
-                        hy::k_hy41_engram_per_head_norm_bf16<<<dim3(hy::kEngramHeads, valid_loc), 128, 0, e->stream>>>(
-                            d_eng_bf16, ES.d_head_norms, d_eng_norm_b, valid_loc);
+                        hy::launch_hy41_engram_per_head_norm_bf16(
+                            d_eng_bf16, ES.d_head_norms, d_eng_norm_b, valid_loc, e->stream);
                         e->cur_launches++;
                     }
                 }
                 if (valid_loc > 0u) {
                     run_mx_bf16(ES.vk_dw, d_eng_norm_b, d_eng_vk_b, valid_loc);
-                    hy::k_hy41_split_engram_vk_bf16<<<dim3((D + 255u) / 256u, valid_loc), 256, 0, e->stream>>>(
+                    hy::launch_hy41_split_engram_vk_bf16(
                         d_eng_vk_b, ES.d_val_b, ES.d_key_b[0], ES.d_key_b[1], ES.d_key_b[2], ES.d_key_b[3],
-                        d_eng_val_b, d_eng_keys_b, valid_loc, D);
-                    hy::k_hy41_engram_gate_add_4stream_bf16<<<valid_loc, 256, 0, e->stream>>>(
+                        d_eng_val_b, d_eng_keys_b, valid_loc, D, e->stream);
+                    hy::launch_hy41_engram_gate_add_4stream_bf16(
                         d_eng_val_b, d_eng_keys_b, d_H,
                         ES.d_pre_gamma, ES.d_norm_key, ES.d_norm_query, ES.d_hc_scales,
-                        d_dp_eng_mask, d_H, valid_loc, D);
+                        d_dp_eng_mask, d_H, valid_loc, D, e->stream);
                     e->cur_launches += 2u;
                 }
                 mark(be_engine::PB_NORM_HC);
@@ -3715,9 +3784,11 @@ struct Hy41Runtime {
         namespace hy = bloodengine::spark::hy41;
         any_engram_active = false;
 
-        const char* env_mode = std::getenv("BE_ENGRAM");
+        const char* env_mode    = std::getenv("BE_ENGRAM");
         if (!env_mode) env_mode = std::getenv("BE_ENGRAM_MODE");
-        const char* env_vram = std::getenv("BE_ENGRAM_VRAM");
+        const char* env_vram    = std::getenv("BE_ENGRAM_VRAM");
+        const char* env_in_ram  = std::getenv("BE_ENGRAM_IN_RAM");
+        const char* env_ram_gb  = std::getenv("BE_ENGRAM_RAM_GB");
         const bool opt_off = (e->opts.engram_dir &&
                               (std::strcmp(e->opts.engram_dir, "off") == 0 ||
                                std::strcmp(e->opts.engram_dir, "none") == 0 ||
@@ -3727,8 +3798,19 @@ struct Hy41Runtime {
             if (tp_rank == 0u) fprintf(stderr, "[Hy41] Engram explicitly disabled (--engram off).\n");
             return;
         }
-        const bool want_vram = (env_vram && env_vram[0] == '1') ||
-                               (env_mode && std::strcmp(env_mode, "vram") == 0);
+        const bool mode_is_vram = (env_vram && env_vram[0] == '1') ||
+                                  (env_mode && (std::strcmp(env_mode, "vram") == 0 || std::strcmp(env_mode, "VRAM") == 0));
+        const bool mode_is_ram  = (env_in_ram && env_in_ram[0] == '1') ||
+                                  (env_mode && (std::strcmp(env_mode, "ram") == 0 || std::strcmp(env_mode, "RAM") == 0));
+        const bool mode_is_ssd  = (env_mode && (std::strcmp(env_mode, "ssd") == 0 || std::strcmp(env_mode, "SSD") == 0));
+        double req_ram_gb = -1.0;
+        if (env_ram_gb && env_ram_gb[0]) {
+            char* endp = nullptr;
+            const double v = std::strtod(env_ram_gb, &endp);
+            if (endp != env_ram_gb && std::isfinite(v) && v >= 0.0) req_ram_gb = v;
+        }
+        const bool is_tp1 = (!e->roce || tp_ws <= 1u);
+        const bool want_vram = mode_is_vram || (is_tp1 && (mode_is_ram || req_ram_gb > 0.0));
 
         /* Parse `engram_layer_head_vocab_sizes` ("2","12","22","32") from cfg or root_cfg */
         const JVal* vh_map = cfg ? cfg->get("engram_layer_head_vocab_sizes") : nullptr;
@@ -3893,6 +3975,20 @@ struct Hy41Runtime {
 
         uint32_t loaded_slots = 0u;
         uint32_t vram_slots   = 0u;
+        uint64_t rem_vram_budget = 0ULL;
+        const bool has_explicit_ram_gb = (req_ram_gb > 0.0);
+        if (want_vram && !mode_is_ssd) {
+            const double safe_avail_gib = (avail_gib_pre > 6.0) ? (avail_gib_pre - 6.0) : 0.0;
+            const uint64_t safe_cap_b = (avail_gib_pre > 0.0)
+                ? static_cast<uint64_t>(safe_avail_gib * 1024.0 * 1024.0 * 1024.0)
+                : UINT64_MAX;
+            if (has_explicit_ram_gb) {
+                const uint64_t req_b = static_cast<uint64_t>(req_ram_gb * 1024.0 * 1024.0 * 1024.0);
+                rem_vram_budget = std::min<uint64_t>(req_b, safe_cap_b);
+            } else {
+                rem_vram_budget = safe_cap_b;
+            }
+        }
         for (uint32_t s = 0u; s < hy::kNumEngramLayers; ++s) {
             const uint32_t lid = hy::kEngramLayerIds[s];
             if (lid >= num_layers) continue;
@@ -4058,13 +4154,16 @@ struct Hy41Runtime {
                 continue;
             }
 
-            if (want_vram) {
-                if (ES.reader.load_to_vram(e->stream)) {
-                    ++vram_slots;
-                    tot_bytes += ES.reader.data_bytes;
-                } else if (tp_rank == 0u) {
-                    fprintf(stderr, "[Hy41] Warning: VRAM preload failed for Engram L%u (%.2f GiB), streaming via O_DIRECT NVMe\n",
-                            lid, static_cast<double>(ES.reader.data_bytes) / (1024.0 * 1024.0 * 1024.0));
+            if (want_vram && !mode_is_ssd && ES.reader.data_bytes > 0ULL) {
+                if (ES.reader.data_bytes <= rem_vram_budget) {
+                    if (ES.reader.load_to_vram(e->stream)) {
+                        ++vram_slots;
+                        tot_bytes += ES.reader.data_bytes;
+                        if (rem_vram_budget != UINT64_MAX) rem_vram_budget -= ES.reader.data_bytes;
+                    } else if (tp_rank == 0u) {
+                        fprintf(stderr, "[Hy41] Warning: VRAM preload failed for Engram L%u (%.2f GiB), streaming via O_DIRECT NVMe\n",
+                                lid, static_cast<double>(ES.reader.data_bytes) / (1024.0 * 1024.0 * 1024.0));
+                    }
                 }
             }
 
@@ -4073,10 +4172,51 @@ struct Hy41Runtime {
             ++loaded_slots;
         }
 
+        /* Wave 20D: Configure bounded zero-malloc BF16 RAM LRU + 7 ms rotating-LBA O_DIRECT APST keepalive
+         * on all remaining SSD-backed Engram slots (TP=1 full/partial-RAM & SSD modes)! */
+        const uint32_t keepalive_ms = hy::Hy41NvmeKeepalive::default_interval_ms_from_env();
+        size_t total_lru_configured = 0u;
+        if (is_tp1 && loaded_slots > 0u) {
+            uint32_t ssd_slots = 0u;
+            for (uint32_t s = 0u; s < hy::kNumEngramLayers; ++s) {
+                if (engram[s].active && engram[s].reader.d_vram == nullptr && engram[s].reader.h_ram == nullptr) {
+                    ++ssd_slots;
+                }
+            }
+            if (ssd_slots > 0u) {
+                /* Default 256 MB total via BE_HY41_ENGRAM_LRU_MB (or legacy BE_ENGRAM_LRU_MB),
+                 * upgraded cleanly if --engram-ram-gb leaves extra RAM budget beyond whole-slot pins! */
+                size_t lru_total_b = 256ULL << 20;
+                const char* env_lru = std::getenv("BE_HY41_ENGRAM_LRU_MB");
+                if (!env_lru || !env_lru[0]) env_lru = std::getenv("BE_ENGRAM_LRU_MB");
+                if (env_lru && env_lru[0]) {
+                    const long v = std::strtol(env_lru, nullptr, 10);
+                    lru_total_b = (v > 0) ? (static_cast<size_t>(v) << 20) : 0ULL;
+                } else if (has_explicit_ram_gb && rem_vram_budget > 0ULL && !mode_is_ssd) {
+                    const double avail_now = parse_meminfo_avail_gib();
+                    const uint64_t safe_now = (avail_now > 6.0)
+                        ? static_cast<uint64_t>((avail_now - 6.0) * 1024.0 * 1024.0 * 1024.0)
+                        : (256ULL << 20);
+                    lru_total_b = static_cast<size_t>(std::min<uint64_t>(rem_vram_budget, safe_now));
+                }
+                const size_t per_slot_b = (lru_total_b > 0ULL) ? (lru_total_b / ssd_slots) : 0ULL;
+                bool keepalive_started = false;
+                for (uint32_t s = 0u; s < hy::kNumEngramLayers; ++s) {
+                    if (engram[s].active && engram[s].reader.d_vram == nullptr && engram[s].reader.h_ram == nullptr) {
+                        engram[s].reader.reconfigure_lru_bytes(per_slot_b);
+                        total_lru_configured += engram[s].reader.lru.total_slab_bytes;
+                        if (!keepalive_started && keepalive_ms > 0u) {
+                            keepalive_started = engram[s].reader.start_keepalive(keepalive_ms);
+                        }
+                    }
+                }
+            }
+        }
+
         /* Wave 10E Partial-RAM Distributed Engram (TP=2: [0,1,0,1] 3-Subgraph; TP=4: [0,1,2,3] 1-Graph!) */
         const char* env_ram   = std::getenv("BE_ENGRAM_RAM");
-        const bool  force_ssd = (env_mode && std::strcmp(env_mode, "ssd") == 0) || (env_ram && env_ram[0] == '0');
-        const bool  force_ram = (env_mode && std::strcmp(env_mode, "ram") == 0) || (env_ram && env_ram[0] == '1');
+        const bool  force_ssd = mode_is_ssd || (env_ram && env_ram[0] == '0');
+        const bool  force_ram = mode_is_ram || (env_ram && env_ram[0] == '1');
         uint32_t ram_slots = 0u;
         if (!want_vram && !force_ssd && loaded_slots == hy::kNumEngramLayers &&
             e->roce && (tp_ws == 2u || tp_ws == 4u)) {
@@ -4127,9 +4267,14 @@ struct Hy41Runtime {
             if (my_ssd_cnt > 0u) {
                 const double lru_gib = std::max(1.0, std::min(6.0, (avail_after - 16.0) / static_cast<double>(my_ssd_cnt + 1u)));
                 const size_t lru_b   = static_cast<size_t>(lru_gib * 1024.0 * 1024.0 * 1024.0);
+                bool ka_started = false;
                 for (uint32_t s = 0u; s < hy::kNumEngramLayers; ++s) {
                     if (eng_owner[s] == static_cast<int>(tp_rank) && !eng_slot_ram[s]) {
                         engram[s].reader.reconfigure_lru_bytes(lru_b);
+                        total_lru_configured += engram[s].reader.lru.total_slab_bytes;
+                        if (!ka_started && keepalive_ms > 0u) {
+                            ka_started = engram[s].reader.start_keepalive(keepalive_ms);
+                        }
                     }
                 }
             }
@@ -4139,14 +4284,23 @@ struct Hy41Runtime {
             if (loaded_slots == 0u) {
                 fprintf(stderr, "[Hy41] Warning: Engram shards (engram_L{1,11,21,31}.bin) not found; running without Engram.\n");
             } else if (ram_slots > 0u || eng_owner[0] >= 0) {
-                fprintf(stderr, "[Hy41] Loaded %u/4 Engram shards (owners=[%d,%d,%d,%d] ram=[%u,%u,%u,%u] %u-Sub, lookup_vocab=%zu)\n",
+                fprintf(stderr, "[Hy41] Loaded %u/4 Engram shards (owners=[%d,%d,%d,%d] ram=[%u,%u,%u,%u] %u-Sub, lru=%.1fMB, keepalive=%ums, lookup_vocab=%zu)\n",
                         loaded_slots, eng_owner[0], eng_owner[1], eng_owner[2], eng_owner[3],
                         eng_slot_ram[0] ? 1u : 0u, eng_slot_ram[1] ? 1u : 0u, eng_slot_ram[2] ? 1u : 0u, eng_slot_ram[3] ? 1u : 0u,
-                        (4u - ram_slots) + 1u, engram_lookup.size());
+                        (4u - ram_slots) + 1u, static_cast<double>(total_lru_configured) / (1024.0 * 1024.0),
+                        keepalive_ms, engram_lookup.size());
             } else {
-                fprintf(stderr, "[Hy41] Loaded %u/4 Engram shards (%s, lookup_vocab=%zu)\n",
-                        loaded_slots, vram_slots == loaded_slots ? "VRAM-resident" : "NVMe O_DIRECT",
-                        engram_lookup.size());
+                uint32_t ssd_mask = 0u;
+                for (uint32_t s = 0u; s < hy::kNumEngramLayers; ++s) {
+                    if (engram[s].active && engram[s].reader.d_vram == nullptr) ssd_mask |= (1u << s);
+                }
+                const char* mode_lbl = (vram_slots == loaded_slots) ? "VRAM-resident"
+                                     : (vram_slots > 0u)            ? "Partial-VRAM+NVMe"
+                                                                    : "NVMe O_DIRECT";
+                fprintf(stderr, "[Hy41] Loaded %u/4 Engram shards (%s, vram=%u/4, ssd_mask=0x%x, lru=%.1fMB, keepalive=%ums, lookup_vocab=%zu)\n",
+                        loaded_slots, mode_lbl, vram_slots, ssd_mask,
+                        static_cast<double>(total_lru_configured) / (1024.0 * 1024.0),
+                        keepalive_ms, engram_lookup.size());
             }
         }
     }
@@ -4650,7 +4804,11 @@ struct Hy41Runtime {
         const BeMatrix& router, const float* d_router_bias,
         const Moe3DProj& gate, const Moe3DProj& up, const Moe3DProj& down,
         const float* d_x_in, const float* d_router_in, float* d_y_out,
-        uint32_t M)
+        uint32_t M,
+        float** d_down_exp_max_slot = nullptr,
+        const float* d_gate_amax = nullptr,
+        const float* d_up_amax   = nullptr,
+        const float* d_down_amax = nullptr)
     {
         namespace hy = bloodengine::spark::hy41;
         namespace m3 = bloodengine::spark::moe3d;
@@ -4676,6 +4834,81 @@ struct Hy41Runtime {
             e->moe_grp_logits_cap = need_lg;
         }
         run_linear(e, router, d_router_in, e->d_moe_grp_logits, M, /*add_bias=*/true);
+
+        /* Wave 20D Fast Path: Zero-Chunk Single-Pass Blackwell FP8-E4M3 TC Affine 3D MoE Prefill (M >= 17)!
+         * Eliminates 4x kDetChunk=512 weight reloads (~340 GB -> ~85 GB) + 2.5x FP8 TC throughput +
+         * direct Clamped-SwiGLU->FP8 epilogue + bit-exact deterministic quantized reduction! */
+        static const bool affine_fp8_enabled = []() {
+            const char* env = std::getenv("BE_HY41_AFFINE_FP8_MOE");
+            return !(env && env[0] == '0');
+        }();
+        const bool use_affine_fp8 =
+            affine_fp8_enabled && !e->exact_prefill_parity && (M >= 17u) &&
+            (gate.kind == m3::MOE3D_AFFINE) && (up.kind == m3::MOE3D_AFFINE) && (down.kind == m3::MOE3D_AFFINE) &&
+            ((gate.K & 127u) == 0u) && ((down.K & 127u) == 0u) && (clamp_limit > 0.0f) &&
+            (gate.d_w && gate.d_s && up.d_w && up.d_s && down.d_w && down.d_s) &&
+            (gate.E == num_experts) && (up.E == num_experts) && (down.E == num_experts);
+
+        if (use_affine_fp8) {
+            const size_t need_mk_full = static_cast<size_t>(M) * top_k;
+            if (need_mk_full > cap_ids) {
+                if (moe_sc.d_top_ids) cudaFree(moe_sc.d_top_ids);
+                if (moe_sc.d_top_w)   cudaFree(moe_sc.d_top_w);
+                if (cudaMalloc(&moe_sc.d_top_ids, need_mk_full * sizeof(int32_t)) == cudaSuccess &&
+                    cudaMalloc(&moe_sc.d_top_w,   need_mk_full * sizeof(float))   == cudaSuccess) {
+                    cap_ids = need_mk_full;
+                } else {
+                    if (moe_sc.d_top_ids) { cudaFree(moe_sc.d_top_ids); moe_sc.d_top_ids = nullptr; }
+                    if (moe_sc.d_top_w)   { cudaFree(moe_sc.d_top_w);   moe_sc.d_top_w   = nullptr; }
+                    cap_ids = 0u;
+                }
+            }
+            if (cap_ids >= need_mk_full && affine_fp8_sc.ensure(M, num_experts, top_k, gate.K, gate.N, down.N)) {
+                auto mk_desc = [](const Moe3DProj& p, const float* row_amax) -> hy::Hy41AffineProjDesc {
+                    hy::Hy41AffineProjDesc d{};
+                    d.d_w        = reinterpret_cast<const uint32_t*>(p.d_w);
+                    d.d_s        = reinterpret_cast<const __nv_bfloat16*>(p.d_s);
+                    d.d_b        = reinterpret_cast<const __nv_bfloat16*>(p.d_b);
+                    d.d_row_amax = row_amax;
+                    d.E          = p.E;
+                    d.N          = p.N;
+                    d.K          = p.K;
+                    d.bits       = p.bits;
+                    d.gs         = p.gs;
+                    d.wpr        = p.eff_wpr();
+                    d.row_offset = p.row_offset;
+                    d.stride_n   = p.eff_stride_n();
+                    return d;
+                };
+                const hy::Hy41AffineProjDesc dg = mk_desc(gate, d_gate_amax);
+                const hy::Hy41AffineProjDesc du = mk_desc(up,   d_up_amax);
+                const hy::Hy41AffineProjDesc dd = mk_desc(down, d_down_amax);
+
+                const float* exp_max_ptr = nullptr;
+                if (d_down_exp_max_slot != nullptr) {
+                    if (*d_down_exp_max_slot == nullptr) {
+                        if (cudaMalloc(d_down_exp_max_slot, static_cast<size_t>(num_experts) * sizeof(float)) == cudaSuccess) {
+                            (void)hy::hy41_launch_pdl(e->stream, dim3(num_experts), dim3(256u), 0u, true,
+                                                      hy::k_hy41_affine_compute_exp_max, dd, *d_down_exp_max_slot);
+                            e->cur_launches++;
+                        }
+                    }
+                    exp_max_ptr = *d_down_exp_max_slot;
+                }
+
+                /* Exact FP32 Router across all M tokens in 1 launch */
+                m3::k_moe3d_route_batch<<<M, 256, 0, e->stream>>>(
+                    e->d_moe_grp_logits, d_router_bias, moe_sc.d_top_ids, moe_sc.d_top_w,
+                    M, num_experts, top_k, static_cast<uint32_t>(m3::ROUTE_SIGMOID_BIAS_TOPK),
+                    0u, 0u, routed_scale);
+                e->cur_launches++;
+
+                e->cur_launches += hy::launch_hy41_affine_fp8_moe_prefill(
+                    dg, du, dd, d_x_in, moe_sc.d_top_ids, moe_sc.d_top_w, d_y_out,
+                    affine_fp8_sc, M, num_experts, top_k, clamp_limit, exp_max_ptr, e->stream, true);
+                return;
+            }
+        }
 
         /* Chunk into <= 512-row sub-chunks so zero-atomic down buffer stays <= 48 MiB! */
         constexpr uint32_t kDetChunk = 512u;
@@ -5047,8 +5280,8 @@ struct Hy41Runtime {
                                         static_cast<size_t>(M) * hy::kEngramHeads * sizeof(uint32_t),
                                         cudaMemcpyHostToDevice, e->stream);
                     }
-                    hy::k_hy41_engram_vram_gather_norm_bf16<<<dim3(hy::kEngramHeads, M), 128, 0, e->stream>>>(
-                        ES.reader.d_vram, rows_dev, ES.d_head_norms, d_eng_norm_b, M, ES.reader.total_rows);
+                    hy::launch_hy41_engram_vram_gather_norm_bf16(
+                        ES.reader.d_vram, rows_dev, ES.d_head_norms, d_eng_norm_b, M, ES.reader.total_rows, e->stream);
                     e->cur_launches++;
                 } else if (eng_owner[eslot] >= 0) {
                     __nv_bfloat16* src_eng = (eng_slot_ram[eslot] && (graph_capturing || M <= 16u))
@@ -5077,8 +5310,8 @@ struct Hy41Runtime {
                             static_cast<uint32_t>(eng_owner[eslot]), e->stream), "hy41_eng_bcast")) {
                         return false;
                     }
-                    hy::k_hy41_engram_per_head_norm_bf16<<<dim3(hy::kEngramHeads, M), 128, 0, e->stream>>>(
-                        src_eng, ES.d_head_norms, d_eng_norm_b, M);
+                    hy::launch_hy41_engram_per_head_norm_bf16(
+                        src_eng, ES.d_head_norms, d_eng_norm_b, M, e->stream);
                     e->cur_launches += 2u;
                 } else {
                     if (!graph_capturing) {
@@ -5090,8 +5323,8 @@ struct Hy41Runtime {
                                         static_cast<size_t>(M) * hy::kEngramDim * sizeof(__nv_bfloat16),
                                         cudaMemcpyHostToDevice, e->stream);
                     }
-                    hy::k_hy41_engram_per_head_norm_bf16<<<dim3(hy::kEngramHeads, M), 128, 0, e->stream>>>(
-                        d_eng_bf16, ES.d_head_norms, d_eng_norm_b, M);
+                    hy::launch_hy41_engram_per_head_norm_bf16(
+                        d_eng_bf16, ES.d_head_norms, d_eng_norm_b, M, e->stream);
                     e->cur_launches++;
                 }
 
@@ -5113,13 +5346,13 @@ struct Hy41Runtime {
                 } else {
                     run_mx_bf16(ES.vk_dw, d_eng_norm_b, d_eng_vk_b, M);
                 }
-                hy::k_hy41_split_engram_vk_bf16<<<dim3((D + 255u) / 256u, M), 256, 0, e->stream>>>(
+                hy::launch_hy41_split_engram_vk_bf16(
                     d_eng_vk_b, ES.d_val_b, ES.d_key_b[0], ES.d_key_b[1], ES.d_key_b[2], ES.d_key_b[3],
-                    d_eng_val_b, d_eng_keys_b, M, D);
-                hy::k_hy41_engram_gate_add_4stream_bf16<<<M, 256, 0, e->stream>>>(
+                    d_eng_val_b, d_eng_keys_b, M, D, e->stream);
+                hy::launch_hy41_engram_gate_add_4stream_bf16(
                     d_eng_val_b, d_eng_keys_b, d_H,
                     ES.d_pre_gamma, ES.d_norm_key, ES.d_norm_query, ES.d_hc_scales,
-                    d_eng_mask, d_H, M, D);
+                    d_eng_mask, d_H, M, D, e->stream);
                 e->cur_launches += 2u;
 
                 mark(be_engine::PB_NORM_HC);
@@ -5742,9 +5975,9 @@ struct Hy41Runtime {
                 if (ES.vk_dw.valid()) {
                     /* Wave 10A Fused Engram VK [5*D, 1536] in 1 launch + split+bias! */
                     run_dense_dw(e, ES.vk_dw, d_eng_norm, d_work_b, M);
-                    hy::k_hy41_split_engram_vk<<<dim3((D + 255u) / 256u, M), 256, 0, e->stream>>>(
+                    hy::launch_hy41_split_engram_vk(
                         d_work_b, ES.d_val_b, ES.d_key_b[0], ES.d_key_b[1], ES.d_key_b[2], ES.d_key_b[3],
-                        d_eng_val, d_eng_keys_a, M, D);
+                        d_eng_val, d_eng_keys_a, M, D, e->stream);
                     e->cur_launches++;
                     eng_keys_ptr = d_eng_keys_a;
                 } else {
@@ -5883,8 +6116,8 @@ struct Hy41Runtime {
                         e->d_xq8, e->d_xsc, e->d_xsum, M, D, L.q_a_proj.gs, e->stream, true);
                     e->cur_launches += 2u;
                 } else {
-                    run_linear(e, L.q_a_proj, d_xnorm, d_q_a, M, true);
-                    run_linear(e, L.kv_a_proj, d_xnorm, d_kv_a, M, true);
+                    run_linear(e, L.q_a_proj, d_xnorm, d_q_a, M, true, (M >= 17u) ? &L.kv_a_proj : nullptr);
+                    run_linear(e, L.kv_a_proj, d_xnorm, d_kv_a, M, true, (M >= 17u) ? &L.linear_gate : nullptr);
                     run_linear(e, L.linear_gate, d_xnorm, d_attn_gate, M, true);
                 }
             }
@@ -6285,8 +6518,8 @@ struct Hy41Runtime {
                         run_linear(e, L.down_proj, d_l0_act, d_branch, M, true);
                     }
                 } else {
-                    run_linear(e, L.gate_proj, d_xnorm, d_l0_gate, M, true);
-                    run_linear(e, L.up_proj,   d_xnorm, d_l0_up,   M, true);
+                    run_linear(e, L.gate_proj, d_xnorm, d_l0_gate, M, true, (M >= 17u) ? &L.up_proj : nullptr);
+                    run_linear(e, L.up_proj,   d_xnorm, d_l0_up,   M, true, (M >= 17u) ? &L.down_proj : nullptr);
                     hy::k_hy41_clamped_swiglu<<<dim3((L.dense_inter_loc + 255u) / 256u, M), 256, 0, e->stream>>>(
                         d_l0_gate, d_l0_up, d_l0_act, M, L.dense_inter_loc, 0.0f);
                     e->cur_launches++;
@@ -6349,7 +6582,19 @@ struct Hy41Runtime {
                         sh_out_ready = true;
                     }
                 } else {
-                    run_linear(e, L.lat_down_proj, d_xnorm, d_lat_in, M, true);
+                    if (M >= 17u && has_sh && !L.sh_dn_dw.valid()) {
+                        /* Prefill d_xnorm locality + double-buffered FP8 weight prefetch across sh_gate, sh_up, lat_down, router! */
+                        run_linear(e, L.sh_gate, d_xnorm, d_sh_gate, M, true, &L.sh_up);
+                        run_linear(e, L.sh_up,   d_xnorm, d_sh_up,   M, true, &L.lat_down_proj);
+                        hy::k_hy41_clamped_swiglu<<<dim3((L.sh_inter_loc + 255u) / 256u, M), 256, 0, e->stream>>>(
+                            d_sh_gate, d_sh_up, d_sh_act, M, L.sh_inter_loc, 0.0f);
+                        e->cur_launches++;
+                        sh_act_ptr   = d_sh_act;
+                        sh_act_ready = true;
+                        run_linear(e, L.lat_down_proj, d_xnorm, d_lat_in, M, true, &L.moe_router);
+                    } else {
+                        run_linear(e, L.lat_down_proj, d_xnorm, d_lat_in, M, true, &L.moe_router);
+                    }
                 }
 
                 /* Routed 512E Top-16 LatentMoE: Dedicated Wave 10A Blackwell NVFP4 Engine vs generic 3D MoE */
@@ -6370,7 +6615,11 @@ struct Hy41Runtime {
                     run_moe3d_forward_hy41_det(
                         e, L.moe_router, L.d_router_bias,
                         L.moe_gate, L.moe_up, L.moe_down,
-                        d_lat_in, d_xnorm, d_lat_out, M);
+                        d_lat_in, d_xnorm, d_lat_out, M,
+                        &layers[li].d_moe_down_exp_max,
+                        layers[li].d_moe_gate_amax,
+                        layers[li].d_moe_up_amax,
+                        layers[li].d_moe_down_amax);
                 }
 
                 /* Linearity fusion: `lat_up + sh_down` -> ONE SINGLE AllReduce of `[M, 3072]`! */
@@ -6380,7 +6629,8 @@ struct Hy41Runtime {
                     e->cur_launches++;
                 } else {
                     if (L.lat_up_dw.valid()) run_dense_dw(e, L.lat_up_dw, d_lat_out, d_branch, M);
-                    else                     run_linear(e, L.lat_up_proj, d_lat_out, d_branch, M, /*add_bias=*/(tp_rank == 0u));
+                    else                     run_linear(e, L.lat_up_proj, d_lat_out, d_branch, M, /*add_bias=*/(tp_rank == 0u),
+                                                        (M >= 17u && has_sh && !sh_out_ready && sh_act_ready && !L.sh_dn_dw.valid()) ? &L.sh_down : nullptr);
 
                     if (has_sh) {
                         if (!sh_out_ready) {
@@ -7739,6 +7989,10 @@ struct Hy41Runtime {
                 L.moe_up.free_gpu();
             }
             L.moe_down.free_gpu();
+            freep(L.d_moe_down_exp_max);
+            freep(L.d_moe_gate_amax);
+            freep(L.d_moe_up_amax);
+            freep(L.d_moe_down_amax);
             L.sh_gate.free_gpu(); L.sh_up.free_gpu(); L.sh_down.free_gpu();
             freep(L.d_post_mlp_norm); freep(L.d_post_mlp_norm_bf16);
         }
@@ -7809,6 +8063,7 @@ struct Hy41Runtime {
         h_eng_mask.clear(); h_ids_fallback.clear();
 
         frontier_free_moe3d_scratch(moe_sc);
+        affine_fp8_sc.free_gpu();
         freep(d_moe3d_det_slots); freep(d_moe3d_tok_slots); freep(d_moe3d_tok_cnt);
         cap_moe3d_det_slots = 0u; cap_moe3d_det_m = 0u;
         cap_rg = cap_ru = cap_act = cap_ar = cap_ut = cap_ids = 0u;
