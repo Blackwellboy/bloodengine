@@ -3775,6 +3775,109 @@ priv fn should_prefer_eval_logits(parsed: ParsedInferenceRequest) -> bool {
         || !vs.logit_bias.is_empty()
 }
 
+priv fn fsm_token_accepted_non_complete(
+    schema: CompiledJsonSchema,
+    mut fsm: CompiledJsonSchemaFsm,
+    fb_mask: FirstByteMask256,
+    state: HttpServerState,
+    eos_ids: [i32],
+    tid: i32,
+) -> bool {
+    if slice_contains_i32(eos_ids, tid) {
+        return false
+    }
+    let piece = decode_token_text_for_fsm(state, tid)
+    let pb: [u8] = piece
+    if pb.is_empty() || !fb_mask.allows_byte(pb[0]) {
+        return false
+    }
+    let cp = fsm.checkpoint()
+    let ok = true
+    let bi: u64 = 0u64
+    while bi < pb.len() {
+        if fsm.step_byte(schema, pb[bi]) == .Error {
+            ok = false
+            break
+        }
+        bi += 1u64
+    }
+    fsm.rollback(cp)
+    ok
+}
+
+/// Bit-exact `O(ln V)` expected-decode-count greedy argmax under a compiled JSON Schema FSM.
+/// Avoids decoding all `V` vocab tokens (e.g. 202K) per step: checks the unconstrained argmax
+/// in `O(1)` first, then tracks the running finite maximum so `v <= best_val` skips >99.9% of
+/// tokens without ever invoking the tokenizer or FSM!
+priv fn greedy_argmax_with_compiled_fsm(
+    raw_logits: [f32],
+    schema: CompiledJsonSchema,
+    mut fsm: CompiledJsonSchemaFsm,
+    state: HttpServerState,
+    eos_ids: [i32],
+) -> i32 {
+    let vlen = raw_logits.len()
+    if vlen == 0u64 {
+        return -1i32
+    }
+    let g_best_tid: i32 = 0i32
+    let g_best_val: f32 = std.f32.NEG_INFINITY
+    let gi: u64 = 0u64
+    while gi < vlen {
+        let v = raw_logits[gi]
+        if std.f32.is_finite(v) && v > g_best_val {
+            g_best_val = v
+            g_best_tid = gi.to_i32()
+        }
+        gi += 1u64
+    }
+
+    if fsm.is_complete_for_schema(schema) {
+        let best_eos_tid: i32 = -1i32
+        let best_eos_val: f32 = std.f32.NEG_INFINITY
+        let ei: u64 = 0u64
+        while ei < eos_ids.len() {
+            let tid = eos_ids[ei]
+            if tid >= 0i32 && tid.to_u64() < vlen {
+                let v = raw_logits[tid.to_u64()]
+                if std.f32.is_finite(v)
+                    && (v > best_eos_val || (v == best_eos_val && (best_eos_tid < 0i32 || tid < best_eos_tid)))
+                {
+                    best_eos_val = v
+                    best_eos_tid = tid
+                }
+            }
+            ei += 1u64
+        }
+        return if best_eos_tid >= 0i32 { best_eos_tid } else { g_best_tid }
+    }
+
+    let fb_mask = fsm.query_first_byte_mask(schema)
+    if std.f32.is_finite(g_best_val)
+        && fsm_token_accepted_non_complete(schema, mut fsm, fb_mask, state, eos_ids, g_best_tid)
+    {
+        return g_best_tid
+    }
+
+    let best_tid: i32 = -1i32
+    let best_val: f32 = std.f32.NEG_INFINITY
+    let i: u64 = 0u64
+    while i < vlen {
+        let v = raw_logits[i]
+        if !std.f32.is_finite(v) || v <= best_val {
+            i += 1u64
+            continue
+        }
+        let tid = i.to_i32()
+        if fsm_token_accepted_non_complete(schema, mut fsm, fb_mask, state, eos_ids, tid) {
+            best_val = v
+            best_tid = tid
+        }
+        i += 1u64
+    }
+    if best_tid >= 0i32 { best_tid } else { g_best_tid }
+}
+
 priv fn sample_from_live_logits_step(
     state: HttpServerState,
     raw_logits: [f32],
@@ -3791,6 +3894,39 @@ priv fn sample_from_live_logits_step(
     if vlen == 0u64 {
         return (-1i32, CLAMPED_NONFINITE_LOGPROB_FLOOR, .None)
     }
+    let vs = parsed.validated_sampling
+    let need_lps = parsed.logprobs
+        || want_top_k > 0u32
+        || parsed.completion_logprobs > 0u32
+        || parsed.best_of > parsed.n
+    let pure_greedy = vs.temperature == 0.0f32
+        && vs.presence_penalty == 0.0f32
+        && vs.frequency_penalty == 0.0f32
+        && vs.repetition_penalty == 1.0f32
+        && vs.dry_multiplier == 0.0f32
+        && vs.logit_bias.is_empty()
+
+    if pure_greedy && !need_lps {
+        if parsed.compiled_schema is .Some(schema) {
+            if !fsm_opt.is_empty() {
+                let chosen = greedy_argmax_with_compiled_fsm(raw_logits, schema, mut fsm_opt[0], state, eos_ids)
+                return (chosen, CLAMPED_NONFINITE_LOGPROB_FLOOR, .None)
+            }
+        }
+        let best_tid: i32 = 0i32
+        let best_val: f32 = std.f32.NEG_INFINITY
+        let gi: u64 = 0u64
+        while gi < vlen {
+            let v = raw_logits[gi]
+            if std.f32.is_finite(v) && v > best_val {
+                best_val = v
+                best_tid = gi.to_i32()
+            }
+            gi += 1u64
+        }
+        return (best_tid, CLAMPED_NONFINITE_LOGPROB_FLOOR, .None)
+    }
+
     let logits: Vec<f32> = raw_logits.to_vec()
     if parsed.compiled_schema is .Some(schema) {
         if !fsm_opt.is_empty() {
@@ -3798,8 +3934,12 @@ priv fn sample_from_live_logits_step(
         }
     }
 
-    let lps: Vec<f64> = Vec.filled(vlen, CLAMPED_NONFINITE_LOGPROB_FLOOR)
-    let has_lps = compute_log_softmax_f64(logits, mut lps)
+    let has_lps = false
+    let lps: Vec<f64> = []
+    if need_lps {
+        lps = Vec.filled(vlen, CLAMPED_NONFINITE_LOGPROB_FLOOR)
+        has_lps = compute_log_softmax_f64(logits, mut lps)
+    }
 
     let scratch_counts: Vec<u16> = Vec.filled(vlen, 0u16)
     let ws_len = if vlen < 256u64 { vlen } else { 256u64 }
