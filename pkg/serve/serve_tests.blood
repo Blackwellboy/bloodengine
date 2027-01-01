@@ -2310,7 +2310,8 @@ test "wave12a: OpenAI nested usage details, strict chunk-0 vs arg-delta, ping, A
     let au = AnthropicUsage.split(200u32, 150u32, 40u32)
     assert au.input_tokens == 50u32 && au.cache_read_input_tokens == 150u32 && au.output_tokens == 40u32
     assert map_anthropic_thinking_mode("adaptive", .None) == .Auto
-    assert resolve_anthropic_stop_reason(AnthropicStopOutcome { saw_tool_use: true, hit_max_tokens: true, matched_stop_seq: true }) == "tool_use"
+    assert resolve_anthropic_stop_reason(AnthropicStopOutcome { saw_tool_use: true, hit_max_tokens: true, matched_stop_seq: true }) == "max_tokens"
+    assert resolve_anthropic_stop_reason(AnthropicStopOutcome { saw_tool_use: true, hit_max_tokens: false, matched_stop_seq: true }) == "tool_use"
     assert format_anthropic_message_start("msg_1", "messages-compat", au).contains("\"cache_read_input_tokens\":150")
     assert format_anthropic_thinking_delta(0u32, "think").contains("\"thinking_delta\"")
     assert format_anthropic_signature_delta(0u32, "sig123").contains("\"signature_delta\"")
@@ -3272,7 +3273,7 @@ test "wave13c1: live 5-door pipeline wires RenderMemo, LoadedTokenizer, SpecDec,
         let req_ochat = make_test_http_req(
             .Post,
             "/api/chat",
-            "{\"model\":\"llama3-live\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],${ping_tools_oai},\"max_tokens\":16}",
+            "{\"model\":\"llama3-live\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],${ping_tools_oai},\"stream\":false,\"max_tokens\":16}",
             [],
             true,
         )
@@ -3282,7 +3283,7 @@ test "wave13c1: live 5-door pipeline wires RenderMemo, LoadedTokenizer, SpecDec,
         let req_ogen = make_test_http_req(
             .Post,
             "/api/generate",
-            "{\"model\":\"llama3-live\",\"prompt\":\"hi\",${ping_tools_oai},\"max_tokens\":16}",
+            "{\"model\":\"llama3-live\",\"prompt\":\"hi\",${ping_tools_oai},\"stream\":false,\"max_tokens\":16}",
             [],
             true,
         )
@@ -3413,6 +3414,7 @@ priv fn rep_head_and_new_tail(nth: u32, tail_len: u32) -> Vec<i32> {
 test "wave14g-p4: 4-tier RepetitionLoopDetector, spec-block check, tool-call abstention, one-shot think recovery & ToolNameWindowTrie" {
     // 1. Tier 1: Exact short cycle (`>= 128` tokens) + One-Shot Think-Block Recovery!
     let det1 = RepetitionLoopDetector.new()
+    det1.set_visible_abort(true)
     let cycle4: Vec<i32> = [10i32, 20i32, 30i32, 40i32]
     let triggered_think = false
     let r: u32 = 0u32
@@ -3454,6 +3456,7 @@ test "wave14g-p4: 4-tier RepetitionLoopDetector, spec-block check, tool-call abs
 
     // 2. Tier 2: Exact long cycle (`>= 1024` tokens, period `200`)!
     let det2 = RepetitionLoopDetector.new()
+    det2.set_visible_abort(true)
     let hit_t2 = false
     let i2: u32 = 0u32
     while i2 < 2200u32 {
@@ -3473,6 +3476,7 @@ test "wave14g-p4: 4-tier RepetitionLoopDetector, spec-block check, tool-call abs
     //    Eulerian cycle over all 25 directed edges of K_5 (period 100 > 64 -> skips Tier 1, < 1024 -> skips Tier 2,
     //    each 8-token transition occurs <= 3x in 256 tokens -> skips Tier 4, breaches all 3 Tier 3 metrics at 256!)
     let det3 = RepetitionLoopDetector.new()
+    det3.set_visible_abort(true)
     let hit_t3 = false
     let phrases: Vec<Vec<i32>> = [
         [10i32, 11i32, 12i32, 13i32],
@@ -3500,6 +3504,7 @@ test "wave14g-p4: 4-tier RepetitionLoopDetector, spec-block check, tool-call abs
 
     // Without a longer cycle tier 3 alone ends it: the phrases come in a new order every time.
     let det3b = RepetitionLoopDetector.new()
+    det3b.set_visible_abort(true)
     let seed: u32 = 7u32
     let steps: u32 = 0u32
     let tier3b: RepetitionLoopTier = .None
@@ -3513,6 +3518,7 @@ test "wave14g-p4: 4-tier RepetitionLoopDetector, spec-block check, tool-call abs
 
     // 1,000 tokens of zeros, in rows, are an answer. So are four such tables with a sentence between them.
     let det_zeros = RepetitionLoopDetector.new()
+    det_zeros.set_visible_abort(true)
     let zi: u32 = 0u32
     while zi < 4080u32 {
         let in_table = zi % 1020u32
@@ -3540,6 +3546,7 @@ test "wave14g-p4: 4-tier RepetitionLoopDetector, spec-block check, tool-call abs
     // An answer with such heads is a list, a test file or a sum: it runs to its own end.
     for tail_len in [6u32, 20u32, 64u32, 150u32] {
         let det_list = RepetitionLoopDetector.new()
+        det_list.set_visible_abort(true)
         let item: u32 = 0u32
         while item < 60u32 {
             item += 1u32
@@ -3575,11 +3582,16 @@ test "wave14g-p4: leading-thinking guard, unclosed-think stop vs length, Gemma-4
     assert l_reason == "Plan"
     assert l_vis == "Use <think>tag</think> in docs."
 
-    // 2. Unclosed-Think Recovery: `"stop"` -> visible vs `"length"` -> reasoning!
-    let up_stop = StreamingReasoningParser.new(.DeepSeekThink, .High, .Enabled, 1024u32, "", [])
-    let _ = up_stop.feed("<think>Actual answer without close")
+    // 2. Unclosed-Think Recovery: implicit-open `"stop"` -> visible vs explicit `<think>` / `"length"` -> reasoning!
+    let up_stop = StreamingReasoningParser.new(.DeepSeekThink, .High, .Enabled, 1024u32, "<think>\n", [])
+    let _ = up_stop.feed("Actual answer without close")
     let fin_stop = up_stop.finish_with_stop_reason("stop")
     assert fin_stop.unclosed_reasoning && fin_stop.visible_delta == "Actual answer without close" && fin_stop.reasoning_delta == ""
+
+    let up_explicit_stop = StreamingReasoningParser.new(.DeepSeekThink, .High, .Enabled, 1024u32, "", [])
+    let _ = up_explicit_stop.feed("<think>Explicit unclosed thought")
+    let fin_exp = up_explicit_stop.finish_with_stop_reason("stop")
+    assert fin_exp.unclosed_reasoning && fin_exp.visible_delta == ""
 
     let up_len = StreamingReasoningParser.new(.DeepSeekThink, .High, .Enabled, 1024u32, "", [])
     let _ = up_len.feed("<think>Cut off mid-thought")
@@ -4605,7 +4617,8 @@ test "wave16d-p3: live multi-token SpecDec burst, mid-burst stop_sequence trunca
         assert !s2.contains("STOP") && !s2.contains("LEAK")
         assert s2.contains("\"finish_reason\":\"stop\"") && s2.contains("data: [DONE]\n\n")
 
-        // (c) `RepetitionLoopDetector` abort over real TCP SSE inside 4-token SpecDec bursts!
+        // (c) `RepetitionLoopDetector` opt-in abort over real TCP SSE inside 4-token SpecDec bursts!
+        st_burst.config.abort_on_visible_repetition = true
         let rep_calls: u32 = 0u32
         let c3 = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { e => { std.sys.Net.close_quiet(move listener); fail e } }
         let p3 = "{\"model\":\"qwen3-spec\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"enable_thinking\":false,\"stream\":true,\"max_tokens\":4000}"
@@ -7081,7 +7094,8 @@ test "wave18c-p3: declared tool rendering + property order, $$ref schema coercio
     }
     assert r_resp_h.status == 200u16 && resp_hist_prompt.contains("edit_item") && resp_hist_prompt.contains("RESP_TOOL_OK")
 
-    // 3. No-tools guard (`tools` omitted OR `tool_choice: "none"`): prose quoting `<tool_call>` stays intact!
+    // 3. No-tools strip-only guard (`tools` omitted OR `tool_choice: "none"`): raw leaked `<tool_call>` markup is
+    //    stripped cleanly (never leaked to visible content!), while backtick-quoted prose stays intact!
     let prose_tc = ascii_mock_token_ids("Doc: <tool_call>{\"name\":\"other_fn\",\"arguments\":{}}</tool_call> end")
     let r_notools = dispatch_http_request_with(
         mut st_t,
@@ -7100,7 +7114,7 @@ test "wave18c-p3: declared tool rendering + property order, $$ref schema coercio
         }
     }
     let notools_s = std.text.from_utf8_lossy(r_notools.body)
-    assert r_notools.status == 200u16 && notools_s.contains("Doc: <tool_call>") && !notools_s.contains("\"tool_calls\"")
+    assert r_notools.status == 200u16 && notools_s.contains("Doc: ") && notools_s.contains("end") && !notools_s.contains("<tool_call>") && !notools_s.contains("\"tool_calls\"")
 
     let r_tcnone = dispatch_http_request_with(
         mut st_t,
@@ -7119,7 +7133,7 @@ test "wave18c-p3: declared tool rendering + property order, $$ref schema coercio
         }
     }
     let tcnone_s = std.text.from_utf8_lossy(r_tcnone.body)
-    assert r_tcnone.status == 200u16 && tcnone_s.contains("Doc: <tool_call>") && !tcnone_s.contains("\"tool_calls\"")
+    assert r_tcnone.status == 200u16 && tcnone_s.contains("Doc: ") && tcnone_s.contains("end") && !tcnone_s.contains("<tool_call>") && !tcnone_s.contains("\"tool_calls\"")
 
     // 4. `allowed_tools` allowlist enforcement (`422` when disallowed tool emitted; `200` + `parallel_tool_calls: false` cap <= 1)!
     let two_calls = ascii_mock_token_ids("<tool_call>{\"name\":\"other_fn\",\"arguments\":{}}</tool_call><tool_call>{\"name\":\"edit_item\",\"arguments\":{\"z_path\":\"ok\",\"a_count\":1}}</tool_call><tool_call>{\"name\":\"edit_item\",\"arguments\":{\"z_path\":\"second\",\"a_count\":2}}</tool_call>")
@@ -8529,4 +8543,1109 @@ test "a key the engine finds but reads only with its prompt counts as one load" 
         assert resp.status == 200u16
         assert st.ssd_prefix_loads == loads
     }
+}
+
+// ============================================================================
+// Wave 27A: Comprehensive Regression Suite (Groups 1..12)
+// ============================================================================
+
+test "wave27a_g01_output_token_budget_and_context_subtraction" {
+    let tok_json: [u8] = "{\"model\":{\"type\":\"BPE\",\"unk_token\":\"<unk>\",\"ignore_merges\":false,\"vocab\":{\"<unk>\":0,\"hi\":1,\"x\":2},\"merges\":[]},\"added_tokens\":[{\"id\":99,\"content\":\"<|im_end|>\",\"special\":true}],\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false},\"decoder\":{\"type\":\"ByteLevel\"}}"
+    let .Ok(tok) = parse_tokenizer_json(tok_json) else { assert false; return }
+    let st = HttpServerState.new(HttpServerConfig {
+        host: "127.0.0.1",
+        port: 0u16,
+        model_id: "w27a-budget",
+        model_arch: "qwen3",
+        max_context: 200u32,
+        prefix_cache_mode: "off",
+    })
+    st.attach_tokenizer(move tok)
+    st.attach_live_engine(2701u64)
+
+    // 1. Omitted max_tokens MUST derive from eff_ctx - prompt_tokens (> 64, NOT hardcoded 64!)
+    let dec_steps: u32 = 0u32
+    let r_omit = dispatch_http_request_with(
+        mut st,
+        make_test_http_req(.Post, "/v1/chat/completions", "{\"model\":\"w27a-budget\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"enable_thinking\":false}", [], true),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { .. } => .Avail { ok: true },
+            .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 2i32, stats: LiveStepTelemetry.zero() } },
+            .Decode { .. } => { dec_steps += 1u32; .Decode { res: LiveDecodeResult { ok: true, tokens: [2i32], stats: LiveStepTelemetry.zero() } } },
+            .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+            .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+            .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+            .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+            .ResetSession { .. } => .Reset { code: 0i32 },
+            .PhysFootprint => .Footprint { bytes: 0u64 },
+        }
+    }
+    assert r_omit.status == 200u16
+    assert dec_steps > 70u32
+    assert std.text.from_utf8_lossy(r_omit.body).contains("\"finish_reason\":\"length\"")
+
+    // 2. Explicit max_tokens > remaining_ctx is capped cleanly to remaining_ctx
+    let cap_steps: u32 = 0u32
+    let r_cap = dispatch_http_request_with(
+        mut st,
+        make_test_http_req(.Post, "/v1/chat/completions", "{\"model\":\"w27a-budget\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"enable_thinking\":false,\"max_tokens\":9999}", [], true),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { .. } => .Avail { ok: true },
+            .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 2i32, stats: LiveStepTelemetry.zero() } },
+            .Decode { .. } => { cap_steps += 1u32; .Decode { res: LiveDecodeResult { ok: true, tokens: [2i32], stats: LiveStepTelemetry.zero() } } },
+            .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+            .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+            .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+            .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+            .ResetSession { .. } => .Reset { code: 0i32 },
+            .PhysFootprint => .Footprint { bytes: 0u64 },
+        }
+    }
+    assert r_cap.status == 200u16 && cap_steps == dec_steps && cap_steps < 200u32
+
+    // 3. Ollama num_predict: 0 and -1 derive from remaining context (> 64 tokens!)
+    for np_str in ["0", "-1"] {
+        let o_steps: u32 = 0u32
+        let r_ol = dispatch_http_request_with(
+            mut st,
+            make_test_http_req(.Post, "/api/chat", "{\"model\":\"w27a-budget\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"think\":false,\"stream\":false,\"options\":{\"num_predict\":${np_str}}}", [], true),
+        ) { cmd =>
+            match cmd {
+                .IsAvailable { .. } => .Avail { ok: true },
+                .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 2i32, stats: LiveStepTelemetry.zero() } },
+                .Decode { .. } => { o_steps += 1u32; .Decode { res: LiveDecodeResult { ok: true, tokens: [2i32], stats: LiveStepTelemetry.zero() } } },
+                .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+                .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+                .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+                .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+                .ResetSession { .. } => .Reset { code: 0i32 },
+                .PhysFootprint => .Footprint { bytes: 0u64 },
+            }
+        }
+        assert r_ol.status == 200u16 && o_steps > 70u32
+    }
+
+    // 4. prompt_tokens >= eff_ctx returns HTTP 400 BEFORE SSE headers across non-stream, single-TCP stream, and batch stream!
+    let huge_prompt = ""
+    let k: u32 = 0u32
+    while k < 220u32 { huge_prompt.push("hi"); k += 1u32 }
+    let overflow_body = "{\"model\":\"w27a-budget\",\"prompt\":\"${huge_prompt}\",\"enable_thinking\":false,\"stream\":true}"
+    let r_ov_ns = dispatch_http_request_with(
+        mut st,
+        make_test_http_req(.Post, "/v1/completions", overflow_body, [], true),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { .. } => .Avail { ok: true },
+            _ => .Reset { code: 0i32 },
+        }
+    }
+    assert r_ov_ns.status == 400u16
+
+    provide { std.sys.Net.Live } {
+        // Single-TCP stream overflow -> HTTP 400 (NOT 200 SSE!)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        let port = std.sys.Net.local_port(listener) catch { e => { std.sys.Net.close_quiet(move listener); fail e } }
+        let cli = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { e => { std.sys.Net.close_quiet(move listener); fail e } }
+        let wire = "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${overflow_body.len()}\r\n\r\n${overflow_body}"
+        let _ = try std.sys.Net.send(cli, std.bytes.of_str(wire))
+        let peer = std.sys.Net.accept(listener) catch { e => { std.sys.Net.close_quiet(move cli); std.sys.Net.close_quiet(move listener); fail e } }
+        serve_single_tcp_connection_with(move peer, mut st, true) { cmd =>
+            match cmd {
+                .IsAvailable { .. } => .Avail { ok: true },
+                _ => .Reset { code: 0i32 },
+            }
+        } catch { e => { std.sys.Net.close_quiet(move cli); std.sys.Net.close_quiet(move listener); fail e } }
+        let raw_s = std.text.from_utf8_lossy(recv_all_loopback(cli) catch { e => { std.sys.Net.close_quiet(move cli); std.sys.Net.close_quiet(move listener); fail e } })
+        std.sys.Net.close_quiet(move cli)
+        std.sys.Net.close_quiet(move listener)
+        assert raw_s.starts_with("HTTP/1.1 400 ") && !raw_s.contains("text/event-stream")
+
+        // Concurrent batch stream overflow -> HTTP 400 (NOT 200 SSE!)
+        let srv = ConcurrentBatchServerLoop.bind(st.config)?
+        let cb = std.sys.Net.connect(std.sys.SocketAddr.localhost(srv.bound_port), .None) catch { e => { srv.close(); fail e } }
+        let _ = try std.sys.Net.set_nonblocking(cb, true)
+        let _ = try std.sys.Net.send(cb, std.bytes.of_str(wire))
+        let rx_b = std.bytes.Bytes.with_capacity(4096u64)
+        let deadline = std.perf.now_ns() + 5_000_000_000u64
+        while !std.text.from_utf8_lossy(rx_b.view_of()).contains("\r\n\r\n") && std.perf.now_ns() < deadline {
+            let _ = srv.poll_and_step(mut st, |cmd| match cmd {
+                .IsAvailable { .. } => .Avail { ok: true },
+                _ => .Reset { code: 0i32 },
+            }, |_| .Unavailable)
+            let _ = recv_nb_into_buf(cb, mut rx_b)
+        }
+        std.sys.Net.close_quiet(move cb)
+        srv.close()
+        let raw_b = std.text.from_utf8_lossy(rx_b.view_of())
+        assert raw_b.starts_with("HTTP/1.1 400 ") && !raw_b.contains("text/event-stream")
+    }
+}
+
+priv fn w27a_g02_logits_step(step: u32) -> Vec<f32> {
+    if step == 0u32 {
+        [0.0f32, 0.0f32, 10.0f32, 5.0f32, 0.0f32, 0.0f32, 0.0f32]
+    } else if step == 1u32 {
+        [0.0f32, 0.0f32, 10.0f32, 0.0f32, 5.0f32, 0.0f32, 0.0f32]
+    } else {
+        [0.0f32, 0.0f32, 10.0f32, 0.0f32, 0.0f32, 5.0f32, 4.0f32]
+    }
+}
+
+test "wave27a_g02_streaming_json_schema_fsm_and_custom_logit_samplers" {
+    // Vocab: 0=<unk>, 1=hi, 2="BAD", 3="{", 4="\"ok\":true", 5="}", 6=<|im_end|>
+    let tok_json: [u8] = "{\"model\":{\"type\":\"BPE\",\"unk_token\":\"<unk>\",\"ignore_merges\":false,\"vocab\":{\"<unk>\":0,\"hi\":1,\"BAD\":2,\"{\":3,\"\\\"ok\\\":true\":4,\"}\":5},\"merges\":[]},\"added_tokens\":[{\"id\":6,\"content\":\"<|im_end|>\",\"special\":true}],\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false},\"decoder\":{\"type\":\"ByteLevel\"}}"
+    let .Ok(tok) = parse_tokenizer_json(tok_json) else { assert false; return }
+    let st = HttpServerState.new(HttpServerConfig {
+        host: "127.0.0.1",
+        port: 0u16,
+        model_id: "w27a-fsm",
+        model_arch: "qwen3",
+        prefix_cache_mode: "off",
+    })
+    st.attach_tokenizer(move tok)
+    st.attach_live_engine(2702u64)
+
+    let schema_req = "{\"model\":\"w27a-fsm\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"enable_thinking\":false,\"stream\":true,\"temperature\":0,\"max_tokens\":8,\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"out\",\"schema\":{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"}},\"required\":[\"ok\"]}}}}"
+
+    provide { std.sys.Net.Live } {
+        // 1. Single-TCP streaming MUST route schema requests through EvalLogits + FSM (0 unconstrained .Decode calls!)
+        let eval1: u32 = 0u32
+        let dec1: u32 = 0u32
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        let port = std.sys.Net.local_port(listener) catch { e => { std.sys.Net.close_quiet(move listener); fail e } }
+        let c1 = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { e => { std.sys.Net.close_quiet(move listener); fail e } }
+        let wire1 = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${schema_req.len()}\r\n\r\n${schema_req}"
+        let _ = try std.sys.Net.send(c1, std.bytes.of_str(wire1))
+        let p1 = std.sys.Net.accept(listener) catch { e => { std.sys.Net.close_quiet(move c1); std.sys.Net.close_quiet(move listener); fail e } }
+        serve_single_tcp_connection_with(move p1, mut st, true) { cmd =>
+            match cmd {
+                .IsAvailable { .. } => .Avail { ok: true },
+                .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 2i32, stats: LiveStepTelemetry.zero() } },
+                .EvalLogits { .. } => {
+                    let lg = w27a_g02_logits_step(eval1)
+                    eval1 += 1u32
+                    .Logits { res: LiveLogitsResult { supported: true, ok: true, logits: lg, stats: LiveStepTelemetry.zero() } }
+                },
+                .Decode { .. } => { dec1 += 1u32; .Decode { res: LiveDecodeResult { ok: true, tokens: [2i32], stats: LiveStepTelemetry.zero() } } },
+                .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+                .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+                .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+                .ResetSession { .. } => .Reset { code: 0i32 },
+                .PhysFootprint => .Footprint { bytes: 0u64 },
+            }
+        } catch { e => { std.sys.Net.close_quiet(move c1); std.sys.Net.close_quiet(move listener); fail e } }
+        let s1 = std.text.from_utf8_lossy(recv_all_loopback(c1) catch { e => { std.sys.Net.close_quiet(move c1); std.sys.Net.close_quiet(move listener); fail e } })
+        std.sys.Net.close_quiet(move c1)
+        std.sys.Net.close_quiet(move listener)
+        assert eval1 >= 3u32 && dec1 == 0u32
+        assert s1.contains("text/event-stream") && !s1.contains("BAD") && s1.contains("\\\"ok\\\":tru") && s1.contains("\"content\":\"e\"")
+
+        // 2. ConcurrentBatchServerLoop streaming with `response_format: json_schema` AND custom `logit_bias` MUST use EvalLogits!
+        let srv = ConcurrentBatchServerLoop.bind(st.config)?
+        let eval2: u32 = 0u32
+        let dec2: u32 = 0u32
+        let c2 = std.sys.Net.connect(std.sys.SocketAddr.localhost(srv.bound_port), .None) catch { e => { srv.close(); fail e } }
+        let _ = try std.sys.Net.set_nonblocking(c2, true)
+        let _ = try std.sys.Net.send(c2, std.bytes.of_str(wire1))
+        let rx2 = std.bytes.Bytes.with_capacity(4096u64)
+        let dl2 = std.perf.now_ns() + 5_000_000_000u64
+        while !std.text.from_utf8_lossy(rx2.view_of()).contains("data: [DONE]") && std.perf.now_ns() < dl2 {
+            let _ = srv.poll_and_step(mut st, |cmd| match cmd {
+                .IsAvailable { .. } => .Avail { ok: true },
+                .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 2i32, stats: LiveStepTelemetry.zero() } },
+                .EvalLogits { .. } => {
+                    let lg = w27a_g02_logits_step(eval2)
+                    eval2 += 1u32
+                    .Logits { res: LiveLogitsResult { supported: true, ok: true, logits: lg, stats: LiveStepTelemetry.zero() } }
+                },
+                .Decode { .. } => { dec2 += 1u32; .Decode { res: LiveDecodeResult { ok: true, tokens: [2i32], stats: LiveStepTelemetry.zero() } } },
+                .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+                .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+                .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+                .ResetSession { .. } => .Reset { code: 0i32 },
+                .PhysFootprint => .Footprint { bytes: 0u64 },
+            }, |_| .Unavailable)
+            let _ = recv_nb_into_buf(c2, mut rx2)
+        }
+        std.sys.Net.close_quiet(move c2)
+        let s2 = std.text.from_utf8_lossy(rx2.view_of())
+        assert eval2 >= 3u32 && dec2 == 0u32
+        assert !s2.contains("BAD") && s2.contains("\\\"ok\\\":tru") && s2.contains("\"content\":\"e\"")
+
+        // 3. Custom logit sampler (`logit_bias`) over ConcurrentBatchServerLoop MUST use EvalLogits (0 .Decode)!
+        let lb_req = "{\"model\":\"w27a-fsm\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"enable_thinking\":false,\"stream\":true,\"temperature\":0,\"max_tokens\":2,\"logit_bias\":{\"2\":-100.0,\"3\":50.0}}"
+        let wire_lb = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${lb_req.len()}\r\n\r\n${lb_req}"
+        let eval3: u32 = 0u32
+        let dec3: u32 = 0u32
+        let c3 = std.sys.Net.connect(std.sys.SocketAddr.localhost(srv.bound_port), .None) catch { e => { srv.close(); fail e } }
+        let _ = try std.sys.Net.set_nonblocking(c3, true)
+        let _ = try std.sys.Net.send(c3, std.bytes.of_str(wire_lb))
+        let rx3 = std.bytes.Bytes.with_capacity(4096u64)
+        let dl3 = std.perf.now_ns() + 5_000_000_000u64
+        while !std.text.from_utf8_lossy(rx3.view_of()).contains("data: [DONE]") && std.perf.now_ns() < dl3 {
+            let _ = srv.poll_and_step(mut st, |cmd| match cmd {
+                .IsAvailable { .. } => .Avail { ok: true },
+                .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 2i32, stats: LiveStepTelemetry.zero() } },
+                .EvalLogits { .. } => {
+                    eval3 += 1u32
+                    let lg: Vec<f32> = if eval3 == 1u32 {
+                        [0.0f32, 0.0f32, 5.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32]
+                    } else {
+                        [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 100.0f32]
+                    }
+                    .Logits { res: LiveLogitsResult { supported: true, ok: true, logits: lg, stats: LiveStepTelemetry.zero() } }
+                },
+                .Decode { .. } => { dec3 += 1u32; .Decode { res: LiveDecodeResult { ok: true, tokens: [2i32], stats: LiveStepTelemetry.zero() } } },
+                .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+                .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+                .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+                .ResetSession { .. } => .Reset { code: 0i32 },
+                .PhysFootprint => .Footprint { bytes: 0u64 },
+            }, |_| .Unavailable)
+            let _ = recv_nb_into_buf(c3, mut rx3)
+        }
+        std.sys.Net.close_quiet(move c3)
+        srv.close()
+        let s3 = std.text.from_utf8_lossy(rx3.view_of())
+        assert eval3 >= 1u32 && dec3 == 0u32 && s3.contains("\"content\":\"{\"") && !s3.contains("BAD")
+    }
+}
+
+test "wave27a_g03_finish_reason_precedence_and_final_flush_stop_scan" {
+    // 1. Anthropic helper precedence: hit_max_tokens > tool_use > stop_sequence > end_turn
+    assert resolve_anthropic_stop_reason(AnthropicStopOutcome { saw_tool_use: true, hit_max_tokens: true, matched_stop_seq: true }) == "max_tokens"
+    assert resolve_anthropic_stop_reason(AnthropicStopOutcome { saw_tool_use: true, hit_max_tokens: false, matched_stop_seq: true }) == "tool_use"
+    assert resolve_anthropic_stop_reason(AnthropicStopOutcome { saw_tool_use: false, hit_max_tokens: false, matched_stop_seq: true }) == "stop_sequence"
+
+    // 2. Across ALL 4 doors, emitting a tool call AND hitting max_tokens MUST report length/max_tokens/incomplete!
+    let tc_ids = ascii_mock_token_ids("<tool_call>{\"name\":\"ping\",\"arguments\":{}}</tool_call>tail")
+    let max_tok = tc_ids.len().to_u32()
+    let tools_oai = "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"ping\",\"description\":\"p\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}]"
+    let tools_anth = "\"tools\":[{\"name\":\"ping\",\"description\":\"p\",\"input_schema\":{\"type\":\"object\",\"properties\":{}}}]"
+    let st = HttpServerState.new(HttpServerConfig { model_id: "Qwen/Qwen3-8B", model_arch: "qwen3", prefix_cache_mode: "off" })
+    st.attach_live_engine(2703u64)
+
+    let cases: [(str, str, str, str); 4] = [
+        (
+            "/v1/chat/completions",
+            "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"enable_thinking\":false,${tools_oai},\"max_tokens\":${max_tok}}",
+            "\"tool_calls\"",
+            "\"finish_reason\":\"length\"",
+        ),
+        (
+            "/v1/messages",
+            "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"thinking\":{\"type\":\"disabled\"},${tools_anth},\"max_tokens\":${max_tok}}",
+            "\"type\":\"tool_use\"",
+            "\"stop_reason\":\"max_tokens\"",
+        ),
+        (
+            "/v1/responses",
+            "{\"input\":\"hi\",\"reasoning\":{\"effort\":\"none\"},${tools_oai},\"max_output_tokens\":${max_tok}}",
+            "\"type\":\"function_call\"",
+            "\"status\":\"incomplete\"",
+        ),
+        (
+            "/api/chat",
+            "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"think\":false,\"stream\":false,${tools_oai},\"options\":{\"num_predict\":${max_tok}}}",
+            "\"done\":true",
+            "\"done_reason\":\"length\"",
+        ),
+    ]
+    for (path, body, expect1, expect2) in cases {
+        let resp = dispatch_http_request_with(mut st, make_test_http_req(.Post, path, body, [], true)) { cmd =>
+            match cmd {
+                .IsAvailable { .. } => .Avail { ok: true },
+                .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: tc_ids[0], stats: LiveStepTelemetry.zero() } },
+                .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: tc_ids.slice(1u64, tc_ids.len()), stats: LiveStepTelemetry.zero() } },
+                .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+                .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+                .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+                .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+                .ResetSession { .. } => .Reset { code: 0i32 },
+                .PhysFootprint => .Footprint { bytes: 0u64 },
+            }
+        }
+        assert resp.status == 200u16
+        let out_b = std.text.from_utf8_lossy(resp.body)
+        assert out_b.contains(expect1) && out_b.contains(expect2)
+        if path == "/v1/responses" {
+            assert out_b.contains("\"reason\":\"max_output_tokens\"")
+        }
+    }
+
+    // 3. Final-flush holdback stop-string scan + post-finish_turn hit_max recomputation!
+    // Feed `"Hello<"` then `"STOP"` where `"STOP"` sits inside parser holdback at exact max_tokens boundary!
+    let p_eos = StreamingReasoningParser.new(.DeepSeekThink, .None, .Disabled, 64u32, "", ["END!"])
+    let _ = p_eos.feed("Hi")
+    let _ = p_eos.feed("EN")
+    let _ = p_eos.feed("D!")
+    let f_eos = p_eos.finish_with_native_eos_promotion(true)
+    assert f_eos.stopped_by_sequence && f_eos.matched_stop == "END!" && !f_eos.visible_delta.contains("END!")
+
+    // Non-stream exact boundary: stop sequence `"END"` arrives on the very last allowed token -> MUST be `"stop"`, NOT `"length"`!
+    let stop_ids = ascii_mock_token_ids("OK<END")
+    let r_stop = dispatch_http_request_with(
+        mut st,
+        make_test_http_req(.Post, "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"enable_thinking\":false,\"stop\":[\"<END\"],\"max_tokens\":${stop_ids.len()}}", [], true),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { .. } => .Avail { ok: true },
+            .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: stop_ids[0], stats: LiveStepTelemetry.zero() } },
+            .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: stop_ids.slice(1u64, stop_ids.len()), stats: LiveStepTelemetry.zero() } },
+            .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+            .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+            .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+            .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+            .ResetSession { .. } => .Reset { code: 0i32 },
+            .PhysFootprint => .Footprint { bytes: 0u64 },
+        }
+    }
+    let rs_body = std.text.from_utf8_lossy(r_stop.body)
+    assert r_stop.status == 200u16 && rs_body.contains("\"content\":\"OK\"") && rs_body.contains("\"finish_reason\":\"stop\"")
+}
+
+test "wave27a_g04_streaming_tool_choice_required_and_named_enforcement" {
+    let tok_json: [u8] = "{\"model\":{\"type\":\"BPE\",\"unk_token\":\"<unk>\",\"ignore_merges\":false,\"vocab\":{\"<unk>\":0,\"hi\":1,\"plain\":2},\"merges\":[]},\"added_tokens\":[{\"id\":99,\"content\":\"<|im_end|>\",\"special\":true}],\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false},\"decoder\":{\"type\":\"ByteLevel\"}}"
+    let .Ok(tok) = parse_tokenizer_json(tok_json) else { assert false; return }
+    let st = HttpServerState.new(HttpServerConfig { host: "127.0.0.1", port: 0u16, model_id: "Qwen/Qwen3-8B", model_arch: "qwen3", prefix_cache_mode: "off" })
+    st.attach_tokenizer(move tok)
+    st.attach_live_engine(2704u64)
+
+    let tools_oai = "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"w\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}]"
+    let req_chat = "{\"model\":\"Qwen/Qwen3-8B\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"enable_thinking\":false,${tools_oai},\"tool_choice\":\"required\",\"stream\":true,\"max_tokens\":4}"
+    let req_resp = "{\"model\":\"Qwen/Qwen3-8B\",\"input\":\"hi\",\"reasoning\":{\"effort\":\"none\"},${tools_oai},\"tool_choice\":{\"type\":\"function\",\"name\":\"get_weather\"},\"stream\":true,\"max_output_tokens\":4}"
+
+    provide { std.sys.Net.Live } {
+        // 1. Single-TCP streaming Chat Completions (`tool_choice: "required"` violated -> SSE error, NEVER finish_reason:"stop"!)
+        let l1 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        let p1 = std.sys.Net.local_port(l1) catch { e => { std.sys.Net.close_quiet(move l1); fail e } }
+        let c1 = std.sys.Net.connect(std.sys.SocketAddr.localhost(p1), .None) catch { e => { std.sys.Net.close_quiet(move l1); fail e } }
+        let w1 = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${req_chat.len()}\r\n\r\n${req_chat}"
+        let _ = try std.sys.Net.send(c1, std.bytes.of_str(w1))
+        let peer1 = std.sys.Net.accept(l1) catch { e => { std.sys.Net.close_quiet(move c1); std.sys.Net.close_quiet(move l1); fail e } }
+        serve_single_tcp_connection_with(move peer1, mut st, true) { cmd =>
+            match cmd {
+                .IsAvailable { .. } => .Avail { ok: true },
+                .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 2i32, stats: LiveStepTelemetry.zero() } },
+                .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: [99i32], stats: LiveStepTelemetry.zero() } },
+                .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+                .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+                .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+                .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+                .ResetSession { .. } => .Reset { code: 0i32 },
+                .PhysFootprint => .Footprint { bytes: 0u64 },
+            }
+        } catch { e => { std.sys.Net.close_quiet(move c1); std.sys.Net.close_quiet(move l1); fail e } }
+        let s1 = std.text.from_utf8_lossy(recv_all_loopback(c1) catch { e => { std.sys.Net.close_quiet(move c1); std.sys.Net.close_quiet(move l1); fail e } })
+        std.sys.Net.close_quiet(move c1)
+        std.sys.Net.close_quiet(move l1)
+        assert s1.contains("tool_choice_violation") && !s1.contains("\"finish_reason\":\"stop\"")
+
+        // 2. ConcurrentBatchServerLoop streaming Responses (`tool_choice` named function violated -> `response.failed`, NEVER `response.completed`!)
+        let srv = ConcurrentBatchServerLoop.bind(st.config)?
+        let c2 = std.sys.Net.connect(std.sys.SocketAddr.localhost(srv.bound_port), .None) catch { e => { srv.close(); fail e } }
+        let _ = try std.sys.Net.set_nonblocking(c2, true)
+        let w2 = "POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${req_resp.len()}\r\n\r\n${req_resp}"
+        let _ = try std.sys.Net.send(c2, std.bytes.of_str(w2))
+        let rx2 = std.bytes.Bytes.with_capacity(4096u64)
+        let dl2 = std.perf.now_ns() + 5_000_000_000u64
+        while !std.text.from_utf8_lossy(rx2.view_of()).contains("response.failed") && std.perf.now_ns() < dl2 {
+            let _ = srv.poll_and_step(mut st, |cmd| match cmd {
+                .IsAvailable { .. } => .Avail { ok: true },
+                .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 2i32, stats: LiveStepTelemetry.zero() } },
+                .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: [99i32], stats: LiveStepTelemetry.zero() } },
+                .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+                .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+                .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+                .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+                .ResetSession { .. } => .Reset { code: 0i32 },
+                .PhysFootprint => .Footprint { bytes: 0u64 },
+            }, |_| .Unavailable)
+            let _ = recv_nb_into_buf(c2, mut rx2)
+        }
+        std.sys.Net.close_quiet(move c2)
+        srv.close()
+        let s2 = std.text.from_utf8_lossy(rx2.view_of())
+        assert s2.contains("event: response.failed") && s2.contains("tool_choice_violation") && !s2.contains("event: response.completed")
+    }
+}
+
+test "wave27a_g05_strip_only_malformed_suppression_and_code_fence_guard" {
+    // 1. Strip-only mode strips leaked native markup (`<tool_call>`, DSML, MiniMax) cleanly!
+    let p_strip = StreamingToolParser.new(true)
+    p_strip.set_strip_only(true)
+    let d1 = p_strip.feed("Before <tool_call>{\"name\":\"x\",\"arguments\":{}}</tool_call> mid <minimax:tool_call><invoke name=\"y\"></invoke></minimax:tool_call> after")
+    let d2 = p_strip.finish()
+    let v_strip = d1.visible_delta
+    v_strip.push(d2.visible_delta)
+    assert d1.tool_calls.is_empty() && d2.tool_calls.is_empty()
+    assert v_strip.contains("Before ") && v_strip.contains(" mid ") && v_strip.contains(" after")
+    assert !v_strip.contains("<tool_call>") && !v_strip.contains("<minimax:tool_call>")
+
+    // 2. Malformed native tool markup suppressed when `fallback_raw_on_malformed == false`!
+    let p_mal = StreamingToolParser.new(true)
+    p_mal.set_fallback_raw_on_malformed(false)
+    let dm1 = p_mal.feed("Intro <tool_call>{bad json !!</tool_call> Outro")
+    let dm2 = p_mal.finish()
+    let v_mal = dm1.visible_delta
+    v_mal.push(dm2.visible_delta)
+    assert dm1.tool_calls.is_empty() && dm2.tool_calls.is_empty()
+    assert v_mal.contains("Intro ") && v_mal.contains(" Outro") && !v_mal.contains("{bad json")
+
+    // 3. Inline backticks and triple-backtick markdown code fences MUST NOT swallow prose or subsequent real tool calls!
+    let inline_prose = "Use `<tool_call>` or `[TOOL_CALLS]` in docs and keep talking!"
+    let r_inline = feed_tool_1byte(true, inline_prose)
+    assert r_inline.1.is_empty() && r_inline.0 == inline_prose
+
+    let fenced_then_real = "Example:\n```xml\n<tool_call>{\"name\":\"fake\",\"arguments\":{}}</tool_call>\n```\nNow real: <tool_call>{\"name\":\"real_fn\",\"arguments\":{\"k\":1}}</tool_call>"
+    let r_fenced = feed_tool_1byte(true, fenced_then_real)
+    assert r_fenced.1.len() == 1u64
+    assert r_fenced.1[0].name == "real_fn" && r_fenced.1[0].arguments_json == "{\"k\":1}"
+    assert r_fenced.0.contains("```xml") && r_fenced.0.contains("fake") && r_fenced.0.contains("Now real:")
+}
+
+test "wave27a_g06_nullable_params_runtime_validation_history_400_and_qwen36_xml" {
+    let st = HttpServerState.new(HttpServerConfig { model_id: "Qwen/Qwen3-8B", model_arch: "qwen3", prefix_cache_mode: "off" })
+    // 1. Nullable schema parsing (`type: ["string","null"]` and `anyOf` with null) + `required` extraction!
+    let req_null = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"search\",\"parameters\":{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"string\"},\"tag\":{\"type\":[\"string\",\"null\"]},\"limit\":{\"anyOf\":[{\"type\":\"integer\"},{\"type\":\"null\"}]}},\"required\":[\"q\",\"tag\"]}}}]}"
+    let .Ok(parsed) = extract_inference_request(st, std.bytes.of_str(req_null), false) else { assert false; return }
+    assert parsed.tool_schemas.len() == 1u64
+    assert parsed.tool_schemas[0].required.len() == 2u64
+    let saw_tag_null = false
+    let saw_lim_null = false
+    for ps in parsed.tool_schemas[0].params {
+        if ps.name == "tag" { assert ps.param_type == .String && ps.nullable; saw_tag_null = true }
+        if ps.name == "limit" { assert ps.param_type == .Integer && ps.nullable; saw_lim_null = true }
+        if ps.name == "q" { assert ps.param_type == .String && !ps.nullable }
+    }
+    assert saw_tag_null && saw_lim_null
+
+    // 2. XML param encoding decodes trimmed `None`/`null` to JSON `null` when nullable, and runtime validation enforces required/types!
+    let tp = StreamingToolParser.new(true)
+    tp.set_tool_schemas(parsed.tool_schemas)
+    tp.set_allowed_tool_names(["search"])
+    // Valid call with nullable `tag` = None and nullable `limit` = null -> JSON null!
+    let d_ok = tp.feed("<tool_call>\n<function=search>\n<parameter=q>rust</parameter>\n<parameter=tag>None</parameter>\n<parameter=limit>null</parameter>\n</function>\n</tool_call>")
+    assert d_ok.tool_calls.len() == 1u64
+    assert d_ok.tool_calls[0].arguments_json.contains("\"tag\":null")
+    assert d_ok.tool_calls[0].arguments_json.contains("\"limit\":null")
+
+    // Invalid: non-nullable required `q` is null -> REJECTED!
+    let d_bad_null = tp.feed("<tool_call>{\"name\":\"search\",\"arguments\":{\"q\":null,\"tag\":\"ok\"}}</tool_call>")
+    assert d_bad_null.tool_calls.is_empty() && d_bad_null.rejected_count >= 1u32
+
+    // Invalid: missing required `tag` -> REJECTED!
+    let d_miss_req = tp.feed("<tool_call>{\"name\":\"search\",\"arguments\":{\"q\":\"rust\"}}</tool_call>")
+    assert d_miss_req.tool_calls.is_empty() && d_miss_req.rejected_count >= 1u32
+
+    // Invalid: type mismatch (`limit`: "not_an_int") -> REJECTED!
+    let d_bad_ty = tp.feed("<tool_call>{\"name\":\"search\",\"arguments\":{\"q\":\"rust\",\"tag\":\"x\",\"limit\":\"bad\"}}</tool_call>")
+    assert d_bad_ty.tool_calls.is_empty() && d_bad_ty.rejected_count >= 1u32
+
+    // 3. HTTP 400 on malformed client assistant `tool_calls` history (`NaN`, non-object `[1,2]`, `42`) & malformed `tools[]`!
+    let bad_hist_nan = "{\"messages\":[{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"search\",\"arguments\":\"{\\\"x\\\":NaN}\"}}]}]}"
+    assert extract_inference_request(st, std.bytes.of_str(bad_hist_nan), false).is_err()
+    let bad_hist_arr = "{\"messages\":[{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"search\",\"arguments\":\"[1,2]\"}}]}]}"
+    assert extract_inference_request(st, std.bytes.of_str(bad_hist_arr), false).is_err()
+    let bad_hist_num = "{\"input\":[{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"search\",\"arguments\":\"42\"}]}"
+    assert extract_inference_request(st, std.bytes.of_str(bad_hist_num), false).is_err()
+    let bad_tools_missing_name = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"description\":\"no name\"}}]}"
+    assert extract_inference_request(st, std.bytes.of_str(bad_tools_missing_name), false).is_err()
+    let bad_tools_nonobj_params = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":[1,2]}}]}"
+    assert extract_inference_request(st, std.bytes.of_str(bad_tools_nonobj_params), false).is_err()
+
+    // 4. Bare-JSON fallback does NOT fabricate `{}` for `[{"name":"Alice"}]` or `"arguments":null`!
+    let tp_bare = StreamingToolParser.new(true)
+    tp_bare.set_bare_json_array_fallback(true)
+    tp_bare.set_allowed_tool_names(["Alice", "ping"])
+    let b1 = tp_bare.feed("[{\"name\":\"Alice\"}]")
+    let b2 = tp_bare.finish()
+    assert b1.tool_calls.is_empty() && b2.tool_calls.is_empty()
+    let b_vis = b1.visible_delta
+    b_vis.push(b2.visible_delta)
+    assert b_vis.contains("Alice")
+
+    let tp_null_args = StreamingToolParser.new(true)
+    let bn1 = tp_null_args.feed("<tool_call>{\"name\":\"ping\",\"arguments\":null}</tool_call>")
+    assert bn1.tool_calls.is_empty() && bn1.rejected_count >= 1u32
+
+    // 5. Qwen3.6/3.8 malformed XML recoveries (split-key, miskeyed `<function=key>`, doubled `<function=function>`) preserving `.String`!
+    let tp_q36 = StreamingToolParser.new(true)
+    tp_q36.set_tool_schemas([ToolSchemaDef {
+        name: "read_file",
+        params: [
+            ToolParamSchema { name: "path", param_type: .String, nullable: false },
+            ToolParamSchema { name: "line", param_type: .String, nullable: false },
+        ],
+        required: [],
+    }])
+    let q36_split = "<tool_call><function=function><function=read_file><parameter>\npath>/tmp/a.txt</parameter><function=line>42</parameter></function></tool_call>"
+    let dq1 = tp_q36.feed(q36_split)
+    let dq2 = tp_q36.finish()
+    let q_calls: Vec<(str, str)> = []
+    for c in dq1.tool_calls { q_calls.push((c.name.clone(), c.arguments_json.clone())) }
+    for c in dq2.tool_calls { q_calls.push((c.name.clone(), c.arguments_json.clone())) }
+    assert q_calls.len() == 1u64
+    assert q_calls[0].0 == "read_file"
+    assert q_calls[0].1.contains("\"path\":\"/tmp/a.txt\"")
+    assert q_calls[0].1.contains("\"line\":\"42\"")
+}
+
+test "wave27a_g07_responses_terminal_output_usage_provisional_clear_chaining_and_multimodal_tool_out" {
+    // 1. ResponsesStreamState `emit_completed` and `emit_incomplete` include `"output":[...]` + Responses usage schema!
+    let rs = ResponsesStreamState.new("resp_w27a", "Qwen/Qwen3-8B")
+    let _ = rs.emit_output_item_done(ResponsesItemSpec { output_index: 0u32, item_id: "msg_0", item_type: "message", status: "completed", final_payload: "Hello!" })
+    let usage = OpenAiUsage {
+        prompt_tokens: 100u32,
+        completion_tokens: 25u32,
+        total_tokens: 125u32,
+        prompt_tokens_details: .Some(PromptTokensDetails { cached_tokens: 60u32 }),
+        completion_tokens_details: .Some(CompletionTokensDetails { reasoning_tokens: 10u32 }),
+    }
+    let comp_ev = rs.emit_completed(usage)
+    assert comp_ev.contains("\"output\":[{") && comp_ev.contains("\"Hello!\"")
+    assert comp_ev.contains("\"input_tokens\":100") && comp_ev.contains("\"output_tokens\":25") && comp_ev.contains("\"total_tokens\":125")
+    assert comp_ev.contains("\"input_tokens_details\":{\"cached_tokens\":60}")
+    assert comp_ev.contains("\"output_tokens_details\":{\"reasoning_tokens\":10}")
+
+    let rs_inc = ResponsesStreamState.new("resp_w27a_inc", "Qwen/Qwen3-8B")
+    let _ = rs_inc.emit_output_item_done(ResponsesItemSpec { output_index: 0u32, item_id: "rs_0", item_type: "reasoning", status: "incomplete", final_payload: "partial" })
+    let inc_ev = rs_inc.emit_incomplete(ResponsesIncompleteDetails { reason: "max_output_tokens", recoverable: true, recovery_action: "increase_max_output_tokens" }, usage)
+    assert inc_ev.contains("\"output\":[{") && inc_ev.contains("\"input_tokens_details\":{\"cached_tokens\":60}") && inc_ev.contains("\"output_tokens_details\":{\"reasoning_tokens\":10}")
+
+    // 2. Non-stream `/v1/responses` includes `input_tokens_details.cached_tokens`, AND chained `previous_response_id`
+    //    places new `instructions` at leading system position (replacing prior system message)!
+    let tok_json: [u8] = "{\"model\":{\"type\":\"BPE\",\"unk_token\":\"<unk>\",\"ignore_merges\":false,\"vocab\":{\"<unk>\":0,\"hi\":1,\"A\":2,\"B\":3},\"merges\":[]},\"added_tokens\":[{\"id\":99,\"content\":\"<|im_end|>\",\"special\":true}],\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false},\"decoder\":{\"type\":\"ByteLevel\"}}"
+    let .Ok(tok) = parse_tokenizer_json(tok_json) else { assert false; return }
+    let st = HttpServerState.new(HttpServerConfig { host: "127.0.0.1", port: 0u16, model_id: "Qwen/Qwen3-8B", model_arch: "qwen3", prefix_cache_mode: "off" })
+    st.attach_tokenizer(move tok)
+    st.attach_live_engine(2707u64)
+
+    let r1 = dispatch_http_request_with(
+        mut st,
+        make_test_http_req(.Post, "/v1/responses", "{\"input\":\"hi\",\"instructions\":\"OLD_SYS\",\"reasoning\":{\"effort\":\"none\"},\"store\":true,\"max_output_tokens\":2}", [], true),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { .. } => .Avail { ok: true },
+            .Prefill { .. } => {
+                let s = LiveStepTelemetry.zero()
+                s.prefix_hit_tokens = 2u32
+                .Prefill { res: LivePrefillResult { ok: true, first_token: 2i32, stats: s } }
+            },
+            .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: [99i32], stats: LiveStepTelemetry.zero() } },
+            .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+            .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+            .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+            .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+            .ResetSession { .. } => .Reset { code: 0i32 },
+            .PhysFootprint => .Footprint { bytes: 0u64 },
+        }
+    }
+    let r1_s = std.text.from_utf8_lossy(r1.body)
+    assert r1.status == 200u16 && r1_s.contains("\"input_tokens_details\":{\"cached_tokens\":2}")
+    let prev_id = json_str_or_empty(std.json.Cursor.new(r1.body), "id")
+    assert prev_id.starts_with("resp_")
+
+    let chained_merged = merge_chained_responses_messages(
+        [ChatMessage { role: "system", content: "OLD_SYS" }, ChatMessage { role: "user", content: "hi" }, ChatMessage { role: "assistant", content: "A" }],
+        [ChatMessage { role: "system", content: "NEW_SYS" }, ChatMessage { role: "user", content: "next" }],
+        "NEW_SYS",
+    )
+    assert chained_merged.len() == 4u64
+    assert chained_merged[0].role == "system" && chained_merged[0].content == "NEW_SYS"
+    assert chained_merged[1].role == "user" && chained_merged[3].role == "user" && chained_merged[3].content == "next"
+
+    // 3. Array-typed `function_call_output.output` preserves multimodal image/file parts!
+    let fco_req = "{\"input\":[{\"type\":\"function_call_output\",\"call_id\":\"c1\",\"output\":[{\"type\":\"input_text\",\"text\":\"Screenshot:\"},{\"type\":\"input_image\",\"image_url\":\"data:image/png;base64,iVBORw0KGgo=\"}]}]}"
+    let .Ok(fco_p) = extract_inference_request(st, std.bytes.of_str(fco_req), false) else { assert false; return }
+    assert fco_p.messages.len() == 1u64
+    assert fco_p.messages[0].role == "tool" && fco_p.messages[0].content == "Screenshot:"
+    assert fco_p.messages[0].media_count == 1u32 && fco_p.messages[0].parts.len() == 2u64
+
+    // 4. Provisional reasoning cleared BEFORE emitting `reasoning_summary_done` on single-TCP streaming!
+    // Implicit-open `<think>\n` prompt + natural EOS without `</think>` -> promotes to visible AND clears `reason_text`!
+    provide { std.sys.Net.Live } {
+        let l1 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        let p1 = std.sys.Net.local_port(l1) catch { e => { std.sys.Net.close_quiet(move l1); fail e } }
+        let c1 = std.sys.Net.connect(std.sys.SocketAddr.localhost(p1), .None) catch { e => { std.sys.Net.close_quiet(move l1); fail e } }
+        let req_p = "{\"model\":\"Qwen/Qwen3-8B\",\"input\":\"hi\",\"stream\":true,\"max_output_tokens\":8}"
+        let w1 = "POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${req_p.len()}\r\n\r\n${req_p}"
+        let _ = try std.sys.Net.send(c1, std.bytes.of_str(w1))
+        let peer1 = std.sys.Net.accept(l1) catch { e => { std.sys.Net.close_quiet(move c1); std.sys.Net.close_quiet(move l1); fail e } }
+        serve_single_tcp_connection_with(move peer1, mut st, true) { cmd =>
+            match cmd {
+                .IsAvailable { .. } => .Avail { ok: true },
+                .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 2i32, stats: LiveStepTelemetry.zero() } },
+                .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: [3i32, 99i32], stats: LiveStepTelemetry.zero() } },
+                .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+                .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+                .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+                .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+                .ResetSession { .. } => .Reset { code: 0i32 },
+                .PhysFootprint => .Footprint { bytes: 0u64 },
+            }
+        } catch { e => { std.sys.Net.close_quiet(move c1); std.sys.Net.close_quiet(move l1); fail e } }
+        let sp = std.text.from_utf8_lossy(recv_all_loopback(c1) catch { e => { std.sys.Net.close_quiet(move c1); std.sys.Net.close_quiet(move l1); fail e } })
+        std.sys.Net.close_quiet(move c1)
+        std.sys.Net.close_quiet(move l1)
+        assert sp.contains("event: response.completed")
+        assert sp.contains("\"text\":\"AB\"")
+        assert sp.contains("event: response.reasoning_summary_text.done") && sp.contains("\"text\":\"\"")
+    }
+}
+
+test "wave27a_g08_thinking_budgets_unclosed_think_gemma4_glm5_and_thinking_alias" {
+    let st = HttpServerState.new(HttpServerConfig { host: "127.0.0.1", port: 0u16, model_id: "Qwen/Qwen3-8B", model_arch: "qwen3", prefix_cache_mode: "off" })
+
+    // 1. Parse all budget aliases (`thinking_token_budget`, `max_thinking_tokens`, `reasoning.max_tokens`, `reasoning.budget_tokens`)
+    let .Ok(p1) = extract_inference_request(st, std.bytes.of_str("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"thinking_token_budget\":12}"), false) else { assert false; return }
+    assert p1.thinking_token_budget == .Some(12u32)
+    let .Ok(p2) = extract_inference_request(st, std.bytes.of_str("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_thinking_tokens\":16}"), false) else { assert false; return }
+    assert p2.thinking_token_budget == .Some(16u32)
+    let .Ok(p3) = extract_inference_request(st, std.bytes.of_str("{\"input\":\"hi\",\"reasoning\":{\"max_tokens\":20}}"), false) else { assert false; return }
+    assert p3.thinking_token_budget == .Some(20u32)
+    let .Ok(p4) = extract_inference_request(st, std.bytes.of_str("{\"input\":\"hi\",\"reasoning\":{\"budget_tokens\":24}}"), false) else { assert false; return }
+    assert p4.thinking_token_budget == .Some(24u32)
+
+    // 2. Disabled thinking + budget_tokens:0 MUST succeed; enabled + budget_tokens:0 MUST fail 400;
+    //    conflicting output_config.effort + disabled thinking -> 400; output_config.format + disabled thinking -> OK!
+    assert extract_inference_request(st, std.bytes.of_str("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"thinking\":{\"type\":\"disabled\",\"budget_tokens\":0}}"), false).is_ok()
+    assert extract_inference_request(st, std.bytes.of_str("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":0}}"), false).is_err()
+    assert extract_inference_request(st, std.bytes.of_str("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"thinking\":{\"type\":\"disabled\"},\"output_config\":{\"effort\":\"high\"}}"), false).is_err()
+    let .Ok(p_fmt) = extract_inference_request(st, std.bytes.of_str("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"thinking\":{\"type\":\"disabled\"},\"output_config\":{\"format\":{\"type\":\"json_schema\",\"schema\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\"}}}}}}"), false) else { assert false; return }
+    assert p_fmt.compiled_schema.is_some() && !p_fmt.enable_thinking
+
+    // 3. Budget exhaustion enforces closer-token injection in non-stream, single-TCP stream, and batch stream!
+    let tok_json: [u8] = "{\"model\":{\"type\":\"BPE\",\"unk_token\":\"<unk>\",\"ignore_merges\":false,\"vocab\":{\"<unk>\":0,\"hi\":1,\"t1\":2,\"t2\":3,\"t3\":4,\"</think>\":5,\"ANS\":6},\"merges\":[]},\"added_tokens\":[{\"id\":5,\"content\":\"</think>\",\"special\":false},{\"id\":99,\"content\":\"<|im_end|>\",\"special\":true}],\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false},\"decoder\":{\"type\":\"ByteLevel\"}}"
+    let .Ok(tok) = parse_tokenizer_json(tok_json) else { assert false; return }
+    st.attach_tokenizer(move tok)
+    st.attach_live_engine(2708u64)
+
+    let pf_cnt_ns: u32 = 0u32
+    let r_bns = dispatch_http_request_with(
+        mut st,
+        make_test_http_req(.Post, "/v1/chat/completions", "{\"model\":\"Qwen/Qwen3-8B\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"thinking_token_budget\":2,\"max_tokens\":16}", [], true),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { .. } => .Avail { ok: true },
+            .Prefill { .. } => {
+                pf_cnt_ns += 1u32
+                .Prefill { res: LivePrefillResult { ok: true, first_token: if pf_cnt_ns == 1u32 { 2i32 } else { 6i32 }, stats: LiveStepTelemetry.zero() } }
+            },
+            .Decode { .. } => {
+                if pf_cnt_ns == 1u32 {
+                    .Decode { res: LiveDecodeResult { ok: true, tokens: [3i32], stats: LiveStepTelemetry.zero() } }
+                } else {
+                    .Decode { res: LiveDecodeResult { ok: true, tokens: [99i32], stats: LiveStepTelemetry.zero() } }
+                }
+            },
+            .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+            .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+            .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+            .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+            .ResetSession { .. } => .Reset { code: 0i32 },
+            .PhysFootprint => .Footprint { bytes: 0u64 },
+        }
+    }
+    let bns_s = std.text.from_utf8_lossy(r_bns.body)
+    assert r_bns.status == 200u16 && pf_cnt_ns == 2u32 && bns_s.contains("\"content\":\"ANS\"")
+
+    // Batch stream budget enforcement!
+    provide { std.sys.Net.Live } {
+        let srv = ConcurrentBatchServerLoop.bind(st.config)?
+        let cb = std.sys.Net.connect(std.sys.SocketAddr.localhost(srv.bound_port), .None) catch { e => { srv.close(); fail e } }
+        let _ = try std.sys.Net.set_nonblocking(cb, true)
+        let req_bb = "{\"model\":\"Qwen/Qwen3-8B\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"thinking_token_budget\":2,\"stream\":true,\"max_tokens\":16}"
+        let wb = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${req_bb.len()}\r\n\r\n${req_bb}"
+        let _ = try std.sys.Net.send(cb, std.bytes.of_str(wb))
+        let rx_b = std.bytes.Bytes.with_capacity(4096u64)
+        let pf_cnt_b: u32 = 0u32
+        let dl = std.perf.now_ns() + 5_000_000_000u64
+        while !std.text.from_utf8_lossy(rx_b.view_of()).contains("data: [DONE]") && std.perf.now_ns() < dl {
+            let _ = srv.poll_and_step(mut st, |cmd| match cmd {
+                .IsAvailable { .. } => .Avail { ok: true },
+                .Prefill { .. } => {
+                    pf_cnt_b += 1u32
+                    .Prefill { res: LivePrefillResult { ok: true, first_token: if pf_cnt_b == 1u32 { 2i32 } else { 6i32 }, stats: LiveStepTelemetry.zero() } }
+                },
+                .Decode { .. } => {
+                    if pf_cnt_b == 1u32 {
+                        .Decode { res: LiveDecodeResult { ok: true, tokens: [3i32], stats: LiveStepTelemetry.zero() } }
+                    } else {
+                        .Decode { res: LiveDecodeResult { ok: true, tokens: [99i32], stats: LiveStepTelemetry.zero() } }
+                    }
+                },
+                .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+                .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+                .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+                .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+                .ResetSession { .. } => .Reset { code: 0i32 },
+                .PhysFootprint => .Footprint { bytes: 0u64 },
+            }, |_| .Unavailable)
+            let _ = recv_nb_into_buf(cb, mut rx_b)
+        }
+        std.sys.Net.close_quiet(move cb)
+        srv.close()
+        let sb = std.text.from_utf8_lossy(rx_b.view_of())
+        assert pf_cnt_b == 2u32 && sb.contains("\"content\":\"AN\"") && sb.contains("\"content\":\"S\"")
+    }
+
+    // 4. Gemma-4 truncated header dropped cleanly at EOS!
+    let g4p = StreamingReasoningParser.new(.Gemma4Thought, .High, .Enabled, 1024u32, "", [])
+    let gd1 = g4p.feed("Hello<|channel>tho")
+    let gd2 = g4p.finish_with_native_eos_promotion(true)
+    let g_vis = gd1.visible_delta
+    g_vis.push(gd2.visible_delta)
+    assert g_vis == "Hello" && !g_vis.contains("<|channel>")
+
+    // 5. `.Glm5` generation suffix (`<think>` vs `<think></think>`) + `.GlmThink` prefill alignment!
+    let memo = RenderMemoCache.new(16u32)
+    let glm_msgs: Vec<ChatMessage> = [ChatMessage { role: "user", content: "hi" }]
+    let glm_on = memo.render_incremental(.Glm5, glm_msgs, [], ChatRenderOptions { enable_thinking: true }).prompt
+    let glm_off = memo.render_incremental(.Glm5, glm_msgs, [], ChatRenderOptions { enable_thinking: false }).prompt
+    assert glm_on.ends_with("<think>") && !glm_on.ends_with("<think></think>")
+    assert glm_off.ends_with("<think></think>")
+    assert render_no_think_assistant_prefill(.GlmThink) == "<think></think>"
+
+    // 6. `<thinking>`/`</thinking>` alias on `<think>`-family configs!
+    let alias_r = run_reasoning_1byte(.DeepSeekThink, .Medium, .Enabled, "", [], "<thinking>step 1</thinking>Final")
+    assert alias_r.0 == "step 1" && alias_r.1 == "Final"
+}
+
+test "wave27a_g09_default_no_heuristic_visible_repetition_abort" {
+    let tok_json: [u8] = "{\"model\":{\"type\":\"BPE\",\"unk_token\":\"<unk>\",\"ignore_merges\":false,\"vocab\":{\"<unk>\":0,\"hi\":1,\"X\":2,\"Y\":3},\"merges\":[]},\"added_tokens\":[{\"id\":99,\"content\":\"<|im_end|>\",\"special\":true}],\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false},\"decoder\":{\"type\":\"ByteLevel\"}}"
+    let .Ok(tok) = parse_tokenizer_json(tok_json) else { assert false; return }
+    let st = HttpServerState.new(HttpServerConfig { host: "127.0.0.1", port: 0u16, model_id: "w27a-norep", model_arch: "qwen3", prefix_cache_mode: "off" })
+    assert !st.config.abort_on_visible_repetition
+    st.attach_tokenizer(move tok)
+    st.attach_live_engine(2709u64)
+
+    // Default config MUST NOT abort legitimate 200-token repeated table/fixture!
+    let dec_calls: u32 = 0u32
+    let r = dispatch_http_request_with(
+        mut st,
+        make_test_http_req(.Post, "/v1/chat/completions", "{\"model\":\"w27a-norep\",\"messages\":[{\"role\":\"user\",\"content\":\"table\"}],\"enable_thinking\":false,\"max_tokens\":200}", [], true),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { .. } => .Avail { ok: true },
+            .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 2i32, stats: LiveStepTelemetry.zero() } },
+            .Decode { .. } => {
+                dec_calls += 1u32
+                .Decode { res: LiveDecodeResult { ok: true, tokens: [3i32, 2i32, 3i32, 2i32], stats: LiveStepTelemetry.zero() } }
+            },
+            .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+            .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+            .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+            .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+            .ResetSession { .. } => .Reset { code: 0i32 },
+            .PhysFootprint => .Footprint { bytes: 0u64 },
+        }
+    }
+    assert r.status == 200u16 && dec_calls >= 49u32 && std.text.from_utf8_lossy(r.body).contains("\"finish_reason\":\"length\"")
+}
+
+test "wave27a_g10_ollama_spec_parity_and_cross_door_controls" {
+    let tok_json: [u8] = "{\"model\":{\"type\":\"BPE\",\"unk_token\":\"<unk>\",\"ignore_merges\":false,\"vocab\":{\"<unk>\":0,\"a\":1,\"b\":2},\"merges\":[]},\"added_tokens\":[{\"id\":99,\"content\":\"<|im_end|>\",\"special\":true}],\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false},\"decoder\":{\"type\":\"ByteLevel\"}}"
+    let .Ok(tok) = parse_tokenizer_json(tok_json) else { assert false; return }
+    let st = HttpServerState.new(HttpServerConfig {
+        model_id: "Qwen/Qwen3-8B",
+        model_arch: "qwen3",
+        max_context: 8u32,
+        has_embedder: true,
+        has_vision: true,
+        has_audio: true,
+        has_video_gen: true,
+        prefix_cache_mode: "off",
+    })
+    st.attach_tokenizer(move tok)
+
+    // 1. Default `stream` is `true` for Ollama, `false` for OpenAI/Anthropic/Responses!
+    let .Ok(p_ol) = extract_inference_request(st, std.bytes.of_str("{\"messages\":[{\"role\":\"user\",\"content\":\"a\"}]}"), true) else { assert false; return }
+    let .Ok(p_oai) = extract_inference_request(st, std.bytes.of_str("{\"messages\":[{\"role\":\"user\",\"content\":\"a\"}]}"), false) else { assert false; return }
+    assert p_ol.stream && !p_oai.stream
+
+    // 2. Ollama `/api/embed`: non-boolean `truncate` -> 400; `truncate:false` overflow -> 400; `truncate:false` forwarded to RunEmbed!
+    let r_emb_bad = dispatch_http_request_full(mut st, make_test_http_req(.Post, "/api/embed", "{\"input\":\"a\",\"truncate\":\"yes\"}", [], true), |_| .Avail { ok: false }, |_| .Unavailable)
+    assert r_emb_bad.status == 400u16
+
+    let r_emb_ov = dispatch_http_request_full(mut st, make_test_http_req(.Post, "/api/embed", "{\"input\":\"aaaaaaaaaa\",\"truncate\":false}", [], true), |_| .Avail { ok: false }, |_| .Unavailable)
+    assert r_emb_ov.status == 400u16
+
+    let saw_trunc_false = false
+    let r_emb_ok = dispatch_http_request_full(
+        mut st,
+        make_test_http_req(.Post, "/api/embed", "{\"input\":\"aa\",\"truncate\":false}", [], true),
+        |_| .Avail { ok: false },
+        |mcmd| match mcmd {
+            .RunEmbed { truncate, .. } => {
+                if !truncate { saw_trunc_false = true }
+                .OkJson { json: "{\"embeddings\":[[0.1,0.2]]}" }
+            },
+            _ => .Unavailable,
+        },
+    )
+    assert r_emb_ok.status == 200u16 && saw_trunc_false
+
+    // 3. Ollama `/api/generate`: top-level `images`, uppercase `"JSON"` format, invalid format -> 400!
+    let .Ok(p_gen) = extract_inference_request(st, std.bytes.of_str("{\"prompt\":\"describe\",\"images\":[\"iVBORw0KGgo=\"],\"format\":\"JSON\"}"), true) else { assert false; return }
+    assert p_gen.multimodal.attachments.len() == 1u64 && p_gen.response_format_kind == .JsonObject
+    assert extract_inference_request(st, std.bytes.of_str("{\"prompt\":\"hi\",\"format\":123}"), true).is_err()
+
+    // 4. Ollama `/api/show`: bare-repo alias match + audio/video capabilities + 404 on unknown model!
+    let r_show_alias = dispatch_http_request(mut st, make_test_http_req(.Post, "/api/show", "{\"model\":\"Qwen3-8B\"}", [], true))
+    let show_s = std.text.from_utf8_lossy(r_show_alias.body)
+    assert r_show_alias.status == 200u16 && show_s.contains("\"audio\"") && show_s.contains("\"video\"")
+    let r_show_404 = dispatch_http_request(mut st, make_test_http_req(.Post, "/api/show", "{\"model\":\"nonexistent-model\"}", [], true))
+    assert r_show_404.status == 404u16
+
+    // 5. `stream_options.include_usage: null` -> false (no 400); invalid `timeout` -> 400; `skip_prefix_cache` & `cache_salt` wired!
+    let .Ok(p_so) = extract_inference_request(st, std.bytes.of_str("{\"messages\":[{\"role\":\"user\",\"content\":\"a\"}],\"stream_options\":{\"include_usage\":null},\"skip_prefix_cache\":true,\"cache_salt\":\"tenant-42\"}"), false) else { assert false; return }
+    assert !p_so.include_usage && p_so.bypass_cache_read && p_so.no_store_cache && p_so.cache_group == "tenant-42"
+    assert extract_inference_request(st, std.bytes.of_str("{\"messages\":[{\"role\":\"user\",\"content\":\"a\"}],\"timeout\":0}"), false).is_err()
+    assert extract_inference_request(st, std.bytes.of_str("{\"messages\":[{\"role\":\"user\",\"content\":\"a\"}],\"timeout\":-5}"), false).is_err()
+
+    // 6. `can_use_fused_decode_logprobs` MUST return false whenever penalties are non-default!
+    let .Ok(p_lp_clean) = extract_inference_request(st, std.bytes.of_str("{\"messages\":[{\"role\":\"user\",\"content\":\"a\"}],\"logprobs\":true,\"top_logprobs\":2}"), false) else { assert false; return }
+    let .Ok(p_lp_pen) = extract_inference_request(st, std.bytes.of_str("{\"messages\":[{\"role\":\"user\",\"content\":\"a\"}],\"logprobs\":true,\"top_logprobs\":2,\"presence_penalty\":0.5}"), false) else { assert false; return }
+    assert can_use_fused_decode_logprobs(p_lp_clean, 2u32)
+    assert !can_use_fused_decode_logprobs(p_lp_pen, 2u32)
+}
+
+test "wave27a_g11_tokenizer_configs_and_family_parsers_templates" {
+    // 1. `generation_config.json`: `max_new_tokens: 0` or malformed falls back to valid `max_tokens` without discarding temperature/top_p!
+    let gc_zero = "{\"temperature\":0.6,\"top_p\":0.9,\"max_new_tokens\":0,\"max_tokens\":512,\"eos_token_id\":2}"
+    let .Ok(d_gc1) = BundleSamplingDefaults.from_generation_config_json(std.bytes.of_str(gc_zero)) else { assert false; return }
+    assert d_gc1.temperature == .Some(0.6) && d_gc1.top_p == .Some(0.9) && d_gc1.max_new_tokens == .Some(512u32)
+    let gc_mal = "{\"temperature\":0.7,\"max_new_tokens\":\"bad\",\"max_tokens\":256}"
+    let .Ok(d_gc2) = BundleSamplingDefaults.from_generation_config_json(std.bytes.of_str(gc_mal)) else { assert false; return }
+    assert d_gc2.temperature == .Some(0.7) && d_gc2.max_new_tokens == .Some(256u32)
+
+    // 2. `jang_config.json`: `chat.stop_token_ids` and `chat.sampling_modes.{thinking, instruct_nothinking}`
+    let tok_json: [u8] = "{\"model\":{\"type\":\"BPE\",\"unk_token\":\"<unk>\",\"ignore_merges\":false,\"vocab\":{\"<unk>\":0,\"a\":1,\"b\":2,\" \":3,\"x\":4},\"merges\":[]},\"added_tokens\":[{\"id\":50,\"content\":\"<SPEC>\",\"special\":true,\"lstrip\":true,\"rstrip\":true},{\"id\":51,\"content\":\"WORD\",\"special\":false,\"single_word\":true}],\"pre_tokenizer\":{\"type\":\"Split\",\"pattern\":{\"Regex\":\"\"},\"behavior\":\"Isolated\"},\"decoder\":{\"type\":\"ByteLevel\"}}"
+    let .Ok(tok) = parse_tokenizer_json(tok_json) else { assert false; return }
+    let jang_cfg: [u8] = "{\"chat\":{\"stop_token_ids\":[151645,151643],\"sampling_defaults\":{\"top_k\":20},\"sampling_modes\":{\"thinking\":{\"temperature\":0.6,\"top_p\":0.95},\"instruct_nothinking\":{\"temperature\":0.2,\"top_p\":0.8}}}}"
+    tok.merge_jang_config_json(jang_cfg)
+    assert tok.eos_token_ids.contains(151645i32) && tok.eos_token_ids.contains(151643i32)
+    assert tok.jang_sampling_thinking.is_some() && tok.jang_sampling_nothinking.is_some()
+
+    // 3. `added_token_specs` flags (`lstrip`/`rstrip`/`single_word`) + empty regex no-op + >256B unbroken word!
+    let ids_strip = tok.encode("a   <SPEC>   b")
+    assert ids_strip.contains(50i32) && !ids_strip.contains(3i32)
+    let ids_sw_hit = tok.encode("a WORD b")
+    let ids_sw_miss = tok.encode("aWORDb")
+    assert ids_sw_hit.contains(51i32) && !ids_sw_miss.contains(51i32)
+    // Unbroken 600-byte token does NOT chop at 256 bytes!
+    let long_w = ""
+    let wi: u32 = 0u32
+    while wi < 600u32 { long_w.push("a"); wi += 1u32 }
+    assert tok.encode(long_w).len() == 600u64
+
+    // 4. MiMo: literal XML newlines + untyped string preservation + tool result reordering by tool_call_id!
+    let tp_mimo = StreamingToolParser.new(true)
+    tp_mimo.set_xml_literal_string_mode(true)
+    let dm = tp_mimo.feed("<tool_call>\n<function=write>\n<parameter=code>\n007\nline2\n</parameter>\n</function>\n</tool_call>")
+    assert dm.tool_calls.len() == 1u64
+    assert dm.tool_calls[0].arguments_json.contains("\"\\n007\\nline2\\n\"")
+
+    let memo = RenderMemoCache.new(16u32)
+    let mimo_msgs: Vec<ChatMessage> = [
+        ChatMessage { role: "user", content: "run two" },
+        ChatMessage {
+            role: "assistant",
+            content: "",
+            tool_calls: [
+                ParsedToolCall { id: "c1", name: "first", arguments_json: "{\"x\":1}" },
+                ParsedToolCall { id: "c2", name: "second", arguments_json: "{\"y\":2}" },
+            ],
+        },
+        ChatMessage { role: "tool", content: "RES_2", tool_call_id: "c2" },
+        ChatMessage { role: "tool", content: "RES_1", tool_call_id: "c1" },
+    ]
+    let mimo_p = memo.render_incremental(.MiMo, mimo_msgs, [], ChatRenderOptions { enable_thinking: false }).prompt
+    let p_r1 = opt_find(mimo_p, "RES_1") ?? 99999u64
+    let p_r2 = opt_find(mimo_p, "RES_2") ?? 0u64
+    assert p_r1 < p_r2
+
+    // 5. MiniCPM5: `<![CDATA[...]]>`-aware scanning & unwrapping + native XML tool history!
+    let tp_cpm = StreamingToolParser.new(true)
+    let cpm_call = "<function name=\"edit\"><param name=\"body\"><![CDATA[<a></param></function>]]></param></function>"
+    let dc1 = tp_cpm.feed(cpm_call)
+    let dc2 = tp_cpm.finish()
+    let cpm_calls: Vec<(str, str)> = []
+    for c in dc1.tool_calls { cpm_calls.push((c.name.clone(), c.arguments_json.clone())) }
+    for c in dc2.tool_calls { cpm_calls.push((c.name.clone(), c.arguments_json.clone())) }
+    assert cpm_calls.len() == 1u64 && cpm_calls[0].0 == "edit"
+    assert cpm_calls[0].1.contains("<a></param></function>")
+    let cpm_hist = memo.render_incremental(.MiniCpm, [
+        ChatMessage { role: "user", content: "hi" },
+        ChatMessage { role: "assistant", content: "", tool_calls: [ParsedToolCall { id: "c1", name: "edit", arguments_json: "{\"body\":\"x\"}" }] },
+    ], [], ChatRenderOptions { enable_thinking: false }).prompt
+    assert cpm_hist.contains("<function name=\"edit\">") && cpm_hist.contains("<param name=\"body\">")
+
+    // 6. Liquid `.Lfm23`: `<think>` history/suffix + unwrapped bare function schemas!
+    let lfm_tools: Vec<ToolDefSpec> = [ToolDefSpec { name: "ping", description: "p", properties: [], property_order: [], required: [] }]
+    let lfm_p = memo.render_incremental(.Lfm23, [
+        ChatMessage { role: "user", content: "hi" },
+        ChatMessage { role: "assistant", content: "ok", reasoning_content: "thought" },
+        ChatMessage { role: "user", content: "next" },
+    ], lfm_tools, ChatRenderOptions { enable_thinking: true }).prompt
+    assert lfm_p.contains("<think>\nthought\n</think>") && lfm_p.ends_with("<think>\n")
+    assert lfm_p.contains("\"name\":\"ping\"") && !lfm_p.contains("\"type\":\"function\"")
+
+    // 7. Muse Glimmer: `to=commentary<|message|>` routes to visible without tool recipient + reserved Harmony recipient!
+    let mg_r = run_reasoning_1byte(.MuseGlimmer, .Medium, .Enabled, "", [], "to=self<|message|>plan<|eom|>to=commentary<|message|>Visible note<|eom|>")
+    assert mg_r.0 == "plan" && mg_r.1.contains("Visible note") && !mg_r.1.contains("to=commentary")
+    assert is_reserved_harmony_recipient("commentary")
+
+    // 8. `MistralStrict`: empty assistant turn does NOT emit bare `</s>`!
+    let ms_p = memo.render_incremental(.MistralStrict, [
+        ChatMessage { role: "user", content: "u1" },
+        ChatMessage { role: "assistant", content: "" },
+        ChatMessage { role: "user", content: "u2" },
+    ], [], ChatRenderOptions { enable_thinking: false }).prompt
+    assert !ms_p.contains("[/INST]</s>") && ms_p.contains("u1") && ms_p.contains("u2")
+}
+
+test "wave27a_g12_api_inputs_choice_probe_rerank_embeddings_and_media" {
+    let tok_json: [u8] = "{\"model\":{\"type\":\"BPE\",\"unk_token\":\"<unk>\",\"ignore_merges\":false,\"vocab\":{\"<unk>\":0,\"hi\":1,\"a\":2,\"b\":3,\"c\":4,\"yes\":5,\"no\":6},\"merges\":[]},\"added_tokens\":[{\"id\":99,\"content\":\"<|im_end|>\",\"special\":true}],\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false},\"decoder\":{\"type\":\"ByteLevel\"}}"
+    let .Ok(tok) = parse_tokenizer_json(tok_json) else { assert false; return }
+    let st = HttpServerState.new(HttpServerConfig {
+        model_id: "Qwen/Qwen3-Reranker-4B",
+        model_arch: "qwen3",
+        max_context: 1024u32,
+        has_embedder: true,
+        has_reranker: true,
+        has_image_gen: true,
+        prefix_cache_mode: "off",
+    })
+    st.attach_tokenizer(move tok)
+    st.attach_live_engine(2712u64)
+
+    // 1. `audio_url` lookup extracts `audio_url.url` cleanly (NOT `"input_audio"`!)
+    let au_req = "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"transcribe\"},{\"type\":\"audio_url\",\"audio_url\":{\"url\":\"data:audio/wav;base64,UklGRg==\"}}]}]}"
+    let .Ok(p_au) = extract_inference_request(st, std.bytes.of_str(au_req), false) else { assert false; return }
+    assert p_au.multimodal.attachments.len() == 1u64 && p_au.multimodal.attachments[0].kind == .Audio
+    let saw_au_url = match p_au.messages[0].parts[1] {
+        .Audio { url } => url == "data:audio/wav;base64,UklGRg==",
+        _ => false,
+    }
+    assert p_au.messages[0].parts.len() == 2u64 && saw_au_url
+
+    // 2. `"no_think"` and `"no-think"` reasoning effort -> `.None`!
+    let .Ok(p_nt1) = extract_inference_request(st, std.bytes.of_str("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"reasoning_effort\":\"no_think\"}"), false) else { assert false; return }
+    let .Ok(p_nt2) = extract_inference_request(st, std.bytes.of_str("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"reasoning_effort\":\"no-think\"}"), false) else { assert false; return }
+    assert p_nt1.reasoning_effort == .None && p_nt2.reasoning_effort == .None
+
+    // 3. `/v1/images/edits`: omitted `strength` passes `strength_opt: .None` (NEVER 0.75!)
+    let saw_none_strength = false
+    let r_ed = dispatch_http_request_full(
+        mut st,
+        make_test_http_req(.Post, "/v1/images/edits", "{\"prompt\":\"fix\",\"image\":\"data:image/png;base64,AA==\"}", [], true),
+        |_| .Avail { ok: false },
+        |mcmd| match mcmd {
+            .EditImage { strength_opt, .. } => {
+                if strength_opt is .None { saw_none_strength = true }
+                .OkJson { json: "{\"data\":[]}" }
+            },
+            _ => .Unavailable,
+        },
+    )
+    assert r_ed.status == 200u16 && saw_none_strength
+
+    // 4. Media-typed block with missing/unrecognized source payload -> HTTP 400 `media_input_invalid`!
+    let bad_media = "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{}}]}]}"
+    let r_bm = dispatch_http_request(mut st, make_test_http_req(.Post, "/v1/chat/completions", bad_media, [], true))
+    assert r_bm.status == 400u16 && std.text.from_utf8_lossy(r_bm.body).contains("media_input_invalid")
+
+    // 5. `/v1/probes/choice`: multi-token choices sharing token 0 (`"ab"` vs `"ac"`) MUST score ALL tokens and differ!
+    let r_probe = dispatch_http_request_with(
+        mut st,
+        make_test_http_req(.Post, "/v1/probes/choice", "{\"prompt\":\"hi\",\"choices\":[\"ab\",\"ac\"]}", [], true),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { .. } => .Avail { ok: true },
+            .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 2i32, stats: LiveStepTelemetry.zero() } },
+            .EvalLogits { token_id, .. } => {
+                // After prompt: token 2 ("a") has high logit.
+                // After token 2 ("a"): token 3 ("b") has MUCH higher logit than token 4 ("c")!
+                let lg: Vec<f32> = if token_id == 2i32 {
+                    [0.0f32, 0.0f32, 0.0f32, 10.0f32, 0.0f32, 0.0f32, 0.0f32]
+                } else {
+                    [0.0f32, 0.0f32, 5.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+                }
+                .Logits { res: LiveLogitsResult { supported: true, ok: true, logits: lg, stats: LiveStepTelemetry.zero() } }
+            },
+            .ResetSession { .. } => .Reset { code: 0i32 },
+            _ => .Avail { ok: false },
+        }
+    }
+    let pr_s = std.text.from_utf8_lossy(r_probe.body)
+    assert r_probe.status == 200u16 && pr_s.contains("\"token_count\":2")
+    let pr_cur = std.json.Cursor.new(r_probe.body)
+    let lp_ab = -999.0
+    let lp_ac = -999.0
+    if (pr_cur.opt_field("choice_scores") catch { std.json.Bad { .. } => .None }) is .Some(carr) {
+        let cit = carr
+        while true {
+            let .Some(cel) = (cit.next_elem() catch { std.json.Bad { .. } => .None }) else { break }
+            let cname = json_str_or_empty(cel, "choice")
+            let clp = cel.f64_or("logprob", -999.0) catch { std.json.Bad { .. } => -999.0 }
+            if cname == "ab" { lp_ab = clp }
+            if cname == "ac" { lp_ac = clp }
+        }
+    }
+    assert lp_ab > lp_ac + 5.0
+
+    // 6. `/v1/rerank`: Qwen3-Reranker uses official `<think>\n\n</think>\n\n` template + prefix/suffix-reserved truncation!
+    let st_rr = HttpServerState.new(HttpServerConfig {
+        model_id: "Qwen/Qwen3-Reranker-4B",
+        model_arch: "qwen3",
+        max_context: 512u32,
+        has_reranker: true,
+        prefix_cache_mode: "off",
+    })
+    st_rr.attach_live_engine(2713u64)
+    let rr_prompt_ids: Vec<i32> = []
+    let long_doc = ""
+    let ldi: u32 = 0u32
+    while ldi < 800u32 { long_doc.push("d"); ldi += 1u32 }
+    let r_rr = dispatch_http_request_with(
+        mut st_rr,
+        make_test_http_req(.Post, "/v1/rerank", "{\"query\":\"hi\",\"documents\":[\"${long_doc}\"]}", [], true),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { .. } => .Avail { ok: true },
+            .Prefill { prompt_ids, .. } => {
+                rr_prompt_ids = prompt_ids.view_of().to_vec()
+                .Prefill { res: LivePrefillResult { ok: true, first_token: 5i32, stats: LiveStepTelemetry.zero() } }
+            },
+            .EvalLogits { .. } => .Logits { res: LiveLogitsResult { supported: true, ok: true, logits: [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 4.0f32, 1.0f32], stats: LiveStepTelemetry.zero() } },
+            .ResetSession { .. } => .Reset { code: 0i32 },
+            _ => .Avail { ok: false },
+        }
+    }
+    let rr_decoded = decode_bytes_fallback_all(rr_prompt_ids)
+    assert r_rr.status == 200u16
+    assert rr_prompt_ids.len() <= 512u64
+    assert rr_decoded.contains("<think>\n\n</think>\n\n") && rr_decoded.contains("<Instruct>:") && rr_decoded.contains("<Document>:")
+
+    // 7. `/v1/embeddings`: invalid `encoding_format` -> HTTP 400 BEFORE `.RunEmbed`; valid request tokenizes `total_toks`!
+    let embed_dispatches: u32 = 0u32
+    let r_ebad = dispatch_http_request_full(
+        mut st,
+        make_test_http_req(.Post, "/v1/embeddings", "{\"input\":\"hi\",\"encoding_format\":\"xml\"}", [], true),
+        |_| .Avail { ok: false },
+        |_| { embed_dispatches += 1u32; .Unavailable },
+    )
+    assert r_ebad.status == 400u16 && embed_dispatches == 0u32
+
+    let r_eok = dispatch_http_request_full(
+        mut st,
+        make_test_http_req(.Post, "/v1/embeddings", "{\"input\":\"aaa\",\"encoding_format\":\"float\"}", [], true),
+        |_| .Avail { ok: false },
+        |_| { embed_dispatches += 1u32; .OkJson { json: "{\"data\":[{\"object\":\"embedding\",\"index\":0,\"embedding\":[0.5]}]}" } },
+    )
+    assert r_eok.status == 200u16 && embed_dispatches == 1u32
 }

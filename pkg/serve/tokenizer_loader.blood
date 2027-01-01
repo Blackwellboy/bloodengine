@@ -82,8 +82,8 @@ pub enum TokenizerLoadError {
 }
 
 /// Maximum byte window per unbroken BPE word sub-chunk to guarantee strict `O(N)` encoding
-/// even on pathological multi-megabyte unbroken non-space inputs.
-pub const MAX_BPE_WORD_WINDOW_BYTES: u64 = 256u64
+/// without silently chopping realistic long identifiers, URLs, or base64 tokens.
+pub const MAX_BPE_WORD_WINDOW_BYTES: u64 = 4096u64
 
 /// Maximum byte window per Unigram Viterbi sub-chunk to guarantee bounded `O(N)` DP runtime.
 pub const MAX_UNIGRAM_WINDOW_BYTES: u64 = 2048u64
@@ -134,6 +134,10 @@ pub struct LoadedTokenizer {
     pub byte_to_token_id: Vec<i32>,
     pub prefix_cache: IncrementalBPEPrefixCache,
     pub chat_template: str = "",
+    pub has_normalized_added: bool = false,
+    pub jang_sampling_defaults: Option<BundleSamplingDefaults> = .None,
+    pub jang_sampling_thinking: Option<BundleSamplingDefaults> = .None,
+    pub jang_sampling_nothinking: Option<BundleSamplingDefaults> = .None,
 }
 
 /// Build the canonical 256-entry GPT-2 / Qwen / Llama3 / DeepSeek ByteLevel `byte -> Unicode str` map.
@@ -256,7 +260,7 @@ priv fn in_scalar_ranges(ranges: [(u32, u32)], cp: u32) -> bool {
 
 priv fn classify_hf_split_regex(rx: str) -> TokenizerSplitPattern {
     if rx.is_empty() {
-        return .WhitespaceRun
+        return .Literal { needle: "" }
     }
     // `o200k` family (`[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]` + `[\p{Ll}\p{M}]`)
     if rx.contains("\\p{Lu}") && rx.contains("\\p{Ll}") {
@@ -864,6 +868,96 @@ pub fn LoadedTokenizer.merge_tokenizer_config_json(mut tok: LoadedTokenizer, raw
     }
 }
 
+priv fn merge_jang_chat_object(mut tok: LoadedTokenizer, chat_cur: std.json.Cursor) {
+    if (chat_cur.kind() catch { std.json.Bad { .. } => .Null }) != .Object {
+        return
+    }
+    if (chat_cur.opt_field("stop_token_ids") catch { std.json.Bad { .. } => .None }) is .Some(sc) {
+        let sk = sc.kind() catch { std.json.Bad { .. } => .Null }
+        if sk == .Array {
+            let it = sc
+            while true {
+                let .Some(el) = (it.next_elem() catch { std.json.Bad { .. } => .None }) else { break }
+                let ek = el.kind() catch { std.json.Bad { .. } => .Null }
+                if ek == .Number {
+                    let iv = el.as_i64() catch { std.json.Bad { .. } => -1i64 }
+                    if iv >= 0i64 && iv <= 2147483647i64 {
+                        tok.add_eos_id(iv.to_i32())
+                    }
+                } else if ek == .Str {
+                    if (try el.as_str()) is .Ok(tok_s) {
+                        if !tok_s.is_empty() {
+                            if tok.vocab_to_id.lookup(tok_s) is .Some(id) {
+                                tok.add_eos_id(id)
+                            }
+                        }
+                    }
+                }
+            }
+        } else if sk == .Number {
+            let iv = sc.as_i64() catch { std.json.Bad { .. } => -1i64 }
+            if iv >= 0i64 && iv <= 2147483647i64 {
+                tok.add_eos_id(iv.to_i32())
+            }
+        }
+    }
+    if (chat_cur.opt_field("sampling_defaults") catch { std.json.Bad { .. } => .None }) is .Some(sdc) {
+        if (sdc.kind() catch { std.json.Bad { .. } => .Null }) == .Object {
+            if BundleSamplingDefaults.from_json_object_cursor(sdc) is .Ok(parsed_sd) {
+                tok.jang_sampling_defaults = .Some(parsed_sd)
+            }
+        }
+    }
+    if (chat_cur.opt_field("sampling_modes") catch { std.json.Bad { .. } => .None }) is .Some(smc) {
+        if (smc.kind() catch { std.json.Bad { .. } => .Null }) == .Object {
+            if (smc.opt_field("thinking") catch { std.json.Bad { .. } => .None }) is .Some(tc) {
+                if (tc.kind() catch { std.json.Bad { .. } => .Null }) == .Object {
+                    if BundleSamplingDefaults.from_json_object_cursor(tc) is .Ok(parsed_t) {
+                        tok.jang_sampling_thinking = .Some(parsed_t)
+                    }
+                }
+            }
+            let nt_opt: Option<std.json.Cursor> = match smc.opt_field("instruct_nothinking") catch { std.json.Bad { .. } => .None } {
+                .Some(c) => .Some(c),
+                .None => match smc.opt_field("nothinking") catch { std.json.Bad { .. } => .None } {
+                    .Some(c) => .Some(c),
+                    .None => smc.opt_field("non_thinking") catch { std.json.Bad { .. } => .None },
+                },
+            }
+            if nt_opt is .Some(ntc) {
+                if (ntc.kind() catch { std.json.Bad { .. } => .Null }) == .Object {
+                    if BundleSamplingDefaults.from_json_object_cursor(ntc) is .Ok(parsed_nt) {
+                        tok.jang_sampling_nothinking = .Some(parsed_nt)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Merge `jang_config.json` (or `config.json`'s nested `"jang_config"` block) into `tok`,
+/// extracting `chat.stop_token_ids`, `chat.sampling_defaults`, and `chat.sampling_modes`
+/// (`thinking` vs `instruct_nothinking`).
+pub fn LoadedTokenizer.merge_jang_config_json(mut tok: LoadedTokenizer, raw: [u8]) {
+    if raw.is_empty() {
+        return
+    }
+    let root = std.json.Cursor.new(raw)
+    if (root.kind() catch { std.json.Bad { .. } => .Null }) != .Object {
+        return
+    }
+    if (root.opt_field("chat") catch { std.json.Bad { .. } => .None }) is .Some(cc) {
+        merge_jang_chat_object(mut tok, cc)
+    }
+    if (root.opt_field("jang_config") catch { std.json.Bad { .. } => .None }) is .Some(jc) {
+        if (jc.kind() catch { std.json.Bad { .. } => .Null }) == .Object {
+            if (jc.opt_field("chat") catch { std.json.Bad { .. } => .None }) is .Some(cc2) {
+                merge_jang_chat_object(mut tok, cc2)
+            }
+        }
+    }
+}
+
 /// Extract leading `TemplateProcessing` BOS token (`add_bos_token`, `bos_id`) from a HuggingFace
 /// `post_processor` JSON object (including `Sequence` wrapping `TemplateProcessing`), as emitted
 /// by GGUF `tokenizer.ggml.add_bos_token = true` and standard SentencePiece/Llama/DeepSeek bundles.
@@ -1047,6 +1141,7 @@ pub fn parse_tokenizer_json(raw: [u8]) -> Result<LoadedTokenizer, TokenizerLoadE
     let added_token_ids: Map<i32, str> = Map.new()
     let added_token_specs: Map<i32, AddedTokenSpec> = Map.new()
     let added_special_tokens: Vec<(str, i32)> = []
+    let has_normalized_added = false
     let bos_id: Option<i32> = .None
     let eos_id: Option<i32> = .None
     let eos_token_ids: Vec<i32> = []
@@ -1088,6 +1183,9 @@ pub fn parse_tokenizer_json(raw: [u8]) -> Result<LoadedTokenizer, TokenizerLoadE
                             single_word: is_single_word,
                             normalized: is_normalized,
                         })
+                        if !is_special && is_normalized {
+                            has_normalized_added = true
+                        }
                         if is_special {
                             special_token_ids.insert(tid, content.clone())
                             added_special_tokens.push((content.clone(), tid))
@@ -1299,6 +1397,7 @@ pub fn parse_tokenizer_json(raw: [u8]) -> Result<LoadedTokenizer, TokenizerLoadE
         byte_to_token_id: byte_to_token_id,
         prefix_cache: IncrementalBPEPrefixCache.new(262_144u64),
         chat_template: chat_template,
+        has_normalized_added: has_normalized_added,
     }
     loaded.merge_eos_config_json(raw)
     .Ok(loaded)
@@ -1331,6 +1430,12 @@ pub fn load_tokenizer_json_file(path: str) -> Result<LoadedTokenizer, TokenizerL
             if (std.sys.Fs.exists(tok_cfg) ?? false) {
                 if (try std.sys.Fs.read(tok_cfg)) is .Ok(tcfg_raw) {
                     tok.merge_tokenizer_config_json(tcfg_raw)
+                }
+            }
+            let jang_cfg = std.path.join(parent_dir, "jang_config.json")
+            if (std.sys.Fs.exists(jang_cfg) ?? false) {
+                if (try std.sys.Fs.read(jang_cfg)) is .Ok(jcfg_raw) {
+                    tok.merge_jang_config_json(jcfg_raw)
                 }
             }
         }
@@ -2890,15 +2995,140 @@ priv fn encode_chunk_into(
     }
 }
 
-/// Encode `text` directly into `out_ids` using 16 B/cycle NEON `SpecialTokenTrie.split` +
-/// 4-way SIMD `BpeMergeTable.encode_word_into` / Unigram Viterbi DP (honoring `ignore_merges`!).
+@inline
+priv fn is_added_token_word_scalar(cp: u32) -> bool {
+    cp == 0x5Fu32 || is_unicode_letter(cp) || is_unicode_number(cp)
+}
+
+priv fn prev_utf8_scalar_before(raw: [u8], pos: u64) -> Option<(u32, u64)> {
+    if pos == 0u64 {
+        return .None
+    }
+    let start = pos - 1u64
+    let back: u64 = 0u64
+    while start > 0u64 && back < 3u64 && (raw[start] & 0xC0u8) == 0x80u8 {
+        start -= 1u64
+        back += 1u64
+    }
+    let dec = decode_utf8_scalar_at(raw, start)
+    .Some((dec.0, start))
+}
+
+/// Split `text` honoring `added_token_specs` flags (`special`, `lstrip`, `rstrip`, `single_word`, `normalized`):
+/// - `post_norm_only == false`: matches pre-normalization tokens (`spec.special || !spec.normalized` or when normalizer is `.None`)
+/// - `post_norm_only == true`: matches post-normalization non-special tokens (`!spec.special && spec.normalized`)
+priv fn split_added_tokens_honoring_specs(
+    tok: LoadedTokenizer,
+    text: str,
+    post_norm_only: bool,
+) -> Vec<TokenSegment> {
+    let out: Vec<TokenSegment> = []
+    let raw: [u8] = text
+    let n = raw.len()
+    let pos: u64 = 0u64
+    let text_start: u64 = 0u64
+    let has_norm = tok.normalizer != .None
+
+    while pos < n {
+        pos = tok.special_trie.trigger_lut.find_first(raw, pos, n)
+        if pos >= n {
+            break
+        }
+        if tok.special_trie.match_bytes_at(raw, pos) is .Some((tid, mlen)) {
+            let match_ok = true
+            let do_lstrip = false
+            let do_rstrip = false
+            if tok.added_token_specs.lookup(tid) is .Some(spec) {
+                let is_post_norm_tok = !spec.special && spec.normalized && has_norm
+                if post_norm_only {
+                    if !is_post_norm_tok {
+                        match_ok = false
+                    }
+                } else {
+                    if is_post_norm_tok {
+                        match_ok = false
+                    }
+                }
+                if match_ok && spec.single_word {
+                    if prev_utf8_scalar_before(raw, pos) is .Some((prev_cp, _)) {
+                        if is_added_token_word_scalar(prev_cp) {
+                            match_ok = false
+                        }
+                    }
+                    if match_ok && pos + mlen < n {
+                        let next_dec = decode_utf8_scalar_at(raw, pos + mlen)
+                        if is_added_token_word_scalar(next_dec.0) {
+                            match_ok = false
+                        }
+                    }
+                }
+                if match_ok {
+                    do_lstrip = spec.lstrip
+                    do_rstrip = spec.rstrip
+                }
+            } else if post_norm_only {
+                match_ok = false
+            }
+
+            if match_ok {
+                let emit_end = pos
+                if do_lstrip {
+                    while emit_end > text_start {
+                        let .Some((pcp, pstart)) = prev_utf8_scalar_before(raw, emit_end) else { break }
+                        if is_unicode_whitespace(pcp) {
+                            emit_end = pstart
+                        } else {
+                            break
+                        }
+                    }
+                }
+                if emit_end > text_start {
+                    out.push(.Text { slice: text[text_start..emit_end].clone() })
+                }
+                let next_pos = pos + mlen
+                if do_rstrip {
+                    while next_pos < n {
+                        let nd = decode_utf8_scalar_at(raw, next_pos)
+                        let nstep = if nd.1 == 0u64 { 1u64 } else { nd.1 }
+                        if is_unicode_whitespace(nd.0) {
+                            next_pos += nstep
+                        } else {
+                            break
+                        }
+                    }
+                }
+                out.push(.Special {
+                    token_id: tid,
+                    literal: text[pos..(pos + mlen)].clone(),
+                })
+                pos = next_pos
+                text_start = next_pos
+                continue
+            }
+        }
+        let step_dec = decode_utf8_scalar_at(raw, pos)
+        pos += if step_dec.1 == 0u64 { 1u64 } else { step_dec.1 }
+    }
+    if text_start < n {
+        out.push(.Text { slice: text[text_start..n].clone() })
+    }
+    out
+}
+
+/// Encode `text` directly into `out_ids` using 16 B/cycle NEON `SpecialTokenTrie` (honoring `added_token_specs`
+/// `special`, `lstrip`, `rstrip`, `single_word`, `normalized`) + 4-way SIMD `BpeMergeTable.encode_word_into` /
+/// Unigram Viterbi DP (honoring `ignore_merges`!).
 pub fn LoadedTokenizer.encode_into(
     tok: LoadedTokenizer,
     text: str,
     mut out_ids: Vec<i32>,
 ) -> u32 {
     let start_len = out_ids.len()
-    let segs = tok.special_trie.split(text)
+    let segs = if tok.added_token_specs.is_empty() {
+        tok.special_trie.split(text)
+    } else {
+        split_added_tokens_honoring_specs(tok, text, false)
+    }
     let sc_init: Vec<i32> = Vec.with_capacity(64u64)
     let sc_word_out: Vec<i32> = Vec.with_capacity(64u64)
     let sc_ranks: Vec<u32> = Vec.with_capacity(64u64)
@@ -2911,17 +3141,42 @@ pub fn LoadedTokenizer.encode_into(
             },
             .Text { slice } => {
                 let norm = apply_normalizer(tok.normalizer, slice)
-                let chunks = pretokenize_chunks(tok.pre_tokenizer, norm)
-                for ch in chunks {
-                    encode_chunk_into(
-                        tok,
-                        ch,
-                        mut out_ids,
-                        mut sc_init,
-                        mut sc_word_out,
-                        mut sc_ranks,
-                        mut sc_merged,
-                    )
+                if tok.has_normalized_added && tok.normalizer != .None {
+                    let post_segs = split_added_tokens_honoring_specs(tok, norm, true)
+                    for pseg in post_segs {
+                        match pseg {
+                            .Special { token_id, literal: _ } => {
+                                out_ids.push(token_id)
+                            },
+                            .Text { slice: pslice } => {
+                                let chunks = pretokenize_chunks(tok.pre_tokenizer, pslice)
+                                for ch in chunks {
+                                    encode_chunk_into(
+                                        tok,
+                                        ch,
+                                        mut out_ids,
+                                        mut sc_init,
+                                        mut sc_word_out,
+                                        mut sc_ranks,
+                                        mut sc_merged,
+                                    )
+                                }
+                            },
+                        }
+                    }
+                } else {
+                    let chunks = pretokenize_chunks(tok.pre_tokenizer, norm)
+                    for ch in chunks {
+                        encode_chunk_into(
+                            tok,
+                            ch,
+                            mut out_ids,
+                            mut sc_init,
+                            mut sc_word_out,
+                            mut sc_ranks,
+                            mut sc_merged,
+                        )
+                    }
                 }
             },
         }

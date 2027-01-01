@@ -3814,6 +3814,58 @@ priv fn cursor_opt_nonnull_bool(cur: std.json.Cursor, key: str) -> Option<bool> 
     .Some(fc.as_bool()?)
 }
 
+/// Lenient positive `u32` parser for bundle config limit fields (`max_new_tokens`, `max_tokens`):
+/// requires strictly `>= 1` and silently ignores malformed (`0`, negative, float, string, bool, overflow)
+/// values so one bad limit field never discards the rest of `generation_config.json` or `jang_config.json`!
+priv fn cursor_opt_positive_u32_lenient(cur: std.json.Cursor, key: str) -> Option<u32> {
+    let .Some(fc) = (cur.opt_field(key) catch { std.json.Bad { .. } => .None }) else { return .None }
+    let fk = fc.kind() catch { std.json.Bad { .. } => .Null }
+    if fk != .Number {
+        return .None
+    }
+    let v = fc.as_i64() catch { std.json.Bad { .. } => { return .None } }
+    if v < 1i64 || v > 4294967295i64 {
+        return .None
+    }
+    .Some(v.to_u32())
+}
+
+priv fn cursor_opt_f64_lenient(cur: std.json.Cursor, key: str) -> Option<f64> {
+    let .Some(fc) = (cur.opt_field(key) catch { std.json.Bad { .. } => .None }) else { return .None }
+    let fk = fc.kind() catch { std.json.Bad { .. } => .Null }
+    if fk != .Number {
+        return .None
+    }
+    let v = fc.as_f64() catch { std.json.Bad { .. } => { return .None } }
+    if !std.f64.is_finite(v) {
+        return .None
+    }
+    .Some(v)
+}
+
+priv fn cursor_opt_i32_lenient(cur: std.json.Cursor, key: str) -> Option<i32> {
+    let .Some(fc) = (cur.opt_field(key) catch { std.json.Bad { .. } => .None }) else { return .None }
+    let fk = fc.kind() catch { std.json.Bad { .. } => .Null }
+    if fk != .Number {
+        return .None
+    }
+    let v = fc.as_i64() catch { std.json.Bad { .. } => { return .None } }
+    if v < -2147483648i64 || v > 2147483647i64 {
+        return .None
+    }
+    .Some(v.to_i32())
+}
+
+priv fn cursor_opt_bool_lenient(cur: std.json.Cursor, key: str) -> Option<bool> {
+    let .Some(fc) = (cur.opt_field(key) catch { std.json.Bad { .. } => .None }) else { return .None }
+    let fk = fc.kind() catch { std.json.Bad { .. } => .Null }
+    if fk != .Bool {
+        return .None
+    }
+    let v = fc.as_bool() catch { std.json.Bad { .. } => { return .None } }
+    .Some(v)
+}
+
 /// Parse explicit HTTP request sampling fields from raw request JSON bytes (omitted or `null` keys stay `.None`!).
 pub fn ExplicitSamplingOverrides.from_request_json(raw: [u8]) -> Result<ExplicitSamplingOverrides, str> {
     try {
@@ -3950,14 +4002,13 @@ priv fn or_opt_f64(a: Option<f64>, b: Option<f64>) -> Option<f64> {
     }
 }
 
-/// Parse HuggingFace `generation_config.json` bytes into `BundleSamplingDefaults`:
-/// - Supports `"do_sample": false` (maps Tier-2 default decoding to greedy `temperature = 0.0` unless overridden by HTTP request!).
-/// - Supports scalar integer OR integer array `"eos_token_id"` (e.g. `151645` or `[151645, 151643]`).
-/// - Extracts `temperature`, `top_p`, `min_p`, `top_k`, `typical_p`, `tfs_z`, `xtc_*`, `repetition_penalty`,
-///   `presence_penalty`, `frequency_penalty`, `dry_*`, and `max_new_tokens` (falling back to `max_tokens` if set).
-pub fn BundleSamplingDefaults.from_generation_config_json(raw: [u8]) -> Result<BundleSamplingDefaults, str> {
+/// Parse a JSON object cursor (e.g. `generation_config.json` or `jang_config.json`
+/// `chat.sampling_defaults` / `chat.sampling_modes.*`) into `BundleSamplingDefaults`.
+/// Malformed or non-positive `max_new_tokens` / `max_tokens` (`<= 0`, float, string, bool, overflow)
+/// are ignored gracefully (falling back from `max_new_tokens` to valid `max_tokens`) without discarding
+/// the rest of the config!
+pub fn BundleSamplingDefaults.from_json_object_cursor(cur: std.json.Cursor) -> Result<BundleSamplingDefaults, str> {
     try {
-        let cur = std.json.Cursor.new(raw)
         if cur.kind()? != .Object {
             return .Err("generation_config.json root must be a JSON object")
         }
@@ -3966,7 +4017,7 @@ pub fn BundleSamplingDefaults.from_generation_config_json(raw: [u8]) -> Result<B
         if cur.opt_field("eos_token_id")? is .Some(ec) {
             let ek = ec.kind()?
             if ek == .Number {
-                let v = ec.as_i64()?
+                let v = ec.as_i64() catch { std.json.Bad { .. } => -1i64 }
                 if v >= 0i64 && v <= 2147483647i64 {
                     eos_ids.push(v.to_i32())
                 }
@@ -3975,7 +4026,7 @@ pub fn BundleSamplingDefaults.from_generation_config_json(raw: [u8]) -> Result<B
                 while true {
                     let .Some(item) = arr.next_elem()? else { break }
                     if item.kind()? == .Number {
-                        let v = item.as_i64()?
+                        let v = item.as_i64() catch { std.json.Bad { .. } => -1i64 }
                         if v >= 0i64 && v <= 2147483647i64 {
                             eos_ids.push(v.to_i32())
                         }
@@ -3984,31 +4035,32 @@ pub fn BundleSamplingDefaults.from_generation_config_json(raw: [u8]) -> Result<B
             }
         }
 
-        let .Ok(mnt_primary) = cursor_opt_nonnull_u32(cur, "max_new_tokens")? else { return .Err("max_new_tokens out of u32 range") }
-        let .Ok(mnt_fallback) = cursor_opt_nonnull_u32(cur, "max_tokens")? else { return .Err("max_tokens out of u32 range") }
+        let mnt_primary = cursor_opt_positive_u32_lenient(cur, "max_new_tokens")
+        let mnt_fallback = cursor_opt_positive_u32_lenient(cur, "max_tokens")
         let mnt = or_opt_u32(mnt_primary, mnt_fallback)
-        let tfs_val = or_opt_f64(cursor_opt_nonnull_f64(cur, "tfs_z")?, cursor_opt_nonnull_f64(cur, "tfs")?)
-        let .Ok(tk_opt) = cursor_opt_nonnull_i32(cur, "top_k")? else { return .Err("top_k out of i32 range") }
-        let .Ok(dal_opt) = cursor_opt_nonnull_u32(cur, "dry_allowed_length")? else { return .Err("dry_allowed_length out of u32 range") }
-        let .Ok(dln_opt) = cursor_opt_nonnull_i32(cur, "dry_penalty_last_n")? else { return .Err("dry_penalty_last_n out of i32 range") }
-        let .Ok(bos_opt) = cursor_opt_nonnull_i32(cur, "bos_token_id")? else { return .Err("bos_token_id out of i32 range") }
-        let .Ok(pad_opt) = cursor_opt_nonnull_i32(cur, "pad_token_id")? else { return .Err("pad_token_id out of i32 range") }
+        let tfs_val = or_opt_f64(cursor_opt_f64_lenient(cur, "tfs_z"), cursor_opt_f64_lenient(cur, "tfs"))
+        let tk_opt = cursor_opt_i32_lenient(cur, "top_k")
+        let dal_opt = cursor_opt_positive_u32_lenient(cur, "dry_allowed_length")
+        let dln_opt = cursor_opt_i32_lenient(cur, "dry_penalty_last_n")
+        let bos_opt = cursor_opt_i32_lenient(cur, "bos_token_id")
+        let pad_opt = cursor_opt_i32_lenient(cur, "pad_token_id")
+        let rep_opt = or_opt_f64(cursor_opt_f64_lenient(cur, "repetition_penalty"), cursor_opt_f64_lenient(cur, "repeat_penalty"))
 
         .Ok(BundleSamplingDefaults {
-            do_sample: cursor_opt_nonnull_bool(cur, "do_sample")?,
-            temperature: cursor_opt_nonnull_f64(cur, "temperature")?,
-            top_p: cursor_opt_nonnull_f64(cur, "top_p")?,
-            min_p: cursor_opt_nonnull_f64(cur, "min_p")?,
+            do_sample: cursor_opt_bool_lenient(cur, "do_sample"),
+            temperature: cursor_opt_f64_lenient(cur, "temperature"),
+            top_p: cursor_opt_f64_lenient(cur, "top_p"),
+            min_p: cursor_opt_f64_lenient(cur, "min_p"),
             top_k: tk_opt,
-            typical_p: cursor_opt_nonnull_f64(cur, "typical_p")?,
+            typical_p: cursor_opt_f64_lenient(cur, "typical_p"),
             tfs_z: tfs_val,
-            xtc_probability: cursor_opt_nonnull_f64(cur, "xtc_probability")?,
-            xtc_threshold: cursor_opt_nonnull_f64(cur, "xtc_threshold")?,
-            repetition_penalty: cursor_opt_nonnull_f64(cur, "repetition_penalty")?,
-            presence_penalty: cursor_opt_nonnull_f64(cur, "presence_penalty")?,
-            frequency_penalty: cursor_opt_nonnull_f64(cur, "frequency_penalty")?,
-            dry_multiplier: cursor_opt_nonnull_f64(cur, "dry_multiplier")?,
-            dry_base: cursor_opt_nonnull_f64(cur, "dry_base")?,
+            xtc_probability: cursor_opt_f64_lenient(cur, "xtc_probability"),
+            xtc_threshold: cursor_opt_f64_lenient(cur, "xtc_threshold"),
+            repetition_penalty: rep_opt,
+            presence_penalty: cursor_opt_f64_lenient(cur, "presence_penalty"),
+            frequency_penalty: cursor_opt_f64_lenient(cur, "frequency_penalty"),
+            dry_multiplier: cursor_opt_f64_lenient(cur, "dry_multiplier"),
+            dry_base: cursor_opt_f64_lenient(cur, "dry_base"),
             dry_allowed_length: dal_opt,
             dry_penalty_last_n: dln_opt,
             max_new_tokens: mnt,
@@ -4019,6 +4071,52 @@ pub fn BundleSamplingDefaults.from_generation_config_json(raw: [u8]) -> Result<B
     } catch {
         std.json.Bad { at, .. } => .Err("invalid JSON at byte ${std.text.show(at)}"),
     }
+}
+
+/// Overlay `overlay` (e.g. `jang_config.json` mode-specific sampling defaults) over `base`
+/// (`generation_config.json`), preserving any fields unset in `overlay`.
+pub fn BundleSamplingDefaults.merge_overlay(
+    base: BundleSamplingDefaults,
+    overlay: BundleSamplingDefaults,
+) -> BundleSamplingDefaults {
+    let eos: Vec<i32> = base.eos_token_ids.view_of().to_vec()
+    for id in overlay.eos_token_ids {
+        if !eos.contains(id) {
+            eos.push(id)
+        }
+    }
+    BundleSamplingDefaults {
+        do_sample: match overlay.do_sample { .Some(v) => .Some(v), .None => base.do_sample },
+        temperature: or_opt_f64(overlay.temperature, base.temperature),
+        top_p: or_opt_f64(overlay.top_p, base.top_p),
+        min_p: or_opt_f64(overlay.min_p, base.min_p),
+        top_k: match overlay.top_k { .Some(v) => .Some(v), .None => base.top_k },
+        typical_p: or_opt_f64(overlay.typical_p, base.typical_p),
+        tfs_z: or_opt_f64(overlay.tfs_z, base.tfs_z),
+        xtc_probability: or_opt_f64(overlay.xtc_probability, base.xtc_probability),
+        xtc_threshold: or_opt_f64(overlay.xtc_threshold, base.xtc_threshold),
+        repetition_penalty: or_opt_f64(overlay.repetition_penalty, base.repetition_penalty),
+        presence_penalty: or_opt_f64(overlay.presence_penalty, base.presence_penalty),
+        frequency_penalty: or_opt_f64(overlay.frequency_penalty, base.frequency_penalty),
+        dry_multiplier: or_opt_f64(overlay.dry_multiplier, base.dry_multiplier),
+        dry_base: or_opt_f64(overlay.dry_base, base.dry_base),
+        dry_allowed_length: or_opt_u32(overlay.dry_allowed_length, base.dry_allowed_length),
+        dry_penalty_last_n: match overlay.dry_penalty_last_n { .Some(v) => .Some(v), .None => base.dry_penalty_last_n },
+        max_new_tokens: or_opt_u32(overlay.max_new_tokens, base.max_new_tokens),
+        eos_token_ids: eos,
+        bos_token_id: match overlay.bos_token_id { .Some(v) => .Some(v), .None => base.bos_token_id },
+        pad_token_id: match overlay.pad_token_id { .Some(v) => .Some(v), .None => base.pad_token_id },
+    }
+}
+
+/// Parse HuggingFace `generation_config.json` bytes into `BundleSamplingDefaults`:
+/// - Supports `"do_sample": false` (maps Tier-2 default decoding to greedy `temperature = 0.0` unless overridden by HTTP request!).
+/// - Supports scalar integer OR integer array `"eos_token_id"` (e.g. `151645` or `[151645, 151643]`).
+/// - Extracts `temperature`, `top_p`, `min_p`, `top_k`, `typical_p`, `tfs_z`, `xtc_*`, `repetition_penalty`,
+///   `presence_penalty`, `frequency_penalty`, `dry_*`, and `max_new_tokens` (> 0, gracefully falling back to valid `max_tokens`).
+pub fn BundleSamplingDefaults.from_generation_config_json(raw: [u8]) -> Result<BundleSamplingDefaults, str> {
+    let cur = std.json.Cursor.new(raw)
+    BundleSamplingDefaults.from_json_object_cursor(cur)
 }
 
 /// Authoritative 3-tier sampling parameter precedence resolver:

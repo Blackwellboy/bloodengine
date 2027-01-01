@@ -634,12 +634,29 @@ priv fn scan_multimodal_cursor(
 ) -> Result<(), TypedApiError> fails { std.json.Bad } {
     let k = cur.kind()?
     if k == .Object {
-        // Check Anthropic / Responses typed media blocks first: `{"type":"image"|"input_image"|"input_audio"|"input_video", ...}`
-        let blk_type = cur.str_or("type", "")?
-        if blk_type == "image" || blk_type == "input_image" || blk_type == "audio" || blk_type == "input_audio" || blk_type == "video" || blk_type == "input_video" || blk_type == "document" {
-            let kind: MediaKind = if blk_type.contains("audio") {
+        // Check Anthropic / OpenAI / Responses typed media blocks:
+        // `{"type":"image"|"input_image"|"image_url"|"audio"|"input_audio"|"audio_url"|"video"|"input_video"|"video_url"|"document", ...}`
+        let media_before = env.attachments.len()
+        let blk_type = match cur.opt_field("type")? {
+            .Some(tc) => {
+                if tc.kind()? == .Str { tc.as_str()? } else { "" }
+            },
+            .None => "",
+        }
+        let blk_low = std.text.ascii_lower_str(blk_type.trim())
+        let is_strict_media_blk = blk_low == "image"
+            || blk_low == "input_image"
+            || blk_low == "image_url"
+            || blk_low == "audio"
+            || blk_low == "input_audio"
+            || blk_low == "audio_url"
+            || blk_low == "video"
+            || blk_low == "input_video"
+            || blk_low == "video_url"
+        if is_strict_media_blk || blk_low == "document" {
+            let kind: MediaKind = if blk_low.contains("audio") {
                 .Audio
-            } else if blk_type.contains("video") {
+            } else if blk_low.contains("video") {
                 .Video
             } else {
                 .Image
@@ -649,16 +666,32 @@ priv fn scan_multimodal_cursor(
                 if sk == .Object {
                     let mime = sc.str_or("media_type", "")?
                     if sc.opt_str("url")? is .Some(u) {
-                        if record_validated_media(mut env, ValidatedMediaInput { kind: kind, url_or_b64: u, mime_hint: mime, detail: "" }, allowed_local_root) is .Err(e) { return .Err(e) }
+                        if !u.trim().is_empty() {
+                            if record_validated_media(mut env, ValidatedMediaInput { kind: kind, url_or_b64: u, mime_hint: mime, detail: "" }, allowed_local_root) is .Err(e) { return .Err(e) }
+                        }
                     } else if sc.opt_str("data")? is .Some(d) {
-                        let wrapped = wrap_bare_base64_data_uri(d, kind, mime)
-                        if record_validated_media(mut env, ValidatedMediaInput { kind: kind, url_or_b64: wrapped, mime_hint: mime, detail: "" }, allowed_local_root) is .Err(e) { return .Err(e) }
+                        if !d.trim().is_empty() {
+                            let wrapped = wrap_bare_base64_data_uri(d, kind, mime)
+                            if record_validated_media(mut env, ValidatedMediaInput { kind: kind, url_or_b64: wrapped, mime_hint: mime, detail: "" }, allowed_local_root) is .Err(e) { return .Err(e) }
+                        }
                     }
                 }
             }
             if cur.opt_str("url")? is .Some(u) {
-                let det = cur.str_or("detail", "")?
-                if record_validated_media(mut env, ValidatedMediaInput { kind: kind, url_or_b64: u, mime_hint: "", detail: det }, allowed_local_root) is .Err(e) { return .Err(e) }
+                if !u.trim().is_empty() {
+                    let det = cur.str_or("detail", "")?
+                    if record_validated_media(mut env, ValidatedMediaInput { kind: kind, url_or_b64: u, mime_hint: "", detail: det }, allowed_local_root) is .Err(e) { return .Err(e) }
+                }
+            }
+            if is_strict_media_blk {
+                if cur.opt_str("data")? is .Some(d) {
+                    if !d.trim().is_empty() {
+                        let fmt = cur.str_or("format", "")?
+                        let mime = if !fmt.is_empty() && kind == .Audio { "audio/${fmt}" } else { "" }
+                        let wrapped = wrap_bare_base64_data_uri(d, kind, mime)
+                        if record_validated_media(mut env, ValidatedMediaInput { kind: kind, url_or_b64: wrapped, mime_hint: mime, detail: "" }, allowed_local_root) is .Err(e) { return .Err(e) }
+                    }
+                }
             }
         }
 
@@ -670,49 +703,69 @@ priv fn scan_multimodal_cursor(
             if key == "image_url" || key == "input_image" || key == "media_url" || key == "image" || key == "mask" {
                 if fk == .Str {
                     let u = f.value.as_str()?
-                    if !u.is_empty() {
+                    if !u.trim().is_empty() {
                         if record_validated_media(mut env, ValidatedMediaInput { kind: .Image, url_or_b64: u, mime_hint: "", detail: "" }, allowed_local_root) is .Err(e) { return .Err(e) }
                     }
                 } else if fk == .Object {
                     let det = f.value.str_or("detail", "")?
                     if f.value.opt_str("url")? is .Some(u) {
-                        if record_validated_media(mut env, ValidatedMediaInput { kind: .Image, url_or_b64: u, mime_hint: "", detail: det }, allowed_local_root) is .Err(e) { return .Err(e) }
+                        if !u.trim().is_empty() {
+                            if record_validated_media(mut env, ValidatedMediaInput { kind: .Image, url_or_b64: u, mime_hint: "", detail: det }, allowed_local_root) is .Err(e) { return .Err(e) }
+                        }
                     } else if f.value.opt_str("image_url")? is .Some(u) {
-                        if record_validated_media(mut env, ValidatedMediaInput { kind: .Image, url_or_b64: u, mime_hint: "", detail: det }, allowed_local_root) is .Err(e) { return .Err(e) }
+                        if !u.trim().is_empty() {
+                            if record_validated_media(mut env, ValidatedMediaInput { kind: .Image, url_or_b64: u, mime_hint: "", detail: det }, allowed_local_root) is .Err(e) { return .Err(e) }
+                        }
                     } else if f.value.opt_str("data")? is .Some(d) {
-                        let wrapped = wrap_bare_base64_data_uri(d, .Image, "")
-                        if record_validated_media(mut env, ValidatedMediaInput { kind: .Image, url_or_b64: wrapped, mime_hint: "", detail: det }, allowed_local_root) is .Err(e) { return .Err(e) }
+                        if !d.trim().is_empty() {
+                            let wrapped = wrap_bare_base64_data_uri(d, .Image, "")
+                            if record_validated_media(mut env, ValidatedMediaInput { kind: .Image, url_or_b64: wrapped, mime_hint: "", detail: det }, allowed_local_root) is .Err(e) { return .Err(e) }
+                        }
                     }
                 }
             } else if key == "audio_url" || key == "input_audio" {
                 if fk == .Str {
                     let u = f.value.as_str()?
-                    if !u.is_empty() {
+                    if !u.trim().is_empty() {
                         if record_validated_media(mut env, ValidatedMediaInput { kind: .Audio, url_or_b64: u, mime_hint: "", detail: "" }, allowed_local_root) is .Err(e) { return .Err(e) }
                     }
                 } else if fk == .Object {
                     let fmt = f.value.str_or("format", "wav")?
                     let mime = "audio/${fmt}"
                     if f.value.opt_str("url")? is .Some(u) {
-                        if record_validated_media(mut env, ValidatedMediaInput { kind: .Audio, url_or_b64: u, mime_hint: mime, detail: "" }, allowed_local_root) is .Err(e) { return .Err(e) }
+                        if !u.trim().is_empty() {
+                            if record_validated_media(mut env, ValidatedMediaInput { kind: .Audio, url_or_b64: u, mime_hint: mime, detail: "" }, allowed_local_root) is .Err(e) { return .Err(e) }
+                        }
+                    } else if f.value.opt_str("audio_url")? is .Some(u) {
+                        if !u.trim().is_empty() {
+                            if record_validated_media(mut env, ValidatedMediaInput { kind: .Audio, url_or_b64: u, mime_hint: mime, detail: "" }, allowed_local_root) is .Err(e) { return .Err(e) }
+                        }
                     } else if f.value.opt_str("data")? is .Some(d) {
-                        let wrapped = wrap_bare_base64_data_uri(d, .Audio, mime)
-                        if record_validated_media(mut env, ValidatedMediaInput { kind: .Audio, url_or_b64: wrapped, mime_hint: mime, detail: "" }, allowed_local_root) is .Err(e) { return .Err(e) }
+                        if !d.trim().is_empty() {
+                            let wrapped = wrap_bare_base64_data_uri(d, .Audio, mime)
+                            if record_validated_media(mut env, ValidatedMediaInput { kind: .Audio, url_or_b64: wrapped, mime_hint: mime, detail: "" }, allowed_local_root) is .Err(e) { return .Err(e) }
+                        }
                     }
                 }
             } else if key == "video_url" || key == "input_video" {
                 if fk == .Str {
                     let u = f.value.as_str()?
-                    if !u.is_empty() {
+                    if !u.trim().is_empty() {
                         if record_validated_media(mut env, ValidatedMediaInput { kind: .Video, url_or_b64: u, mime_hint: "", detail: "" }, allowed_local_root) is .Err(e) { return .Err(e) }
                     }
                 } else if fk == .Object {
                     if f.value.opt_str("url")? is .Some(u) {
-                        if record_validated_media(mut env, ValidatedMediaInput { kind: .Video, url_or_b64: u, mime_hint: "", detail: "" }, allowed_local_root) is .Err(e) { return .Err(e) }
+                        if !u.trim().is_empty() {
+                            if record_validated_media(mut env, ValidatedMediaInput { kind: .Video, url_or_b64: u, mime_hint: "", detail: "" }, allowed_local_root) is .Err(e) { return .Err(e) }
+                        }
                     } else if f.value.opt_str("video_url")? is .Some(u) {
-                        if record_validated_media(mut env, ValidatedMediaInput { kind: .Video, url_or_b64: u, mime_hint: "", detail: "" }, allowed_local_root) is .Err(e) { return .Err(e) }
+                        if !u.trim().is_empty() {
+                            if record_validated_media(mut env, ValidatedMediaInput { kind: .Video, url_or_b64: u, mime_hint: "", detail: "" }, allowed_local_root) is .Err(e) { return .Err(e) }
+                        }
                     } else if f.value.opt_str("data")? is .Some(d) {
-                        if record_validated_media(mut env, ValidatedMediaInput { kind: .Video, url_or_b64: d, mime_hint: "", detail: "" }, allowed_local_root) is .Err(e) { return .Err(e) }
+                        if !d.trim().is_empty() {
+                            if record_validated_media(mut env, ValidatedMediaInput { kind: .Video, url_or_b64: d, mime_hint: "", detail: "" }, allowed_local_root) is .Err(e) { return .Err(e) }
+                        }
                     }
                 }
             } else if key == "images" && fk == .Array {
@@ -728,10 +781,17 @@ priv fn scan_multimodal_cursor(
                         if sub is .Err(e) { return .Err(e) }
                     }
                 }
-            } else if key != "source" {
+            } else if key != "source" && key != "tools" && key != "response_format" && key != "output_config" {
                 let sub = scan_multimodal_cursor(f.value, mut env, allowed_local_root)?
                 if sub is .Err(e) { return .Err(e) }
             }
+        }
+
+        if is_strict_media_blk && env.attachments.len() == media_before {
+            return .Err(.InvalidRequest {
+                param: "messages",
+                message: "media_input_invalid: media content part '${blk_type}' has missing or unrecognized source payload",
+            })
         }
     } else if k == .Array {
         let it = cur
@@ -827,6 +887,7 @@ pub enum MediaExecCmd {
         height: u32,
         steps: u32,
         strength: f64,
+        strength_opt: Option<f64> = .None,
         guidance_scale: f64,
         seed: u64,
         kv_edit: bool,
@@ -858,6 +919,7 @@ pub enum MediaExecCmd {
         inputs: Vec<str>,
         dimensions: Option<u32>,
         has_multimodal: bool,
+        truncate: bool = true,
     },
 }
 
@@ -1937,7 +1999,7 @@ pub fn handle_image_edits(
     let prompt = ""
     let size_str = "1024x1024"
     let steps: u32 = 20u32
-    let strength: f64 = 0.75
+    let strength: Option<f64> = .None
     let guidance: f64 = 3.5
     let seed: u64 = 42u64
     let kv_edit = false
@@ -1969,8 +2031,14 @@ pub fn handle_image_edits(
             if parsed_st is .Some(v) { steps = v.to_u32() }
         }
         if multipart_field_str(fields, "strength") is .Some(sv) {
-            let parsed_sv: Option<f64> = try std.num.parse_f64(sv.trim())
-            if parsed_sv is .Some(v) { strength = v }
+            let tr = sv.trim()
+            if !tr.is_empty() {
+                let parsed_sv: Option<f64> = try std.num.parse_f64(tr)
+                let .Some(v) = parsed_sv else {
+                    return media_err_resp(.OpenAi, .InvalidRequest { param: "strength", message: "strength must be a finite number in (0.0, 1.0]" })
+                }
+                strength = .Some(v)
+            }
         }
         if multipart_field_str(fields, "guidance_scale") is .Some(gv) {
             let parsed_gv: Option<f64> = try std.num.parse_f64(gv.trim())
@@ -2009,7 +2077,20 @@ pub fn handle_image_edits(
             return media_err_resp(.OpenAi, .InvalidRequest { param: "steps", message: "steps must be in 1..150" })
         }
         steps = steps_i.to_u32()
-        strength = cur.f64_or("strength", 0.75) catch { std.json.Bad { .. } => 0.75 }
+        if (cur.opt_field("strength") catch { std.json.Bad { .. } => .None }) is .Some(sc) {
+            let sk = sc.kind() catch { std.json.Bad { .. } => .Null }
+            if sk != .Null {
+                if sk != .Number {
+                    return media_err_resp(.OpenAi, .InvalidRequest { param: "strength", message: "strength must be a finite number in (0.0, 1.0]" })
+                }
+                let sv = sc.as_f64() catch {
+                    std.json.Bad { .. } => {
+                        return media_err_resp(.OpenAi, .InvalidRequest { param: "strength", message: "strength must be a finite number in (0.0, 1.0]" })
+                    }
+                }
+                strength = .Some(sv)
+            }
+        }
         guidance = cur.f64_or("guidance_scale", 3.5) catch { std.json.Bad { .. } => 3.5 }
         seed = cur.u64_or("seed", 42u64) catch { std.json.Bad { .. } => 42u64 }
         kv_edit = cur.bool_or("kv_edit", false) catch { std.json.Bad { .. } => false }
@@ -2035,8 +2116,10 @@ pub fn handle_image_edits(
     if prompt.trim().is_empty() {
         return media_err_resp(.OpenAi, .InvalidRequest { param: "prompt", message: "prompt must not be empty" })
     }
-    if !std.f64.is_finite(strength) || strength <= 0.0 || strength > 1.0 {
-        return media_err_resp(.OpenAi, .InvalidRequest { param: "strength", message: "strength must be in (0.0, 1.0]" })
+    if strength is .Some(sv) {
+        if !std.f64.is_finite(sv) || sv <= 0.0 || sv > 1.0 {
+            return media_err_resp(.OpenAi, .InvalidRequest { param: "strength", message: "strength must be in (0.0, 1.0]" })
+        }
     }
     if steps == 0u32 || steps > 150u32 {
         return media_err_resp(.OpenAi, .InvalidRequest { param: "steps", message: "steps must be in 1..150" })
@@ -2054,7 +2137,8 @@ pub fn handle_image_edits(
         width: width,
         height: height,
         steps: steps,
-        strength: strength,
+        strength: strength ?? 0.0,
+        strength_opt: strength,
         guidance_scale: guidance,
         seed: seed,
         kv_edit: kv_edit,
@@ -2078,7 +2162,11 @@ pub fn handle_image_edits(
     } else {
         "{\"b64_json\":${std.json.encode(png_b64)},\"revised_prompt\":${std.json.encode(prompt)}}"
     }
-    let body = "{\"created\":1700000000,\"model\":${std.json.encode(model)},\"width\":${width},\"height\":${height},\"steps\":${steps},\"strength\":${strength},\"guidance_scale\":${guidance},\"seed\":${seed},\"kv_edit\":${kv_edit},\"has_mask\":${has_mask},\"input_bytes\":${image_bytes.len()},\"data\":[${data_entry}]}"
+    let strength_json = match strength {
+        .Some(sv) => "${sv}",
+        .None => "null",
+    }
+    let body = "{\"created\":1700000000,\"model\":${std.json.encode(model)},\"width\":${width},\"height\":${height},\"steps\":${steps},\"strength\":${strength_json},\"guidance_scale\":${guidance},\"seed\":${seed},\"kv_edit\":${kv_edit},\"has_mask\":${has_mask},\"input_bytes\":${image_bytes.len()},\"data\":[${data_entry}]}"
     media_json_resp(200u16, body)
 }
 

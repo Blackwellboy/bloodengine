@@ -113,11 +113,13 @@ pub fn reasoning_open_aliases(syntax: ReasoningSyntax) -> Vec<str> {
             "<|channel>thought",
             "\u{2B55}thought",
         ],
-        .ErnieThink => ["<ernie:think>", "<think>"],
-        .HunYuanThink => ["<think:opensource>", "<think>"],
-        .MiniMaxM3 => ["<mm:think>", "<think>"],
+        .DeepSeekThink | .Qwen3Think | .SolarThink | .MiMoThink | .DotsThink
+        | .GlmThink | .MinimaxThink | .Step3Think | .MiniCPM5 => ["<think>", "<thinking>"],
+        .ErnieThink => ["<ernie:think>", "<think>", "<thinking>"],
+        .HunYuanThink => ["<think:opensource>", "<think>", "<thinking>"],
+        .MiniMaxM3 => ["<mm:think>", "<think>", "<thinking>"],
         .K2Horizon => ["<ifm|think>", "<ifm|think_fast>", "<ifm|think_faster>"],
-        .Ripple => ["<think>", "<ripple:think>"],
+        .Ripple => ["<think>", "<ripple:think>", "<thinking>"],
         _ => {
             let d = reasoning_delimiters(syntax)
             [d.0]
@@ -130,11 +132,13 @@ pub fn reasoning_close_aliases(syntax: ReasoningSyntax) -> Vec<str> {
     match syntax {
         .Disabled => [],
         .Gemma4Thought => ["<channel|>"],
-        .ErnieThink => ["</ernie:think>", "</think>"],
-        .HunYuanThink => ["</think:opensource>", "</think>"],
-        .MiniMaxM3 => ["</mm:think>", "</think>"],
+        .DeepSeekThink | .Qwen3Think | .SolarThink | .MiMoThink | .DotsThink
+        | .GlmThink | .MinimaxThink | .Step3Think | .MiniCPM5 => ["</think>", "</thinking>"],
+        .ErnieThink => ["</ernie:think>", "</think>", "</thinking>"],
+        .HunYuanThink => ["</think:opensource>", "</think>", "</thinking>"],
+        .MiniMaxM3 => ["</mm:think>", "</think>", "</thinking>"],
         .K2Horizon => ["</ifm|think>", "</ifm|think_fast>", "</ifm|think_faster>"],
-        .Ripple => ["</think>", "</ripple:think>"],
+        .Ripple => ["</think>", "</ripple:think>", "</thinking>"],
         _ => {
             let d = reasoning_delimiters(syntax)
             [d.1]
@@ -203,6 +207,8 @@ pub fn is_explicitly_non_reasoning_model(arch: str, model_id: str) -> bool {
 pub fn chat_template_has_reasoning_tags(tpl: str) -> bool {
     tpl.contains("<think>")
         || tpl.contains("</think>")
+        || tpl.contains("<thinking>")
+        || tpl.contains("</thinking>")
         || tpl.contains("enable_thinking")
         || tpl.contains("reasoning_effort")
         || tpl.contains("reasoning_strength")
@@ -346,9 +352,10 @@ pub fn render_no_think_assistant_prefill(syntax: ReasoningSyntax) -> str {
     match syntax {
         .Disabled => "",
         .DeepSeekThink | .Qwen3Think | .SolarThink | .MiMoThink | .DotsThink
-        | .GlmThink | .MinimaxThink | .Step3Think | .Ripple | .MiniCPM5 => {
+        | .MinimaxThink | .Step3Think | .Ripple | .MiniCPM5 => {
             "<think>\n\n</think>\n"
         },
+        .GlmThink => "<think></think>",
         .KimiThink => "◁think▷\n\n◁/think▷\n",
         .Gemma4Thought => "<|channel>thought\n\n<channel|>\n",
         .SeedThink => "<seed:think>\n\n</seed:think>\n",
@@ -1472,7 +1479,7 @@ priv fn feed_muse_glimmer(
                     parser.pending_think_ws.clear()
                     parser.saw_non_ws_reasoning = false
                     parser.state = .InReasoning
-                } else if rec == "user" {
+                } else if rec == "user" || rec == "commentary" {
                     if parser.muse_in_tool_recipient {
                         push_slice_bytes(mut out_visible, eom_tag)
                         parser.muse_in_tool_recipient = false
@@ -1631,8 +1638,9 @@ pub fn StreamingReasoningParser.feed_bytes_into(
             .PreThink | .PostThink => {
                 // If inside an active visible `<tool_call>` / `<function ...>` payload, protect literal
                 // `<think>` inside tool arguments from hijacking the stream into `.InReasoning`!
+                // Also skip `<![CDATA[...]]>` spans so literal `</function>` inside CDATA never ends the block early!
                 if !parser.active_visible_tool_close.is_empty() {
-                    let close_hit = find_subslice_from(parser.holdback, parser.active_visible_tool_close, 0u64)
+                    let close_hit = find_subslice_outside_cdata(parser.holdback, parser.active_visible_tool_close, 0u64)
                     let stop_hit = find_earliest_stop(parser, parser.holdback)
                     let take_stop = match (stop_hit, close_hit) {
                         (.Some((sp, _)), .Some(cp)) => sp < cp,
@@ -1655,8 +1663,14 @@ pub fn StreamingReasoningParser.feed_bytes_into(
                         keep_looping = true
                     } else {
                         let hb_c = longest_suffix_matching_prefix(parser.holdback, parser.active_visible_tool_close)
+                        let hb_cd = if has_unclosed_cdata(parser.holdback) {
+                            parser.holdback.len()
+                        } else {
+                            longest_suffix_matching_prefix(parser.holdback, std.bytes.of_str("<![CDATA["))
+                        }
                         let hb_s = max_stop_holdback(parser, parser.holdback)
-                        let hb = if hb_c > hb_s { hb_c } else { hb_s }
+                        let hb0 = if hb_c > hb_s { hb_c } else { hb_s }
+                        let hb = if hb_cd > hb0 { hb_cd } else { hb0 }
                         let safe_raw = parser.holdback.len() - hb
                         let safe_utf8 = valid_utf8_prefix_len(parser.holdback[0u64..safe_raw])
                         if safe_utf8 > 0u64 {
@@ -2049,6 +2063,55 @@ priv fn is_blank_think_into_permissive_xml_tool(prov: [u8], hb: [u8]) -> bool {
 }
 
 /// Finalize at EOS with optional native-EOS provisional-reasoning promotion and
+/// Drop an incomplete trailing Gemma-4 `<|channel>thought` / `\u{2B55}thought` header prefix
+/// from `holdback` at EOS so truncated control tags never leak into visible output!
+priv fn drop_incomplete_trailing_gemma4_header(mut holdback: Vec<u8>) {
+    if holdback.is_empty() {
+        return
+    }
+    let prefixes: [str; 2] = ["<|channel>thought\n", "\u{2B55}thought\n"]
+    let best_cut = holdback.len()
+    for p in prefixes {
+        let pb: [u8] = p
+        let suff_len = longest_suffix_matching_prefix(holdback, pb)
+        if suff_len > 0u64 {
+            let start = holdback.len() - suff_len
+            if start < best_cut {
+                best_cut = start
+            }
+        }
+    }
+    if best_cut < holdback.len() {
+        while holdback.len() > best_cut {
+            let _ = holdback.pop() catch { NotFound { .. } => 0u8 }
+        }
+    }
+}
+
+/// Scan final-flushed visible bytes for `parser.stop_strs` before appending to `v_buf`,
+/// setting `parser.state = .StoppedBySequence` and `parser.matched_stop` on match so
+/// a stop string sitting in holdback at `max_tokens` never misreports `"length"`!
+priv fn flush_visible_with_stop_scan(
+    mut parser: StreamingReasoningParser,
+    bytes: [u8],
+    mut v_buf: Vec<u8>,
+) {
+    if bytes.is_empty() || parser.state == .StoppedBySequence {
+        return
+    }
+    if !parser.stop_strs.is_empty() {
+        if find_earliest_stop(parser, bytes) is .Some((sp, sidx)) {
+            if sp > 0u64 {
+                push_slice_bytes(mut v_buf, bytes[0u64..sp])
+            }
+            parser.matched_stop = parser.stop_strs[sidx].clone()
+            parser.state = .StoppedBySequence
+            return
+        }
+    }
+    push_slice_bytes(mut v_buf, bytes)
+}
+
 /// `unclosed_reasoning` propagation.
 ///
 /// When `native_eos == true` and a template-opened `<think>` (`started_implicit_open`) never
@@ -2060,9 +2123,10 @@ pub fn StreamingReasoningParser.finish_with_native_eos_promotion(
 ) -> ReasoningDelta {
     let r_buf: Vec<u8> = []
     let v_buf: Vec<u8> = []
+    let pre_ws: Vec<u8> = []
 
     if parser.state != .InReasoning && !parser.pre_think_ws_buf.is_empty() {
-        push_slice_bytes(mut v_buf, parser.pre_think_ws_buf)
+        push_slice_bytes(mut pre_ws, parser.pre_think_ws_buf)
         parser.pre_think_ws_buf.clear()
     }
 
@@ -2104,6 +2168,8 @@ pub fn StreamingReasoningParser.finish_with_native_eos_promotion(
             if !parser.holdback.is_empty() {
                 feed_muse_glimmer(mut parser, mut r_buf, mut v_buf, false)
             }
+        } else if parser.syntax == .Gemma4Thought && parser.state != .InReasoning {
+            drop_incomplete_trailing_gemma4_header(mut parser.holdback)
         }
     }
 
@@ -2113,36 +2179,58 @@ pub fn StreamingReasoningParser.finish_with_native_eos_promotion(
 
     if is_unclosed && ((native_eos && parser.started_implicit_open) || blank_think_tool) {
         // Clear provisional reasoning summary buffer and promote unclosed text to visible output!
+        let promo: Vec<u8> = []
+        if !pre_ws.is_empty() {
+            push_slice_bytes(mut promo, pre_ws)
+        }
         if !parser.provisional_reasoning_buf.is_empty() {
-            push_slice_bytes(mut v_buf, parser.provisional_reasoning_buf)
+            push_slice_bytes(mut promo, parser.provisional_reasoning_buf)
             parser.provisional_reasoning_buf.clear()
         }
         if !parser.holdback.is_empty() {
             let safe = valid_utf8_prefix_len(parser.holdback)
-            push_slice_bytes(mut v_buf, parser.holdback[0u64..safe])
+            push_slice_bytes(mut promo, parser.holdback[0u64..safe])
             parser.holdback.clear()
         }
         parser.pending_think_ws.clear()
         parser.provisional_reasoning_cleared = true
         parser.state = .PostThink
+        flush_visible_with_stop_scan(mut parser, promo, mut v_buf)
         return ReasoningDelta {
             reasoning_delta: "",
             visible_delta: bytes_to_str_lossless(v_buf),
             in_reasoning: false,
-            stopped_by_sequence: false,
+            stopped_by_sequence: parser.state == .StoppedBySequence,
             matched_stop: parser.matched_stop.clone(),
             budget_exhausted: false,
             unclosed_reasoning: true,
         }
     }
 
-    if parser.state != .StoppedBySequence && !parser.holdback.is_empty() {
-        let safe = valid_utf8_prefix_len(parser.holdback)
+    if parser.state != .StoppedBySequence {
         if parser.state == .InReasoning {
-            emit_reasoning_slice(mut parser, parser.holdback[0u64..safe], mut r_buf)
-            parser.pending_think_ws.clear()
+            if !pre_ws.is_empty() {
+                flush_visible_with_stop_scan(mut parser, pre_ws, mut v_buf)
+            }
+            if !parser.holdback.is_empty() {
+                let safe = valid_utf8_prefix_len(parser.holdback)
+                emit_reasoning_slice(mut parser, parser.holdback[0u64..safe], mut r_buf)
+                parser.pending_think_ws.clear()
+            }
         } else if parser.syntax != .InklingChannels || parser.inkling_state == .Text || parser.inkling_state == .InvokeToolJson {
-            push_slice_bytes(mut v_buf, parser.holdback[0u64..safe])
+            let combined: Vec<u8> = []
+            if !pre_ws.is_empty() {
+                push_slice_bytes(mut combined, pre_ws)
+            }
+            if !parser.holdback.is_empty() {
+                let safe = valid_utf8_prefix_len(parser.holdback)
+                push_slice_bytes(mut combined, parser.holdback[0u64..safe])
+            }
+            if !combined.is_empty() {
+                flush_visible_with_stop_scan(mut parser, combined, mut v_buf)
+            }
+        } else if !pre_ws.is_empty() {
+            flush_visible_with_stop_scan(mut parser, pre_ws, mut v_buf)
         }
         parser.holdback.clear()
     }
@@ -2164,8 +2252,9 @@ pub fn StreamingReasoningParser.finish(mut parser: StreamingReasoningParser) -> 
 }
 
 /// Unclosed-think recovery parameterized by `finish_reason`:
-/// - `"stop"` (natural EOS without `</think>`): recovers unclosed thinking text into `visible_delta`
-///   so the caller never receives an empty response!
+/// - `"stop"` (natural EOS without `</think>`): promotes unclosed reasoning to `visible_delta` ONLY
+///   when reasoning was opened IMPLICITLY by prompt prefill (`started_implicit_open`) or blank-think-into-tool,
+///   NEVER when the model explicitly emitted `<think>`!
 /// - `"length"` (hit `max_tokens` mid-thought): preserves unclosed text strictly inside
 ///   `reasoning_delta` (`visible_delta: ""`, `unclosed_reasoning: true`) so truncated scratchpad
 ///   thinking is never mislabeled as a final answer!
@@ -2175,9 +2264,10 @@ pub fn StreamingReasoningParser.finish_with_stop_reason(
 ) -> ReasoningDelta {
     let r_buf: Vec<u8> = []
     let v_buf: Vec<u8> = []
+    let pre_ws: Vec<u8> = []
 
     if parser.state != .InReasoning && !parser.pre_think_ws_buf.is_empty() {
-        push_slice_bytes(mut v_buf, parser.pre_think_ws_buf)
+        push_slice_bytes(mut pre_ws, parser.pre_think_ws_buf)
         parser.pre_think_ws_buf.clear()
     }
 
@@ -2209,34 +2299,43 @@ pub fn StreamingReasoningParser.finish_with_stop_reason(
         }
     }
 
-    if parser.state != .StoppedBySequence && !parser.holdback.is_empty() && parser.consumes_recipient_headers {
-        drop_incomplete_trailing_muse_header(mut parser.holdback)
-        if !parser.holdback.is_empty() {
-            feed_muse_glimmer(mut parser, mut r_buf, mut v_buf, false)
+    if parser.state != .StoppedBySequence && !parser.holdback.is_empty() {
+        if parser.consumes_recipient_headers {
+            drop_incomplete_trailing_muse_header(mut parser.holdback)
+            if !parser.holdback.is_empty() {
+                feed_muse_glimmer(mut parser, mut r_buf, mut v_buf, false)
+            }
+        } else if parser.syntax == .Gemma4Thought && parser.state != .InReasoning {
+            drop_incomplete_trailing_gemma4_header(mut parser.holdback)
         }
     }
 
     let is_unclosed = parser.state == .InReasoning
     let blank_think_tool = is_unclosed
         && is_blank_think_into_permissive_xml_tool(parser.provisional_reasoning_buf, parser.holdback)
-    if is_unclosed && (finish_reason == "stop" || blank_think_tool) {
+    if is_unclosed && ((finish_reason == "stop" && parser.started_implicit_open) || blank_think_tool) {
+        let promo: Vec<u8> = []
+        if !pre_ws.is_empty() {
+            push_slice_bytes(mut promo, pre_ws)
+        }
         if !parser.provisional_reasoning_buf.is_empty() {
-            push_slice_bytes(mut v_buf, parser.provisional_reasoning_buf)
+            push_slice_bytes(mut promo, parser.provisional_reasoning_buf)
             parser.provisional_reasoning_buf.clear()
         }
         if !parser.holdback.is_empty() {
             let safe = valid_utf8_prefix_len(parser.holdback)
-            push_slice_bytes(mut v_buf, parser.holdback[0u64..safe])
+            push_slice_bytes(mut promo, parser.holdback[0u64..safe])
             parser.holdback.clear()
         }
         parser.pending_think_ws.clear()
         parser.provisional_reasoning_cleared = true
         parser.state = .PostThink
+        flush_visible_with_stop_scan(mut parser, promo, mut v_buf)
         return ReasoningDelta {
             reasoning_delta: "",
             visible_delta: bytes_to_str_lossless(v_buf),
             in_reasoning: false,
-            stopped_by_sequence: false,
+            stopped_by_sequence: parser.state == .StoppedBySequence,
             matched_stop: parser.matched_stop.clone(),
             budget_exhausted: false,
             unclosed_reasoning: true,
@@ -2261,12 +2360,29 @@ pub fn StreamingReasoningParser.finish_with_stop_reason(
         }
     }
 
-    if parser.state != .StoppedBySequence && !parser.holdback.is_empty() {
-        let safe = valid_utf8_prefix_len(parser.holdback)
+    if parser.state != .StoppedBySequence {
         if parser.state == .InReasoning {
-            emit_reasoning_slice(mut parser, parser.holdback[0u64..safe], mut r_buf)
+            if !pre_ws.is_empty() {
+                flush_visible_with_stop_scan(mut parser, pre_ws, mut v_buf)
+            }
+            if !parser.holdback.is_empty() {
+                let safe = valid_utf8_prefix_len(parser.holdback)
+                emit_reasoning_slice(mut parser, parser.holdback[0u64..safe], mut r_buf)
+            }
         } else if parser.syntax != .InklingChannels || parser.inkling_state == .Text || parser.inkling_state == .InvokeToolJson {
-            push_slice_bytes(mut v_buf, parser.holdback[0u64..safe])
+            let combined: Vec<u8> = []
+            if !pre_ws.is_empty() {
+                push_slice_bytes(mut combined, pre_ws)
+            }
+            if !parser.holdback.is_empty() {
+                let safe = valid_utf8_prefix_len(parser.holdback)
+                push_slice_bytes(mut combined, parser.holdback[0u64..safe])
+            }
+            if !combined.is_empty() {
+                flush_visible_with_stop_scan(mut parser, combined, mut v_buf)
+            }
+        } else if !pre_ws.is_empty() {
+            flush_visible_with_stop_scan(mut parser, pre_ws, mut v_buf)
         }
         parser.holdback.clear()
     }
@@ -2413,13 +2529,15 @@ pub enum ParamSchemaType {
 pub struct ToolParamSchema {
     pub name: str,
     pub param_type: ParamSchemaType,
+    pub nullable: bool = false,
 }
 
-/// Declared tool definition used for schema-first XML coercion and case-insensitive canonicalization.
+/// Declared tool definition used for schema-first XML coercion, runtime arg validation, and canonicalization.
 @derive(Eq, Show)
 pub struct ToolSchemaDef {
     pub name: str,
     pub params: Vec<ToolParamSchema>,
+    pub required: Vec<str> = [],
 }
 
 /// Validated, normalized tool invocation produced by `StreamingToolParser`.
@@ -2807,17 +2925,21 @@ pub fn strip_single_framing_newlines(s: str) -> str {
     s[a..b].clone()
 }
 
-priv fn lookup_param_schema_type(schemas: [ToolSchemaDef], tool_name: str, param_name: str) -> ParamSchemaType {
+priv fn lookup_param_schema_entry(schemas: [ToolSchemaDef], tool_name: str, param_name: str) -> (ParamSchemaType, bool) {
     for sc in schemas {
         if std.text.eq_ignore_ascii_case(sc.name, tool_name) {
             for p in sc.params {
                 if p.name == param_name {
-                    return p.param_type
+                    return (p.param_type, p.nullable)
                 }
             }
         }
     }
-    .Any
+    (.Any, false)
+}
+
+priv fn lookup_param_schema_type(schemas: [ToolSchemaDef], tool_name: str, param_name: str) -> ParamSchemaType {
+    lookup_param_schema_entry(schemas, tool_name, param_name).0
 }
 
 priv fn is_valid_strict_json_value(t: str) -> bool {
@@ -2952,10 +3074,39 @@ pub fn encode_xml_param_value_with_schema(val_raw: str, schema_type: ParamSchema
     }
 }
 
-priv fn build_json_object_with_schema(
+/// Options controlling XML/KV parameter JSON encoding.
+@derive(Copy, Eq, Show)
+pub struct XmlParamEncodeOpts {
+    pub nullable: bool = false,
+    pub literal_mode: bool = false,
+}
+
+/// Encode an XML/KV parameter value honoring declared `schema_type`, `opts.nullable`, and `opts.literal_mode`:
+/// - When `opts.nullable == true`: trimmed `"None"` or `"null"` decodes to JSON `null` (NOT `"None"`!).
+/// - When `opts.literal_mode == true` (MiMo XML) and `schema_type == .Any`: preserves string literally instead of coercing.
+pub fn encode_xml_param_value_with_nullability(
+    val_raw: str,
+    schema_type: ParamSchemaType,
+    opts: XmlParamEncodeOpts,
+) -> str {
+    if opts.nullable {
+        let tr = val_raw.trim()
+        let low = std.text.ascii_lower_str(tr)
+        if tr == "None" || low == "null" {
+            return "null"
+        }
+    }
+    if opts.literal_mode && schema_type == .Any {
+        return std.json.encode(val_raw)
+    }
+    encode_xml_param_value_with_schema(val_raw, schema_type)
+}
+
+priv fn build_json_object_with_schema_mode(
     tool_name: str,
     pairs: [(str, str, ParamSchemaType)],
     schemas: [ToolSchemaDef],
+    literal_mode: bool,
 ) -> (str, Vec<str>) {
     let order: Vec<str> = []
     if pairs.is_empty() {
@@ -2970,19 +3121,119 @@ priv fn build_json_object_with_schema(
         let key = pairs[i].0
         let raw_val = pairs[i].1
         let explicit_ty = pairs[i].2
-        let eff_ty = if explicit_ty != .Any {
-            explicit_ty
-        } else {
-            lookup_param_schema_type(schemas, tool_name, key)
-        }
+        let (sc_ty, sc_nullable) = lookup_param_schema_entry(schemas, tool_name, key)
+        let eff_ty = if explicit_ty != .Any { explicit_ty } else { sc_ty }
         order.push(key.clone())
         out.push(std.json.encode(key))
         out.push(":")
-        out.push(encode_xml_param_value_with_schema(raw_val, eff_ty))
+        out.push(encode_xml_param_value_with_nullability(raw_val, eff_ty, XmlParamEncodeOpts {
+            nullable: sc_nullable,
+            literal_mode: literal_mode,
+        }))
         i += 1u64
     }
     out.push("}")
     (out, order)
+}
+
+priv fn build_json_object_with_schema(
+    tool_name: str,
+    pairs: [(str, str, ParamSchemaType)],
+    schemas: [ToolSchemaDef],
+) -> (str, Vec<str>) {
+    build_json_object_with_schema_mode(tool_name, pairs, schemas, false)
+}
+
+priv fn bytes_starts_with_at(hay: [u8], pos: u64, needle: [u8]) -> bool {
+    if needle.is_empty() || pos + needle.len() > hay.len() {
+        return false
+    }
+    let k: u64 = 0u64
+    while k < needle.len() {
+        if hay[pos + k] != needle[k] {
+            return false
+        }
+        k += 1u64
+    }
+    true
+}
+
+/// Find `needle` in `hay[start_at..]` ignoring occurrences inside `<![CDATA[...]]>` spans.
+priv fn find_subslice_outside_cdata(hay: [u8], needle: [u8], start_at: u64) -> Option<u64> {
+    let n = hay.len()
+    let cdata_open: [u8] = "<![CDATA["
+    let cdata_close: [u8] = "]]>"
+    if needle.is_empty() || n < needle.len() {
+        return .None
+    }
+    let i = start_at
+    while i < n {
+        if hay[i] == 60u8 && bytes_starts_with_at(hay, i, cdata_open) {
+            let after_open = i + cdata_open.len()
+            if find_subslice_from(hay, cdata_close, after_open) is .Some(cend) {
+                i = cend + cdata_close.len()
+                continue
+            }
+            return .None
+        }
+        if hay[i] == needle[0] && bytes_starts_with_at(hay, i, needle) {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Returns `true` iff `hay` contains an unclosed `<![CDATA[` opener with no matching `]]>`.
+priv fn has_unclosed_cdata(hay: [u8]) -> bool {
+    let cdata_open: [u8] = "<![CDATA["
+    let cdata_close: [u8] = "]]>"
+    let i: u64 = 0u64
+    while i < hay.len() {
+        if hay[i] == 60u8 && bytes_starts_with_at(hay, i, cdata_open) {
+            let after_open = i + cdata_open.len()
+            if find_subslice_from(hay, cdata_close, after_open) is .Some(cend) {
+                i = cend + cdata_close.len()
+                continue
+            }
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Unwrap `<![CDATA[...]]>` wrapper segments inside an XML parameter value (preserving contents verbatim).
+priv fn unwrap_xml_cdata(raw: str) -> str {
+    if !raw.contains("<![CDATA[") {
+        return strip_single_framing_newlines(raw)
+    }
+    let out = ""
+    let pos: u64 = 0u64
+    let n = raw.len()
+    let saw_cdata = false
+    while pos < n {
+        let .Some(cd_start) = opt_find_from(raw, "<![CDATA[", pos) else {
+            let tail = raw[pos..n]
+            if !saw_cdata || !tail.trim().is_empty() {
+                out.push(tail)
+            }
+            break
+        }
+        let pre = raw[pos..cd_start]
+        if !pre.trim().is_empty() {
+            out.push(pre)
+        }
+        let inner_start = cd_start + 9u64
+        let .Some(cd_end) = opt_find_from(raw, "]]>", inner_start) else {
+            out.push(raw[inner_start..n])
+            break
+        }
+        out.push(raw[inner_start..cd_end])
+        saw_cdata = true
+        pos = cd_end + 3u64
+    }
+    out
 }
 
 /// Strip doubled/repeated open tags such as `<tool_call>\n<tool_call>{...}` before inner parsing.
@@ -3029,7 +3280,9 @@ priv fn find_structural_close_tag(
     }
 
     // Track quote state from index 0 when quote_aware so incremental calls stay consistent;
-    // for non-JSON XML blocks `quote_aware = false` uses balanced nesting depth!
+    // for non-JSON XML blocks `quote_aware = false` uses balanced nesting depth & skips `<![CDATA[...]]>`!
+    let cdata_open: [u8] = "<![CDATA["
+    let cdata_close: [u8] = "]]>"
     let scan_from = if quote_aware { 0u64 } else { start_at }
     let in_str = false
     let esc = false
@@ -3037,6 +3290,14 @@ priv fn find_structural_close_tag(
     let i = scan_from
     while i < n {
         let b = hay[i]
+        if !quote_aware && b == 60u8 && bytes_starts_with_at(hay, i, cdata_open) {
+            let after_open = i + cdata_open.len()
+            if find_subslice_from(hay, cdata_close, after_open) is .Some(cend) {
+                i = cend + cdata_close.len()
+                continue
+            }
+            return .None
+        }
         if quote_aware && in_str {
             if esc {
                 esc = false
@@ -3112,11 +3373,21 @@ priv fn find_structural_xml_param_close(
     let n = raw.len()
     let open_b: [u8] = open_prefix
     let close_b: [u8] = close_tag
+    let cdata_open: [u8] = "<![CDATA["
+    let cdata_close: [u8] = "]]>"
     let depth: u32 = 0u32
     let last_candidate: Option<u64> = .None
     let i = val_start
 
     while i < n {
+        if raw[i] == 60u8 && bytes_starts_with_at(raw, i, cdata_open) {
+            let after_open = i + cdata_open.len()
+            if find_subslice_from(raw, cdata_close, after_open) is .Some(cend) {
+                i = cend + cdata_close.len()
+                continue
+            }
+            return last_candidate
+        }
         if !open_b.is_empty() && i + open_b.len() <= n && raw[i] == open_b[0] {
             let om = true
             let k: u64 = 1u64
@@ -3179,8 +3450,11 @@ priv fn find_structural_xml_param_close(
     last_candidate
 }
 
-/// Parse a JSON envelope `{"name": "...", "arguments": {...}|"..."|absent, "parameters": {...}, "args": {...}}`.
-priv fn parse_json_tool_envelope(body: str) -> Option<ParsedToolCall> {
+/// Parse a JSON envelope `{"name": "...", "arguments": {...}|"...", "parameters": {...}, "args": {...}}`.
+/// When `require_explicit_args == true` (bare-JSON fallback), missing `arguments`/`parameters`/`args` is rejected
+/// instead of fabricating `"{}"` (so `[{"name":"Alice"}]` in prose never becomes a bogus tool call!).
+/// Explicit `"arguments": null` is ALWAYS rejected in both modes.
+priv fn parse_json_tool_envelope_mode(body: str, require_explicit_args: bool) -> Option<ParsedToolCall> {
     let t0 = body.trim()
     if contains_unquoted_non_finite_json(t0) {
         return .None
@@ -3221,7 +3495,14 @@ priv fn parse_json_tool_envelope(body: str) -> Option<ParsedToolCall> {
     }
 
     let .Some(acur) = final_args_opt else {
-        return .Some(ParsedToolCall { name: clean_name, arguments_json: "{}", argument_order: [] })
+        if require_explicit_args {
+            return .None
+        }
+        return .Some(ParsedToolCall {
+            name: clean_name,
+            arguments_json: "{}",
+            argument_order: [],
+        })
     }
 
     let as_string_opt: Option<str> = try { .Some(acur.as_str()?) } catch { std.json.Bad { .. } => .None }
@@ -3239,7 +3520,7 @@ priv fn parse_json_tool_envelope(body: str) -> Option<ParsedToolCall> {
     let raw_slice = acur.raw() catch { std.json.Bad { .. } => { return .None } }
     let raw_str = bytes_to_str_lossless(raw_slice)
     if raw_str.trim() == "null" {
-        return .Some(ParsedToolCall { name: clean_name, arguments_json: "{}", argument_order: [] })
+        return .None
     }
     let .Some(norm_obj) = normalize_and_validate_tool_arguments(raw_str) else {
         return .None
@@ -3251,9 +3532,13 @@ priv fn parse_json_tool_envelope(body: str) -> Option<ParsedToolCall> {
     })
 }
 
+priv fn parse_json_tool_envelope(body: str) -> Option<ParsedToolCall> {
+    parse_json_tool_envelope_mode(body, false)
+}
+
 /// Parse a JSON array of tool envelopes `[{"name":...}, {"name":...}]` with per-call non-finite
 /// rejection so a single poisoned sibling call (`NaN`/`Infinity`) never drops valid siblings!
-priv fn parse_json_tool_array(body: str) -> (Vec<ParsedToolCall>, u32) {
+priv fn parse_json_tool_array_mode(body: str, require_explicit_args: bool) -> (Vec<ParsedToolCall>, u32) {
     let out: Vec<ParsedToolCall> = []
     let rejected: u32 = 0u32
     let t0 = body.trim()
@@ -3303,7 +3588,7 @@ priv fn parse_json_tool_array(body: str) -> (Vec<ParsedToolCall>, u32) {
         }
         let elem = t[elem_start..i].trim()
         if !elem.is_empty() {
-            if parse_json_tool_envelope(elem) is .Some(call) {
+            if parse_json_tool_envelope_mode(elem, require_explicit_args) is .Some(call) {
                 out.push(call)
             } else {
                 rejected += 1u32
@@ -3314,6 +3599,10 @@ priv fn parse_json_tool_array(body: str) -> (Vec<ParsedToolCall>, u32) {
         }
     }
     (out, rejected)
+}
+
+priv fn parse_json_tool_array(body: str) -> (Vec<ParsedToolCall>, u32) {
+    parse_json_tool_array_mode(body, false)
 }
 
 /// Extract XML attribute `attr_name="..."` or `attr_name='...'` from an open tag header.
@@ -3369,16 +3658,132 @@ priv fn is_valid_qwen_param_tag_at(inner: str, pos: u64) -> bool {
     saw_name && k < raw.len() && raw[k] == 62u8
 }
 
+/// Returns `Some((key, val_start))` if `inner[pos..]` starts with a Qwen3/3.6/3.8 parameter opener:
+/// 1) Canonical `<parameter=NAME>`
+/// 2) Split-key `<parameter>\nNAME>` (or `<parameter> NAME>`)
+/// 3) Miskeyed `<function=NAME>` closed by `</parameter>` before any `</function>`
+priv fn inspect_qwen_param_opener_at(inner: str, pos: u64) -> Option<(str, u64)> {
+    let raw: [u8] = inner
+    let n = raw.len()
+    if pos >= n || raw[pos] != 60u8 {
+        return .None
+    }
+    let tail = inner[pos..n]
+    if tail.starts_with("<parameter=") {
+        let k = pos + 11u64
+        let ks = k
+        while k < n && is_qwen_param_name_byte(raw[k]) {
+            k += 1u64
+        }
+        let ke = k
+        while k < n && (raw[k] == 32u8 || raw[k] == 9u8) {
+            k += 1u64
+        }
+        if ke > ks && k < n && raw[k] == 62u8 {
+            return .Some((inner[ks..ke].trim(), k + 1u64))
+        }
+        return .None
+    }
+    if tail.starts_with("<parameter>") {
+        // Split-key recovery: `<parameter>\nkey>val</parameter>`
+        let k = pos + 11u64
+        while k < n && is_ascii_ws(raw[k]) {
+            k += 1u64
+        }
+        let ks = k
+        while k < n && is_qwen_param_name_byte(raw[k]) {
+            k += 1u64
+        }
+        let ke = k
+        while k < n && (raw[k] == 32u8 || raw[k] == 9u8) {
+            k += 1u64
+        }
+        if ke > ks && k < n && raw[k] == 62u8 {
+            return .Some((inner[ks..ke].trim(), k + 1u64))
+        }
+        return .None
+    }
+    if tail.starts_with("<function=") {
+        // Miskeyed param tag recovery: `<function=key>val</parameter>` (closed by `</parameter>` before `</function>`!)
+        let k = pos + 10u64
+        let ks = k
+        while k < n && is_qwen_param_name_byte(raw[k]) {
+            k += 1u64
+        }
+        let ke = k
+        while k < n && (raw[k] == 32u8 || raw[k] == 9u8) {
+            k += 1u64
+        }
+        if ke > ks && k < n && raw[k] == 62u8 {
+            let after_gt = k + 1u64
+            let close_p = opt_find_from(inner, "</parameter>", after_gt)
+            let close_f = opt_find_from(inner, "</function>", after_gt)
+            let closes_as_param = match (close_p, close_f) {
+                (.Some(cp), .Some(cf)) => cp < cf,
+                (.Some(_), .None) => true,
+                _ => false,
+            }
+            if closes_as_param {
+                return .Some((inner[ks..ke].trim(), after_gt))
+            }
+        }
+    }
+    .None
+}
+
+/// Find the matching `</function>` close tag for a Qwen3/3.6/3.8 `<function=name>` block,
+/// treating nested miskeyed `<function=key>...</parameter>` tags as parameter tags rather than
+/// nested function calls so outer `</function>` depth stays balanced!
+priv fn find_qwen_function_close(t: str, start_at: u64) -> Option<u64> {
+    let raw: [u8] = t
+    let n = raw.len()
+    let depth: u32 = 0u32
+    let last_cand: Option<u64> = .None
+    let i = start_at
+    while i < n {
+        if raw[i] == 60u8 {
+            let rem = t[i..n]
+            if rem.starts_with("<function=") {
+                // Check whether this nested `<function=...>` is actually a miskeyed parameter (`</parameter>` before `</function>`).
+                if inspect_qwen_param_opener_at(t, i) is .Some((_, after_gt)) {
+                    i = after_gt
+                    continue
+                }
+                depth += 1u32
+                i += 10u64
+                continue
+            }
+            if rem.starts_with("</function>") {
+                if depth > 0u32 {
+                    depth -= 1u32
+                    i += 11u64
+                    continue
+                }
+                last_cand = .Some(i)
+                let after = i + 11u64
+                while after < n && is_ascii_ws(raw[after]) {
+                    after += 1u64
+                }
+                if after >= n || t[after..n].starts_with("</tool_call>") || t[after..n].starts_with("<function=") {
+                    return .Some(i)
+                }
+                i += 11u64
+                continue
+            }
+        }
+        i += 1u64
+    }
+    last_cand
+}
+
 /// Find the end of a Qwen3-Coder `<parameter=KEY>` value starting at `val_start` inside `inner`:
 /// - Prefers a structural `</parameter>` close tag when one occurs before any unclosed line-start `\n<parameter=NAME>`.
-/// - Handles unclosed `<parameter=KEY>` implicitly closed by line-start `\n<parameter=NAME>` (or line-start
-///   end of `<function=...>`) while keeping mid-line `<parameter=` (not preceded by `\n`) intact as data!
+/// - Supports canonical `<parameter=KEY>`, split-key `<parameter>\nKEY>`, and miskeyed `<function=KEY>...</parameter>`!
 /// Returns `(val_end, next_cursor, had_explicit_close)`.
 priv fn find_qwen_param_boundary(inner: str, val_start: u64, fn_close_preceded_by_nl: bool) -> Option<(u64, u64, bool)> {
     let raw: [u8] = inner
     let n = raw.len()
     let close_b: [u8] = "</parameter>"
-    let open_b: [u8] = "<parameter="
     let i = val_start
     while i < n {
         // 1. Check structural `</parameter>` at `i`
@@ -3387,12 +3792,17 @@ priv fn find_qwen_param_boundary(inner: str, val_start: u64, fn_close_preceded_b
             while after < n && is_ascii_ws(raw[after]) {
                 after += 1u64
             }
-            if after >= n || inner[after..n].starts_with("<parameter=") || inner[after..n].starts_with("</function>") {
+            if after >= n
+                || inner[after..n].starts_with("<parameter=")
+                || inner[after..n].starts_with("<parameter>")
+                || inner[after..n].starts_with("</function>")
+                || inspect_qwen_param_opener_at(inner, after).is_some()
+            {
                 return .Some((i, i + close_b.len(), true))
             }
         }
-        // 2. Check line-start `\n<parameter=NAME>` (strictly preceded by `\n`; mid-line `<parameter=` is ignored!)
-        if i > val_start && raw[i - 1u64] == 10u8 && i + open_b.len() < n && raw[i] == 60u8 && is_valid_qwen_param_tag_at(inner, i) {
+        // 2. Check line-start `\n<parameter=NAME>` or `\n<parameter>\nNAME>` (strictly preceded by `\n`)
+        if i > val_start && raw[i - 1u64] == 10u8 && raw[i] == 60u8 && inspect_qwen_param_opener_at(inner, i).is_some() {
             let trim_end = i - 1u64
             let eff_end = if trim_end > val_start && raw[trim_end - 1u64] == 13u8 {
                 trim_end - 1u64
@@ -3430,9 +3840,15 @@ priv fn strip_leading_single_framing_newline(s: str) -> str {
     out
 }
 
-/// Parse one or more Qwen3-Coder XML `<function=name><parameter=k>v</parameter></function>` calls
-/// with line-start `\n<parameter=` unclosed recovery and per-call non-finite (`NaN`/`Infinity`) rejection!
-priv fn parse_qwen3_coder_xml_calls(body: str, schemas: [ToolSchemaDef]) -> (Vec<ParsedToolCall>, u32) {
+/// Parse one or more Qwen3/3.6/3.8 & MiMo XML `<function=name><parameter=k>v</parameter></function>` calls
+/// with doubled `<function=function>` unwrapping, split-key `<parameter>\nk>v</parameter>` recovery,
+/// miskeyed `<function=k>v</parameter>` recovery, MiMo literal newline preservation (`literal_mode`),
+/// schema preservation (`.String` + `nullable`), and per-call non-finite (`NaN`/`Infinity`) rejection!
+priv fn parse_qwen3_coder_xml_calls_mode(
+    body: str,
+    schemas: [ToolSchemaDef],
+    literal_mode: bool,
+) -> (Vec<ParsedToolCall>, u32) {
     let out: Vec<ParsedToolCall> = []
     let rejected: u32 = 0u32
     let t = body.trim()
@@ -3443,8 +3859,21 @@ priv fn parse_qwen3_coder_xml_calls(body: str, schemas: [ToolSchemaDef]) -> (Vec
             rejected += 1u32
             break
         }
-        let fn_name = strip_opensource_suffix(t[(fn_pos + 10u64)..gt])
-        let .Some(end_fn) = find_structural_xml_param_close(t, "<function=", "</function>", gt + 1u64, ["</tool_call>", "<function="]) else {
+        let raw_fn_name = t[(fn_pos + 10u64)..gt].trim()
+        let cleaned_fn = if raw_fn_name.starts_with("function=") {
+            raw_fn_name[9u64..raw_fn_name.len()].trim()
+        } else {
+            raw_fn_name
+        }
+        let fn_name = strip_opensource_suffix(cleaned_fn)
+        // Doubled `<function=function><function=real_tool>...</function>[</function>]` wrapper recovery:
+        // peel the redundant `<function=function>` prefix directly before scanning for `</function>` so
+        // BOTH single-close and double-close forms recover cleanly!
+        if std.text.eq_ignore_ascii_case(fn_name, "function") && t[(gt + 1u64)..t.len()].trim().starts_with("<function=") {
+            fn_cur = gt + 1u64
+            continue
+        }
+        let .Some(end_fn) = find_qwen_function_close(t, gt + 1u64) else {
             rejected += 1u32
             break
         }
@@ -3459,41 +3888,38 @@ priv fn parse_qwen3_coder_xml_calls(body: str, schemas: [ToolSchemaDef]) -> (Vec
         let cursor: u64 = 0u64
         let ok_fn = true
         while cursor < inner.len() {
-            // Find next real `<parameter=` tag (at index 0, after `</parameter>` whitespace, or at line-start `\n<parameter=`)
+            // Find next real parameter opener (`<parameter=k>`, `<parameter>\nk>`, or miskeyed `<function=k>...</parameter>`).
             let search = cursor
-            let found_open: Option<u64> = .None
+            let found_open: Option<(str, u64)> = .None
             while search < inner.len() {
-                let .Some(cand) = opt_find_from(inner, "<parameter=", search) else { break }
-                let at_head = inner[cursor..cand].trim().is_empty()
-                let at_line_start = cand > 0u64 && inner.byte(cand - 1u64) == 10u8
-                if (at_head || at_line_start) && is_valid_qwen_param_tag_at(inner, cand) {
-                    found_open = .Some(cand)
-                    break
+                let .Some(lt_pos) = opt_find_from(inner, "<", search) else { break }
+                let at_head = inner[cursor..lt_pos].trim().is_empty()
+                let at_line_start = lt_pos > 0u64 && inner.byte(lt_pos - 1u64) == 10u8
+                if at_head || at_line_start {
+                    if inspect_qwen_param_opener_at(inner, lt_pos) is .Some((pk, vs)) {
+                        found_open = .Some((pk, vs))
+                        break
+                    }
                 }
-                search = cand + 11u64
+                search = lt_pos + 1u64
             }
-            let .Some(p_open) = found_open else {
+            let .Some((key, val_start)) = found_open else {
                 if !inner[cursor..inner.len()].trim().is_empty() {
                     ok_fn = false
                 }
                 break
             }
-            let key_start = p_open + 11u64
-            let .Some(p_gt) = opt_find_from(inner, ">", key_start) else {
-                ok_fn = false
-                break
-            }
-            let key = inner[key_start..p_gt].trim()
             if key.is_empty() {
                 ok_fn = false
                 break
             }
-            let val_start = p_gt + 1u64
             let .Some((val_end, next_cur, explicit_close)) = find_qwen_param_boundary(inner, val_start, fn_close_preceded_by_nl) else {
                 ok_fn = false
                 break
             }
-            let val = if explicit_close {
+            let val = if literal_mode {
+                inner[val_start..val_end].clone()
+            } else if explicit_close {
                 strip_single_framing_newlines(inner[val_start..val_end])
             } else {
                 strip_leading_single_framing_newline(inner[val_start..val_end])
@@ -3505,7 +3931,7 @@ priv fn parse_qwen3_coder_xml_calls(body: str, schemas: [ToolSchemaDef]) -> (Vec
             rejected += 1u32
             continue
         }
-        let built = build_json_object_with_schema(fn_name, pairs, schemas)
+        let built = build_json_object_with_schema_mode(fn_name, pairs, schemas, literal_mode)
         if contains_unquoted_non_finite_json(built.0) {
             rejected += 1u32
         } else {
@@ -3516,6 +3942,10 @@ priv fn parse_qwen3_coder_xml_calls(body: str, schemas: [ToolSchemaDef]) -> (Vec
         return (out, 1u32)
     }
     (out, rejected)
+}
+
+priv fn parse_qwen3_coder_xml_calls(body: str, schemas: [ToolSchemaDef]) -> (Vec<ParsedToolCall>, u32) {
+    parse_qwen3_coder_xml_calls_mode(body, schemas, false)
 }
 
 /// Parse MiniCPM-5 XML `<function name="..."><param name="...">...</param></function>` (multi-call & non-finite guarded).
@@ -3566,7 +3996,7 @@ priv fn parse_minicpm5_function_xml_calls(body: str, schemas: [ToolSchemaDef]) -
                 ok_fn = false
                 break
             }
-            let val = strip_single_framing_newlines(inner[val_start..pc])
+            let val = unwrap_xml_cdata(inner[val_start..pc])
             pairs.push((key, val, .Any))
             cursor = pc + 8u64
         }
@@ -4290,7 +4720,7 @@ priv fn parse_mistral_tool_body(raw_body: str) -> (Vec<ParsedToolCall>, u32) {
 
 priv fn is_reserved_harmony_recipient(name: str) -> bool {
     let low = std.text.ascii_lower_str(name.trim())
-    low == "user" || low == "self" || low == "assistant" || low == "system" || low == "developer" || low == "all"
+    low == "user" || low == "self" || low == "assistant" || low == "system" || low == "developer" || low == "all" || low == "commentary"
 }
 
 /// Parse GPT-OSS Harmony & Muse `to=functions.<name>` AND plain-word `to=<tool_name>` tool headers:
@@ -4582,10 +5012,11 @@ priv fn parse_k2_horizon_tool_body(
 }
 
 /// Parse a `<tool_call>...</tool_call>` block (JSON envelope/array, Qwen3-Coder XML, MiniCPM5 XML, GLM XML, or zero-arg declared call).
-priv fn parse_standard_tool_block(
+priv fn parse_standard_tool_block_mode(
     raw_body: str,
     schemas: [ToolSchemaDef],
     allowed_names: [str],
+    xml_literal_mode: bool,
 ) -> (Vec<ParsedToolCall>, u32) {
     let clean = strip_repeated_open_tags(raw_body)
     // Strip any trailing extra `</tool_call>` left from doubled-wrapper recovery
@@ -4593,7 +5024,7 @@ priv fn parse_standard_tool_block(
         clean = clean[0u64..(clean.len() - 12u64)].trim()
     }
     if clean.starts_with("<function=") {
-        return parse_qwen3_coder_xml_calls(clean, schemas)
+        return parse_qwen3_coder_xml_calls_mode(clean, schemas, xml_literal_mode)
     }
     if clean.starts_with("<function ") {
         return parse_minicpm5_function_xml_calls(clean, schemas)
@@ -4615,6 +5046,14 @@ priv fn parse_standard_tool_block(
         return ([c], 0u32)
     }
     ([], 1u32)
+}
+
+priv fn parse_standard_tool_block(
+    raw_body: str,
+    schemas: [ToolSchemaDef],
+    allowed_names: [str],
+) -> (Vec<ParsedToolCall>, u32) {
+    parse_standard_tool_block_mode(raw_body, schemas, allowed_names, false)
 }
 
 @derive(Copy, Eq, Show)
@@ -4660,6 +5099,10 @@ pub struct StreamingToolParser {
     pub enforce_allowlist: bool = false,
     pub fallback_raw_on_malformed: bool = false,
     pub bare_json_array_fallback: bool = false,
+    pub xml_literal_string_mode: bool = false,
+    pub in_tool_code_fence: bool = false,
+    pub tool_inline_bt_len: u32 = 0u32,
+    pub tool_bt_run: u32 = 0u32,
     pub unbalanced_fallback: str,
     pub active_kind: ActiveToolBlockKind,
     pub active_raw_open_tag: Vec<u8>,
@@ -4857,6 +5300,61 @@ pub fn StreamingToolParser.set_bare_json_array_fallback(mut parser: StreamingToo
     parser.bare_json_array_fallback = enabled
 }
 
+/// Enable literal XML parameter mode (MiMo): preserves exact leading/trailing newlines and keeps
+/// untyped `.Any` XML parameter values as literal JSON strings rather than coercing to scalars.
+pub fn StreamingToolParser.set_xml_literal_string_mode(mut parser: StreamingToolParser, enabled: bool) {
+    parser.xml_literal_string_mode = enabled
+}
+
+@inline
+priv fn flush_tool_bt_run(mut in_fence: bool, mut inline_len: u32, mut bt_run: u32) {
+    if bt_run == 0u32 {
+        return
+    }
+    if inline_len > 0u32 {
+        if bt_run == inline_len {
+            inline_len = 0u32
+        }
+    } else if bt_run >= 3u32 {
+        in_fence = !in_fence
+    } else if !in_fence {
+        inline_len = bt_run
+    }
+    bt_run = 0u32
+}
+
+@inline
+priv fn advance_tool_code_state(
+    mut in_fence: bool,
+    mut inline_len: u32,
+    mut bt_run: u32,
+    slice: [u8],
+) {
+    let i: u64 = 0u64
+    while i < slice.len() {
+        if slice[i] == 96u8 {
+            bt_run += 1u32
+        } else if bt_run > 0u32 {
+            flush_tool_bt_run(mut in_fence, mut inline_len, mut bt_run)
+        }
+        i += 1u64
+    }
+}
+
+/// Returns `true` iff `buf[offset]` sits inside a markdown inline backtick code span or triple-backtick
+/// fenced code block (assuming `buf[offset]` is a non-backtick tag lead byte like `<`, `[`, `t`, `c`).
+priv fn is_in_markdown_code_at(parser: StreamingToolParser, buf: [u8], offset: u64) -> bool {
+    let in_fence = parser.in_tool_code_fence
+    let inline_len = parser.tool_inline_bt_len
+    let bt_run = parser.tool_bt_run
+    let lim = if offset <= buf.len() { offset } else { buf.len() }
+    advance_tool_code_state(mut in_fence, mut inline_len, mut bt_run, buf[0u64..lim])
+    if bt_run > 0u32 {
+        flush_tool_bt_run(mut in_fence, mut inline_len, mut bt_run)
+    }
+    in_fence || inline_len > 0u32
+}
+
 priv fn canonicalize_tool_name(parser: StreamingToolParser, raw_name: str) -> str {
     for allowed in parser.allowed_tool_names {
         if std.text.eq_ignore_ascii_case(allowed, raw_name) {
@@ -4919,7 +5417,7 @@ priv fn chunk_may_trigger_tool(chunk: [u8]) -> bool {
     let i: u64 = 0u64
     while i < n {
         let b = chunk[i]
-        if b == 60u8 || b == 91u8 || b == 93u8 || b == 123u8 || b == 125u8 {
+        if b == 60u8 || b == 91u8 || b == 93u8 || b == 96u8 || b == 123u8 || b == 125u8 {
             return true
         }
         if b == 99u8 && prefix_matches_at(chunk, i, comm) {
@@ -4944,6 +5442,13 @@ priv fn emit_visible_respecting_cap_ws(
     }
     parser.last_visible_byte = slice[slice.len() - 1u64]
     update_visible_json_depth(mut parser, slice)
+    let f = parser.in_tool_code_fence
+    let il = parser.tool_inline_bt_len
+    let br = parser.tool_bt_run
+    advance_tool_code_state(mut f, mut il, mut br, slice)
+    parser.in_tool_code_fence = f
+    parser.tool_inline_bt_len = il
+    parser.tool_bt_run = br
     if !parser.capped_after_first {
         push_slice_bytes(mut out_visible, slice)
         return
@@ -4979,6 +5484,9 @@ pub fn StreamingToolParser.feed_bytes_fast(
         return true
     }
     if parser.active_kind != .None || !parser.holdback.is_empty() {
+        return false
+    }
+    if parser.in_tool_code_fence || parser.tool_inline_bt_len > 0u32 || parser.tool_bt_run > 0u32 {
         return false
     }
     if !parser.allowed_tool_names.is_empty() || !parser.tool_schemas.is_empty() {
@@ -5315,6 +5823,106 @@ priv fn split_top_level_semicolons(s: str) -> Vec<str> {
     out
 }
 
+/// Validate emitted tool call arguments against its declared `ToolSchemaDef` (when present):
+/// - Arguments must be a valid finite JSON object `{...}`.
+/// - Every `required` key must be present (treating explicit JSON `null` as present iff `nullable == true`).
+/// - Top-level parameter values must match declared `ParamSchemaType` (allowing JSON `null` iff `nullable == true` or `.Any`).
+priv fn validate_tool_call_against_schema(
+    call_name: str,
+    arguments_json: str,
+    schemas: [ToolSchemaDef],
+) -> bool {
+    let matched_idx: Option<u64> = .None
+    let si: u64 = 0u64
+    while si < schemas.len() {
+        if std.text.eq_ignore_ascii_case(schemas[si].name, call_name) {
+            matched_idx = .Some(si)
+            break
+        }
+        si += 1u64
+    }
+    let .Some(idx) = matched_idx else {
+        return true
+    }
+    let sc = schemas[idx]
+    if sc.required.is_empty() && sc.params.is_empty() {
+        return true
+    }
+    let trimmed = arguments_json.trim()
+    if trimmed.is_empty() || contains_unquoted_non_finite_json(trimmed) {
+        return false
+    }
+    let raw: [u8] = trimmed
+    let cur = std.json.Cursor.new(raw)
+    if (cur.kind() catch { std.json.Bad { .. } => .Null }) != .Object {
+        return false
+    }
+    let seen_keys: Vec<str> = []
+    let seen_nulls: Vec<bool> = []
+    let it = cur
+    while true {
+        let f_opt = it.next_field() catch { std.json.Bad { .. } => { return false } }
+        let .Some(f) = f_opt else { break }
+        let k = f.key_str() catch { std.json.Bad { .. } => { return false } }
+        let vk = f.value.kind() catch { std.json.Bad { .. } => { return false } }
+        seen_keys.push(k.clone())
+        seen_nulls.push(vk == .Null)
+        for p in sc.params {
+            if p.name == k {
+                if vk == .Null {
+                    if !p.nullable && p.param_type != .Any {
+                        return false
+                    }
+                } else {
+                    let ty_ok = match p.param_type {
+                        .String => vk == .Str,
+                        .Boolean => vk == .Bool,
+                        .Integer => {
+                            if vk != .Number {
+                                false
+                            } else {
+                                let empty_b: [u8] = ""
+                                let rv = f.value.raw() catch { std.json.Bad { .. } => empty_b }
+                                let rs = bytes_to_str_lossless(rv).trim()
+                                is_valid_integer_literal(rs)
+                            }
+                        },
+                        .Number => vk == .Number,
+                        .Array => vk == .Array,
+                        .Object => vk == .Object,
+                        .Any => true,
+                    }
+                    if !ty_ok {
+                        return false
+                    }
+                }
+                break
+            }
+        }
+    }
+    for req_k in sc.required {
+        let found_i: Option<u64> = .None
+        let ki: u64 = 0u64
+        while ki < seen_keys.len() {
+            if seen_keys[ki] == req_k {
+                found_i = .Some(ki)
+                break
+            }
+            ki += 1u64
+        }
+        let .Some(fi) = found_i else {
+            return false
+        }
+        if seen_nulls[fi] {
+            let (_, is_nullable) = lookup_param_schema_entry(schemas, call_name, req_k)
+            if !is_nullable {
+                return false
+            }
+        }
+    }
+    true
+}
+
 priv fn emit_parsed_batch(
     mut parser: StreamingToolParser,
     move batch: Vec<ParsedToolCall>,
@@ -5340,6 +5948,14 @@ priv fn emit_parsed_batch(
             parser.undeclared_rejected_calls += 1u32
             parser.rejections.push(ToolCallRejection {
                 kind: .UndeclaredToolName,
+                tool_name: clean_raw_name,
+            })
+            continue
+        }
+        if !parser.tool_schemas.is_empty() && !validate_tool_call_against_schema(clean_raw_name, call.arguments_json, parser.tool_schemas) {
+            parser.rejected_calls += 1u32
+            parser.rejections.push(ToolCallRejection {
+                kind: .MalformedPayload,
                 tool_name: clean_raw_name,
             })
             continue
@@ -5382,7 +5998,7 @@ priv fn dispatch_completed_block(
 
     match kind {
         .StandardXmlJson | .GlmPipeTag => {
-            let res = parse_standard_tool_block(body_str, parser.tool_schemas, parser.allowed_tool_names)
+            let res = parse_standard_tool_block_mode(body_str, parser.tool_schemas, parser.allowed_tool_names, parser.xml_literal_string_mode)
             emit_parsed_batch(mut parser, res.0, res.1, mut out_calls)
         }
         .DeepSeekUnicode => {
@@ -5985,7 +6601,13 @@ pub fn StreamingToolParser.feed_bytes(
                     oi += 1u64
                     continue
                 }
-                if find_subslice_from(parser.holdback, parser.open_tags[oi], 0u64) is .Some(pos) {
+                let search_from: u64 = 0u64
+                while search_from < parser.holdback.len() {
+                    let .Some(pos) = find_subslice_from(parser.holdback, parser.open_tags[oi], search_from) else { break }
+                    if is_in_markdown_code_at(parser, parser.holdback, pos) {
+                        search_from = pos + 1u64
+                        continue
+                    }
                     let blocked = parser.open_requires_outside_json[oi] && !outside_json_at_offset(parser, parser.holdback, pos)
                     if !blocked && (pos < best_pos || (pos == best_pos && parser.open_tags[oi].len() > best_len)) {
                         best_pos = pos
@@ -5995,6 +6617,7 @@ pub fn StreamingToolParser.feed_bytes(
                         is_strip = false
                         best_special_mode = 0u8
                     }
+                    break
                 }
                 oi += 1u64
             }
@@ -6005,6 +6628,10 @@ pub fn StreamingToolParser.feed_bytes(
             let scan_idx: u64 = 0u64
             while scan_idx < parser.holdback.len() && scan_idx <= best_pos {
                 let sb = parser.holdback[scan_idx]
+                if is_in_markdown_code_at(parser, parser.holdback, scan_idx) {
+                    scan_idx += 1u64
+                    continue
+                }
                 if sb == 91u8
                     && !parser.strip_only
                     && parser.bare_json_array_fallback
@@ -6055,26 +6682,40 @@ pub fn StreamingToolParser.feed_bytes(
 
             let wi: u64 = 0u64
             while wi < parser.wrapper_strip_tags.len() {
-                if find_subslice_from(parser.holdback, parser.wrapper_strip_tags[wi], 0u64) is .Some(pos) {
+                let w_from: u64 = 0u64
+                while w_from < parser.holdback.len() {
+                    let .Some(pos) = find_subslice_from(parser.holdback, parser.wrapper_strip_tags[wi], w_from) else { break }
+                    if is_in_markdown_code_at(parser, parser.holdback, pos) {
+                        w_from = pos + 1u64
+                        continue
+                    }
                     if pos < best_pos {
                         best_pos = pos
                         best_len = parser.wrapper_strip_tags[wi].len()
                         is_strip = true
                         best_special_mode = 0u8
                     }
+                    break
                 }
                 wi += 1u64
             }
 
             let orphi: u64 = 0u64
             while orphi < parser.orphan_strip_tags.len() {
-                if find_subslice_from(parser.holdback, parser.orphan_strip_tags[orphi], 0u64) is .Some(pos) {
+                let o_from: u64 = 0u64
+                while o_from < parser.holdback.len() {
+                    let .Some(pos) = find_subslice_from(parser.holdback, parser.orphan_strip_tags[orphi], o_from) else { break }
+                    if is_in_markdown_code_at(parser, parser.holdback, pos) {
+                        o_from = pos + 1u64
+                        continue
+                    }
                     if pos < best_pos {
                         best_pos = pos
                         best_len = parser.orphan_strip_tags[orphi].len()
                         is_strip = true
                         best_special_mode = 0u8
                     }
+                    break
                 }
                 orphi += 1u64
             }
@@ -6090,7 +6731,7 @@ pub fn StreamingToolParser.feed_bytes(
                     let raw_arr_slice = parser.holdback.slice(best_pos, best_pos + best_len)
                     shift_left_in_place(mut parser.holdback, best_pos + best_len)
                     let arr_str = bytes_to_str_lossless(raw_arr_slice)
-                    let arr_res = parse_json_tool_array(arr_str)
+                    let arr_res = parse_json_tool_array_mode(arr_str, true)
                     let calls_before_arr = calls.len()
                     emit_parsed_batch(mut parser, arr_res.0, arr_res.1, mut calls)
                     if calls.len() == calls_before_arr {
@@ -6163,6 +6804,16 @@ pub fn StreamingToolParser.feed_bytes(
                     if bhb > max_hb {
                         max_hb = bhb
                     }
+                }
+                // Hold trailing backticks so inline/triple-backtick transitions stay chunk-size invariant!
+                if max_hb == 0u64 && !parser.holdback.is_empty() && parser.holdback[parser.holdback.len() - 1u64] == 96u8 {
+                    let bt_tail: u64 = 0u64
+                    let bi = parser.holdback.len()
+                    while bi > 0u64 && parser.holdback[bi - 1u64] == 96u8 && bt_tail < 3u64 {
+                        bi -= 1u64
+                        bt_tail += 1u64
+                    }
+                    max_hb = bt_tail
                 }
                 let safe_raw = parser.holdback.len() - max_hb
                 let safe_utf8 = valid_utf8_prefix_len(parser.holdback[0u64..safe_raw])
@@ -6644,6 +7295,7 @@ pub struct RepetitionLoopDetector {
     /// First and last token of the repeat the open answer is in, `REP_NO_POS` outside of one.
     pub answer_loop_from: u64,
     pub answer_loop_last: u64,
+    pub abort_on_visible_repetition: bool = false,
 }
 
 pub fn RepetitionLoopDetector.new() -> RepetitionLoopDetector {
@@ -6665,7 +7317,14 @@ pub fn RepetitionLoopDetector.new() -> RepetitionLoopDetector {
         loop_stops: 0u64,
         answer_loop_from: REP_NO_POS,
         answer_loop_last: 0u64,
+        abort_on_visible_repetition: false,
     }
+}
+
+/// Opt-in flag enabling heuristic visible-text repetition-loop aborts (disabled by default
+/// so legitimate repeated tables, fixtures, and user-requested sequences are never truncated!).
+pub fn RepetitionLoopDetector.set_visible_abort(mut det: RepetitionLoopDetector, enabled: bool) {
+    det.abort_on_visible_repetition = enabled
 }
 
 @inline(always)
@@ -6978,6 +7637,14 @@ pub fn RepetitionLoopDetector.observe_token(
     }
 
     if ctx == .VisibleAnswer {
+        if !det.abort_on_visible_repetition {
+            return RepetitionCheckResult {
+                action: .Continue,
+                tier: .None,
+                detected_period: 0u32,
+                trigger_token_offset: 0u32,
+            }
+        }
         if det.answer_loop_from == REP_NO_POS || n - det.answer_loop_last > REP_ANSWER_GAP {
             det.answer_loop_from = n
         }

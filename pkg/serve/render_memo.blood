@@ -339,6 +339,18 @@ pub fn fold_strict_alternation_messages(
             eff_parts.push(clone_content_part(pt))
         }
 
+        // Guard empty assistant turns on `MistralStrict` so strict alternation never emits bare `</s>`.
+        if family == .MistralStrict
+            && norm_role == "assistant"
+            && eff_content.is_empty()
+            && eff_parts.is_empty()
+            && msg.tool_calls.is_empty()
+            && msg.reasoning_content.is_empty()
+            && msg.redacted_thinking.is_empty()
+        {
+            continue
+        }
+
         // Strict alternation: coalesce consecutive same-role non-tool turns (preserving multimodal parts!)
         let can_coalesce = strict
             && norm_role != "tool"
@@ -385,7 +397,7 @@ pub fn fold_strict_alternation_messages(
             content: pending_sys,
         })
     }
-    if family == .Qwen4 { return order_tool_results_by_call(out) }
+    if family == .Qwen4 || family == .MiMo { return order_tool_results_by_call(out) }
     if family == .Hy41 { return join_tool_results(order_tool_results_by_call(out)) }
     out
 }
@@ -591,8 +603,69 @@ priv fn python_spaced_json(raw_json: str) -> str {
     std.text.from_utf8_lossy(buf.view_of())
 }
 
-/// Qwen4 and Hy4.1 list one tool per line, not as one JSON array. Hy4.1 lists the bare function.
+/// Liquid `.Lfm23` expects bare function schema objects (`[{"name":...,"description":...,"parameters":...}]`)
+/// rather than OpenAI `{"type":"function","function":{...}}` wrappers.
+priv fn serialize_bare_tools_preserving_order(tools: [ToolDefSpec]) -> str {
+    if tools.is_empty() {
+        return ""
+    }
+    let out = "["
+    let ti: u64 = 0u64
+    while ti < tools.len() {
+        if ti > 0u64 {
+            out.push(",")
+        }
+        let tool = tools[ti]
+        out.push("{\"name\":")
+        push_escaped_json_str(mut out, tool.name)
+        out.push(",\"description\":")
+        push_escaped_json_str(mut out, tool.description)
+        out.push(",\"parameters\":")
+        if !tool.raw_parameters_json.is_empty() {
+            out.push(tool.raw_parameters_json)
+            out.push("}")
+            ti += 1u64
+            continue
+        }
+        out.push("{\"type\":\"object\",\"properties\":{")
+        let emitted_names: Vec<str> = []
+        let first_prop = true
+        for want_name in tool.property_order {
+            for prop in tool.properties {
+                if prop.name == want_name && !emitted_names.contains(want_name) {
+                    if !first_prop { out.push(",") }
+                    first_prop = false
+                    emit_tool_property_spec(mut out, prop)
+                    emitted_names.push(want_name.clone())
+                    break
+                }
+            }
+        }
+        for prop in tool.properties {
+            if !emitted_names.contains(prop.name) {
+                if !first_prop { out.push(",") }
+                first_prop = false
+                emit_tool_property_spec(mut out, prop)
+                emitted_names.push(prop.name.clone())
+            }
+        }
+        out.push("},\"required\":[")
+        let ri: u64 = 0u64
+        while ri < tool.required.len() {
+            if ri > 0u64 { out.push(",") }
+            push_escaped_json_str(mut out, tool.required[ri])
+            ri += 1u64
+        }
+        out.push("]}}")
+        ti += 1u64
+    }
+    out.push("]")
+    out
+}
+
+/// Qwen4 and Hy4.1 list one tool per line, not as one JSON array; Liquid `.Lfm23` unwraps bare function dicts.
 priv fn serialize_tools_for_family(family: ChatTemplateFamily, tools: [ToolDefSpec]) -> str {
+    if family == .Lfm23 { return serialize_bare_tools_preserving_order(tools) }
     if family != .Qwen4 && family != .Hy41 { return serialize_tools_preserving_order(tools) }
     let out = ""
     let i: u64 = 0u64
@@ -1244,7 +1317,7 @@ priv fn render_single_turn(
             }
             out.push("<|im_end|>\n")
         },
-        .ChatMlQwen | .MiMo => {
+        .ChatMlQwen => {
             if msg.role == "tool" {
                 out.push("<|im_start|>user\n<tool_response>\n")
                 out.push(body)
@@ -1270,6 +1343,44 @@ priv fn render_single_turn(
                         out.push(", \"arguments\": ")
                         out.push(safe_tool_args_json_ordered(tc))
                         out.push("}\n</tool_call>")
+                        ci += 1u64
+                    }
+                }
+                out.push("<|im_end|>\n")
+            }
+        },
+        .MiMo => {
+            if msg.role == "tool" {
+                out.push("<|im_start|>user\n<tool_response>\n")
+                out.push(body)
+                out.push("\n</tool_response><|im_end|>\n")
+            } else {
+                out.push("<|im_start|>")
+                out.push(msg.role)
+                out.push("\n")
+                if !think_text.is_empty() && msg.role == "assistant" {
+                    out.push("<think>\n")
+                    out.push(think_text)
+                    out.push("\n</think>\n")
+                }
+                out.push(body)
+                if msg.role == "assistant" && !msg.tool_calls.is_empty() {
+                    if !body.is_empty() { out.push("\n") }
+                    let ci: u64 = 0u64
+                    while ci < msg.tool_calls.len() {
+                        if ci > 0u64 { out.push("\n") }
+                        let tc = msg.tool_calls[ci]
+                        out.push("<tool_call>\n<function=")
+                        out.push(tc.name)
+                        out.push(">\n")
+                        for (k, _, val) in extract_tool_args_fields_ordered(tc.arguments_json, tc.argument_order) {
+                            out.push("<parameter=")
+                            out.push(k)
+                            out.push(">")
+                            out.push(val)
+                            out.push("</parameter>\n")
+                        }
+                        out.push("</function>\n</tool_call>")
                         ci += 1u64
                     }
                 }
@@ -1329,11 +1440,23 @@ priv fn render_single_turn(
                     while ci < msg.tool_calls.len() {
                         if ci > 0u64 { out.push("\n") }
                         let tc = msg.tool_calls[ci]
-                        out.push("<tool_call>\n{\"name\": ")
+                        out.push("<function name=")
                         out.push(std.json.encode(tc.name))
-                        out.push(", \"arguments\": ")
-                        out.push(safe_tool_args_json_ordered(tc))
-                        out.push("}\n</tool_call>")
+                        out.push(">")
+                        for (k, _, val) in extract_tool_args_fields_ordered(tc.arguments_json, tc.argument_order) {
+                            out.push("<param name=")
+                            out.push(std.json.encode(k))
+                            out.push(">")
+                            if val.contains("<") || val.contains(">") || val.contains("&") {
+                                out.push("<![CDATA[")
+                                out.push(val.replace("]]>", "]]]]><![CDATA[>"))
+                                out.push("]]>")
+                            } else {
+                                out.push(val)
+                            }
+                            out.push("</param>")
+                        }
+                        out.push("</function>")
                         ci += 1u64
                     }
                 }
@@ -1706,6 +1829,11 @@ priv fn render_single_turn(
                 out.push("<|im_start|>")
                 out.push(msg.role)
                 out.push("\n")
+                if !think_text.is_empty() && msg.role == "assistant" {
+                    out.push("<think>\n")
+                    out.push(think_text)
+                    out.push("\n</think>\n")
+                }
                 out.push(body)
                 if msg.role == "assistant" && !msg.tool_calls.is_empty() {
                     out.push("<|tool_call_start|>[")
@@ -2030,7 +2158,16 @@ priv fn render_generation_suffix(family: ChatTemplateFamily, opts: ChatRenderOpt
             if eff_think { base.push("<ernie:think>") }
             (base, strip_off)
         },
-        .Lfm23 => ("<|im_start|>assistant\n", 22u32),
+        .Lfm23 => {
+            let base = "<|im_start|>assistant\n"
+            let strip_off = base.len().to_u32()
+            if eff_think {
+                base.push("<think>\n")
+            } else if opts.utility_task {
+                base.push("<think>\n\n</think>\n")
+            }
+            (base, strip_off)
+        },
         .Inkling2 => {
             let base = "<|message_model|>"
             let strip_off = base.len().to_u32()
@@ -2050,7 +2187,11 @@ priv fn render_generation_suffix(family: ChatTemplateFamily, opts: ChatRenderOpt
         .Glm5 => {
             let base = "<|assistant|>"
             let strip_off = base.len().to_u32()
-            base.push("<think>")
+            if eff_think {
+                base.push("<think>")
+            } else {
+                base.push("<think></think>")
+            }
             (base, strip_off)
         },
         .KimiK2 => {

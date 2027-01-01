@@ -2435,7 +2435,7 @@ pub fn dispatch_native_media_cmd(
                 message: "diffusion binary '${bin}' exited cleanly without writing output image or JSON",
             }
         },
-        .EditImage { model, image_bytes, mask_bytes, prompt, width, height, steps, strength, guidance_scale, seed, kv_edit, output_format } => {
+        .EditImage { model, image_bytes, mask_bytes, prompt, width, height, steps, strength, strength_opt, guidance_scale, seed, kv_edit, output_format } => {
             let bin = resolve_media_bin(cfg.diffusion_bin, ["be_metal_diffusion", "be_spark_diffusion", "be_diffusion_cli"])
             if bin.is_empty() {
                 return .Unavailable
@@ -2461,6 +2461,10 @@ pub fn dispatch_native_media_cmd(
                 e => { return .Error { status: 500u16, code: "media_temp_error", message: "temp path error: ${e}" } },
             }
             let eff_m = eff_media_model(model, cfg.model)
+            let eff_strength: Option<f64> = match strength_opt {
+                .Some(sv) => .Some(sv),
+                .None => if strength > 0.0 { .Some(strength) } else { .None },
+            }
             let argv: Vec<str> = [
                 "--model", eff_m,
                 "--mode", "edit",
@@ -2469,11 +2473,14 @@ pub fn dispatch_native_media_cmd(
                 "--width", "${width}",
                 "--height", "${height}",
                 "--steps", "${steps}",
-                "--strength", "${strength}",
                 "--guidance", "${guidance_scale}",
                 "--seed", "${seed}",
                 "--out", out_path.clone(),
             ]
+            if eff_strength is .Some(sv) {
+                argv.push("--strength")
+                argv.push("${sv}")
+            }
             if !mask_bytes.is_empty() {
                 let in_mask = td.join("in_mask.png") catch {
                     e => { return .Error { status: 500u16, code: "media_temp_error", message: "temp path error: ${e}" } },
@@ -2786,7 +2793,7 @@ pub fn dispatch_native_media_cmd(
             }
             .OkJson { json: format_native_decision_stdout_json(out.stdout, eff_m, task, threshold, labels) }
         },
-        .RunEmbed { model, inputs, dimensions, has_multimodal } => {
+        .RunEmbed { model, inputs, dimensions, has_multimodal, truncate } => {
             let bin = resolve_media_bin(cfg.decision_bin, ["be_metal_decision", "be_spark_decision"])
             if bin.is_empty() {
                 return .Unavailable
@@ -2803,6 +2810,9 @@ pub fn dispatch_native_media_cmd(
             }
             if has_multimodal {
                 argv.push("--multimodal")
+            }
+            if !truncate {
+                argv.push("--no-truncate")
             }
             for inp in inputs {
                 argv.push("--input")

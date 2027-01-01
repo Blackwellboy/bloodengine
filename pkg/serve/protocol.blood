@@ -684,13 +684,14 @@ pub struct AnthropicStopOutcome {
     pub matched_stop_seq: bool = false,
 }
 
-/// Resolve Anthropic `stop_reason` with sticky `"tool_use"` whenever any tool call was emitted!
+/// Resolve Anthropic `stop_reason` with strict token-budget precedence:
+/// `"max_tokens"` ALWAYS takes precedence over `"tool_use"` when token budget was exhausted!
 pub fn resolve_anthropic_stop_reason(outcome: AnthropicStopOutcome) -> str {
-    if outcome.saw_tool_use {
-        return "tool_use"
-    }
     if outcome.hit_max_tokens {
         return "max_tokens"
+    }
+    if outcome.saw_tool_use {
+        return "tool_use"
     }
     if outcome.matched_stop_seq {
         return "stop_sequence"
@@ -826,6 +827,7 @@ pub struct ResponsesStreamState {
     pub response_id: str,
     pub model: str,
     pub next_sequence_number: u64,
+    pub completed_items_json: Vec<str> = [],
 }
 
 pub fn ResponsesStreamState.new(response_id: str, model: str) -> ResponsesStreamState {
@@ -833,7 +835,71 @@ pub fn ResponsesStreamState.new(response_id: str, model: str) -> ResponsesStream
         response_id: response_id.clone(),
         model: model.clone(),
         next_sequence_number: 0u64,
+        completed_items_json: [],
     }
+}
+
+priv fn format_responses_output_item_json(spec: ResponsesItemSpec) -> str {
+    let out = "{\"id\":"
+    out.push(std.json.encode(spec.item_id))
+    out.push(",\"type\":")
+    out.push(std.json.encode(spec.item_type))
+    out.push(",\"status\":")
+    out.push(std.json.encode(spec.status))
+    if spec.item_type == "function_call" {
+        if !spec.call_id.is_empty() {
+            out.push(",\"call_id\":")
+            out.push(std.json.encode(spec.call_id))
+        }
+        if !spec.name.is_empty() {
+            out.push(",\"name\":")
+            out.push(std.json.encode(spec.name))
+        }
+        out.push(",\"arguments\":")
+        out.push(std.json.encode(if spec.final_payload.is_empty() { "{}" } else { spec.final_payload }))
+    } else if spec.item_type == "reasoning" {
+        out.push(",\"summary\":[{\"type\":\"summary_text\",\"text\":")
+        out.push(std.json.encode(spec.final_payload))
+        out.push("}]")
+    } else if spec.item_type == "message" {
+        out.push(",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":")
+        out.push(std.json.encode(spec.final_payload))
+        out.push("}]")
+    } else if !spec.final_payload.is_empty() {
+        out.push(",\"text\":")
+        out.push(std.json.encode(spec.final_payload))
+    }
+    out.push("}")
+    out
+}
+
+priv fn format_responses_output_array(items: [str]) -> str {
+    let out = "["
+    let i: u64 = 0u64
+    while i < items.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(items[i])
+        i += 1u64
+    }
+    out.push("]")
+    out
+}
+
+priv fn format_responses_usage_json(usage: OpenAiUsage) -> str {
+    let cached: u32 = match usage.prompt_tokens_details {
+        .Some(d) => d.cached_tokens,
+        .None => 0u32,
+    }
+    let reasoning: u32 = match usage.completion_tokens_details {
+        .Some(d) => d.reasoning_tokens,
+        .None => 0u32,
+    }
+    let out = "{\"input_tokens\":${usage.prompt_tokens},\"input_tokens_details\":{\"cached_tokens\":${cached}},\"output_tokens\":${usage.completion_tokens},\"output_tokens_details\":{\"reasoning_tokens\":${reasoning}},\"total_tokens\":${usage.total_tokens}"
+    if usage.completion_tokens_details.is_some() {
+        out.push(",\"completion_tokens_details\":{\"reasoning_tokens\":${reasoning}}")
+    }
+    out.push("}")
+    out
 }
 
 priv fn responses_take_seq(mut st: ResponsesStreamState) -> u64 {
@@ -1013,6 +1079,7 @@ pub fn ResponsesStreamState.emit_function_call_args_done(
 }
 
 pub fn ResponsesStreamState.emit_output_item_done(mut st: ResponsesStreamState, spec: ResponsesItemSpec) -> str {
+    st.completed_items_json.push(format_responses_output_item_json(spec))
     let seq = responses_take_seq(mut st)
     let body = "{\"type\":\"response.output_item.done\",\"sequence_number\":${seq},\"output_index\":${spec.output_index},\"item\":{\"id\":"
     body.push(std.json.encode(spec.item_id))
@@ -1052,8 +1119,10 @@ pub fn ResponsesStreamState.emit_completed(mut st: ResponsesStreamState, usage: 
     body.push(std.json.encode(st.response_id))
     body.push(",\"object\":\"response\",\"status\":\"completed\",\"model\":")
     body.push(std.json.encode(st.model))
+    body.push(",\"output\":")
+    body.push(format_responses_output_array(st.completed_items_json))
     body.push(",\"usage\":")
-    body.push(std.json.encode(usage))
+    body.push(format_responses_usage_json(usage))
     body.push("}}")
     format_anthropic_sse_event("response.completed", body)
 }
@@ -1068,12 +1137,34 @@ pub fn ResponsesStreamState.emit_incomplete(
     body.push(std.json.encode(st.response_id))
     body.push(",\"object\":\"response\",\"status\":\"incomplete\",\"model\":")
     body.push(std.json.encode(st.model))
+    body.push(",\"output\":")
+    body.push(format_responses_output_array(st.completed_items_json))
     body.push(",\"incomplete_details\":")
     body.push(std.json.encode(details))
     body.push(",\"usage\":")
-    body.push(std.json.encode(usage))
+    body.push(format_responses_usage_json(usage))
     body.push("}}")
     format_anthropic_sse_event("response.incomplete", body)
+}
+
+pub fn ResponsesStreamState.emit_failed(
+    mut st: ResponsesStreamState,
+    code: str,
+    message: str,
+) -> str {
+    let seq = responses_take_seq(mut st)
+    let body = "{\"type\":\"response.failed\",\"sequence_number\":${seq},\"response\":{\"id\":"
+    body.push(std.json.encode(st.response_id))
+    body.push(",\"object\":\"response\",\"status\":\"failed\",\"model\":")
+    body.push(std.json.encode(st.model))
+    body.push(",\"output\":")
+    body.push(format_responses_output_array(st.completed_items_json))
+    body.push(",\"error\":{\"code\":")
+    body.push(std.json.encode(code))
+    body.push(",\"message\":")
+    body.push(std.json.encode(message))
+    body.push("}}}")
+    format_anthropic_sse_event("response.failed", body)
 }
 
 // ============================================================================
