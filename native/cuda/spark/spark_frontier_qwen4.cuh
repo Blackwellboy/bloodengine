@@ -1673,7 +1673,9 @@ struct Qwen4Runtime {
         g.sig_cert_head     = 0u;
     }
 
-    void destroy_q4_graphs() {
+    uint32_t graph_scratch_rows = 16u; // preallocated for both graph families
+
+    void invalidate_q4_graph_slots() {
         for (uint32_t m = 0u; m < 17u; ++m)
             for (uint32_t lg = 0u; lg < 2u; ++lg)
                 for (uint32_t sp = 0u; sp < 2u; ++sp)
@@ -1682,6 +1684,11 @@ struct Qwen4Runtime {
         for (uint32_t sp = 0u; sp < 2u; ++sp)
             for (uint32_t ch = 0u; ch < 2u; ++ch)
                 destroy_q4_graph_slot(mtp_graphs[sp][ch]);
+    }
+
+    void destroy_q4_graphs() {
+        invalidate_q4_graph_slots();
+        graph_scratch_rows = 16u;
         if (d_graph_pos)     { cudaFree(d_graph_pos);         d_graph_pos     = nullptr; }
         if (h_graph_pos_pin) { cudaFreeHost(h_graph_pos_pin); h_graph_pos_pin = nullptr; }
         q4_graph_eligible      = false;
@@ -4897,6 +4904,17 @@ struct Qwen4Runtime {
     {
         using namespace bloodengine::spark::qwen4;
         if (!loaded || !e || M == 0u) return false;
+        // The trunk and MTP graphs both capture scratch addresses. MoE buffers
+        // can grow even within the same rounded-up trunk allocation.
+        if (q4_graph_prealloc_done && M > graph_scratch_rows) {
+            invalidate_q4_graph_slots();
+            if (e->graph_ready) { // The engine's own one-word recording, used with the word table in GPU memory.
+                cudaGraphExecDestroy(e->decode_exec);
+                cudaGraphDestroy(e->decode_graph);
+                e->graph_ready = false;
+            }
+            graph_scratch_rows = M;
+        }
         if (!ensure_scratch(M)) return false;
 
         /* Fast Internal CUDA Graph Path for M=1..16 (AR Decode & SpecDec Verify — works for BOTH SSD & VRAM PLE!) */
