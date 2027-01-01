@@ -28,7 +28,7 @@ def slice_frontier_methods():
     # Also slice the post-sync readback tails of Hy4.1 dfly_propose (monolithic), Ling 3.3 dspark_propose_block,
     # DS4.1 dspark_propose, and Kimi K3.1 dflash_propose_pass so their internal check_roce_synced calls are tested too!
     hy = (spark / "spark_frontier_hy41.cuh").read_text()
-    hy_tail_start = hy.index("            cudaMemcpyAsync(dfly.h_draft_out_pin, dfly.d_draft_out")
+    hy_tail_start = hy.index("            const size_t d2h_bytes =")
     hy_tail_end = hy.index("            return !out_draft.empty();", hy_tail_start) + len("            return !out_draft.empty();")
     hy_tail = hy[hy_tail_start:hy_tail_end]
 
@@ -185,8 +185,8 @@ struct Qwen4Runtime {
 struct Hy41Runtime {
     struct {
         int32_t h_draft_out_pin[8]{5, 6, 7, 8, 9, 10, 11, 12};
-        int32_t d_draft_out[8]{5, 6, 7, 8, 9, 10, 11, 12};
         float h_conf_pin[8]{1, 1, 1, 1, 1, 1, 1, 1};
+        int32_t d_draft_out[8]{5, 6, 7, 8, 9, 10, 11, 12};
         float d_conf_p[8]{1, 1, 1, 1, 1, 1, 1, 1};
         float conf_thresh = 0.0f;
         float cum_stop = 0.0f;
