@@ -3,7 +3,8 @@
  * for Engine 2: NVIDIA DGX Spark GB10 (`sm_121a`/`sm_121f`).
  *
  * Exports the canonical `be_engine_v2_*` symbols backed by `spark_engine.h`
- * (`be_engine_load`, `be_engine_forward_logits`, `be_engine_reset_state`,
+ * (`be_engine_load`, `be_engine_prefill_greedy`, `be_engine_decode_step_greedy`,
+ *  `be_engine_forward_logits`, `be_engine_reset_state`,
  *  `be_engine_save_kv_ssd`, `be_engine_load_kv_ssd`, `be_engine_free`).
  *
  * Copyright (c) 2026 Jinho Jang (jjang-ai)
@@ -49,8 +50,8 @@ constexpr uint32_t kSparkOverlapSlots = 3u;
 constexpr uint32_t kSparkDmaSlots = 64u;
 constexpr uint32_t kSparkMaxBatchV2 = 64u;
 constexpr uint32_t kSparkEngineMaxBatch = 16u;
-constexpr uint32_t kSparkMinPrefillChunk = 256u;
-constexpr uint32_t kSparkDefaultPrefillChunk = 2048u;
+constexpr uint32_t kSparkBurstBufCap = 32u;
+constexpr uint32_t kSparkMaxSpecBurst = 16u;
 constexpr uint32_t kSparkKnownStepFlags =
     BE_STEP_FLAG_OVERLAP_RING | BE_STEP_FLAG_ENABLE_NAX |
     BE_STEP_FLAG_CAPTURE_GRAPH | BE_STEP_FLAG_RETURN_LOGPROBS;
@@ -69,9 +70,51 @@ struct DmaFlightSlot {
 };
 
 struct SessionRecord {
-    uint32_t token_pos = 0u;
-    int32_t last_token = -1;
+    uint32_t emitted_pos = 0u;
+    uint32_t kv_pos = 0u;
+    int32_t  last_token = -1;
+    int32_t  burst_buf[kSparkBurstBufCap]{};
+    uint32_t burst_head = 0u;
+    uint32_t burst_tail = 0u;
+    uint32_t burst_base_pos = 0u;
+    uint32_t burst_accepted_count = 0u;
+    uint32_t burst_drafted_total = 0u;
+    uint64_t spec_drafted = 0ULL;
+    uint64_t spec_accepted = 0ULL;
+    bool     greedy_session_ready = false;
+    bool     append_blocked = false;
+
+    void clear_burst() noexcept {
+        burst_head = 0u;
+        burst_tail = 0u;
+        burst_base_pos = emitted_pos;
+        burst_accepted_count = 0u;
+        burst_drafted_total = 0u;
+    }
+
+    uint32_t burst_available() const noexcept {
+        return (burst_tail > burst_head) ? (burst_tail - burst_head) : 0u;
+    }
 };
+
+static bool is_recurrent_arch_name(const char *arch) noexcept {
+    if (!arch || arch[0] == '\0') return false;
+    char lower[64]{};
+    size_t n = 0u;
+    for (; n + 1u < sizeof(lower) && arch[n] != '\0'; ++n) {
+        const unsigned char c = static_cast<unsigned char>(arch[n]);
+        lower[n] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : static_cast<char>(c);
+    }
+    lower[n] = '\0';
+    static constexpr const char *kRecurrentTags[] = {
+        "lfm2", "qwen3_5", "qwen35", "qwen4", "mamba", "falcon_h1",
+        "bailing", "ling33", "kimi", "hybrid", "gdn", "shortconv", "rwkv"
+    };
+    for (const char *tag : kRecurrentTags) {
+        if (std::strstr(lower, tag) != nullptr) return true;
+    }
+    return false;
+}
 
 static const char *ptr_to_cstr(uint64_t raw_ptr) noexcept {
     if (raw_ptr == 0ULL) return nullptr;
@@ -262,18 +305,6 @@ static bool parse_env_u32(const char *name, uint32_t *out_val) noexcept {
     return true;
 }
 
-static uint32_t resolve_prefill_chunk_cap(uint32_t max_seq_len) noexcept {
-    uint32_t cap = kSparkDefaultPrefillChunk;
-    if (const char *env = std::getenv("BE_PREFILL_CHUNK")) {
-        const long v = std::strtol(env, nullptr, 10);
-        if (v >= static_cast<long>(kSparkMinPrefillChunk) && v <= 16384L) {
-            cap = static_cast<uint32_t>((v + 15L) & ~15L);
-        }
-    }
-    const uint32_t seq_floor = std::max<uint32_t>(max_seq_len, kSparkMinPrefillChunk);
-    return std::min<uint32_t>(cap, seq_floor);
-}
-
 } /* namespace */
 
 struct be_engine_v2_s {
@@ -294,7 +325,8 @@ struct be_engine_v2_s {
     uint32_t dcp_size = 1u;
     uint32_t roce_port = 29520u;
     uint32_t max_seq_len = 2048u;
-    uint32_t prefill_chunk_cap = kSparkDefaultPrefillChunk;
+    bool spec_enabled = true;
+    bool is_recurrent_arch = false;
 
     std::vector<float> logits_scratch;
 
@@ -303,6 +335,9 @@ struct be_engine_v2_s {
     bool restored_prefix_pending = false;
     int32_t last_emitted_token = -1;
     std::unordered_map<uint64_t, SessionRecord> sessions;
+
+    uint64_t total_spec_drafted = 0ULL;
+    uint64_t total_spec_accepted = 0ULL;
 
     std::array<RingFlightSlot, kSparkOverlapSlots> ring{};
     be_flight_ticket_v2_t next_step_ticket = 1ULL;
@@ -479,7 +514,8 @@ int32_t be_engine_v2_create_configured(
     }
 
     st->max_seq_len = opts.max_seq_len;
-    st->prefill_chunk_cap = resolve_prefill_chunk_cap(opts.max_seq_len);
+    st->spec_enabled = (cfg->spec_mode != BE_SPEC_MODE_OFF);
+    st->is_recurrent_arch = is_recurrent_arch_name(st->info.arch_name);
 
     if (st->info.vocab_size > 0u) {
         try {
@@ -756,40 +792,39 @@ int32_t be_engine_v2_prefill_ids(
         }
     }
 
-    uint32_t consumed = 0u;
+    SessionRecord &rec = engine->sessions[session_id];
+    rec = SessionRecord{};
+
     const uint32_t to_run = prompt_len - input_off;
-    while (consumed < to_run) {
-        uint32_t chunk = std::min<uint32_t>(to_run - consumed, engine->prefill_chunk_cap);
-        int32_t rc = be_engine_forward_logits(
-            engine->eng,
-            prompt_ids + input_off + consumed,
-            chunk,
-            kv_start_pos + consumed,
-            engine->logits_scratch.data());
-        if (rc == BE_ERR_INVALID_ARG && chunk > kSparkMinPrefillChunk) {
-            engine->prefill_chunk_cap = kSparkMinPrefillChunk;
-            chunk = std::min<uint32_t>(to_run - consumed, engine->prefill_chunk_cap);
-            rc = be_engine_forward_logits(
-                engine->eng,
-                prompt_ids + input_off + consumed,
-                chunk,
-                kv_start_pos + consumed,
-                engine->logits_scratch.data());
-        }
-        if (rc != BE_OK) {
-            if (out_stats) out_stats->status_code = rc;
-            return rc;
-        }
-        consumed += chunk;
+    const uint32_t enable_spec = engine->spec_enabled ? 1u : 0u;
+    int32_t first_tok = -1;
+    double prefill_ms = 0.0;
+    const int32_t rc = be_engine_prefill_greedy(
+        engine->eng,
+        prompt_ids + input_off,
+        to_run,
+        kv_start_pos,
+        enable_spec,
+        &first_tok,
+        &prefill_ms);
+    if (rc != BE_OK) {
+        if (out_stats) out_stats->status_code = rc;
+        return rc;
     }
 
-    const int32_t first_tok = argmax_logits(engine->logits_scratch.data(), engine->info.vocab_size);
     *out_first_token = first_tok;
+
+    rec.emitted_pos = final_ctx_pos;
+    rec.kv_pos = final_ctx_pos;
+    rec.last_token = first_tok;
+    rec.clear_burst();
+    rec.burst_base_pos = final_ctx_pos;
+    rec.greedy_session_ready = engine->spec_enabled;
+    rec.append_blocked = false;
 
     engine->active_session_id = session_id;
     engine->active_session_pos = final_ctx_pos;
     engine->last_emitted_token = first_tok;
-    engine->sessions[session_id] = SessionRecord{ final_ctx_pos, first_tok };
 
     const auto t1 = std::chrono::steady_clock::now();
     if (out_stats) {
@@ -836,43 +871,162 @@ int32_t be_engine_v2_decode_next(
         if (out_stats) out_stats->status_code = BE_ERR_UNAVAILABLE;
         return BE_ERR_UNAVAILABLE;
     }
+    auto sit = engine->sessions.find(session_id);
     if (static_cast<uint32_t>(last_token) >= engine->info.vocab_size ||
         engine->active_session_id != session_id ||
-        engine->active_session_pos >= engine->max_seq_len) {
+        sit == engine->sessions.end() ||
+        sit->second.append_blocked ||
+        sit->second.emitted_pos >= engine->max_seq_len) {
         if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
         return BE_ERR_INVALID_ARG;
     }
 
+    SessionRecord &rec = sit->second;
     const auto t0 = std::chrono::steady_clock::now();
-    const int32_t rc = be_engine_forward_logits(
-        engine->eng,
-        &last_token,
-        1u,
-        engine->active_session_pos,
-        engine->logits_scratch.data());
-    if (rc != BE_OK) {
-        if (out_stats) out_stats->status_code = rc;
-        return rc;
+    const bool is_greedy = (temperature <= 1.0e-7f) || (top_k == 1u);
+
+    uint32_t emitted_count = 0u;
+    uint32_t spec_acc_out = 0u;
+
+    if (is_greedy) {
+        /* 1. Fast FIFO burst-buffer pop (0 GPU calls) when lookahead tokens are already verified. */
+        if (rec.burst_available() > 0u && last_token == rec.last_token) {
+            const uint32_t avail = rec.burst_available();
+            const uint32_t emit_n = std::min<uint32_t>(max_out_tokens, avail);
+            for (uint32_t i = 0u; i < emit_n; ++i) {
+                out_tokens[i] = rec.burst_buf[rec.burst_head + i];
+            }
+            if (rec.burst_head < rec.burst_accepted_count) {
+                spec_acc_out = std::min<uint32_t>(emit_n, rec.burst_accepted_count - rec.burst_head);
+            }
+            rec.burst_head += emit_n;
+            rec.emitted_pos += emit_n;
+            rec.last_token = out_tokens[emit_n - 1u];
+            if (rec.burst_head == rec.burst_tail) {
+                rec.clear_burst();
+            }
+            emitted_count = emit_n;
+            engine->active_session_pos = rec.emitted_pos;
+            engine->last_emitted_token = rec.last_token;
+        } else {
+            /* Mismatched last_token while unconsumed burst exists: resync or block recurrent rewind. */
+            if (rec.kv_pos > rec.emitted_pos) {
+                if (engine->is_recurrent_arch) {
+                    rec.append_blocked = true;
+                    rec.clear_burst();
+                    if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+                    return BE_ERR_INVALID_ARG;
+                }
+                rec.clear_burst();
+                rec.kv_pos = rec.emitted_pos;
+                rec.greedy_session_ready = false;
+            } else {
+                rec.clear_burst();
+            }
+
+            /* 2. Refill burst via native SpecDec (or CUDA-graphed M=1 AR) with 4-byte GPU argmax. */
+            const uint32_t ctx_rem = engine->max_seq_len - rec.emitted_pos;
+            const uint32_t use_spec = (engine->spec_enabled && rec.greedy_session_ready) ? 1u : 0u;
+            const uint32_t req_burst = use_spec ? std::min<uint32_t>(kSparkMaxSpecBurst, ctx_rem) : 1u;
+
+            int32_t step_toks[kSparkBurstBufCap]{};
+            uint32_t step_count = 0u;
+            uint32_t step_drafted = 0u;
+            uint32_t step_accepted = 0u;
+            const int32_t rc = be_engine_decode_step_greedy(
+                engine->eng,
+                last_token,
+                rec.kv_pos,
+                use_spec,
+                req_burst,
+                step_toks,
+                &step_count,
+                &step_drafted,
+                &step_accepted);
+            if (rc != BE_OK || step_count == 0u || step_count > kSparkBurstBufCap) {
+                const int32_t err = (rc != BE_OK) ? rc : BE_ERR_DISPATCH_FAILED;
+                if (out_stats) out_stats->status_code = err;
+                return err;
+            }
+
+            rec.burst_base_pos = rec.kv_pos;
+            for (uint32_t i = 0u; i < step_count; ++i) {
+                rec.burst_buf[i] = step_toks[i];
+            }
+            rec.burst_head = 0u;
+            rec.burst_tail = step_count;
+            rec.burst_drafted_total = step_drafted;
+            rec.burst_accepted_count = std::min<uint32_t>(step_accepted, step_count);
+            rec.kv_pos += step_count;
+            rec.spec_drafted += static_cast<uint64_t>(step_drafted);
+            rec.spec_accepted += static_cast<uint64_t>(step_accepted);
+            engine->total_spec_drafted += static_cast<uint64_t>(step_drafted);
+            engine->total_spec_accepted += static_cast<uint64_t>(step_accepted);
+
+            const uint32_t emit_n = std::min<uint32_t>(max_out_tokens, step_count);
+            for (uint32_t i = 0u; i < emit_n; ++i) {
+                out_tokens[i] = rec.burst_buf[i];
+            }
+            spec_acc_out = std::min<uint32_t>(emit_n, rec.burst_accepted_count);
+            rec.burst_head = emit_n;
+            rec.emitted_pos += emit_n;
+            rec.last_token = out_tokens[emit_n - 1u];
+            if (rec.burst_head == rec.burst_tail) {
+                rec.clear_burst();
+            }
+            emitted_count = emit_n;
+            engine->active_session_pos = rec.emitted_pos;
+            engine->last_emitted_token = rec.last_token;
+        }
+    } else {
+        /* Sampled (T > 0, top_k != 1): invalidate any unconsumed greedy lookahead and run exact logits. */
+        if (rec.kv_pos > rec.emitted_pos) {
+            if (engine->is_recurrent_arch) {
+                rec.append_blocked = true;
+                rec.clear_burst();
+                if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+                return BE_ERR_INVALID_ARG;
+            }
+            rec.kv_pos = rec.emitted_pos;
+        }
+        rec.clear_burst();
+        /* Drafter taps are not committed by be_engine_forward_logits; disable SpecDec on later greedy steps. */
+        rec.greedy_session_ready = false;
+
+        const int32_t rc = be_engine_forward_logits(
+            engine->eng,
+            &last_token,
+            1u,
+            rec.emitted_pos,
+            engine->logits_scratch.data());
+        if (rc != BE_OK) {
+            if (out_stats) out_stats->status_code = rc;
+            return rc;
+        }
+
+        const int32_t next_tok = sample_logits_cpu(
+            engine->logits_scratch.data(),
+            engine->info.vocab_size,
+            temperature,
+            eff_top_p,
+            top_k,
+            rng_seed,
+            rec.emitted_pos);
+
+        out_tokens[0] = next_tok;
+        emitted_count = 1u;
+        spec_acc_out = 0u;
+        rec.emitted_pos += 1u;
+        rec.kv_pos = rec.emitted_pos;
+        rec.last_token = next_tok;
+        engine->active_session_pos = rec.emitted_pos;
+        engine->last_emitted_token = next_tok;
     }
-
-    const int32_t next_tok = sample_logits_cpu(
-        engine->logits_scratch.data(),
-        engine->info.vocab_size,
-        temperature,
-        eff_top_p,
-        top_k,
-        rng_seed,
-        engine->active_session_pos);
-
-    out_tokens[0] = next_tok;
-    engine->active_session_pos += 1u;
-    engine->last_emitted_token = next_tok;
-    engine->sessions[session_id] = SessionRecord{ engine->active_session_pos, next_tok };
 
     const auto t1 = std::chrono::steady_clock::now();
     if (out_stats) {
-        out_stats->emitted_count = 1u;
-        out_stats->specdec_accepted = 0u;
+        out_stats->emitted_count = emitted_count;
+        out_stats->specdec_accepted = spec_acc_out;
         out_stats->prefix_hit_tokens = 0u;
         out_stats->status_code = BE_OK;
         out_stats->ttft_or_step_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
@@ -880,7 +1034,7 @@ int32_t be_engine_v2_decode_next(
         out_stats->kv_bytes_resident = engine->info.kv_bytes;
         out_stats->ssd_read_bytes = engine->total_ssd_read_bytes;
         out_stats->ssd_write_bytes = engine->total_ssd_write_bytes;
-        out_stats->total_tokens_in_ctx = engine->active_session_pos;
+        out_stats->total_tokens_in_ctx = rec.emitted_pos;
     }
     return BE_OK;
 }
@@ -902,14 +1056,19 @@ int32_t be_engine_v2_save_prefix_ssd(
         if (out_stats) out_stats->status_code = BE_ERR_UNAVAILABLE;
         return BE_ERR_UNAVAILABLE;
     }
-    if (engine->active_session_id != session_id || engine->active_session_pos == 0u) {
+    auto sit = engine->sessions.find(session_id);
+    if (engine->active_session_id != session_id ||
+        sit == engine->sessions.end() ||
+        sit->second.emitted_pos == 0u) {
         if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
         return BE_ERR_INVALID_ARG;
     }
 
+    /* Always save at emitted_pos (never kv_pos), excluding any unconsumed SpecDec lookahead tokens. */
+    const uint32_t save_pos = sit->second.emitted_pos;
     const std::string path = make_prefix_ssd_path(*engine, cache_key_hex);
     double save_ms = 0.0;
-    const int32_t rc = be_engine_save_kv_ssd(engine->eng, path.c_str(), engine->active_session_pos, &save_ms);
+    const int32_t rc = be_engine_save_kv_ssd(engine->eng, path.c_str(), save_pos, &save_ms);
     if (rc != BE_OK) {
         if (out_stats) out_stats->status_code = rc;
         return rc;
@@ -928,7 +1087,7 @@ int32_t be_engine_v2_save_prefix_ssd(
         out_stats->kv_bytes_resident = engine->info.kv_bytes;
         out_stats->ssd_read_bytes = engine->total_ssd_read_bytes;
         out_stats->ssd_write_bytes = written;
-        out_stats->total_tokens_in_ctx = engine->active_session_pos;
+        out_stats->total_tokens_in_ctx = save_pos;
     }
     return BE_OK;
 }
@@ -974,7 +1133,14 @@ int32_t be_engine_v2_load_prefix_ssd(
     engine->active_session_id = session_id;
     engine->active_session_pos = restored;
     engine->restored_prefix_pending = (restored > 0u);
-    engine->sessions[session_id] = SessionRecord{ restored, -1 };
+    SessionRecord rec{};
+    rec.emitted_pos = restored;
+    rec.kv_pos = restored;
+    rec.last_token = -1;
+    rec.burst_base_pos = restored;
+    rec.greedy_session_ready = false;
+    rec.append_blocked = false;
+    engine->sessions[session_id] = rec;
     *out_restored_tokens = restored;
 
     if (out_stats) {

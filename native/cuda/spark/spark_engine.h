@@ -155,6 +155,33 @@ int32_t be_engine_selftest_codecs(void);
 /* Dual-Mode Engram Conditional Memory Benchmark (--engram-ssd O_DIRECT vs --engram-vram GPU gather) */
 int32_t be_engine_engram_bench(const char *path, uint32_t test_vram);
 
+/* Fast chunked greedy prefill: commits native drafter taps and returns GPU argmax (4 B D2H).
+ * Caller should call be_engine_reset_state before starting a fresh sequence at start_pos == 0. */
+int32_t be_engine_prefill_greedy(
+    be_engine_t *eng,
+    const int32_t *token_ids,
+    uint32_t seq_len,
+    uint32_t start_pos,
+    uint32_t enable_spec,
+    int32_t *out_first_token,
+    double *out_prefill_ms);
+
+/* Single greedy decode step starting from (cur_token, pos):
+ * - When enable_spec != 0, max_burst >= 2, pos + 2 < max_seq_len, and a native drafter
+ *   (DFlash2 / MTP / DFly2 / DSpark) is loaded: runs ONE native propose+verify+commit cycle,
+ *   emitting 1..min(max_burst, acc + 1) exact greedy tokens into out_tokens[0..*out_count-1].
+ * - Otherwise: runs ONE CUDA-graphed M=1 AR step with 4-byte GPU argmax (*out_count = 1). */
+int32_t be_engine_decode_step_greedy(
+    be_engine_t *eng,
+    int32_t cur_token,
+    uint32_t pos,
+    uint32_t enable_spec,
+    uint32_t max_burst,
+    int32_t *out_tokens,
+    uint32_t *out_count,
+    uint32_t *out_drafted,
+    uint32_t *out_accepted);
+
 #ifdef __cplusplus
 }
 #endif

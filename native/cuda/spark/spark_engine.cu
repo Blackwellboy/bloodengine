@@ -2505,6 +2505,12 @@ struct be_engine {
     cudaGraphExec_t verify_execs[17]{};
     uint64_t verify_graph_launches[17]{};
 
+    /* Persistent single-step SpecDec state (be_engine_prefill_greedy / be_engine_decode_step_greedy) */
+    uint8_t* d_step_rec_snap = nullptr;
+    size_t   step_rec_snap_bytes = 0u;
+    bool     step_rec_snap_failed = false;
+    std::vector<int32_t> step_history;
+
     /* Bounded O(1) Oldest-Cache Evicting SSD Prefix Cache (O_DIRECT + slab recycling) */
     uint64_t prefix_model = 0;
     bool has_ssd_cache = false;
@@ -7530,6 +7536,11 @@ extern "C" void be_engine_free(be_engine_t *e) {
             e->verify_graph_ready[w] = false;
         }
     }
+    if (e->d_step_rec_snap) {
+        cudaFree(e->d_step_rec_snap);
+        e->d_step_rec_snap = nullptr;
+        e->step_rec_snap_bytes = 0u;
+    }
     if (e->h_tok_pin) cudaFreeHost(e->h_tok_pin);
     if (e->h_pos_pin) cudaFreeHost(e->h_pos_pin);
     if (e->h_out_pin) cudaFreeHost(e->h_out_pin);
@@ -7567,6 +7578,8 @@ extern "C" int32_t be_engine_reset_state(be_engine_t *e) {
     if (e->ds41_rt)   e->ds41_rt->reset_state(e);
     if (e->glm54_rt)  e->glm54_rt->reset_state(e);
     if (e->kimi31_rt) e->kimi31_rt->reset_state(e);
+    e->step_rec_snap_failed = false;
+    e->step_history.clear();
     cudaStreamSynchronize(e->stream);
     return BE_OK;
 }
@@ -9323,6 +9336,715 @@ extern "C" int32_t be_engine_bench_batch(
     auto t1 = std::chrono::steady_clock::now();
     double sec = std::chrono::duration<double>(t1 - t0).count();
     if (out_agg_tok_s) *out_agg_tok_s = (sec > 0.0) ? (static_cast<double>(B * gen_steps) / sec) : 0.0;
+    return BE_OK;
+}
+
+static size_t calc_step_rec_bytes(const be_engine* e, bool* out_has_rec_layers) {
+    bool has_rec = false;
+    size_t rec_bytes = 0u;
+    for (const auto& L : e->layers) {
+        if (L.kind == LAYER_SHORTCONV && L.d_sc_state && L.sc_k > 1u) {
+            has_rec = true;
+            rec_bytes += static_cast<size_t>(e->info.hidden_size) * (L.sc_k - 1u) * 4u;
+        } else if (L.kind == LAYER_GDN && L.d_gdn_ssm_st) {
+            has_rec = true;
+            const uint32_t cdim = L.gdn_hk * L.gdn_dk * 2u + L.gdn_hv * L.gdn_dv;
+            if (L.d_gdn_conv_st && L.gdn_conv_k > 1u) {
+                rec_bytes += static_cast<size_t>(cdim) * (L.gdn_conv_k - 1u) * 4u;
+            }
+            rec_bytes += static_cast<size_t>(L.gdn_hv) * L.gdn_dk * L.gdn_dv * 4u;
+        }
+    }
+    if (out_has_rec_layers) *out_has_rec_layers = has_rec;
+    return rec_bytes;
+}
+
+static bool prepare_step_rec_snap(be_engine* e, bool* out_has_rec, bool* out_rec_spec_ok) {
+    *out_has_rec = false;
+    *out_rec_spec_ok = true;
+    bool has_rec_layers = false;
+    const size_t rec_bytes = calc_step_rec_bytes(e, &has_rec_layers);
+    if (!has_rec_layers || rec_bytes == 0u) return true;
+
+    if (!e->d_step_rec_snap && !e->step_rec_snap_failed) {
+        if (cudaMalloc(&e->d_step_rec_snap, rec_bytes) != cudaSuccess || !e->d_step_rec_snap) {
+            e->d_step_rec_snap = nullptr;
+            e->step_rec_snap_bytes = 0u;
+            e->step_rec_snap_failed = true;
+            fprintf(stderr, "Spark: warning: not enough memory for recurrent rollback snapshot; disabling speculation\n");
+        } else {
+            e->step_rec_snap_bytes = rec_bytes;
+        }
+    }
+
+    bool rec_ok = (e->d_step_rec_snap != nullptr) && (e->step_rec_snap_bytes >= rec_bytes);
+    if (e->roce && e->opts.tp_world_size > 1u) {
+        const uint64_t vote[8] = { rec_ok ? 1ULL : 0ULL };
+        int agree = 0;
+        if (be_roce_agree_ctrl_64b(e->roce, vote, &agree) != BE_OK) {
+            return false;
+        }
+        if (!agree) rec_ok = false;
+    }
+    *out_rec_spec_ok = rec_ok;
+    *out_has_rec = rec_ok;
+    return true;
+}
+
+static bool copy_step_rec_snap(be_engine* e, bool to_snap) {
+    if (!e->d_step_rec_snap) return false;
+    bool copied = true;
+    size_t off = 0u;
+    for (auto& L : e->layers) {
+        if (L.kind == LAYER_SHORTCONV && L.d_sc_state && L.sc_k > 1u) {
+            const size_t nb = static_cast<size_t>(e->info.hidden_size) * (L.sc_k - 1u) * 4u;
+            if (to_snap) copied &= (cudaMemcpyAsync(e->d_step_rec_snap + off, L.d_sc_state, nb, cudaMemcpyDeviceToDevice, e->stream) == cudaSuccess);
+            else         copied &= (cudaMemcpyAsync(L.d_sc_state, e->d_step_rec_snap + off, nb, cudaMemcpyDeviceToDevice, e->stream) == cudaSuccess);
+            off += nb;
+        } else if (L.kind == LAYER_GDN && L.d_gdn_ssm_st) {
+            const uint32_t cdim = L.gdn_hk * L.gdn_dk * 2u + L.gdn_hv * L.gdn_dv;
+            if (L.d_gdn_conv_st && L.gdn_conv_k > 1u) {
+                const size_t nb = static_cast<size_t>(cdim) * (L.gdn_conv_k - 1u) * 4u;
+                if (to_snap) copied &= (cudaMemcpyAsync(e->d_step_rec_snap + off, L.d_gdn_conv_st, nb, cudaMemcpyDeviceToDevice, e->stream) == cudaSuccess);
+                else         copied &= (cudaMemcpyAsync(L.d_gdn_conv_st, e->d_step_rec_snap + off, nb, cudaMemcpyDeviceToDevice, e->stream) == cudaSuccess);
+                off += nb;
+            }
+            const size_t sb = static_cast<size_t>(L.gdn_hv) * L.gdn_dk * L.gdn_dv * 4u;
+            if (to_snap) copied &= (cudaMemcpyAsync(e->d_step_rec_snap + off, L.d_gdn_ssm_st, sb, cudaMemcpyDeviceToDevice, e->stream) == cudaSuccess);
+            else         copied &= (cudaMemcpyAsync(L.d_gdn_ssm_st, e->d_step_rec_snap + off, sb, cudaMemcpyDeviceToDevice, e->stream) == cudaSuccess);
+            off += sb;
+        }
+    }
+    return copied;
+}
+
+extern "C" int32_t be_engine_prefill_greedy(
+    be_engine_t *e,
+    const int32_t *token_ids,
+    uint32_t seq_len,
+    uint32_t start_pos,
+    uint32_t enable_spec,
+    int32_t *out_first_token,
+    double *out_prefill_ms)
+{
+    if (out_first_token) *out_first_token = -1;
+    if (out_prefill_ms) *out_prefill_ms = 0.0;
+    if (!e || e->is_bert || !token_ids || seq_len == 0u ||
+        start_pos >= e->opts.max_seq_len || seq_len > e->opts.max_seq_len - start_pos ||
+        !out_first_token) {
+        return BE_ERR_INVALID_ARG;
+    }
+    for (uint32_t i = 0u; i < seq_len; ++i) {
+        if (token_ids[i] < 0 || static_cast<uint32_t>(token_ids[i]) >= e->info.vocab_size) {
+            return BE_ERR_INVALID_ARG;
+        }
+    }
+
+    e->roce_fault = false;
+    if (!check_roce_synced(e, "prefill_greedy_entry")) return BE_ERR_COMM_FAILED;
+    e->step_rec_snap_failed = false;
+
+    const bool use_df2 = (enable_spec != 0u) && e->df2.loaded;
+    if (use_df2) {
+        /* Re-anchor drafter ring-KV cleanly at start_pos (kv_len=0 for cold prefill or suffix after prefix restore). */
+        e->df2.reset_kv();
+        e->df2.reset_active_vocab();
+        const uint32_t df_max_k = std::min(15u, e->df2.block_size > 1u ? (e->df2.block_size - 1u) : 15u);
+        e->df2.ctrl.reset(e->opts.draft_k > 0u ? std::min(e->opts.draft_k, df_max_k) : df_max_k);
+        e->df2.note_tokens(token_ids, seq_len);
+    }
+
+    if (start_pos == 0u) {
+        e->step_history.assign(token_ids, token_ids + seq_len);
+    } else {
+        if (e->step_history.size() > start_pos) e->step_history.resize(start_pos);
+        e->step_history.insert(e->step_history.end(), token_ids, token_ids + seq_len);
+    }
+
+    e->prof_reset_phase();
+    const auto t_pf0 = std::chrono::steady_clock::now();
+    uint32_t rem = seq_len;
+    uint32_t off = 0u;
+    while (rem > 0u) {
+        const uint32_t chunk = std::min(rem, e->max_m);
+        const bool is_last = (rem == chunk);
+        const uint32_t cur_pos = start_pos + off;
+        const bool need_df_chunk = use_df2 && (off + chunk + e->df2.sliding_window > seq_len);
+        if (!put_tokens(e, token_ids + off, chunk)) return BE_ERR_DISPATCH_FAILED;
+        if (!forward_causal_internal(e, e->d_tok_in, chunk, cur_pos, nullptr, 0u, is_last, need_df_chunk, token_ids + off)) {
+            return BE_ERR_COMM_FAILED;
+        }
+        if (e->frontier_kind == 3u && e->ling33_rt && enable_spec != 0u && e->ling33_rt->has_native_spec()) {
+            e->ling33_rt->dspark_commit_taps(e, cur_pos, chunk);
+        } else if (e->frontier_kind == 5u && e->glm54_rt && enable_spec != 0u && e->glm54_rt->has_native_spec()) {
+            e->glm54_rt->commit_taps(e, cur_pos, chunk);
+        } else if (e->frontier_kind == 6u && e->kimi31_rt && enable_spec != 0u && e->kimi31_rt->has_native_spec()) {
+            e->kimi31_rt->dflash_commit_taps(e, cur_pos, chunk);
+        }
+        if (need_df_chunk) {
+            df2_commit_taps(e, chunk);
+            if (e->roce_fault) return BE_ERR_COMM_FAILED;
+        } else if (use_df2) {
+            e->df2.kv_len += chunk;
+        }
+        off += chunk;
+        rem -= chunk;
+    }
+
+    int32_t first_tok = 0;
+    if (!get_tokens(e, &first_tok, 1u)) return BE_ERR_DISPATCH_FAILED;
+    e->prof_flush_synced();
+    if (!check_roce_synced(e, "prefill_greedy_sync")) return BE_ERR_COMM_FAILED;
+    if (use_df2) e->df2.note_token(first_tok);
+    e->step_history.push_back(first_tok);
+
+    *out_first_token = first_tok;
+    if (out_prefill_ms) {
+        *out_prefill_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pf0).count();
+    }
+    return BE_OK;
+}
+
+extern "C" int32_t be_engine_decode_step_greedy(
+    be_engine_t *e,
+    int32_t cur_token,
+    uint32_t pos,
+    uint32_t enable_spec,
+    uint32_t max_burst,
+    int32_t *out_tokens,
+    uint32_t *out_count,
+    uint32_t *out_drafted,
+    uint32_t *out_accepted)
+{
+    if (out_count) *out_count = 0u;
+    if (out_drafted) *out_drafted = 0u;
+    if (out_accepted) *out_accepted = 0u;
+    if (!e || e->is_bert || !out_tokens || !out_count || max_burst == 0u ||
+        cur_token < 0 || static_cast<uint32_t>(cur_token) >= e->info.vocab_size ||
+        pos >= e->opts.max_seq_len) {
+        return BE_ERR_INVALID_ARG;
+    }
+
+    e->roce_fault = false;
+    if (!check_roce_synced(e, "decode_step_greedy_entry")) return BE_ERR_COMM_FAILED;
+
+    const uint32_t max_b = std::min<uint32_t>(max_burst, 16u);
+    const bool spec_room = (enable_spec != 0u) && (max_b >= 2u) && (pos + 2u < e->opts.max_seq_len);
+    const uint32_t ctx_rem = (e->opts.max_seq_len > pos + 1u) ? (e->opts.max_seq_len - 1u - pos) : 0u;
+    const uint32_t budget = std::min<uint32_t>(max_b, ctx_rem);
+
+    /* 1. Native 5-Layer DFlash2 Block-Diffusion + Prompt-Lookup Hybrid SpecDec */
+    if (enable_spec != 0u && e->df2.loaded) {
+        bool has_rec = false;
+        bool rec_spec_ok = true;
+        if (!prepare_step_rec_snap(e, &has_rec, &rec_spec_ok)) return BE_ERR_COMM_FAILED;
+
+        if (rec_spec_ok) {
+            uint32_t K = 0u;
+            if (spec_room && budget >= 2u) {
+                K = e->df2.ctrl.choose_depth(budget, e->opts.draft_k);
+                if (K >= budget) K = budget - 1u;
+                if (e->roce && e->opts.tp_world_size > 1u && e->opts.draft_k == 0u) {
+                    uint32_t ctrl_k[16]{};
+                    ctrl_k[0] = K;
+                    check_roce_rc(e, be_roce_bcast_ctrl_64b(e->roce, ctrl_k), "df2_step_k_sync");
+                    if (e->roce_fault) return BE_ERR_COMM_FAILED;
+                    K = ctrl_k[0];
+                    if (K >= budget) K = budget - 1u;
+                }
+            }
+
+            bool used_lookup = false;
+            double draft_ms = 0.0;
+            std::vector<int32_t> draft;
+            e->graph_record_ms = 0.0;
+
+            if (K > 0u && e->opts.draft_k == 0u && budget > 1u && !e->step_history.empty()) {
+                const uint32_t lk_cap = std::min<uint32_t>(15u, budget - 1u);
+                const uint32_t lk = e->df2.ctrl.try_prompt_lookup(e->step_history, lk_cap, draft);
+                if (lk >= 4u) {
+                    K = lk;
+                    used_lookup = true;
+                }
+            }
+            if (K > 0u && !used_lookup) {
+                const auto td0 = std::chrono::steady_clock::now();
+                e->prof_mark(be_engine::PB_DRAFT);
+                df2_propose(e, cur_token, K, draft);
+                e->prof_mark(be_engine::PB_NONE);
+                if (e->roce_fault) return BE_ERR_COMM_FAILED;
+                draft_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
+                draft_ms -= e->graph_record_ms;
+                K = static_cast<uint32_t>(draft.size());
+                if (K >= budget) {
+                    K = (budget > 1u) ? (budget - 1u) : 0u;
+                    draft.resize(K);
+                }
+            }
+
+            if (K > 0u) {
+                const auto tv0 = std::chrono::steady_clock::now();
+                const double draft_record_ms = e->graph_record_ms;
+                const uint32_t W = K + 1u;
+                e->h_tok_pin[0] = cur_token;
+                for (uint32_t j = 0u; j < K; ++j) e->h_tok_pin[j + 1u] = draft[j];
+                e->h_pos_pin[0] = static_cast<int32_t>(pos);
+
+                if (has_rec && !copy_step_rec_snap(e, true)) return BE_ERR_DISPATCH_FAILED;
+
+                const bool can_vgraph = (e->opts.use_cuda_graph != 0u) && !e->prof_enabled &&
+                                        (e->info.num_experts == 0u) && (W >= 2u && W <= 16u);
+                if (can_vgraph && !e->verify_graph_ready[W]) {
+                    (void)e->df2.ensure_taps(W);
+                    if (!put_position(e, e->h_pos_pin) || !put_tokens(e, e->h_tok_pin, W) ||
+                        cudaStreamSynchronize(e->stream) != cudaSuccess) {
+                        return BE_ERR_DISPATCH_FAILED;
+                    }
+                    const auto tg0 = std::chrono::steady_clock::now();
+                    const uint64_t l0 = e->cur_launches;
+                    if (cudaStreamBeginCapture(e->stream, cudaStreamCaptureModeGlobal) == cudaSuccess) {
+                        if (!forward_causal_internal(e, e->d_tok_in, W, 0u, e->d_pos_dev, 0u, false, true)) {
+                            cudaGraph_t bad_g = nullptr;
+                            cudaStreamEndCapture(e->stream, &bad_g);
+                            if (bad_g) cudaGraphDestroy(bad_g);
+                            return BE_ERR_COMM_FAILED;
+                        }
+                        const uint32_t nloops = std::max(e->num_loops, 1u);
+                        const float* head_in = e->d_x;
+                        if (nloops == 1u || e->skip_loop_final_norm) {
+                            k_eng_rmsnorm_rows<<<W, 256, 0, e->stream>>>(
+                                e->d_x, e->d_final_norm, e->d_norm, W, e->info.hidden_size, e->rms_eps, e->rmsnorm_unit_offset ? 1u : 0u);
+                            e->cur_launches++;
+                            head_in = e->d_norm;
+                        }
+                        run_lm_head_argmax(e, head_in, W);
+                        if (e->roce_fault) {
+                            cudaGraph_t bad_g = nullptr;
+                            cudaStreamEndCapture(e->stream, &bad_g);
+                            if (bad_g) cudaGraphDestroy(bad_g);
+                            return BE_ERR_COMM_FAILED;
+                        }
+                        if (cudaStreamEndCapture(e->stream, &e->verify_graphs[W]) == cudaSuccess &&
+                            cudaGraphInstantiate(&e->verify_execs[W], e->verify_graphs[W], nullptr, nullptr, 0) == cudaSuccess) {
+                            e->verify_graph_launches[W] = e->cur_launches - l0;
+                            e->verify_graph_ready[W] = true;
+                        }
+                    }
+                    e->cur_launches = l0;
+                    e->graph_record_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tg0).count();
+                }
+
+                if (can_vgraph && e->verify_graph_ready[W]) {
+                    if (!put_position(e, e->h_pos_pin) ||
+                        !put_tokens(e, e->h_tok_pin, W) ||
+                        cudaGraphLaunch(e->verify_execs[W], e->stream) != cudaSuccess) {
+                        return BE_ERR_DISPATCH_FAILED;
+                    }
+                    e->cur_launches += e->verify_graph_launches[W];
+                } else {
+                    if (!put_tokens(e, e->h_tok_pin, W)) return BE_ERR_DISPATCH_FAILED;
+                    e->prof_in_verify = true;
+                    if (!forward_causal_internal(e, e->d_tok_in, W, pos, nullptr, 0u, false, true)) {
+                        e->prof_in_verify = false;
+                        return BE_ERR_COMM_FAILED;
+                    }
+                    e->prof_mark(be_engine::PB_VERIFY);
+                    const uint32_t nloops = std::max(e->num_loops, 1u);
+                    const float* head_in = e->d_x;
+                    if (nloops == 1u || e->skip_loop_final_norm) {
+                        k_eng_rmsnorm_rows<<<W, 256, 0, e->stream>>>(
+                            e->d_x, e->d_final_norm, e->d_norm, W, e->info.hidden_size, e->rms_eps, e->rmsnorm_unit_offset ? 1u : 0u);
+                        e->cur_launches++;
+                        head_in = e->d_norm;
+                    }
+                    run_lm_head_argmax(e, head_in, W);
+                    e->prof_mark(be_engine::PB_NONE);
+                    e->prof_in_verify = false;
+                    if (e->roce_fault) return BE_ERR_COMM_FAILED;
+                }
+
+                if (!get_tokens(e, e->h_out_pin, W)) return BE_ERR_DISPATCH_FAILED;
+                e->prof_flush_synced();
+                if (!check_roce_synced(e, "decode_step_verify_sync")) return BE_ERR_COMM_FAILED;
+
+                const int32_t* preds = e->h_out_pin;
+                const double verify_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count()
+                                       - (e->graph_record_ms - draft_record_ms);
+                uint32_t accepted = 0u;
+                uint32_t n_emit = 0u;
+                for (uint32_t j = 0u; j <= K; ++j) {
+                    const int32_t pred = preds[j];
+                    if (j < K && pred == draft[j]) {
+                        ++accepted;
+                        e->df2.note_token(pred);
+                        out_tokens[n_emit++] = pred;
+                        e->step_history.push_back(pred);
+                    } else {
+                        e->df2.note_token(pred);
+                        out_tokens[n_emit++] = pred;
+                        e->step_history.push_back(pred);
+                        break;
+                    }
+                }
+                if (accepted < K && has_rec) {
+                    if (!copy_step_rec_snap(e, false) || !put_tokens(e, e->h_tok_pin, accepted + 1u)) {
+                        return BE_ERR_DISPATCH_FAILED;
+                    }
+                    if (!forward_causal_internal(e, e->d_tok_in, accepted + 1u, pos, nullptr, 0u, false, true)) {
+                        return BE_ERR_COMM_FAILED;
+                    }
+                }
+                df2_commit_taps(e, accepted + 1u);
+                if (e->roce_fault) return BE_ERR_COMM_FAILED;
+                e->df2.ctrl.observe_spec(K, accepted, draft_ms, verify_ms, used_lookup);
+
+                *out_count = n_emit;
+                if (out_drafted) *out_drafted = K;
+                if (out_accepted) *out_accepted = accepted;
+                return BE_OK;
+            }
+
+            /* Parked / 1-token DFlash2 AR step: still commit 1 tap so ring-KV stays synchronized. */
+            const auto ta0 = std::chrono::steady_clock::now();
+            if (!put_tokens(e, &cur_token, 1u)) return BE_ERR_DISPATCH_FAILED;
+            if (!forward_causal_internal(e, e->d_tok_in, 1u, pos, nullptr, 0u, true, true, &cur_token)) {
+                return BE_ERR_COMM_FAILED;
+            }
+            df2_commit_taps(e, 1u);
+            if (e->roce_fault) return BE_ERR_COMM_FAILED;
+            int32_t next_tok = 0;
+            if (!get_tokens(e, &next_tok, 1u)) return BE_ERR_DISPATCH_FAILED;
+            e->prof_flush_synced();
+            if (!check_roce_synced(e, "decode_step_df2_ar_sync")) return BE_ERR_COMM_FAILED;
+            const double ar_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ta0).count();
+            e->df2.ctrl.observe_ar(ar_ms);
+            e->df2.note_token(next_tok);
+            e->step_history.push_back(next_tok);
+            out_tokens[0] = next_tok;
+            *out_count = 1u;
+            return BE_OK;
+        }
+        /* Recurrent snapshot OOM: fall through cleanly to CUDA-graphed M=1 AR below. */
+    }
+
+    /* 2. Frontier 6-Family Native SpecDec (Qwen4 MTP, Hy4.1 DFly2.1, Ling-3.3 DSpark, DS4.1 DSpark, GLM-5.4 DFlash2, Kimi-K3.1 DFlash2) */
+    if (enable_spec != 0u && e->frontier_kind != 0u) {
+        if (e->frontier_kind == 1u && e->qwen4_rt && e->qwen4_rt->has_native_spec() && spec_room) {
+            int32_t emitted[2] = { 0, 0 };
+            uint32_t n_emit = 0u;
+            bool accepted = false;
+            if (!e->qwen4_rt->generate_mtp_spec(e, cur_token, pos, emitted, n_emit, accepted)) {
+                return BE_ERR_COMM_FAILED;
+            }
+            if (n_emit > max_b) n_emit = max_b;
+            if (n_emit > 0u) {
+                for (uint32_t k = 0u; k < n_emit; ++k) {
+                    out_tokens[k] = emitted[k];
+                    e->step_history.push_back(emitted[k]);
+                }
+                *out_count = n_emit;
+                if (out_drafted) *out_drafted = 1u;
+                if (out_accepted) *out_accepted = accepted ? 1u : 0u;
+                return BE_OK;
+            }
+        } else if (e->frontier_kind == 2u && e->hy41_rt && e->hy41_rt->has_native_spec()) {
+            std::vector<int32_t> draft, verify_in;
+            const uint32_t max_k = (e->opts.draft_k > 0u) ? std::min<uint32_t>(e->opts.draft_k, 7u) : 5u;
+            const uint32_t K = (spec_room && budget > 1u) ? std::min(max_k, budget - 1u) : 0u;
+            if (K > 0u && e->hy41_rt->dfly_propose(e, cur_token, pos, K, draft) && !draft.empty()) {
+                const uint32_t kd = std::min<uint32_t>(static_cast<uint32_t>(draft.size()), budget - 1u);
+                const uint32_t W = kd + 1u;
+                verify_in.reserve(W);
+                verify_in.push_back(cur_token);
+                for (uint32_t j = 0u; j < kd; ++j) verify_in.push_back(draft[j]);
+                if (!put_tokens(e, verify_in.data(), W)) return BE_ERR_DISPATCH_FAILED;
+                if (!e->hy41_rt->forward_rows(e, e->d_tok_in, verify_in.data(), W, pos, nullptr, false)) {
+                    return BE_ERR_COMM_FAILED;
+                }
+                run_lm_head_argmax(e, e->d_x, W);
+                if (e->roce_fault) return BE_ERR_COMM_FAILED;
+                int32_t preds[17]{};
+                if (!get_tokens(e, preds, W)) return BE_ERR_DISPATCH_FAILED;
+                uint32_t acc = 0u;
+                uint32_t n_emit = 0u;
+                for (uint32_t j = 0u; j <= kd; ++j) {
+                    const int32_t p = preds[j];
+                    if (j < kd && p == draft[j]) {
+                        ++acc;
+                        out_tokens[n_emit++] = p;
+                        e->step_history.push_back(p);
+                    } else {
+                        out_tokens[n_emit++] = p;
+                        e->step_history.push_back(p);
+                        break;
+                    }
+                }
+                *out_count = n_emit;
+                if (out_drafted) *out_drafted = kd;
+                if (out_accepted) *out_accepted = acc;
+                return BE_OK;
+            }
+            if (!put_tokens(e, &cur_token, 1u)) return BE_ERR_DISPATCH_FAILED;
+            if (!e->hy41_rt->forward_rows(e, e->d_tok_in, &cur_token, 1u, pos, nullptr, true)) return BE_ERR_COMM_FAILED;
+            int32_t next_tok = 0;
+            if (!get_tokens(e, &next_tok, 1u)) return BE_ERR_DISPATCH_FAILED;
+            e->step_history.push_back(next_tok);
+            out_tokens[0] = next_tok;
+            *out_count = 1u;
+            return BE_OK;
+        } else if (e->frontier_kind == 3u && e->ling33_rt && e->ling33_rt->has_native_spec()) {
+            std::vector<int32_t> draft, verify_in;
+            uint32_t K = (spec_room && budget > 1u) ? e->ling33_rt->choose_spec_depth(budget, e->opts.draft_k) : 0u;
+            if (K >= budget) K = (budget > 1u) ? (budget - 1u) : 0u;
+            if (spec_room && e->roce && e->opts.tp_world_size > 1u && e->opts.draft_k == 0u) {
+                uint32_t ctrl_k[16]{};
+                ctrl_k[0] = K;
+                check_roce_rc(e, be_roce_bcast_ctrl_64b(e->roce, ctrl_k), "l33_step_k_sync");
+                if (e->roce_fault) return BE_ERR_COMM_FAILED;
+                K = ctrl_k[0];
+                if (K >= budget) K = (budget > 1u) ? (budget - 1u) : 0u;
+            }
+            if (K > 0u && e->ling33_rt->dspark_propose(e, cur_token, pos, K, draft) && !draft.empty()) {
+                const uint32_t kd = std::min<uint32_t>(static_cast<uint32_t>(draft.size()), budget - 1u);
+                const uint32_t W = kd + 1u;
+                verify_in.reserve(W);
+                verify_in.push_back(cur_token);
+                for (uint32_t j = 0u; j < kd; ++j) verify_in.push_back(draft[j]);
+                e->ling33_rt->save_recurrent_state(e, W);
+                if (!put_tokens(e, verify_in.data(), W)) return BE_ERR_DISPATCH_FAILED;
+                if (!e->ling33_rt->forward_rows(e, e->d_tok_in, verify_in.data(), W, pos, nullptr, false, /*all_rows_argmax=*/true)) {
+                    return BE_ERR_COMM_FAILED;
+                }
+                if (e->roce_fault) return BE_ERR_COMM_FAILED;
+                int32_t preds[17]{};
+                if (!get_tokens(e, preds, W)) return BE_ERR_DISPATCH_FAILED;
+                uint32_t acc = 0u;
+                uint32_t n_emit = 0u;
+                for (uint32_t j = 0u; j <= kd; ++j) {
+                    const int32_t p = preds[j];
+                    if (j < kd && p == draft[j]) {
+                        ++acc;
+                        out_tokens[n_emit++] = p;
+                        e->step_history.push_back(p);
+                    } else {
+                        out_tokens[n_emit++] = p;
+                        e->step_history.push_back(p);
+                        break;
+                    }
+                }
+                if (acc < kd) {
+                    e->ling33_rt->restore_recurrent_state(e);
+                    if (!put_tokens(e, verify_in.data(), acc + 1u)) return BE_ERR_DISPATCH_FAILED;
+                    if (!e->ling33_rt->forward_rows(e, e->d_tok_in, verify_in.data(), acc + 1u, pos, nullptr, false)) {
+                        return BE_ERR_COMM_FAILED;
+                    }
+                }
+                e->ling33_rt->dspark_commit_taps(e, pos, acc + 1u);
+                e->ling33_rt->observe_spec(kd, acc);
+                *out_count = n_emit;
+                if (out_drafted) *out_drafted = kd;
+                if (out_accepted) *out_accepted = acc;
+                return BE_OK;
+            }
+            if (e->roce_fault) return BE_ERR_COMM_FAILED;
+            if (!put_tokens(e, &cur_token, 1u)) return BE_ERR_DISPATCH_FAILED;
+            if (!e->ling33_rt->forward_rows(e, e->d_tok_in, &cur_token, 1u, pos, nullptr, true)) return BE_ERR_COMM_FAILED;
+            e->ling33_rt->dspark_commit_taps(e, pos, 1u);
+            int32_t next_tok = 0;
+            if (!get_tokens(e, &next_tok, 1u)) return BE_ERR_DISPATCH_FAILED;
+            e->step_history.push_back(next_tok);
+            out_tokens[0] = next_tok;
+            *out_count = 1u;
+            return BE_OK;
+        } else if (e->frontier_kind == 4u && e->ds41_rt && e->ds41_rt->has_native_spec() && spec_room) {
+            int32_t emitted[16]{};
+            uint32_t n_emit = 0u, n_draft = 0u, n_acc = 0u;
+            int32_t bonus = cur_token;
+            if (!e->ds41_rt->dspark_step(e, cur_token, pos, budget, -1, emitted, n_emit, n_draft, n_acc, bonus)) {
+                return BE_ERR_COMM_FAILED;
+            }
+            if (n_emit > max_b) n_emit = max_b;
+            if (n_emit > 0u) {
+                for (uint32_t k = 0u; k < n_emit; ++k) {
+                    out_tokens[k] = emitted[k];
+                    e->step_history.push_back(emitted[k]);
+                }
+                *out_count = n_emit;
+                if (out_drafted) *out_drafted = n_draft;
+                if (out_accepted) *out_accepted = n_acc;
+                return BE_OK;
+            }
+        } else if (e->frontier_kind == 5u && e->glm54_rt && e->glm54_rt->has_native_spec()) {
+            std::vector<int32_t> draft;
+            uint32_t K = (spec_room && budget > 1u) ? e->glm54_rt->choose_spec_depth(budget, e->opts.draft_k) : 0u;
+            if (K >= budget) K = (budget > 1u) ? (budget - 1u) : 0u;
+            if (spec_room && e->roce && e->opts.tp_world_size > 1u && e->opts.draft_k == 0u) {
+                uint32_t ctrl_k[16]{};
+                ctrl_k[0] = K;
+                check_roce_rc(e, be_roce_bcast_ctrl_64b(e->roce, ctrl_k), "glm54_step_k_sync");
+                if (e->roce_fault) return BE_ERR_COMM_FAILED;
+                K = ctrl_k[0];
+                if (K >= budget) K = (budget > 1u) ? (budget - 1u) : 0u;
+            }
+            if (K > 0u && e->glm54_rt->propose_spec(e, cur_token, pos, K, draft) && !draft.empty()) {
+                if (draft.size() >= budget) draft.resize(budget - 1u);
+                int32_t emitted[17]{};
+                uint32_t n_emit = 0u, acc = 0u;
+                int32_t bonus = cur_token;
+                if (!e->glm54_rt->verify_and_commit(e, cur_token, pos, draft, -1, budget, emitted, n_emit, acc, bonus)) {
+                    return BE_ERR_COMM_FAILED;
+                }
+                if (n_emit > max_b) n_emit = max_b;
+                for (uint32_t j = 0u; j < n_emit; ++j) {
+                    out_tokens[j] = emitted[j];
+                    e->step_history.push_back(emitted[j]);
+                }
+                *out_count = n_emit;
+                if (out_drafted) *out_drafted = static_cast<uint32_t>(draft.size());
+                if (out_accepted) *out_accepted = acc;
+                return BE_OK;
+            }
+            if (!put_tokens(e, &cur_token, 1u)) return BE_ERR_DISPATCH_FAILED;
+            if (!e->glm54_rt->forward_rows(e, e->d_tok_in, &cur_token, 1u, pos, nullptr, true)) return BE_ERR_COMM_FAILED;
+            e->glm54_rt->commit_taps(e, pos, 1u);
+            int32_t next_tok = 0;
+            if (!get_tokens(e, &next_tok, 1u)) return BE_ERR_DISPATCH_FAILED;
+            e->step_history.push_back(next_tok);
+            out_tokens[0] = next_tok;
+            *out_count = 1u;
+            return BE_OK;
+        } else if (e->frontier_kind == 6u && e->kimi31_rt && e->kimi31_rt->has_native_spec()) {
+            std::vector<int32_t> draft, verify_in;
+            uint32_t K = (spec_room && budget > 1u) ? e->kimi31_rt->choose_spec_depth(budget, e->opts.draft_k) : 0u;
+            if (K >= budget) K = (budget > 1u) ? (budget - 1u) : 0u;
+            if (spec_room && e->roce && e->opts.tp_world_size > 1u && e->opts.draft_k == 0u) {
+                uint32_t ctrl_k[16]{};
+                ctrl_k[0] = K;
+                check_roce_rc(e, be_roce_bcast_ctrl_64b(e->roce, ctrl_k), "k31_step_k_sync");
+                if (e->roce_fault) return BE_ERR_COMM_FAILED;
+                K = ctrl_k[0];
+                if (K >= budget) K = (budget > 1u) ? (budget - 1u) : 0u;
+            }
+            if (K > 0u && e->kimi31_rt->dflash_propose(e, cur_token, pos, K, draft) && !draft.empty()) {
+                const uint32_t kd = std::min<uint32_t>(static_cast<uint32_t>(draft.size()), budget - 1u);
+                const uint32_t W = kd + 1u;
+                verify_in.reserve(W);
+                verify_in.push_back(cur_token);
+                for (uint32_t j = 0u; j < kd; ++j) verify_in.push_back(draft[j]);
+                e->kimi31_rt->save_recurrent_state(e, W);
+                if (!put_tokens(e, verify_in.data(), W)) return BE_ERR_DISPATCH_FAILED;
+                if (!e->kimi31_rt->forward_rows(e, e->d_tok_in, verify_in.data(), W, pos, nullptr, false)) {
+                    return BE_ERR_COMM_FAILED;
+                }
+                k_eng_rmsnorm_rows<<<W, 256, 0, e->stream>>>(
+                    e->d_x, e->d_final_norm, e->d_norm, W, e->info.hidden_size, e->rms_eps, 0u);
+                run_lm_head_argmax(e, e->d_norm, W);
+                if (e->roce_fault) return BE_ERR_COMM_FAILED;
+                int32_t preds[17]{};
+                if (!get_tokens(e, preds, W)) return BE_ERR_DISPATCH_FAILED;
+                uint32_t acc = 0u;
+                uint32_t n_emit = 0u;
+                for (uint32_t j = 0u; j <= kd; ++j) {
+                    const int32_t p = preds[j];
+                    if (j < kd && p == draft[j]) {
+                        ++acc;
+                        out_tokens[n_emit++] = p;
+                        e->step_history.push_back(p);
+                    } else {
+                        out_tokens[n_emit++] = p;
+                        e->step_history.push_back(p);
+                        break;
+                    }
+                }
+                if (acc < kd) {
+                    e->kimi31_rt->restore_recurrent_state(e);
+                    if (!put_tokens(e, verify_in.data(), acc + 1u)) return BE_ERR_DISPATCH_FAILED;
+                    if (!e->kimi31_rt->forward_rows(e, e->d_tok_in, verify_in.data(), acc + 1u, pos, nullptr, false)) {
+                        return BE_ERR_COMM_FAILED;
+                    }
+                }
+                e->kimi31_rt->dflash_commit_taps(e, pos, acc + 1u);
+                e->kimi31_rt->observe_spec(kd, acc);
+                *out_count = n_emit;
+                if (out_drafted) *out_drafted = kd;
+                if (out_accepted) *out_accepted = acc;
+                return BE_OK;
+            }
+            if (e->roce_fault) return BE_ERR_COMM_FAILED;
+            if (!put_tokens(e, &cur_token, 1u)) return BE_ERR_DISPATCH_FAILED;
+            if (!e->kimi31_rt->forward_rows(e, e->d_tok_in, &cur_token, 1u, pos, nullptr, true)) return BE_ERR_COMM_FAILED;
+            e->kimi31_rt->dflash_commit_taps(e, pos, 1u);
+            int32_t next_tok = 0;
+            if (!get_tokens(e, &next_tok, 1u)) return BE_ERR_DISPATCH_FAILED;
+            e->step_history.push_back(next_tok);
+            out_tokens[0] = next_tok;
+            *out_count = 1u;
+            return BE_OK;
+        }
+    }
+
+    /* 3. CUDA-Graphed M=1 Greedy AR Decode (4 B D2H GPU argmax, zero logits transfer) */
+    const bool use_m1_graph = (e->opts.use_cuda_graph != 0u) && e->can_graph_decode && !e->prof_enabled &&
+                              (e->info.num_experts == 0u || e->opts.tp_world_size <= 1u);
+    e->h_pos_pin[0] = static_cast<int32_t>(pos);
+    e->h_tok_pin[0] = cur_token;
+
+    if (use_m1_graph) {
+        if (!e->graph_ready) {
+            if (!put_position(e, e->h_pos_pin) || !put_tokens(e, e->h_tok_pin, 1u) ||
+                cudaStreamSynchronize(e->stream) != cudaSuccess) {
+                return BE_ERR_DISPATCH_FAILED;
+            }
+            const uint64_t l0 = e->cur_launches;
+            if (cudaStreamBeginCapture(e->stream, cudaStreamCaptureModeGlobal) == cudaSuccess) {
+                if (!forward_causal_internal(e, e->d_tok_in, 1u, 0u, e->d_pos_dev, 0u, true)) {
+                    cudaGraph_t bad_g = nullptr;
+                    cudaStreamEndCapture(e->stream, &bad_g);
+                    if (bad_g) cudaGraphDestroy(bad_g);
+                    return BE_ERR_COMM_FAILED;
+                }
+                k_eng_step_pos<<<1, 1, 0, e->stream>>>(e->d_pos_dev);
+                if (cudaMemcpyAsync(e->d_tok_in, e->d_argmax, 4, cudaMemcpyDeviceToDevice, e->stream) != cudaSuccess) {
+                    cudaGraph_t bad_g = nullptr;
+                    cudaStreamEndCapture(e->stream, &bad_g);
+                    if (bad_g) cudaGraphDestroy(bad_g);
+                    return BE_ERR_DISPATCH_FAILED;
+                }
+                if (cudaStreamEndCapture(e->stream, &e->decode_graph) == cudaSuccess &&
+                    cudaGraphInstantiate(&e->decode_exec, e->decode_graph, nullptr, nullptr, 0) == cudaSuccess) {
+                    e->graph_node_launches = (e->cur_launches - l0) + 1u;
+                    e->graph_ready = true;
+                }
+            }
+            e->cur_launches = l0;
+        }
+        if (e->graph_ready) {
+            if (!put_position(e, e->h_pos_pin) ||
+                !put_tokens(e, e->h_tok_pin, 1u) ||
+                cudaGraphLaunch(e->decode_exec, e->stream) != cudaSuccess) {
+                return BE_ERR_DISPATCH_FAILED;
+            }
+            e->cur_launches += e->graph_node_launches;
+        } else {
+            if (!put_tokens(e, e->h_tok_pin, 1u)) return BE_ERR_DISPATCH_FAILED;
+            if (!forward_causal_internal(e, e->d_tok_in, 1u, pos, nullptr, 0u, true, false, &cur_token)) {
+                return BE_ERR_COMM_FAILED;
+            }
+        }
+    } else {
+        if (!put_tokens(e, e->h_tok_pin, 1u)) return BE_ERR_DISPATCH_FAILED;
+        if (!forward_causal_internal(e, e->d_tok_in, 1u, pos, nullptr, 0u, true, false, &cur_token)) {
+            return BE_ERR_COMM_FAILED;
+        }
+    }
+
+    int32_t next_tok = 0;
+    if (!get_tokens(e, &next_tok, 1u)) return BE_ERR_DISPATCH_FAILED;
+    e->prof_flush_synced();
+    if (!check_roce_synced(e, "decode_step_ar_sync")) return BE_ERR_COMM_FAILED;
+    e->step_history.push_back(next_tok);
+    out_tokens[0] = next_tok;
+    *out_count = 1u;
     return BE_OK;
 }
 
