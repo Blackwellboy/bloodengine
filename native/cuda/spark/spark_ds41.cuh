@@ -169,6 +169,9 @@ __host__ __device__ __forceinline__ constexpr void ds41_moe_inter_slice(
     } else if (world_size == 2 && rank >= 0 && rank < 2) {
         out_width  = kMoeInterSize / 2;
         out_offset = rank * out_width;
+    } else if (world_size == 3 && rank >= 0 && rank < 3) {
+        out_width  = kMoeInterSize / 3; /* 768 per rank (exact H128 multiple: 6 x 128) */
+        out_offset = rank * out_width;  /* {0, 768, 1536} */
     } else if (world_size == 4 && rank >= 0 && rank < 4) {
         out_offset = (rank == 0) ? 0   : (rank == 1) ? 640 : (rank == 2) ? 1280 : 1792;
         out_width  = (rank <  2) ? 640 : 512;
@@ -176,6 +179,84 @@ __host__ __device__ __forceinline__ constexpr void ds41_moe_inter_slice(
         out_offset = 0;
         out_width  = 0;
     }
+}
+
+/* Balanced 1x/2x/3x/4x MLA head & grouped wo_a sharding:
+ *   1x: G={8},       H={64}
+ *   2x: G={4,4},     H={32,32}
+ *   3x: G={3,3,2},   H={24,24,16} (aligned to o_groups=8 heads/group!)
+ *   4x: G={2,2,2,2}, H={16,16,16,16} */
+__host__ __device__ __forceinline__ constexpr bool ds41_head_group_slice(
+    int num_heads, int o_groups, int rank, int world_size,
+    int& out_g0, int& out_g_loc, int& out_h0, int& out_h_loc) noexcept
+{
+    out_g0 = out_g_loc = out_h0 = out_h_loc = 0;
+    if (world_size < 1 || world_size > 4 || rank < 0 || rank >= world_size ||
+        o_groups <= 0 || num_heads <= 0 || (num_heads % o_groups) != 0) {
+        return false;
+    }
+    const int heads_per_group = num_heads / o_groups;
+    const int base_g          = o_groups / world_size;
+    const int rem_g           = o_groups % world_size;
+    int g0 = 0;
+    for (int r = 0; r < rank; ++r) {
+        g0 += base_g + ((r < rem_g) ? 1 : 0);
+    }
+    const int g_loc = base_g + ((rank < rem_g) ? 1 : 0);
+    if (g_loc <= 0) return false;
+    out_g0    = g0;
+    out_g_loc = g_loc;
+    out_h0    = g0 * heads_per_group;
+    out_h_loc = g_loc * heads_per_group;
+    return true;
+}
+
+/* Balanced 3x attention head partitioning for arbitrary alignment:
+ *   H=64, align=1 -> {22, 21, 21} at {0, 22, 43}
+ *   H=64, align=4 -> {24, 20, 20} at {0, 24, 44}
+ *   H=64, align=8 -> {24, 24, 16} at {0, 24, 48} */
+__host__ __device__ __forceinline__ constexpr bool ds41_balanced_head_slice_3x(
+    int num_heads, int rank, int align_heads, int& out_h0, int& out_h_loc) noexcept
+{
+    out_h0 = out_h_loc = 0;
+    if (rank < 0 || rank >= 3 || num_heads <= 0 || align_heads <= 0 || (num_heads % align_heads) != 0) {
+        return false;
+    }
+    const int units = num_heads / align_heads;
+    const int base  = units / 3;
+    const int rem   = units % 3;
+    int u0 = 0;
+    for (int r = 0; r < rank; ++r) {
+        u0 += base + ((r < rem) ? 1 : 0);
+    }
+    const int u_loc = base + ((rank < rem) ? 1 : 0);
+    if (u_loc <= 0) return false;
+    out_h0    = u0 * align_heads;
+    out_h_loc = u_loc * align_heads;
+    return true;
+}
+
+/* Balanced 1x/2x/3x/4x Expert Parallelism (EP) sharding for any E:
+ *   E=256: 1x={256}, 2x={128,128}, 3x={86,85,85},     4x={64,64,64,64}
+ *   E=384: 1x={384}, 2x={192,192}, 3x={128,128,128},  4x={96,96,96,96} */
+__host__ __device__ __forceinline__ constexpr bool ds41_expert_ep_slice(
+    int num_experts, int rank, int world_size, int& out_e0, int& out_e_loc) noexcept
+{
+    out_e0 = out_e_loc = 0;
+    if (world_size < 1 || world_size > 4 || rank < 0 || rank >= world_size || num_experts < world_size) {
+        return false;
+    }
+    const int base = num_experts / world_size;
+    const int rem  = num_experts % world_size;
+    int e0 = 0;
+    for (int r = 0; r < rank; ++r) {
+        e0 += base + ((r < rem) ? 1 : 0);
+    }
+    const int e_loc = base + ((rank < rem) ? 1 : 0);
+    if (e_loc <= 0) return false;
+    out_e0    = e0;
+    out_e_loc = e_loc;
+    return true;
 }
 
 /* ============================================================================
@@ -13947,6 +14028,115 @@ __global__ __launch_bounds__(128, 6) void k_ds41_strata_jangh_down_combine(
             y_out[static_cast<size_t>(m) * layout.H + row] = __float2bfloat16(acc);
         }
     }
+    DS41_PDL_TAIL();
+}
+
+/* ============================================================================
+ * 13. Zero-Spill Strict-PDL Helpers for EXL3 Grouped Prefill & 4x Relay-Free RoCE
+ * ============================================================================ */
+
+__global__ __launch_bounds__(256, 4) void k_ds41_gather_rows_f32_pdl(
+    const float*   __restrict__ src,
+    const int32_t* __restrict__ csr_rows,
+    float*         __restrict__ dst,
+    uint32_t n_rows,
+    uint32_t D)
+{
+    DS41_PDL_ENTRY();
+    const uint32_t row = blockIdx.y;
+    const uint32_t col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row < n_rows && col < D) {
+        const int32_t src_row = __ldg(csr_rows + row);
+        if (src_row >= 0) {
+            dst[static_cast<size_t>(row) * D + col] = __ldg(src + static_cast<size_t>(src_row) * D + col);
+        } else {
+            dst[static_cast<size_t>(row) * D + col] = 0.0f;
+        }
+    }
+    __syncthreads();
+    DS41_PDL_TAIL();
+}
+
+__global__ __launch_bounds__(256, 4) void k_ds41_swiglu_clamp10_f32_pdl(
+    const float* __restrict__ gate,
+    const float* __restrict__ up,
+    float*       __restrict__ out,
+    size_t n,
+    float clamp_lim)
+{
+    DS41_PDL_ENTRY();
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < n) {
+        float g = __ldg(gate + idx);
+        float u = __ldg(up + idx);
+        if (clamp_lim > 0.0f) {
+            g = fminf(g, clamp_lim);
+            u = fminf(fmaxf(u, -clamp_lim), clamp_lim);
+        }
+        float sig = 0.0f;
+        if (g >= 0.0f) {
+            sig = 1.0f / (1.0f + expf(-g));
+        } else {
+            const float e = expf(g);
+            sig = e / (1.0f + e);
+        }
+        out[idx] = (g * sig) * u;
+    }
+    __syncthreads();
+    DS41_PDL_TAIL();
+}
+
+/* Deterministic atomic-free weighted scatter-add for a single expert's WIDE_CSR bucket
+ * (all `csr_rows[0..n_rows)` inside one expert bucket are distinct ascending token rows). */
+__global__ __launch_bounds__(256, 4) void k_ds41_scatter_add_weighted_f32_pdl(
+    const float*   __restrict__ expert_out,
+    const int32_t* __restrict__ csr_rows,
+    const float*   __restrict__ csr_weights,
+    float*         __restrict__ y_out,
+    uint32_t n_rows,
+    uint32_t D)
+{
+    DS41_PDL_ENTRY();
+    const uint32_t row = blockIdx.y;
+    const uint32_t col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row < n_rows && col < D) {
+        const int32_t dst_row = __ldg(csr_rows + row);
+        if (dst_row >= 0) {
+            const float w = (csr_weights != nullptr) ? __ldg(csr_weights + row) : 1.0f;
+            const float v = __ldg(expert_out + static_cast<size_t>(row) * D + col);
+            const size_t off = static_cast<size_t>(dst_row) * D + col;
+            y_out[off] = fmaf(w, v, y_out[off]);
+        }
+    }
+    __syncthreads();
+    DS41_PDL_TAIL();
+}
+
+__global__ __launch_bounds__(256, 4) void k_ds41_bf16_to_f32_pdl(
+    const __nv_bfloat16* __restrict__ src,
+    float*               __restrict__ dst,
+    size_t n)
+{
+    DS41_PDL_ENTRY();
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < n) {
+        dst[idx] = __bfloat162float(__ldg(src + idx));
+    }
+    __syncthreads();
+    DS41_PDL_TAIL();
+}
+
+__global__ __launch_bounds__(256, 4) void k_ds41_f32_to_bf16_pdl(
+    const float*   __restrict__ src,
+    __nv_bfloat16* __restrict__ dst,
+    size_t n)
+{
+    DS41_PDL_ENTRY();
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < n) {
+        dst[idx] = __float2bfloat16(__ldg(src + idx));
+    }
+    __syncthreads();
     DS41_PDL_TAIL();
 }
 

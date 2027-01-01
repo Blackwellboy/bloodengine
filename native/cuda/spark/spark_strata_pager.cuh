@@ -53,6 +53,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstddef>
@@ -820,6 +821,785 @@ inline void strata_slot_gemv_verify_host(
 }
 
 /* ============================================================================
+ * 3b. 4-Priority NVMe Arbiter (`P0`..`P3`), Zero-Alloc `corouted-next`
+ *     Transition-Affinity Tracker, & Zero-Sync In-Graph `HOST_NUMA` Doorbell
+ * ============================================================================ */
+
+enum class BeStrataNvmePriority : uint8_t {
+    P0_DEMAND_W13 = 0u, /* Highest: Demand gate/up (W13) cold expert miss */
+    P1_DEMAND_W2  = 1u, /* High:    Demand down (W2) cold expert miss */
+    P2_LOOKAHEAD  = 2u, /* Medium:  L+1 / L+2 / corouted-next prefetch */
+    P3_ENGRAM_KV  = 3u  /* Low:     Background Engram / SSD KV cache writes (paused during P0/P1!) */
+};
+
+struct BeStrataNvmeArbiterStats {
+    uint64_t p0_demand_w13_ops = 0ULL;
+    uint64_t p1_demand_w2_ops  = 0ULL;
+    uint64_t p2_lookahead_ops  = 0ULL;
+    uint64_t p3_engram_kv_ops  = 0ULL;
+    uint64_t p3_paused_events  = 0ULL;
+    uint32_t inflight_p0       = 0u;
+    uint32_t inflight_p1       = 0u;
+};
+
+/* Lock-free 4-Priority NVMe Arbiter: P0/P1 demand misses immediately pause P3 SSD KV writes. */
+class BeStrataNvmeArbiter {
+public:
+    struct ScopedDemand {
+        BeStrataNvmeArbiter* arb  = nullptr;
+        BeStrataNvmePriority prio = BeStrataNvmePriority::P0_DEMAND_W13;
+
+        ScopedDemand(BeStrataNvmeArbiter* a, BeStrataNvmePriority p, uint64_t ops = 1ULL) noexcept
+            : arb(a), prio(p) {
+            if (arb) arb->begin_demand(prio, ops);
+        }
+        ScopedDemand(const ScopedDemand&) = delete;
+        ScopedDemand& operator=(const ScopedDemand&) = delete;
+        ~ScopedDemand() noexcept {
+            if (arb) arb->end_demand(prio);
+        }
+    };
+
+    void reset() noexcept {
+        inflight_p0_.store(0u, std::memory_order_relaxed);
+        inflight_p1_.store(0u, std::memory_order_relaxed);
+        for (uint32_t i = 0u; i < 4u; ++i) issued_[i].store(0ULL, std::memory_order_relaxed);
+        paused_p3_.store(0ULL, std::memory_order_relaxed);
+    }
+
+    void begin_demand(BeStrataNvmePriority prio, uint64_t ops = 1ULL) noexcept {
+        if (prio == BeStrataNvmePriority::P0_DEMAND_W13) {
+            inflight_p0_.fetch_add(1u, std::memory_order_acq_rel);
+        } else if (prio == BeStrataNvmePriority::P1_DEMAND_W2) {
+            inflight_p1_.fetch_add(1u, std::memory_order_acq_rel);
+        }
+        record_issue(prio, ops);
+    }
+
+    void end_demand(BeStrataNvmePriority prio) noexcept {
+        if (prio == BeStrataNvmePriority::P0_DEMAND_W13) {
+            const uint32_t prev = inflight_p0_.load(std::memory_order_relaxed);
+            if (prev > 0u) inflight_p0_.fetch_sub(1u, std::memory_order_acq_rel);
+        } else if (prio == BeStrataNvmePriority::P1_DEMAND_W2) {
+            const uint32_t prev = inflight_p1_.load(std::memory_order_relaxed);
+            if (prev > 0u) inflight_p1_.fetch_sub(1u, std::memory_order_acq_rel);
+        }
+    }
+
+    void record_issue(BeStrataNvmePriority prio, uint64_t ops = 1ULL) noexcept {
+        const uint8_t idx = static_cast<uint8_t>(prio);
+        if (idx < 4u && ops > 0ULL) {
+            issued_[idx].fetch_add(ops, std::memory_order_relaxed);
+        }
+    }
+
+    /* Returns true whenever any P0 or P1 demand miss is active on NVMe -> callers MUST pause SSD KV writes! */
+    bool should_pause_ssd_kv_writes() const noexcept {
+        return (inflight_p0_.load(std::memory_order_acquire) +
+                inflight_p1_.load(std::memory_order_acquire)) > 0u;
+    }
+
+    /* Gate for background P3 SSD KV / Engram writes: returns false & logs pause if P0/P1 is active. */
+    bool try_acquire_ssd_kv_write() noexcept {
+        if (should_pause_ssd_kv_writes()) {
+            paused_p3_.fetch_add(1ULL, std::memory_order_relaxed);
+            return false;
+        }
+        issued_[static_cast<uint8_t>(BeStrataNvmePriority::P3_ENGRAM_KV)].fetch_add(1ULL, std::memory_order_relaxed);
+        return true;
+    }
+
+    BeStrataNvmeArbiterStats stats() const noexcept {
+        BeStrataNvmeArbiterStats st{};
+        st.p0_demand_w13_ops = issued_[0].load(std::memory_order_relaxed);
+        st.p1_demand_w2_ops  = issued_[1].load(std::memory_order_relaxed);
+        st.p2_lookahead_ops  = issued_[2].load(std::memory_order_relaxed);
+        st.p3_engram_kv_ops  = issued_[3].load(std::memory_order_relaxed);
+        st.p3_paused_events  = paused_p3_.load(std::memory_order_relaxed);
+        st.inflight_p0       = inflight_p0_.load(std::memory_order_relaxed);
+        st.inflight_p1       = inflight_p1_.load(std::memory_order_relaxed);
+        return st;
+    }
+
+private:
+    std::atomic<uint32_t> inflight_p0_{0u};
+    std::atomic<uint32_t> inflight_p1_{0u};
+    std::atomic<uint64_t> issued_[4]{};
+    std::atomic<uint64_t> paused_p3_{0ULL};
+};
+
+/* Zero-heap-alloc online `corouted-next` (`t -> t+1` & `L -> L+1`) transition-affinity tracker.
+ * Retains highest-probability next-step & next-layer expert transitions and protects them from eviction. */
+class BeStrataCoroutedNext {
+public:
+    static constexpr uint32_t kTopFanout     = 4u;
+    static constexpr uint32_t kMaxStepTrack  = 16u;
+    static constexpr uint16_t kMinProtectCnt = 2u;
+
+    struct Row {
+        uint16_t target[kTopFanout] = {0u, 0u, 0u, 0u};
+        uint16_t count[kTopFanout]  = {0u, 0u, 0u, 0u};
+        uint8_t  used               = 0u;
+    };
+
+    void init(uint32_t num_layers, uint32_t experts_per_layer) {
+        num_layers_        = num_layers;
+        experts_per_layer_ = experts_per_layer;
+        const size_t total = static_cast<size_t>(num_layers) * experts_per_layer;
+        same_layer_t1_.assign(total, Row{});
+        cross_layer_l1_.assign(total, Row{});
+        protected_flags_.assign(total, 0u);
+        prev_eids_.assign(static_cast<size_t>(num_layers) * kMaxStepTrack, 0u);
+        prev_cnt_.assign(num_layers, 0u);
+        cur_prot_list_.assign(static_cast<size_t>(num_layers) * 64u, 0u);
+        cur_prot_cnt_.assign(num_layers, 0u);
+        score_scratch_.assign(experts_per_layer, 0u);
+        touched_scratch_.clear();
+        touched_scratch_.reserve(experts_per_layer);
+        transitions_recorded_ = 0ULL;
+        evictions_prevented_  = 0ULL;
+    }
+
+    void reset_sequence() noexcept {
+        std::fill(prev_cnt_.begin(), prev_cnt_.end(), 0u);
+        std::fill(protected_flags_.begin(), protected_flags_.end(), 0u);
+        std::fill(cur_prot_cnt_.begin(), cur_prot_cnt_.end(), 0u);
+    }
+
+    void observe_layer_step(uint32_t layer, const uint32_t* active_eids, uint32_t count) noexcept {
+        if (layer >= num_layers_ || !active_eids || count == 0u || experts_per_layer_ == 0u) return;
+        const uint32_t cap = std::min<uint32_t>(count, kMaxStepTrack);
+
+        /* 1. Update `t -> t+1` same-layer transition table from previous token step at `layer`. */
+        const uint32_t prev_n = prev_cnt_[layer];
+        const size_t   pbase  = static_cast<size_t>(layer) * kMaxStepTrack;
+        const size_t   lbase  = static_cast<size_t>(layer) * experts_per_layer_;
+        for (uint32_t i = 0u; i < prev_n; ++i) {
+            const uint32_t src = prev_eids_[pbase + i];
+            if (src >= experts_per_layer_) continue;
+            Row& row = same_layer_t1_[lbase + src];
+            for (uint32_t j = 0u; j < cap; ++j) {
+                const uint32_t dst = active_eids[j];
+                if (dst < experts_per_layer_) {
+                    bump_row(row, static_cast<uint16_t>(dst));
+                    ++transitions_recorded_;
+                }
+            }
+        }
+
+        /* 2. Update `L-1 -> L` cross-layer co-routed transition table. */
+        if (layer > 0u) {
+            const uint32_t up_n  = prev_cnt_[layer - 1u];
+            const size_t   ubase = static_cast<size_t>(layer - 1u) * kMaxStepTrack;
+            const size_t   cbase = static_cast<size_t>(layer - 1u) * experts_per_layer_;
+            for (uint32_t i = 0u; i < up_n; ++i) {
+                const uint32_t src = prev_eids_[ubase + i];
+                if (src >= experts_per_layer_) continue;
+                Row& row = cross_layer_l1_[cbase + src];
+                for (uint32_t j = 0u; j < cap; ++j) {
+                    const uint32_t dst = active_eids[j];
+                    if (dst < experts_per_layer_) {
+                        bump_row(row, static_cast<uint16_t>(dst));
+                        ++transitions_recorded_;
+                    }
+                }
+            }
+        }
+
+        /* 3. Record active set as `prev` for next step. */
+        prev_cnt_[layer] = cap;
+        for (uint32_t j = 0u; j < cap; ++j) {
+            prev_eids_[pbase + j] = active_eids[j];
+        }
+
+        /* 4. Refresh O(1) eviction-protection flags for top predicted next-step (`layer`) & `layer+1` experts! */
+        refresh_layer_protections(layer, same_layer_t1_, layer, active_eids, cap);
+        if (layer + 1u < num_layers_) {
+            refresh_layer_protections(layer + 1u, cross_layer_l1_, layer, active_eids, cap);
+        }
+    }
+
+    uint32_t predict_next_layer(
+        uint32_t current_layer, const uint32_t* active_eids, uint32_t count,
+        uint32_t* out_eids, uint32_t max_out
+    ) noexcept {
+        if (current_layer + 1u >= num_layers_) return 0u;
+        return predict_from_table(cross_layer_l1_, current_layer, active_eids, count, out_eids, max_out);
+    }
+
+    uint32_t predict_next_step_same_layer(
+        uint32_t layer, const uint32_t* active_eids, uint32_t count,
+        uint32_t* out_eids, uint32_t max_out
+    ) noexcept {
+        if (layer >= num_layers_) return 0u;
+        return predict_from_table(same_layer_t1_, layer, active_eids, count, out_eids, max_out);
+    }
+
+    bool is_protected(uint32_t layer, uint32_t expert) const noexcept {
+        if (layer >= num_layers_ || expert >= experts_per_layer_) return false;
+        return protected_flags_[static_cast<size_t>(layer) * experts_per_layer_ + expert] != 0u;
+    }
+
+    void record_eviction_prevented() noexcept { ++evictions_prevented_; }
+    uint64_t transitions_recorded() const noexcept { return transitions_recorded_; }
+    uint64_t evictions_prevented() const noexcept { return evictions_prevented_; }
+
+private:
+    static void bump_row(Row& row, uint16_t dst) noexcept {
+        for (uint8_t k = 0u; k < row.used; ++k) {
+            if (row.target[k] == dst) {
+                if (row.count[k] == 0xFFFFu) {
+                    for (uint8_t j = 0u; j < row.used; ++j) row.count[j] = static_cast<uint16_t>((row.count[j] >> 1u) | 1u);
+                } else {
+                    ++row.count[k];
+                }
+                return;
+            }
+        }
+        if (row.used < kTopFanout) {
+            row.target[row.used] = dst;
+            row.count[row.used]  = 1u;
+            ++row.used;
+            return;
+        }
+        uint8_t min_k = 0u;
+        for (uint8_t k = 1u; k < kTopFanout; ++k) {
+            if (row.count[k] < row.count[min_k]) min_k = k;
+        }
+        if (row.count[min_k] > 1u) {
+            --row.count[min_k];
+        } else {
+            row.target[min_k] = dst;
+            row.count[min_k]  = 1u;
+        }
+    }
+
+    void refresh_layer_protections(
+        uint32_t dst_layer,
+        const std::vector<Row>& table,
+        uint32_t src_layer,
+        const uint32_t* active_eids,
+        uint32_t count
+    ) noexcept {
+        const size_t dst_base = static_cast<size_t>(dst_layer) * experts_per_layer_;
+        const size_t plist_b  = static_cast<size_t>(dst_layer) * 64u;
+        const uint32_t old_n  = cur_prot_cnt_[dst_layer];
+        for (uint32_t i = 0u; i < old_n; ++i) {
+            const uint32_t e = cur_prot_list_[plist_b + i];
+            if (e < experts_per_layer_) protected_flags_[dst_base + e] = 0u;
+        }
+        cur_prot_cnt_[dst_layer] = 0u;
+
+        const size_t src_base = static_cast<size_t>(src_layer) * experts_per_layer_;
+        uint32_t new_n = 0u;
+        for (uint32_t i = 0u; i < count && new_n < 64u; ++i) {
+            const uint32_t src = active_eids[i];
+            if (src >= experts_per_layer_) continue;
+            const Row& row = table[src_base + src];
+            for (uint8_t k = 0u; k < row.used && new_n < 64u; ++k) {
+                if (row.count[k] < kMinProtectCnt) continue;
+                const uint32_t dst = row.target[k];
+                if (dst < experts_per_layer_ && protected_flags_[dst_base + dst] == 0u) {
+                    protected_flags_[dst_base + dst] = 1u;
+                    cur_prot_list_[plist_b + new_n++] = dst;
+                }
+            }
+        }
+        cur_prot_cnt_[dst_layer] = new_n;
+    }
+
+    uint32_t predict_from_table(
+        const std::vector<Row>& table, uint32_t src_layer,
+        const uint32_t* active_eids, uint32_t count,
+        uint32_t* out_eids, uint32_t max_out
+    ) noexcept {
+        if (!active_eids || count == 0u || !out_eids || max_out == 0u ||
+            src_layer >= num_layers_ || experts_per_layer_ == 0u) {
+            return 0u;
+        }
+        const size_t src_base = static_cast<size_t>(src_layer) * experts_per_layer_;
+        touched_scratch_.clear();
+        for (uint32_t i = 0u; i < count; ++i) {
+            const uint32_t src = active_eids[i];
+            if (src >= experts_per_layer_) continue;
+            const Row& row = table[src_base + src];
+            for (uint8_t k = 0u; k < row.used; ++k) {
+                const uint32_t dst = row.target[k];
+                if (dst >= experts_per_layer_) continue;
+                if (score_scratch_[dst] == 0u) touched_scratch_.push_back(dst);
+                score_scratch_[dst] += row.count[k];
+            }
+        }
+        uint32_t n_out = 0u;
+        while (n_out < max_out && !touched_scratch_.empty()) {
+            size_t best_idx = 0u;
+            uint32_t best_sc = score_scratch_[touched_scratch_[0]];
+            uint32_t best_e  = touched_scratch_[0];
+            for (size_t i = 1u; i < touched_scratch_.size(); ++i) {
+                const uint32_t e  = touched_scratch_[i];
+                const uint32_t sc = score_scratch_[e];
+                if (sc > best_sc || (sc == best_sc && e < best_e)) {
+                    best_sc  = sc;
+                    best_e   = e;
+                    best_idx = i;
+                }
+            }
+            if (best_sc == 0u) break;
+            out_eids[n_out++] = best_e;
+            score_scratch_[best_e] = 0u;
+            touched_scratch_[best_idx] = touched_scratch_.back();
+            touched_scratch_.pop_back();
+        }
+        for (uint32_t e : touched_scratch_) score_scratch_[e] = 0u;
+        touched_scratch_.clear();
+        return n_out;
+    }
+
+    uint32_t              num_layers_           = 0u;
+    uint32_t              experts_per_layer_    = 0u;
+    std::vector<Row>      same_layer_t1_;
+    std::vector<Row>      cross_layer_l1_;
+    std::vector<uint8_t>  protected_flags_;
+    std::vector<uint32_t> prev_eids_;
+    std::vector<uint32_t> prev_cnt_;
+    std::vector<uint32_t> cur_prot_list_;
+    std::vector<uint32_t> cur_prot_cnt_;
+    std::vector<uint32_t> score_scratch_;
+    std::vector<uint32_t> touched_scratch_;
+    uint64_t              transitions_recorded_ = 0ULL;
+    uint64_t              evictions_prevented_  = 0ULL;
+};
+
+/* Lock-free pinned `HOST_NUMA` (`cudaHostAllocMapped`) GPU<->CPU Doorbell Mailbox
+ * for ZERO-`cudaStreamSynchronize` CUDA-Graph-captured Strata NVMe cold-miss resolution! */
+inline constexpr uint32_t kStrataDoorbellMaxReqs          = 64u;
+inline constexpr uint32_t kStrataDoorbellDefaultTimeoutMs = 5000u;
+
+struct alignas(128) BeStrataDoorbellMailbox {
+    /* GPU -> CPU cache line(s) */
+    uint64_t req_seq    = 0ULL;
+    uint32_t layer_idx  = 0u;
+    uint32_t num_reqs   = 0u;
+    uint32_t batch_M    = 0u;
+    uint32_t top_k      = 0u;
+    uint32_t need_wait  = 0u;
+    uint32_t priority   = 0u;
+    uint32_t req_eids[kStrataDoorbellMaxReqs] = {};
+
+    /* CPU -> GPU cache line(s) */
+    alignas(128) uint64_t ack_seq        = 0ULL;
+    uint32_t              ack_status     = 0u;
+    uint32_t              timed_out      = 0u;
+    uint32_t              cold_served    = 0u;
+    uint32_t              vram_hits_fast = 0u;
+    uint64_t              last_wait_ns   = 0ULL;
+    uint64_t              resolved_ptrs[kStrataDoorbellMaxReqs]  = {};
+    int32_t               resolved_slots[kStrataDoorbellMaxReqs] = {};
+};
+
+/* Device-resident dynamic pool descriptor so CUDA Graphs seamlessly see loaned/reclaimed workspace slabs! */
+struct alignas(64) BeStrataDoorbellPoolDesc {
+    uint8_t* d_base_pool       = nullptr;
+    uint8_t* d_loan_pool       = nullptr;
+    uint32_t base_slots        = 0u;
+    uint32_t loan_slots        = 0u;
+    uint32_t slot_stride_bytes = BE_STRATA_PAGE_ALIGN;
+    uint32_t pad               = 0u;
+};
+
+#if BE_STRATA_GPU_HAS_CUDA
+
+BE_STRATA_GPU_D uint64_t strata_ld_cg_u64(const void* ptr) noexcept {
+    uint64_t v = 0ULL;
+    asm volatile("ld.global.cg.u64 %0, [%1];" : "=l"(v) : "l"(ptr) : "memory");
+    return v;
+}
+
+BE_STRATA_GPU_D uint32_t strata_ld_cg_u32(const uint32_t* ptr) noexcept {
+    uint32_t v = 0u;
+    asm volatile("ld.global.cg.u32 %0, [%1];" : "=r"(v) : "l"(ptr) : "memory");
+    return v;
+}
+
+BE_STRATA_GPU_D int32_t strata_ld_cg_s32(const int32_t* ptr) noexcept {
+    int32_t v = 0;
+    asm volatile("ld.global.cg.s32 %0, [%1];" : "=r"(v) : "l"(ptr) : "memory");
+    return v;
+}
+
+BE_STRATA_GPU_D uint64_t strata_ld_acquire_sys_u64(const uint64_t* ptr) noexcept {
+    uint64_t v = 0ULL;
+    asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(v) : "l"(ptr) : "memory");
+    return v;
+}
+
+BE_STRATA_GPU_D void strata_st_release_sys_u64(uint64_t* ptr, uint64_t v) noexcept {
+    asm volatile("st.release.sys.global.u64 [%0], %1;" :: "l"(ptr), "l"(v) : "memory");
+}
+
+BE_STRATA_GPU_D uint32_t strata_ld_acquire_sys_u32(const uint32_t* ptr) noexcept {
+    uint32_t v = 0u;
+    asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(ptr) : "memory");
+    return v;
+}
+
+BE_STRATA_GPU_D void strata_st_release_sys_u32(uint32_t* ptr, uint32_t v) noexcept {
+    asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(ptr), "r"(v) : "memory");
+}
+
+BE_STRATA_GPU_D uint64_t strata_globaltimer_ns() noexcept {
+    uint64_t t = 0ULL;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    return t;
+}
+
+BE_STRATA_GPU_D void strata_nanosleep(uint32_t ns) noexcept {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    asm volatile("nanosleep.u32 %0;" :: "r"(ns) : "memory");
+#else
+    (void)ns;
+#endif
+}
+
+/*
+ * Doorbell-First Signal Kernel (`k_strata_doorbell_signal_pdl`):
+ *   Launched right after Router Top-K and BEFORE Shared Expert inside captured CUDA Graphs!
+ *   - All-hit fast path: resolves `d_active_ptrs[0..M*top_k)` directly from `d_slot_table`
+ *     (supporting BOTH base VRAM slots AND loaned workspace slots!), sets `need_wait = 0`
+ *     (0 us CPU wake-up!).
+ *   - Cold-miss path: publishes selected cold expert IDs into pinned `HOST_NUMA` mailbox via
+ *     `st.release.sys.global.u64` and returns immediately so Shared Expert overlaps 100% with
+ *     background `io_uring READ_FIXED` + async H2D DMA!
+ *   - Strict single-exit PDL (`BE_PDL_ENTRY()` -> zero early returns -> `__syncthreads()` -> `BE_PDL_TAIL()`).
+ */
+__global__ __launch_bounds__(64, 4) void k_strata_doorbell_signal_pdl(
+    const int32_t*                  __restrict__ d_top_ids,      /* [M * top_k] global expert IDs */
+    const int32_t*                  __restrict__ d_slot_table,   /* [L * E_loc] */
+    const BeStrataDoorbellPoolDesc* __restrict__ d_pool_desc,
+    BeStrataDoorbellMailbox*        __restrict__ d_mailbox,
+    uint64_t*                       __restrict__ d_seq_state,    /* [2]: [0]=monotonic seq, [1]=expected seq */
+    const uint8_t**                 __restrict__ d_active_ptrs,  /* [M * top_k] */
+    int32_t*                        __restrict__ d_active_slots, /* [M * top_k] */
+    uint32_t layer_idx,
+    uint32_t experts_per_layer,
+    uint32_t ep_start,
+    uint32_t ep_end,
+    uint32_t M,
+    uint32_t top_k,
+    uint32_t priority)
+{
+    BE_PDL_ENTRY();
+    __shared__ uint32_t s_any_miss;
+    __shared__ uint32_t s_req_eids[kStrataDoorbellMaxReqs];
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t n_mk = ((M * top_k) <= kStrataDoorbellMaxReqs) ? (M * top_k) : kStrataDoorbellMaxReqs;
+
+    if (tid == 0u) {
+        s_any_miss = 0u;
+    }
+    __syncthreads();
+
+    if (tid < n_mk && d_top_ids != nullptr && d_slot_table != nullptr && d_pool_desc != nullptr) {
+        const int32_t gid   = __ldg(d_top_ids + tid);
+        const bool    in_ep = (gid >= static_cast<int32_t>(ep_start)) &&
+                              (gid <  static_cast<int32_t>(ep_end));
+        uint32_t       le   = 0xFFFFFFFFu;
+        int32_t        slot = -1;
+        const uint8_t* ptr  = nullptr;
+
+        if (in_ep) {
+            le = static_cast<uint32_t>(gid) - ep_start;
+            if (le < experts_per_layer) {
+                slot = strata_ld_cg_s32(d_slot_table + static_cast<size_t>(layer_idx) * experts_per_layer + le);
+                if (slot >= 0) {
+                    const uint32_t u          = static_cast<uint32_t>(slot);
+                    const uint32_t base_slots = strata_ld_cg_u32(&d_pool_desc->base_slots);
+                    const uint32_t loan_slots = strata_ld_cg_u32(&d_pool_desc->loan_slots);
+                    const uint32_t stride     = strata_ld_cg_u32(&d_pool_desc->slot_stride_bytes);
+                    const uint8_t* base_p     = reinterpret_cast<const uint8_t*>(
+                        static_cast<uintptr_t>(strata_ld_cg_u64(&d_pool_desc->d_base_pool)));
+                    const uint8_t* loan_p     = reinterpret_cast<const uint8_t*>(
+                        static_cast<uintptr_t>(strata_ld_cg_u64(&d_pool_desc->d_loan_pool)));
+                    if (u < base_slots && base_p != nullptr) {
+                        ptr = base_p + static_cast<size_t>(u) * stride;
+                    } else if (u >= base_slots && (u - base_slots) < loan_slots && loan_p != nullptr) {
+                        ptr = loan_p + static_cast<size_t>(u - base_slots) * stride;
+                    } else {
+                        slot = -1;
+                    }
+                }
+            }
+            if (slot < 0) {
+                atomicOr(&s_any_miss, 1u);
+            }
+        }
+        s_req_eids[tid]     = le;
+        d_active_ptrs[tid]  = ptr;
+        d_active_slots[tid] = slot;
+    }
+    __syncthreads();
+
+    if (tid == 0u && d_mailbox != nullptr && d_seq_state != nullptr) {
+        if (s_any_miss != 0u) {
+            const uint64_t next_seq = d_seq_state[0] + 1ULL;
+            d_seq_state[0] = next_seq;
+            d_seq_state[1] = next_seq;
+            d_mailbox->layer_idx  = layer_idx;
+            d_mailbox->num_reqs   = n_mk;
+            d_mailbox->batch_M    = M;
+            d_mailbox->top_k      = top_k;
+            d_mailbox->priority   = priority;
+            d_mailbox->ack_status = 0u;
+            d_mailbox->timed_out  = 0u;
+            for (uint32_t i = 0u; i < n_mk; ++i) {
+                d_mailbox->req_eids[i] = s_req_eids[i];
+            }
+            d_mailbox->need_wait = 1u;
+            __threadfence_system();
+            strata_st_release_sys_u64(&d_mailbox->req_seq, next_seq);
+        } else {
+            d_mailbox->need_wait      = 0u;
+            d_mailbox->timed_out      = 0u;
+            d_mailbox->vram_hits_fast = d_mailbox->vram_hits_fast + n_mk;
+            __threadfence_system();
+        }
+    }
+    __syncthreads();
+    BE_PDL_TAIL();
+}
+
+/*
+ * Doorbell Wait & Commit Kernel (`k_strata_doorbell_wait_pdl`):
+ *   Launched AFTER Shared Expert and BEFORE Slot-Indirect MoE kernels!
+ *   - If all-hit (`need_wait == 0`), exits immediately in < 1 us.
+ *   - If cold miss (`need_wait == 1`), polls `ack_seq` via `ld.acquire.sys.global.u64` +
+ *     `nanosleep.u32` with fail-closed `globaltimer` watchdog (`timeout_ns` default 5000 ms).
+ *   - On timeout or worker I/O error: zeroes `d_active_ptrs` + sets `timed_out = 1` (NEVER hangs!).
+ *   - Strict single-exit PDL (`BE_PDL_ENTRY()` -> zero early returns -> `__syncthreads()` -> `BE_PDL_TAIL()`).
+ */
+__global__ __launch_bounds__(64, 4) void k_strata_doorbell_wait_pdl(
+    BeStrataDoorbellMailbox* __restrict__ d_mailbox,
+    const uint64_t*          __restrict__ d_seq_state,
+    const uint8_t**          __restrict__ d_active_ptrs,
+    int32_t*                 __restrict__ d_active_slots,
+    uint32_t M,
+    uint32_t top_k,
+    uint64_t timeout_ns)
+{
+    BE_PDL_ENTRY();
+    __shared__ uint32_t s_need_wait;
+    __shared__ uint32_t s_ok;
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t n_mk = ((M * top_k) <= kStrataDoorbellMaxReqs) ? (M * top_k) : kStrataDoorbellMaxReqs;
+
+    if (tid == 0u) {
+        uint32_t nw = 0u;
+        uint32_t ok = 1u;
+        if (d_mailbox != nullptr && d_seq_state != nullptr) {
+            nw = strata_ld_acquire_sys_u32(&d_mailbox->need_wait);
+            if (nw != 0u) {
+                const uint64_t expected = d_seq_state[1];
+                const uint64_t t0       = strata_globaltimer_ns();
+                uint64_t       ack      = strata_ld_acquire_sys_u64(&d_mailbox->ack_seq);
+                while (ack < expected) {
+                    const uint64_t now = strata_globaltimer_ns();
+                    if (timeout_ns > 0ULL && (now - t0) >= timeout_ns) {
+                        ok = 0u;
+                        strata_st_release_sys_u32(&d_mailbox->timed_out, 1u);
+                        break;
+                    }
+                    strata_nanosleep(500u);
+                    ack = strata_ld_acquire_sys_u64(&d_mailbox->ack_seq);
+                }
+                if (ok != 0u) {
+                    d_mailbox->last_wait_ns = strata_globaltimer_ns() - t0;
+                    if (strata_ld_acquire_sys_u32(&d_mailbox->ack_status) != 0u) {
+                        ok = 0u;
+                    }
+                }
+                d_mailbox->need_wait = 0u;
+            }
+        }
+        s_need_wait = nw;
+        s_ok        = ok;
+    }
+    __syncthreads();
+
+    if (s_need_wait != 0u && tid < n_mk && d_mailbox != nullptr) {
+        if (s_ok != 0u) {
+            const uint64_t p_u64 = strata_ld_acquire_sys_u64(&d_mailbox->resolved_ptrs[tid]);
+            const int32_t  sl    = static_cast<int32_t>(
+                strata_ld_acquire_sys_u32(reinterpret_cast<const uint32_t*>(&d_mailbox->resolved_slots[tid])));
+            d_active_ptrs[tid]  = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(p_u64));
+            d_active_slots[tid] = sl;
+        } else {
+            d_active_ptrs[tid]  = nullptr;
+            d_active_slots[tid] = -1;
+        }
+    }
+    __syncthreads();
+    BE_PDL_TAIL();
+}
+
+/* Combined single-launch Signal + Wait variant for callers without intervening overlapped compute. */
+__global__ __launch_bounds__(64, 4) void k_strata_doorbell_signal_wait_pdl(
+    const int32_t*                  __restrict__ d_top_ids,
+    const int32_t*                  __restrict__ d_slot_table,
+    const BeStrataDoorbellPoolDesc* __restrict__ d_pool_desc,
+    BeStrataDoorbellMailbox*        __restrict__ d_mailbox,
+    uint64_t*                       __restrict__ d_seq_state,
+    const uint8_t**                 __restrict__ d_active_ptrs,
+    int32_t*                        __restrict__ d_active_slots,
+    uint32_t layer_idx,
+    uint32_t experts_per_layer,
+    uint32_t ep_start,
+    uint32_t ep_end,
+    uint32_t M,
+    uint32_t top_k,
+    uint32_t priority,
+    uint64_t timeout_ns)
+{
+    BE_PDL_ENTRY();
+    __shared__ uint32_t s_any_miss;
+    __shared__ uint32_t s_ok;
+    __shared__ uint32_t s_req_eids[kStrataDoorbellMaxReqs];
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t n_mk = ((M * top_k) <= kStrataDoorbellMaxReqs) ? (M * top_k) : kStrataDoorbellMaxReqs;
+
+    if (tid == 0u) {
+        s_any_miss = 0u;
+        s_ok       = 1u;
+    }
+    __syncthreads();
+
+    if (tid < n_mk && d_top_ids != nullptr && d_slot_table != nullptr && d_pool_desc != nullptr) {
+        const int32_t gid   = __ldg(d_top_ids + tid);
+        const bool    in_ep = (gid >= static_cast<int32_t>(ep_start)) &&
+                              (gid <  static_cast<int32_t>(ep_end));
+        uint32_t       le   = 0xFFFFFFFFu;
+        int32_t        slot = -1;
+        const uint8_t* ptr  = nullptr;
+        if (in_ep) {
+            le = static_cast<uint32_t>(gid) - ep_start;
+            if (le < experts_per_layer) {
+                slot = strata_ld_cg_s32(d_slot_table + static_cast<size_t>(layer_idx) * experts_per_layer + le);
+                if (slot >= 0) {
+                    const uint32_t u          = static_cast<uint32_t>(slot);
+                    const uint32_t base_slots = strata_ld_cg_u32(&d_pool_desc->base_slots);
+                    const uint32_t loan_slots = strata_ld_cg_u32(&d_pool_desc->loan_slots);
+                    const uint32_t stride     = strata_ld_cg_u32(&d_pool_desc->slot_stride_bytes);
+                    const uint8_t* base_p     = reinterpret_cast<const uint8_t*>(
+                        static_cast<uintptr_t>(strata_ld_cg_u64(&d_pool_desc->d_base_pool)));
+                    const uint8_t* loan_p     = reinterpret_cast<const uint8_t*>(
+                        static_cast<uintptr_t>(strata_ld_cg_u64(&d_pool_desc->d_loan_pool)));
+                    if (u < base_slots && base_p != nullptr) {
+                        ptr = base_p + static_cast<size_t>(u) * stride;
+                    } else if (u >= base_slots && (u - base_slots) < loan_slots && loan_p != nullptr) {
+                        ptr = loan_p + static_cast<size_t>(u - base_slots) * stride;
+                    } else {
+                        slot = -1;
+                    }
+                }
+            }
+            if (slot < 0) atomicOr(&s_any_miss, 1u);
+        }
+        s_req_eids[tid]     = le;
+        d_active_ptrs[tid]  = ptr;
+        d_active_slots[tid] = slot;
+    }
+    __syncthreads();
+
+    if (tid == 0u && d_mailbox != nullptr && d_seq_state != nullptr) {
+        if (s_any_miss != 0u) {
+            const uint64_t next_seq = d_seq_state[0] + 1ULL;
+            d_seq_state[0] = next_seq;
+            d_seq_state[1] = next_seq;
+            d_mailbox->layer_idx  = layer_idx;
+            d_mailbox->num_reqs   = n_mk;
+            d_mailbox->batch_M    = M;
+            d_mailbox->top_k      = top_k;
+            d_mailbox->priority   = priority;
+            d_mailbox->ack_status = 0u;
+            d_mailbox->timed_out  = 0u;
+            for (uint32_t i = 0u; i < n_mk; ++i) d_mailbox->req_eids[i] = s_req_eids[i];
+            d_mailbox->need_wait = 1u;
+            __threadfence_system();
+            strata_st_release_sys_u64(&d_mailbox->req_seq, next_seq);
+
+            const uint64_t t0 = strata_globaltimer_ns();
+            uint64_t ack = strata_ld_acquire_sys_u64(&d_mailbox->ack_seq);
+            uint32_t ok  = 1u;
+            while (ack < next_seq) {
+                const uint64_t now = strata_globaltimer_ns();
+                if (timeout_ns > 0ULL && (now - t0) >= timeout_ns) {
+                    ok = 0u;
+                    strata_st_release_sys_u32(&d_mailbox->timed_out, 1u);
+                    break;
+                }
+                strata_nanosleep(500u);
+                ack = strata_ld_acquire_sys_u64(&d_mailbox->ack_seq);
+            }
+            if (ok != 0u) {
+                d_mailbox->last_wait_ns = strata_globaltimer_ns() - t0;
+                if (strata_ld_acquire_sys_u32(&d_mailbox->ack_status) != 0u) ok = 0u;
+            }
+            d_mailbox->need_wait = 0u;
+            s_ok = ok;
+        } else {
+            d_mailbox->need_wait      = 0u;
+            d_mailbox->timed_out      = 0u;
+            d_mailbox->vram_hits_fast = d_mailbox->vram_hits_fast + n_mk;
+        }
+    }
+    __syncthreads();
+
+    if (s_any_miss != 0u && tid < n_mk && d_mailbox != nullptr) {
+        if (s_ok != 0u) {
+            const uint64_t p_u64 = strata_ld_acquire_sys_u64(&d_mailbox->resolved_ptrs[tid]);
+            const int32_t  sl    = static_cast<int32_t>(
+                strata_ld_acquire_sys_u32(reinterpret_cast<const uint32_t*>(&d_mailbox->resolved_slots[tid])));
+            d_active_ptrs[tid]  = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(p_u64));
+            d_active_slots[tid] = sl;
+        } else {
+            d_active_ptrs[tid]  = nullptr;
+            d_active_slots[tid] = -1;
+        }
+    }
+    __syncthreads();
+    BE_PDL_TAIL();
+}
+
+template <typename... ExpTypes, typename... ActTypes>
+inline cudaError_t strata_launch_pdl_1cta(
+    cudaStream_t stream,
+    uint32_t threads,
+    bool enable_pdl,
+    void (*kernel)(ExpTypes...),
+    ActTypes&&... args) noexcept
+{
+    if (!enable_pdl) {
+        kernel<<<dim3(1u), dim3(threads), 0u, stream>>>(static_cast<ExpTypes>(args)...);
+        return cudaGetLastError();
+    }
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim          = dim3(1u);
+    cfg.blockDim         = dim3(threads);
+    cfg.dynamicSmemBytes = 0u;
+    cfg.stream           = stream;
+    cudaLaunchAttribute attr{};
+    attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr.val.programmaticStreamSerializationAllowed = 1;
+    cfg.attrs    = &attr;
+    cfg.numAttrs = 1;
+    return cudaLaunchKernelEx(&cfg, kernel, static_cast<ExpTypes>(args)...);
+}
+
+#endif /* BE_STRATA_GPU_HAS_CUDA */
+
+/* ============================================================================
  * 4. Configuration, Telemetry & Resolution Results
  * ============================================================================ */
 
@@ -843,6 +1623,11 @@ struct SparkStrataGpuConfig {
     bool     enable_nvme_keepalive = true; /* 7 ms rotating-LBA 4 KiB O_DIRECT APST keepalive */
     uint32_t keepalive_interval_ms = 0u;   /* 0 => env BE_NVME_KEEPALIVE_MS else 7 ms default */
     uint32_t mdts_bytes            = 128u * 1024u;
+    /* Wave 24B Hardware-Physics Extensions */
+    bool     enable_doorbell           = false; /* Opt-in In-Graph HOST_NUMA GPU<->CPU Doorbell */
+    uint32_t doorbell_timeout_ms       = 0u;    /* 0 => env BE_STRATA_DOORBELL_TIMEOUT_MS else 5000 ms */
+    bool     enable_corouted_next      = true;  /* Online t->t+1 & L->L+1 transition-affinity protection */
+    bool     enable_nonuniform_budgets = false; /* Marginal-reads-saved non-uniform layer caps (BE_STRATA_NONUNIFORM=1) */
 };
 
 struct SparkStrataGpuTelemetry {
@@ -879,17 +1664,47 @@ struct SparkStrataGpuTelemetry {
     uint32_t dio_align             = BE_STRATA_DEFAULT_DIO_ALIGN;
     uint32_t keepalive_interval_ms = 0u;
     uint64_t keepalive_pings       = 0u;
+    /* Wave 24B Doorbell, corouted-next, Non-Uniform Caps, Workspace Loaning & Arbiter telemetry */
+    uint64_t doorbell_cold_rings          = 0u;
+    uint64_t doorbell_fast_hits           = 0u;
+    uint64_t doorbell_timeouts            = 0u;
+    uint64_t corouted_transitions         = 0u;
+    uint64_t corouted_evictions_prevented = 0u;
+    uint64_t nonuniform_budgets_applied   = 0u;
+    uint32_t loaned_slots                 = 0u;
+    uint64_t loaned_bytes                 = 0u;
+    uint64_t loan_reclaims                = 0u;
+    uint64_t layer_major_sweeps           = 0u;
+    uint64_t layer_major_cold_reads       = 0u;
+    BeStrataNvmeArbiterStats arbiter_stats{};
     bool     is_uma                = true;
     bool     uring_enabled         = false;
     bool     iopoll_disabled       = true; /* Strictly OFF: NVMe io_poll=0 */
     bool     direct_io_enabled     = false;
     bool     keepalive_running     = false;
+    bool     doorbell_active       = false;
+    bool     workspace_loan_active = false;
+    bool     nonuniform_active     = false;
     bool     advisory_clamped      = false;
     bool     all_resident_vram     = false;
     bool     using_cuda_device     = false;
 
     double hit_rate() const noexcept {
         return lookups ? (static_cast<double>(vram_hits) / static_cast<double>(lookups)) : 0.0;
+    }
+};
+
+struct SparkStrataPrefillSweepResult {
+    int      status               = 0;
+    uint32_t layer_idx            = 0u;
+    uint32_t batch_M              = 0u;
+    uint32_t top_k                = 0u;
+    uint32_t unique_experts       = 0u;
+    uint32_t vram_hits            = 0u;
+    uint32_t cold_reads_once      = 0u;
+    uint32_t total_token_refs     = 0u;
+    double   reads_per_cold_exp() const noexcept {
+        return (cold_reads_once > 0u) ? 1.0 : 0.0;
     }
 };
 
@@ -1461,32 +2276,56 @@ public:
 #endif
     };
 
-    /* RAII lock guard preventing intra-batch self-eviction across active GPU slots. */
-    struct BatchLockGuard {
-        BeStrataPolicy*        policy = nullptr;
-        std::vector<uint32_t>* locked = nullptr;
+    struct LoanSlotMeta {
+        bool     occupied     = false;
+        bool     batch_locked = false;
+        uint32_t layer_idx    = 0u;
+        uint32_t expert_idx   = 0u;
+        uint64_t last_touch   = 0ULL;
+    };
 
-        BatchLockGuard(BeStrataPolicy* pol, std::vector<uint32_t>* scratch) noexcept
-            : policy(pol), locked(scratch) {
+    /* RAII lock guard preventing intra-batch self-eviction across active base + loaned GPU slots. */
+    struct BatchLockGuard {
+        BeStrataPolicy*            policy     = nullptr;
+        std::vector<LoanSlotMeta>* loan_slots = nullptr;
+        uint32_t                   base_slots = 0u;
+        std::vector<uint32_t>*     locked     = nullptr;
+
+        BatchLockGuard(
+            BeStrataPolicy* pol,
+            std::vector<uint32_t>* scratch,
+            std::vector<LoanSlotMeta>* loans = nullptr,
+            uint32_t n_base = 0u
+        ) noexcept
+            : policy(pol), loan_slots(loans), base_slots(n_base), locked(scratch) {
             if (locked) locked->clear();
         }
 
         void lock(int32_t slot_idx) noexcept {
-            if (!policy || !locked || slot_idx < 0) return;
+            if (!locked || slot_idx < 0) return;
             const uint32_t u = static_cast<uint32_t>(slot_idx);
-            if (u < policy->slots.size() && !policy->slots[u].batch_locked) {
-                policy->slots[u].batch_locked = true;
-                if (locked->size() < locked->capacity()) {
-                    locked->push_back(u);
+            if (policy && u < policy->slots.size()) {
+                if (!policy->slots[u].batch_locked) {
+                    policy->slots[u].batch_locked = true;
+                    if (locked->size() < locked->capacity()) locked->push_back(u);
+                }
+            } else if (loan_slots && u >= base_slots) {
+                const uint32_t lj = u - base_slots;
+                if (lj < loan_slots->size() && !(*loan_slots)[lj].batch_locked) {
+                    (*loan_slots)[lj].batch_locked = true;
+                    if (locked->size() < locked->capacity()) locked->push_back(u);
                 }
             }
         }
 
         ~BatchLockGuard() noexcept {
-            if (policy && locked) {
+            if (locked) {
                 for (uint32_t u : *locked) {
-                    if (u < policy->slots.size()) {
+                    if (policy && u < policy->slots.size()) {
                         policy->slots[u].batch_locked = false;
+                    } else if (loan_slots && u >= base_slots) {
+                        const uint32_t lj = u - base_slots;
+                        if (lj < loan_slots->size()) (*loan_slots)[lj].batch_locked = false;
                     }
                 }
                 locked->clear();
@@ -1563,7 +2402,7 @@ public:
         const uint32_t max_m        = std::max<uint32_t>(cfg.max_batch_tokens, 1u);
         active_ptr_cap_             = static_cast<size_t>(max_m) * eff_top_k_;
 
-        /* Initialize W-TinyLFU + GDSF Global Shared Pool & L+1/L+2 LookaheadRouter from `be_expert_strata.h`. */
+        /* Initialize W-TinyLFU + GDSF Global Shared Pool, LookaheadRouter, corouted-next & Arbiter. */
         uint32_t prot_slots = 0u;
         if (num_vram_slots_ > 1u) {
             prot_slots = std::max<uint32_t>(1u, (num_vram_slots_ * 80u) / 100u);
@@ -1573,6 +2412,16 @@ public:
         }
         evict_policy_.init(num_layers_, experts_per_layer_, num_vram_slots_, prot_slots, cfg.global_shared_pool);
         lookahead_router_.init(nullptr, num_layers_, experts_per_layer_, 2u);
+        corouted_next_.init(num_layers_, experts_per_layer_);
+        corouted_next_on_  = cfg.enable_corouted_next && spark_strata_env_bool("BE_STRATA_COROUTED_NEXT", true);
+        nonuniform_on_     = cfg.enable_nonuniform_budgets || spark_strata_env_bool("BE_STRATA_NONUNIFORM", false);
+        nonuniform_layer_caps_.clear();
+        nvme_arbiter_.reset();
+        loan_slots_.clear();
+        d_loan_pool_       = nullptr;
+        loaned_num_slots_  = 0u;
+        loaned_bytes_      = 0u;
+        loan_clock_        = 0ULL;
 
         descriptors_.assign(total_exp_sz, BeStrataExpertDesc{});
         layouts_.assign(total_exp_sz, SparkStrataExpertLayout{});
@@ -1705,13 +2554,24 @@ public:
         telemetry_.is_uma             = cfg.is_uma;
         telemetry_.iopoll_disabled    = true;
         telemetry_.using_cuda_device  = use_cuda_device_;
+        telemetry_.nonuniform_active  = nonuniform_on_;
+
+        if (cfg.enable_doorbell) {
+            (void)enable_doorbell(cfg.doorbell_timeout_ms);
+        }
         return 0;
     }
 
     void close() {
+        disable_doorbell();
         keepalive_.stop();
         drain_async_io();
         stop_worker();
+        d_loan_pool_      = nullptr;
+        loaned_num_slots_ = 0u;
+        loaned_bytes_     = 0u;
+        loan_slots_.clear();
+        nonuniform_layer_caps_.clear();
 
         bool skip_staging_free = false;
 #if defined(BE_STRATA_HAS_RAW_URING)
@@ -1983,8 +2843,9 @@ public:
             return a.expert < b.expert;
         });
 
-        const uint32_t unpinned_cap = (num_vram_slots_ > evict_policy_.pinned_count)
-            ? (num_vram_slots_ - evict_policy_.pinned_count)
+        const uint32_t total_slots_cap = total_gpu_slots();
+        const uint32_t unpinned_cap = (total_slots_cap > evict_policy_.pinned_count)
+            ? (total_slots_cap - evict_policy_.pinned_count)
             : 0u;
         const uint32_t warm_cap = (max_slots_to_warm > 0u)
             ? std::min(max_slots_to_warm, unpinned_cap)
@@ -1992,7 +2853,14 @@ public:
         if (warm_cap == 0u) return res;
 
         std::vector<uint32_t> layer_budget;
-        if (!evict_policy_.global_shared_pool) {
+        const bool enforce_layer_budget = (!evict_policy_.global_shared_pool) || nonuniform_on_;
+        if (nonuniform_on_) {
+            nonuniform_layer_caps_ = compute_nonuniform_layer_budgets(
+                layer_histograms, histogram_len, warm_cap, /*min_slots_per_layer=*/0u);
+            layer_budget = nonuniform_layer_caps_;
+            telemetry_.nonuniform_budgets_applied++;
+            telemetry_.nonuniform_active = true;
+        } else if (!evict_policy_.global_shared_pool) {
             layer_budget.resize(num_layers_, 0u);
             for (uint32_t l = 0u; l < num_layers_; ++l) {
                 uint32_t pinned_l = 0u;
@@ -2009,14 +2877,14 @@ public:
         for (const auto& c : cands) {
             if (selected.size() >= warm_cap) break;
             if (evict_policy_.is_pinned(c.layer, c.expert)) continue;
-            if (!evict_policy_.global_shared_pool) {
-                if (layer_budget[c.layer] == 0u) continue;
+            if (enforce_layer_budget) {
+                if (c.layer >= layer_budget.size() || layer_budget[c.layer] == 0u) continue;
                 --layer_budget[c.layer];
             }
             selected.push_back(c);
         }
 
-        BatchLockGuard lease(&evict_policy_, &scratch_locked_slots_);
+        BatchLockGuard lease(&evict_policy_, &scratch_locked_slots_, &loan_slots_, num_vram_slots_);
         for (const auto& c : selected) {
             const int32_t cur = h_slot_table_[flat_index(c.layer, c.expert)];
             if (cur >= 0) lease.lock(cur);
@@ -2036,7 +2904,7 @@ public:
             const uint64_t key = be_strata_make_key(c.layer, c.expert);
             const int32_t cur  = h_slot_table_[flat];
             if (cur >= 0) {
-                (void)evict_policy_.record_hit(static_cast<uint32_t>(cur), false, nullptr);
+                record_slot_hit(cur);
                 ++res.already_resident;
                 continue;
             }
@@ -2045,13 +2913,31 @@ public:
                 (void)evict_policy_.cms.increment(key);
             }
             const BeStrataExpertDesc& desc = descriptors_[flat];
-            const BeStrataAdmitResult adm  = evict_policy_.decide_admission(
-                c.layer, c.expert, desc.total_bytes, desc.effective_load_cost_us(), false, true
-            );
-            if (!adm.admitted || adm.slot_idx < 0) continue;
-            if (adm.evicted) handle_evicted(adm);
-            lease.lock(adm.slot_idx);
-            jobs.push_back(WarmJob{c.layer, c.expert, static_cast<uint32_t>(adm.slot_idx), c.count});
+            int32_t target_slot = BE_STRATA_SLOT_MISS;
+            if (evict_policy_.has_free_slot_for(c.layer)) {
+                const BeStrataAdmitResult adm = evict_policy_.decide_admission(
+                    c.layer, c.expert, desc.total_bytes, desc.effective_load_cost_us(), false, true
+                );
+                if (adm.admitted && adm.slot_idx >= 0) {
+                    if (adm.evicted) handle_evicted(adm);
+                    target_slot = adm.slot_idx;
+                }
+            }
+            if (target_slot < 0 && loaned_num_slots_ > 0u) {
+                target_slot = alloc_loaned_slot_for(c.layer, c.expert, /*allow_evict=*/false);
+            }
+            if (target_slot < 0) {
+                const BeStrataAdmitResult adm = evict_policy_.decide_admission(
+                    c.layer, c.expert, desc.total_bytes, desc.effective_load_cost_us(), false, true
+                );
+                if (adm.admitted && adm.slot_idx >= 0) {
+                    if (adm.evicted) handle_evicted(adm);
+                    target_slot = adm.slot_idx;
+                }
+            }
+            if (target_slot < 0) continue;
+            lease.lock(target_slot);
+            jobs.push_back(WarmJob{c.layer, c.expert, static_cast<uint32_t>(target_slot), c.count});
         }
 
         if (jobs.empty()) {
@@ -2173,7 +3059,7 @@ public:
                     copy_staging_to_gpu_slot(sid, job.gpu_slot, desc.total_bytes);
                     set_host_slot_entry(job.layer, job.expert, static_cast<int32_t>(job.gpu_slot));
                     if (job.count >= 2u) {
-                        (void)evict_policy_.record_hit(job.gpu_slot, false, nullptr);
+                        record_slot_hit(static_cast<int32_t>(job.gpu_slot));
                     }
                     res.warmed_slots++;
                     res.bytes_loaded += desc.total_bytes;
@@ -2267,7 +3153,7 @@ public:
         }
         res.unique_experts = static_cast<uint32_t>(scratch_unique_eids_.size());
 
-        if (res.unique_experts > num_vram_slots_) {
+        if (res.unique_experts > total_gpu_slots()) {
             for (uint32_t u : scratch_unique_eids_) scratch_unique_seen_[u] = 0u;
             res.status                   = -10;
             res.all_resident_single_wave = false;
@@ -2276,7 +3162,7 @@ public:
 
         scratch_dirty_flat_.clear();
         eviction_guard_issued_ = false;
-        BatchLockGuard lease(&evict_policy_, &scratch_locked_slots_);
+        BatchLockGuard lease(&evict_policy_, &scratch_locked_slots_, &loan_slots_, num_vram_slots_);
 
         /* Lock already-resident active experts in this batch so no prefetch/miss evicts them. */
         for (uint32_t eid : scratch_unique_eids_) {
@@ -2366,17 +3252,13 @@ public:
                 /* Already accounted cold miss for an earlier token in this batch -> coalesced VRAM hit! */
                 telemetry_.vram_hits++;
                 res.vram_hits++;
-                if (slot >= 0) {
-                    (void)evict_policy_.record_hit(static_cast<uint32_t>(slot), false, nullptr);
-                }
+                if (slot >= 0) record_slot_hit(slot);
             } else if (scratch_promoted_pf_[eid] != 0u) {
                 telemetry_.vram_hits++;
                 telemetry_.prefetch_hits++;
                 res.vram_hits++;
                 res.prefetch_hits++;
-                if (slot >= 0) {
-                    (void)evict_policy_.record_hit(static_cast<uint32_t>(slot), false, nullptr);
-                }
+                if (slot >= 0) record_slot_hit(slot);
                 scratch_unique_seen_[eid] = 2u;
             } else if (was_demand_miss(eid)) {
                 telemetry_.nvme_misses++;
@@ -2385,25 +3267,25 @@ public:
             } else {
                 telemetry_.vram_hits++;
                 res.vram_hits++;
-                if (slot >= 0) {
-                    (void)evict_policy_.record_hit(static_cast<uint32_t>(slot), false, nullptr);
-                }
+                if (slot >= 0) record_slot_hit(slot);
                 scratch_unique_seen_[eid] = 2u;
             }
 
             h_active_slots_[i] = slot;
-            h_active_ptrs_[i]  = (slot >= 0)
-                ? (d_slot_pool_ + static_cast<size_t>(slot) * slot_stride_bytes_)
-                : nullptr;
+            h_active_ptrs_[i]  = slot_device_ptr(slot);
         }
 
         /* 4. Async H2D upload of dirty `d_slot_table` entries + `d_active_ptrs` + event handshake
          *    on `dma_stream_` -> `compute_stream` (ZERO `cudaDeviceSynchronize()`!). */
         upload_active_ptrs_and_handoff(n_mk, compute_stream);
 
-        /* 5. Train online L+1 & L+2 co-activation tables and enqueue async L+1 & L+2 NVMe prefetches! */
+        /* 5. Train online L+1/L+2 + corouted-next (`t->t+1`) tables & enqueue async prefetches! */
         lookahead_router_.observe_routing(
             layer_idx, scratch_unique_eids_.data(), static_cast<uint32_t>(scratch_unique_eids_.size()));
+        if (corouted_next_on_) {
+            corouted_next_.observe_layer_step(
+                layer_idx, scratch_unique_eids_.data(), static_cast<uint32_t>(scratch_unique_eids_.size()));
+        }
 
         if (cfg_.enable_async_prefetch && num_staging_slots_ > 0u) {
             if (layer_idx + 1u < num_layers_) {
@@ -2574,7 +3456,440 @@ public:
 
     void reset_sequence() noexcept {
         lookahead_router_.reset_sequence();
+        corouted_next_.reset_sequence();
     }
+
+    /* ========================================================================
+     * Wave 24B Hardware-Physics Extensions:
+     *   1. Zero-Sync In-Graph `HOST_NUMA` GPU<->CPU Doorbell
+     *   2. Non-Uniform Marginal-Reads-Saved Layer Budgets (`BE_STRATA_NONUNIFORM=1`)
+     *   3. Idle Prefill Workspace Loaning (`loan_workspace_slab` / `reclaim_loaned_workspace`)
+     *   4. Layer-Major Prefill Sweep (reads each cold expert strictly ONCE per chunk!)
+     * ======================================================================== */
+
+    uint32_t total_gpu_slots() const noexcept { return num_vram_slots_ + loaned_num_slots_; }
+    uint32_t loaned_num_slots() const noexcept { return loaned_num_slots_; }
+
+    uint8_t* slot_device_ptr(int32_t slot) const noexcept {
+        if (slot < 0) return nullptr;
+        const uint32_t u = static_cast<uint32_t>(slot);
+        if (u < num_vram_slots_) {
+            return d_slot_pool_ ? (d_slot_pool_ + static_cast<size_t>(u) * slot_stride_bytes_) : nullptr;
+        }
+        const uint32_t lj = u - num_vram_slots_;
+        if (lj < loaned_num_slots_ && d_loan_pool_) {
+            return d_loan_pool_ + static_cast<size_t>(lj) * slot_stride_bytes_;
+        }
+        return nullptr;
+    }
+
+    /* Exact optimal greedy marginal-reads-saved non-uniform layer slot allocator. */
+    std::vector<uint32_t> compute_nonuniform_layer_budgets(
+        const uint32_t* layer_histograms,
+        size_t          histogram_len,
+        uint32_t        total_slots = 0u,
+        uint32_t        min_slots_per_layer = 0u
+    ) const {
+        std::vector<uint32_t> caps(num_layers_, 0u);
+        if (num_layers_ == 0u || experts_per_layer_ == 0u) return caps;
+        const uint32_t budget = (total_slots > 0u) ? total_slots : total_gpu_slots();
+        if (budget == 0u) return caps;
+
+        /* Sort each layer's expert access counts descending. */
+        std::vector<std::vector<uint32_t>> sorted_counts(num_layers_);
+        for (uint32_t l = 0u; l < num_layers_; ++l) {
+            auto& v = sorted_counts[l];
+            v.reserve(experts_per_layer_);
+            for (uint32_t e = 0u; e < experts_per_layer_; ++e) {
+                const size_t flat = static_cast<size_t>(l) * experts_per_layer_ + e;
+                const uint32_t c  = (layer_histograms && flat < histogram_len) ? layer_histograms[flat] : 0u;
+                v.push_back(c);
+            }
+            std::sort(v.begin(), v.end(), std::greater<uint32_t>());
+        }
+
+        uint32_t rem = budget;
+        const uint32_t eff_min = std::min<uint32_t>(
+            std::min<uint32_t>(min_slots_per_layer, experts_per_layer_),
+            rem / num_layers_);
+        for (uint32_t l = 0u; l < num_layers_; ++l) {
+            caps[l] = eff_min;
+            rem -= eff_min;
+        }
+
+        /* Greedily allocate every remaining slot to the layer with the largest marginal reads saved. */
+        while (rem > 0u) {
+            uint32_t best_l   = num_layers_;
+            uint32_t best_val = 0u;
+            for (uint32_t l = 0u; l < num_layers_; ++l) {
+                if (caps[l] >= experts_per_layer_) continue;
+                const uint32_t marginal = sorted_counts[l][caps[l]];
+                if (best_l == num_layers_ || marginal > best_val) {
+                    best_l   = l;
+                    best_val = marginal;
+                }
+            }
+            if (best_l >= num_layers_) break;
+            caps[best_l]++;
+            --rem;
+        }
+        return caps;
+    }
+
+    void set_nonuniform_budgets_enabled(bool enabled) noexcept {
+        nonuniform_on_ = enabled;
+        telemetry_.nonuniform_active = enabled;
+    }
+
+    const std::vector<uint32_t>& nonuniform_layer_budgets() const noexcept {
+        return nonuniform_layer_caps_;
+    }
+
+    /* Loan an idle GPU prefill scratch slab (`d_slab`, `slab_bytes`) during decode for extra hot
+     * Strata expert slots. Base VRAM slots remain untouched; reclaim cleanly before prefill! */
+    uint32_t loan_workspace_slab(
+        void* d_slab, size_t slab_bytes, SparkStrataStream compute_stream = nullptr
+    ) {
+        if (!d_slab || slab_bytes < slot_stride_bytes_ || !d_slot_pool_) return 0u;
+        if (loaned_num_slots_ > 0u) {
+            reclaim_loaned_workspace(compute_stream);
+        }
+        const uintptr_t raw_addr   = reinterpret_cast<uintptr_t>(d_slab);
+        const uintptr_t align_mask = static_cast<uintptr_t>(BE_STRATA_PAGE_ALIGN - 1u);
+        const uintptr_t al_addr    = (raw_addr + align_mask) & ~align_mask;
+        const size_t    pad_b      = static_cast<size_t>(al_addr - raw_addr);
+        if (pad_b >= slab_bytes) return 0u;
+        const size_t avail_b   = slab_bytes - pad_b;
+        const uint32_t n_slots = static_cast<uint32_t>(avail_b / static_cast<size_t>(slot_stride_bytes_));
+        if (n_slots == 0u) return 0u;
+
+        std::lock_guard<std::mutex> dlk(doorbell_mu_);
+        d_loan_pool_      = reinterpret_cast<uint8_t*>(al_addr);
+        loaned_num_slots_ = n_slots;
+        loaned_bytes_     = static_cast<size_t>(n_slots) * slot_stride_bytes_;
+        loan_slots_.assign(n_slots, LoanSlotMeta{});
+        if (scratch_locked_slots_.capacity() < static_cast<size_t>(num_vram_slots_) + n_slots) {
+            scratch_locked_slots_.reserve(static_cast<size_t>(num_vram_slots_) + n_slots);
+        }
+        sync_doorbell_pool_desc(compute_stream);
+        telemetry_.loaned_slots          = loaned_num_slots_;
+        telemetry_.loaned_bytes          = static_cast<uint64_t>(loaned_bytes_);
+        telemetry_.workspace_loan_active = true;
+        return loaned_num_slots_;
+    }
+
+    /* Cleanly return loaned prefill workspace slab: waits for in-flight compute/DMA, invalidates
+     * ONLY loaned slot entries in `h_slot_table_`/`d_slot_table_`, preserves ALL base VRAM slots! */
+    void reclaim_loaned_workspace(SparkStrataStream compute_stream = nullptr) {
+        if (loaned_num_slots_ == 0u && d_loan_pool_ == nullptr) return;
+        drain_async_io();
+
+        std::lock_guard<std::mutex> dlk(doorbell_mu_);
+#if BE_STRATA_GPU_HAS_CUDA
+        if (use_cuda_device_) {
+            if (compute_stream) (void)cudaStreamSynchronize(compute_stream);
+            if (dma_stream_) (void)cudaStreamSynchronize(dma_stream_);
+            if (doorbell_dma_stream_) (void)cudaStreamSynchronize(doorbell_dma_stream_);
+        }
+#else
+        (void)compute_stream;
+#endif
+        scratch_dirty_flat_.clear();
+        for (const auto& lm : loan_slots_) {
+            if (!lm.occupied) continue;
+            if (valid_coords(lm.layer_idx, lm.expert_idx)) {
+                const size_t flat = flat_index(lm.layer_idx, lm.expert_idx);
+                if (h_slot_table_ && h_slot_table_[flat] >= static_cast<int32_t>(num_vram_slots_)) {
+                    h_slot_table_[flat] = BE_STRATA_SLOT_MISS;
+                    if (!use_cuda_device_ && d_slot_table_) {
+                        d_slot_table_[flat] = BE_STRATA_SLOT_MISS;
+                    } else if (use_cuda_device_) {
+                        scratch_dirty_flat_.push_back(flat);
+                    }
+                }
+            }
+        }
+        loan_slots_.clear();
+        d_loan_pool_      = nullptr;
+        loaned_num_slots_ = 0u;
+        loaned_bytes_     = 0u;
+        sync_doorbell_pool_desc(compute_stream);
+
+#if BE_STRATA_GPU_HAS_CUDA
+        if (use_cuda_device_ && !scratch_dirty_flat_.empty()) {
+            for (size_t flat : scratch_dirty_flat_) {
+                (void)cudaMemcpyAsync(d_slot_table_ + flat, h_slot_table_ + flat,
+                                      sizeof(int32_t), cudaMemcpyHostToDevice, dma_stream_);
+            }
+            (void)cudaStreamSynchronize(dma_stream_);
+            scratch_dirty_flat_.clear();
+        }
+#endif
+        telemetry_.loaned_slots          = 0u;
+        telemetry_.loaned_bytes          = 0u;
+        telemetry_.workspace_loan_active = false;
+        telemetry_.loan_reclaims++;
+    }
+
+    /* Enable Zero-Sync In-Graph `HOST_NUMA` GPU<->CPU Doorbell worker (CUDA only; safe no-op on host). */
+    bool enable_doorbell(uint32_t timeout_ms = 0u) {
+        if (doorbell_enabled_) return true;
+        uint32_t eff_to = timeout_ms;
+        if (eff_to == 0u) {
+            if (const char* env = std::getenv("BE_STRATA_DOORBELL_TIMEOUT_MS")) {
+                const int v = std::atoi(env);
+                if (v > 0) eff_to = static_cast<uint32_t>(v);
+            }
+        }
+        doorbell_timeout_ms_ = (eff_to > 0u) ? eff_to : kStrataDoorbellDefaultTimeoutMs;
+#if BE_STRATA_GPU_HAS_CUDA
+        if (!use_cuda_device_ || !d_slot_pool_ || !d_slot_table_) return false;
+        if (cudaStreamCreateWithFlags(&doorbell_dma_stream_, cudaStreamNonBlocking) != cudaSuccess ||
+            cudaHostAlloc(&h_doorbell_mb_, sizeof(BeStrataDoorbellMailbox),
+                          cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+            cudaHostGetDevicePointer(&d_doorbell_mb_, h_doorbell_mb_, 0u) != cudaSuccess ||
+            cudaMalloc(&d_doorbell_seq_state_, 2u * sizeof(uint64_t)) != cudaSuccess ||
+            cudaMalloc(&d_doorbell_pool_desc_, sizeof(BeStrataDoorbellPoolDesc)) != cudaSuccess) {
+            disable_doorbell();
+            return false;
+        }
+        std::memset(h_doorbell_mb_, 0, sizeof(BeStrataDoorbellMailbox));
+        (void)cudaMemset(d_doorbell_seq_state_, 0, 2u * sizeof(uint64_t));
+        sync_doorbell_pool_desc(nullptr);
+        doorbell_stop_.store(false, std::memory_order_release);
+        doorbell_test_pause_.store(false, std::memory_order_release);
+        doorbell_enabled_ = true;
+        telemetry_.doorbell_active = true;
+        doorbell_thread_ = std::thread([this]() { this->doorbell_worker_loop(); });
+        return true;
+#else
+        return false;
+#endif
+    }
+
+    void disable_doorbell() {
+        doorbell_stop_.store(true, std::memory_order_release);
+        if (doorbell_thread_.joinable()) {
+            doorbell_thread_.join();
+        }
+        doorbell_enabled_ = false;
+        telemetry_.doorbell_active = false;
+#if BE_STRATA_GPU_HAS_CUDA
+        if (doorbell_dma_stream_) {
+            (void)cudaStreamSynchronize(doorbell_dma_stream_);
+            (void)cudaStreamDestroy(doorbell_dma_stream_);
+            doorbell_dma_stream_ = nullptr;
+        }
+        if (d_doorbell_pool_desc_) { (void)cudaFree(d_doorbell_pool_desc_); d_doorbell_pool_desc_ = nullptr; }
+        if (d_doorbell_seq_state_) { (void)cudaFree(d_doorbell_seq_state_); d_doorbell_seq_state_ = nullptr; }
+        if (h_doorbell_mb_)        { (void)cudaFreeHost(h_doorbell_mb_);    h_doorbell_mb_        = nullptr; }
+        d_doorbell_mb_ = nullptr;
+#endif
+    }
+
+    bool doorbell_enabled() const noexcept { return doorbell_enabled_; }
+    uint32_t doorbell_timeout_ms() const noexcept { return doorbell_timeout_ms_; }
+    void set_doorbell_timeout_ms(uint32_t ms) noexcept {
+        doorbell_timeout_ms_ = (ms > 0u) ? ms : kStrataDoorbellDefaultTimeoutMs;
+    }
+
+    bool doorbell_timed_out() const noexcept {
+#if BE_STRATA_GPU_HAS_CUDA
+        if (h_doorbell_mb_) {
+            return __atomic_load_n(&h_doorbell_mb_->timed_out, __ATOMIC_ACQUIRE) != 0u;
+        }
+#endif
+        return false;
+    }
+
+    /* Deterministic test hook: pauses the background doorbell worker so tests can verify the
+     * fail-closed GPU watchdog timeout (`BE_STRATA_DOORBELL_TIMEOUT_MS`) never hangs the GPU! */
+    void doorbell_pause_worker_for_test(bool paused) noexcept {
+        doorbell_test_pause_.store(paused, std::memory_order_release);
+    }
+
+    const BeStrataDoorbellMailbox* doorbell_mailbox() const noexcept {
+#if BE_STRATA_GPU_HAS_CUDA
+        return h_doorbell_mb_;
+#else
+        return nullptr;
+#endif
+    }
+
+#if BE_STRATA_GPU_HAS_CUDA
+    /* Launch Doorbell-First Signal kernel BEFORE Shared Expert (100% CUDA Graph capture safe!). */
+    cudaError_t launch_doorbell_signal(
+        uint32_t layer_idx,
+        const int32_t* d_top_ids,
+        uint32_t M,
+        uint32_t top_k,
+        cudaStream_t compute_stream,
+        uint32_t ep_start = 0u,
+        uint32_t ep_end = 0u,
+        BeStrataNvmePriority priority = BeStrataNvmePriority::P0_DEMAND_W13
+    ) noexcept {
+        if (!doorbell_enabled_ || !d_doorbell_mb_ || !d_top_ids || M == 0u || top_k == 0u ||
+            (M * top_k) > kStrataDoorbellMaxReqs || layer_idx >= num_layers_) {
+            return cudaErrorInvalidValue;
+        }
+        const size_t n_mk = static_cast<size_t>(M) * top_k;
+        if (n_mk > active_ptr_cap_) return cudaErrorInvalidValue;
+        const uint32_t eff_ep_end = (ep_end > ep_start) ? ep_end : (ep_start + experts_per_layer_);
+        return strata_launch_pdl_1cta(
+            compute_stream, 64u, cfg_.enable_pdl, k_strata_doorbell_signal_pdl,
+            d_top_ids, d_slot_table_, d_doorbell_pool_desc_, d_doorbell_mb_,
+            d_doorbell_seq_state_, d_active_ptrs_, d_active_slots_,
+            layer_idx, experts_per_layer_, ep_start, eff_ep_end,
+            M, top_k, static_cast<uint32_t>(priority));
+    }
+
+    /* Launch Doorbell Wait kernel AFTER Shared Expert and BEFORE Slot-Indirect MoE kernels! */
+    cudaError_t launch_doorbell_wait(
+        uint32_t M,
+        uint32_t top_k,
+        cudaStream_t compute_stream,
+        uint32_t override_timeout_ms = 0u
+    ) noexcept {
+        if (!doorbell_enabled_ || !d_doorbell_mb_ || M == 0u || top_k == 0u ||
+            (M * top_k) > kStrataDoorbellMaxReqs) {
+            return cudaErrorInvalidValue;
+        }
+        const uint64_t to_ms = (override_timeout_ms > 0u) ? override_timeout_ms : doorbell_timeout_ms_;
+        const uint64_t to_ns = to_ms * 1000000ULL;
+        return strata_launch_pdl_1cta(
+            compute_stream, 64u, cfg_.enable_pdl, k_strata_doorbell_wait_pdl,
+            d_doorbell_mb_, d_doorbell_seq_state_, d_active_ptrs_, d_active_slots_,
+            M, top_k, to_ns);
+    }
+
+    /* Single-kernel Signal + Wait for callers without overlapped work between signal and wait. */
+    cudaError_t launch_doorbell_signal_wait(
+        uint32_t layer_idx,
+        const int32_t* d_top_ids,
+        uint32_t M,
+        uint32_t top_k,
+        cudaStream_t compute_stream,
+        uint32_t ep_start = 0u,
+        uint32_t ep_end = 0u,
+        BeStrataNvmePriority priority = BeStrataNvmePriority::P0_DEMAND_W13,
+        uint32_t override_timeout_ms = 0u
+    ) noexcept {
+        if (!doorbell_enabled_ || !d_doorbell_mb_ || !d_top_ids || M == 0u || top_k == 0u ||
+            (M * top_k) > kStrataDoorbellMaxReqs || layer_idx >= num_layers_) {
+            return cudaErrorInvalidValue;
+        }
+        const size_t n_mk = static_cast<size_t>(M) * top_k;
+        if (n_mk > active_ptr_cap_) return cudaErrorInvalidValue;
+        const uint32_t eff_ep_end = (ep_end > ep_start) ? ep_end : (ep_start + experts_per_layer_);
+        const uint64_t to_ms      = (override_timeout_ms > 0u) ? override_timeout_ms : doorbell_timeout_ms_;
+        const uint64_t to_ns      = to_ms * 1000000ULL;
+        return strata_launch_pdl_1cta(
+            compute_stream, 64u, cfg_.enable_pdl, k_strata_doorbell_signal_wait_pdl,
+            d_top_ids, d_slot_table_, d_doorbell_pool_desc_, d_doorbell_mb_,
+            d_doorbell_seq_state_, d_active_ptrs_, d_active_slots_,
+            layer_idx, experts_per_layer_, ep_start, eff_ep_end,
+            M, top_k, static_cast<uint32_t>(priority), to_ns);
+    }
+#endif /* BE_STRATA_GPU_HAS_CUDA */
+
+    /* Layer-Major Prefill Sweep: groups `[M, top_k]` by unique expert ID in ascending order and
+     * streams each active cold expert from NVMe STRICTLY ONCE per chunk (1.000x read/expert
+     * regardless of how many tokens route to it!), invoking `on_expert(eid, d_ptr, token_slots)`! */
+    template <typename CallbackFn>
+    SparkStrataPrefillSweepResult prefill_layer_major_sweep(
+        uint32_t          layer_idx,
+        const uint32_t*   topk_ids,
+        uint32_t          M,
+        uint32_t          top_k,
+        SparkStrataStream compute_stream,
+        CallbackFn&&      on_expert
+    ) {
+        SparkStrataPrefillSweepResult res{};
+        res.layer_idx = layer_idx;
+        res.batch_M   = M;
+        res.top_k     = top_k;
+        if (!topk_ids || M == 0u || top_k == 0u || layer_idx >= num_layers_ || !d_slot_pool_ || !h_slot_table_) {
+            res.status = -1;
+            return res;
+        }
+        const size_t n_mk = static_cast<size_t>(M) * top_k;
+        res.total_token_refs = static_cast<uint32_t>(n_mk);
+
+        /* Build ascending expert -> token-slot buckets (each unique expert visited STRICTLY ONCE). */
+        std::vector<uint32_t> counts(experts_per_layer_, 0u);
+        for (size_t i = 0u; i < n_mk; ++i) {
+            const uint32_t eid = topk_ids[i];
+            if (eid >= experts_per_layer_ || !has_descriptor_[flat_index(layer_idx, eid)]) {
+                res.status = -3;
+                return res;
+            }
+            counts[eid]++;
+        }
+        std::vector<uint32_t> active_eids;
+        std::vector<uint32_t> offsets(experts_per_layer_ + 1u, 0u);
+        for (uint32_t e = 0u; e < experts_per_layer_; ++e) {
+            offsets[e + 1u] = offsets[e] + counts[e];
+            if (counts[e] > 0u) active_eids.push_back(e);
+        }
+        std::vector<uint32_t> cursor(offsets.begin(), offsets.begin() + experts_per_layer_);
+        std::vector<uint32_t> bucket_slots(n_mk, 0u);
+        for (size_t i = 0u; i < n_mk; ++i) {
+            const uint32_t eid = topk_ids[i];
+            bucket_slots[cursor[eid]++] = static_cast<uint32_t>(i);
+        }
+        res.unique_experts = static_cast<uint32_t>(active_eids.size());
+
+        /* Process active experts in waves bounded by `total_gpu_slots()` so no active expert is
+         * evicted and re-read within the chunk! */
+        const uint32_t wave_cap = std::max<uint32_t>(1u, total_gpu_slots());
+        size_t pos = 0u;
+        while (pos < active_eids.size()) {
+            const uint32_t wave_n = static_cast<uint32_t>(
+                std::min<size_t>(wave_cap, active_eids.size() - pos));
+            SparkStrataResolveResult rr = resolve_layer_batch(
+                layer_idx, active_eids.data() + pos, 1u, wave_n, compute_stream);
+            if (rr.status != 0) {
+                res.status = rr.status;
+                return res;
+            }
+            res.vram_hits       += rr.vram_hits;
+            res.cold_reads_once += rr.nvme_misses;
+
+            for (uint32_t w = 0u; w < wave_n; ++w) {
+                const uint32_t eid  = active_eids[pos + w];
+                const int32_t  slot = h_slot_table_[flat_index(layer_idx, eid)];
+                const uint8_t* ptr  = slot_device_ptr(slot);
+                const uint32_t b0   = offsets[eid];
+                const uint32_t bcnt = offsets[eid + 1u] - b0;
+                on_expert(eid, ptr, bucket_slots.data() + b0, bcnt);
+            }
+#if BE_STRATA_GPU_HAS_CUDA
+            if (use_cuda_device_ && pos + wave_n < active_eids.size()) {
+                (void)cudaEventRecord(compute_done_event_, compute_stream);
+                (void)cudaStreamWaitEvent(dma_stream_, compute_done_event_, 0u);
+            }
+#endif
+            pos += wave_n;
+        }
+        telemetry_.layer_major_sweeps++;
+        telemetry_.layer_major_cold_reads += res.cold_reads_once;
+        res.status = 0;
+        return res;
+    }
+
+    SparkStrataPrefillSweepResult prefill_layer_major_sweep(
+        uint32_t layer_idx, const uint32_t* topk_ids, uint32_t M, uint32_t top_k,
+        SparkStrataStream compute_stream = nullptr
+    ) {
+        return prefill_layer_major_sweep(
+            layer_idx, topk_ids, M, top_k, compute_stream,
+            [](uint32_t, const uint8_t*, const uint32_t*, uint32_t) {});
+    }
+
+    BeStrataNvmeArbiter&       nvme_arbiter() noexcept { return nvme_arbiter_; }
+    const BeStrataNvmeArbiter& nvme_arbiter() const noexcept { return nvme_arbiter_; }
+    BeStrataCoroutedNext&       corouted_next() noexcept { return corouted_next_; }
+    const BeStrataCoroutedNext& corouted_next() const noexcept { return corouted_next_; }
 
     void drain_async_io() {
 #if defined(BE_STRATA_HAS_RAW_URING)
@@ -2722,6 +4037,110 @@ private:
             telemetry_.keepalive_interval_ms = kst.running ? kst.interval_ms : 0u;
             telemetry_.keepalive_pings       = kst.pings_issued;
         }
+        telemetry_.corouted_transitions         = corouted_next_.transitions_recorded();
+        telemetry_.corouted_evictions_prevented = corouted_next_.evictions_prevented();
+        telemetry_.loaned_slots                 = loaned_num_slots_;
+        telemetry_.loaned_bytes                 = static_cast<uint64_t>(loaned_bytes_);
+        telemetry_.workspace_loan_active        = (loaned_num_slots_ > 0u && d_loan_pool_ != nullptr);
+        telemetry_.nonuniform_active            = nonuniform_on_;
+        telemetry_.doorbell_active              = doorbell_enabled_;
+        telemetry_.arbiter_stats                = nvme_arbiter_.stats();
+#if BE_STRATA_GPU_HAS_CUDA
+        if (h_doorbell_mb_) {
+            telemetry_.doorbell_fast_hits = __atomic_load_n(&h_doorbell_mb_->vram_hits_fast, __ATOMIC_RELAXED);
+            if (__atomic_load_n(&h_doorbell_mb_->timed_out, __ATOMIC_RELAXED) != 0u &&
+                telemetry_.doorbell_timeouts == 0u) {
+                telemetry_.doorbell_timeouts = 1u;
+            }
+        }
+#endif
+    }
+
+    void record_slot_hit(int32_t slot) noexcept {
+        if (slot < 0) return;
+        const uint32_t u = static_cast<uint32_t>(slot);
+        if (u < num_vram_slots_) {
+            (void)evict_policy_.record_hit(u, false, nullptr);
+        } else {
+            const uint32_t lj = u - num_vram_slots_;
+            if (lj < loan_slots_.size()) {
+                loan_slots_[lj].last_touch = ++loan_clock_;
+            }
+        }
+    }
+
+    int32_t alloc_loaned_slot_for(
+        uint32_t layer_idx, uint32_t expert_idx, bool allow_evict, bool* out_evicted = nullptr
+    ) {
+        if (out_evicted) *out_evicted = false;
+        if (loaned_num_slots_ == 0u || !d_loan_pool_ || loan_slots_.empty()) return BE_STRATA_SLOT_MISS;
+
+        /* 1. Prefer any completely free loaned slot (0 evictions!). */
+        for (uint32_t j = 0u; j < loaned_num_slots_; ++j) {
+            if (!loan_slots_[j].occupied && !loan_slots_[j].batch_locked) {
+                loan_slots_[j].occupied   = true;
+                loan_slots_[j].layer_idx  = layer_idx;
+                loan_slots_[j].expert_idx = expert_idx;
+                loan_slots_[j].last_touch = ++loan_clock_;
+                return static_cast<int32_t>(num_vram_slots_ + j);
+            }
+        }
+        if (!allow_evict) return BE_STRATA_SLOT_MISS;
+
+        /* 2. LRU victim among unlocked loaned slots, protecting `corouted-next` targets first. */
+        uint32_t best_j     = loaned_num_slots_;
+        uint64_t best_touch = UINT64_MAX;
+        bool     avoided_prot = false;
+        for (int pass = 0; pass < 2 && best_j >= loaned_num_slots_; ++pass) {
+            for (uint32_t j = 0u; j < loaned_num_slots_; ++j) {
+                const LoanSlotMeta& lm = loan_slots_[j];
+                if (lm.batch_locked) continue;
+                if (pass == 0 && corouted_next_on_ &&
+                    corouted_next_.is_protected(lm.layer_idx, lm.expert_idx)) {
+                    avoided_prot = true;
+                    continue;
+                }
+                if (lm.last_touch < best_touch) {
+                    best_touch = lm.last_touch;
+                    best_j     = j;
+                }
+            }
+        }
+        if (best_j >= loaned_num_slots_) return BE_STRATA_SLOT_MISS;
+        if (avoided_prot) corouted_next_.record_eviction_prevented();
+
+        LoanSlotMeta& vic = loan_slots_[best_j];
+        if (vic.occupied && valid_coords(vic.layer_idx, vic.expert_idx)) {
+            telemetry_.evictions++;
+            set_host_slot_entry_tracked(vic.layer_idx, vic.expert_idx, BE_STRATA_SLOT_MISS);
+            if (out_evicted) *out_evicted = true;
+        }
+        vic.occupied   = true;
+        vic.layer_idx  = layer_idx;
+        vic.expert_idx = expert_idx;
+        vic.last_touch = ++loan_clock_;
+        return static_cast<int32_t>(num_vram_slots_ + best_j);
+    }
+
+    void sync_doorbell_pool_desc(SparkStrataStream stream) noexcept {
+#if BE_STRATA_GPU_HAS_CUDA
+        if (!use_cuda_device_ || !d_doorbell_pool_desc_) return;
+        BeStrataDoorbellPoolDesc desc{};
+        desc.d_base_pool       = d_slot_pool_;
+        desc.d_loan_pool       = d_loan_pool_;
+        desc.base_slots        = num_vram_slots_;
+        desc.loan_slots        = loaned_num_slots_;
+        desc.slot_stride_bytes = slot_stride_bytes_;
+        if (stream) {
+            (void)cudaMemcpyAsync(d_doorbell_pool_desc_, &desc, sizeof(desc),
+                                  cudaMemcpyHostToDevice, stream);
+        } else {
+            (void)cudaMemcpy(d_doorbell_pool_desc_, &desc, sizeof(desc),
+                             cudaMemcpyHostToDevice);
+        }
+#else
+        (void)stream;
+#endif
     }
 
     void set_staging_state(uint32_t sidx, StagingState st_val) {
@@ -2770,38 +4189,116 @@ private:
 #endif
     }
 
-    /* Admit into `d_slot_pool` via `BeStrataPolicy` while keeping W-TinyLFU scan resistance intact:
-     * if W-TinyLFU rejects a 1-hit cold scan, stream it through the weakest unlocked PROBATION slot
-     * so hot PROTECTED working sets are NEVER evicted by cold tail misses! */
+    /* Admit into `d_slot_pool` (or loaned workspace tier) while keeping W-TinyLFU scan resistance
+     * AND `corouted-next` transition-affinity protection intact! */
     int32_t admit_gpu_slot_preserving_protected(
         uint32_t layer_idx, uint32_t expert_idx, const BeStrataExpertDesc& desc, bool* out_evicted = nullptr
     ) {
         if (out_evicted) *out_evicted = false;
+
+        /* 1. If base VRAM slots are full and a FREE loaned workspace slot exists, use it with 0 evictions! */
+        if (!evict_policy_.has_free_slot_for(layer_idx) && loaned_num_slots_ > 0u) {
+            const int32_t free_loan = alloc_loaned_slot_for(layer_idx, expert_idx, /*allow_evict=*/false);
+            if (free_loan >= 0) return free_loan;
+        }
+
+        /* 2. Protect hot `corouted-next` (`t->t+1` / `L->L+1`) residents from eviction whenever at least
+         *    one non-protected unlocked base slot exists. */
+        scratch_temp_prot_locks_.clear();
+        if (corouted_next_on_ && !evict_policy_.has_free_slot_for(layer_idx)) {
+            uint32_t unlocked_unprot = 0u;
+            for (uint32_t s = 0u; s < num_vram_slots_; ++s) {
+                const auto& sl = evict_policy_.slots[s];
+                if (!sl.occupied || sl.batch_locked || sl.pinned) continue;
+                if (!evict_policy_.global_shared_pool && sl.layer_idx != layer_idx) continue;
+                if (!corouted_next_.is_protected(sl.layer_idx, sl.expert_idx)) ++unlocked_unprot;
+            }
+            if (unlocked_unprot > 0u) {
+                for (uint32_t s = 0u; s < num_vram_slots_; ++s) {
+                    auto& sl = evict_policy_.slots[s];
+                    if (sl.occupied && !sl.batch_locked && !sl.pinned &&
+                        (evict_policy_.global_shared_pool || sl.layer_idx == layer_idx) &&
+                        corouted_next_.is_protected(sl.layer_idx, sl.expert_idx)) {
+                        sl.batch_locked = true;
+                        scratch_temp_prot_locks_.push_back(s);
+                    }
+                }
+            }
+        }
+
         BeStrataAdmitResult adm = evict_policy_.decide_admission(
             layer_idx, expert_idx, desc.total_bytes, desc.effective_load_cost_us(), false, false
         );
+        const bool had_corouted_locks = !scratch_temp_prot_locks_.empty();
+        for (uint32_t s : scratch_temp_prot_locks_) {
+            evict_policy_.slots[s].batch_locked = false;
+        }
+        scratch_temp_prot_locks_.clear();
+
         if (adm.admitted && adm.slot_idx >= 0) {
             if (adm.evicted) {
+                if (had_corouted_locks) corouted_next_.record_eviction_prevented();
                 if (out_evicted) *out_evicted = true;
                 handle_evicted(adm);
             }
             return adm.slot_idx;
         }
 
-        /* W-TinyLFU rejected from evicting hotter residents: protect PROTECTED slots if any
-         * unlocked PROBATION slot is available to stream this cold expert! */
+        /* 3. W-TinyLFU rejected from evicting hotter base residents: spill into an unlocked loaned
+         *    workspace slot first so loaned decode workspace absorbs cold churn! */
         telemetry_.rejections++;
-        const int32_t prob_vic = evict_policy_.global_shared_pool
-            ? evict_policy_.peek_victim_in(BeStrataSegment::PROBATION)
-            : evict_policy_.find_partition_victim(layer_idx, BeStrataSegment::PROBATION);
+        if (loaned_num_slots_ > 0u) {
+            const int32_t loan_slot = alloc_loaned_slot_for(layer_idx, expert_idx, /*allow_evict=*/true, out_evicted);
+            if (loan_slot >= 0) return loan_slot;
+        }
 
+        /* 4. Otherwise protect PROTECTED + corouted-next slots if any unlocked non-protected slot exists. */
         scratch_temp_prot_locks_.clear();
-        if (prob_vic != BE_STRATA_SLOT_MISS) {
+        bool step4_corouted_locked = false;
+        uint32_t non_prot_non_cn = 0u;
+        uint32_t non_cn_any      = 0u;
+        uint32_t non_prot_any    = 0u;
+        for (uint32_t s = 0u; s < num_vram_slots_; ++s) {
+            const auto& sl = evict_policy_.slots[s];
+            if (!sl.occupied || sl.batch_locked || sl.pinned) continue;
+            if (!evict_policy_.global_shared_pool && sl.layer_idx != layer_idx) continue;
+            const bool is_prot = (sl.segment == BeStrataSegment::PROTECTED);
+            const bool is_cn   = corouted_next_on_ && corouted_next_.is_protected(sl.layer_idx, sl.expert_idx);
+            if (!is_prot && !is_cn) ++non_prot_non_cn;
+            if (!is_cn)             ++non_cn_any;
+            if (!is_prot)           ++non_prot_any;
+        }
+        if (non_prot_non_cn > 0u) {
             for (uint32_t s = 0u; s < num_vram_slots_; ++s) {
-                if (evict_policy_.slots[s].occupied &&
-                    evict_policy_.slots[s].segment == BeStrataSegment::PROTECTED &&
-                    !evict_policy_.slots[s].batch_locked) {
-                    evict_policy_.slots[s].batch_locked = true;
+                auto& sl = evict_policy_.slots[s];
+                if (!sl.occupied || sl.batch_locked || sl.pinned) continue;
+                if (!evict_policy_.global_shared_pool && sl.layer_idx != layer_idx) continue;
+                const bool is_prot = (sl.segment == BeStrataSegment::PROTECTED);
+                const bool is_cn   = corouted_next_on_ && corouted_next_.is_protected(sl.layer_idx, sl.expert_idx);
+                if (is_prot || is_cn) {
+                    sl.batch_locked = true;
+                    scratch_temp_prot_locks_.push_back(s);
+                    if (is_cn) step4_corouted_locked = true;
+                }
+            }
+        } else if (corouted_next_on_ && non_cn_any > 0u) {
+            for (uint32_t s = 0u; s < num_vram_slots_; ++s) {
+                auto& sl = evict_policy_.slots[s];
+                if (sl.occupied && !sl.batch_locked && !sl.pinned &&
+                    (evict_policy_.global_shared_pool || sl.layer_idx == layer_idx) &&
+                    corouted_next_.is_protected(sl.layer_idx, sl.expert_idx)) {
+                    sl.batch_locked = true;
+                    scratch_temp_prot_locks_.push_back(s);
+                    step4_corouted_locked = true;
+                }
+            }
+        } else if (non_prot_any > 0u) {
+            for (uint32_t s = 0u; s < num_vram_slots_; ++s) {
+                auto& sl = evict_policy_.slots[s];
+                if (sl.occupied && !sl.batch_locked && !sl.pinned &&
+                    (evict_policy_.global_shared_pool || sl.layer_idx == layer_idx) &&
+                    sl.segment == BeStrataSegment::PROTECTED) {
+                    sl.batch_locked = true;
                     scratch_temp_prot_locks_.push_back(s);
                 }
             }
@@ -2818,6 +4315,7 @@ private:
 
         if (!forced.admitted || forced.slot_idx < 0) return BE_STRATA_SLOT_MISS;
         if (forced.evicted) {
+            if (step4_corouted_locked) corouted_next_.record_eviction_prevented();
             if (out_evicted) *out_evicted = true;
             handle_evicted(forced);
         }
@@ -2857,7 +4355,11 @@ private:
 
     void copy_staging_to_gpu_slot(uint32_t staging_idx, uint32_t gpu_slot, uint32_t copy_bytes) {
         const uint8_t* src = staging_slot_ptr(staging_idx);
-        uint8_t*       dst = d_slot_pool_ + static_cast<size_t>(gpu_slot) * slot_stride_bytes_;
+        uint8_t*       dst = slot_device_ptr(static_cast<int32_t>(gpu_slot));
+        if (!dst) {
+            set_staging_state(staging_idx, StagingState::FREE);
+            return;
+        }
         telemetry_.h2d_transfers++;
         telemetry_.h2d_bytes += copy_bytes;
 
@@ -3045,9 +4547,11 @@ private:
         uint32_t          layer_idx,
         SparkStrataStream compute_stream,
         BatchLockGuard&   lease,
-        uint32_t&         out_h2d_count
+        uint32_t&         out_h2d_count,
+        BeStrataNvmePriority prio = BeStrataNvmePriority::P0_DEMAND_W13
     ) {
         const size_t total_misses = scratch_miss_eids_.size();
+        BeStrataNvmeArbiter::ScopedDemand demand_guard(&nvme_arbiter_, prio, static_cast<uint64_t>(total_misses));
         size_t mi = 0u;
         const uint32_t max_wave = std::max<uint32_t>(1u, num_staging_slots_ / 2u);
 
@@ -3318,6 +4822,21 @@ private:
             }
         }
 
+        /* 1b. Online `corouted-next` L->L+1 affinity predictions (zero heap allocs). */
+        if (!is_l2 && corouted_next_on_ && pred.size() < eff_top_k_ && !scratch_unique_eids_.empty()) {
+            uint32_t cn_eids[16];
+            const uint32_t want = std::min<uint32_t>(16u, eff_top_k_ - static_cast<uint32_t>(pred.size()));
+            const uint32_t got  = corouted_next_.predict_next_layer(
+                current_layer, scratch_unique_eids_.data(),
+                static_cast<uint32_t>(scratch_unique_eids_.size()), cn_eids, want);
+            for (uint32_t i = 0u; i < got && pred.size() < eff_top_k_; ++i) {
+                const uint32_t eid = cn_eids[i];
+                if (eid >= experts_per_layer_ || scratch_pred_seen_[eid]) continue;
+                scratch_pred_seen_[eid] = 1u;
+                pred.push_back(eid);
+            }
+        }
+
         /* 2. Online co-activation transition predictions (`L -> L+1` or `L -> L+2`, 0 heap allocs). */
         if (pred.size() < eff_top_k_ && !scratch_unique_eids_.empty()) {
             const uint32_t want = eff_top_k_ - static_cast<uint32_t>(pred.size());
@@ -3461,6 +4980,9 @@ private:
             }
         }
 #endif
+        if (enqueued > 0u) {
+            nvme_arbiter_.record_issue(BeStrataNvmePriority::P2_LOOKAHEAD, enqueued);
+        }
         return enqueued;
     }
 
@@ -3685,6 +5207,260 @@ private:
         }
     }
 
+#if BE_STRATA_GPU_HAS_CUDA
+    static inline void cpu_spin_pause() noexcept {
+#if defined(__aarch64__) || defined(__arm__)
+        asm volatile("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(_M_X64)
+        asm volatile("pause" ::: "memory");
+#endif
+    }
+
+    void doorbell_worker_loop() {
+        uint64_t last_seen_seq = 0ULL;
+        auto last_active = std::chrono::steady_clock::now();
+        while (!doorbell_stop_.load(std::memory_order_acquire)) {
+            if (!h_doorbell_mb_ || doorbell_test_pause_.load(std::memory_order_acquire)) {
+                std::this_thread::sleep_for(std::chrono::microseconds(250));
+                continue;
+            }
+            const uint64_t cur_seq = __atomic_load_n(&h_doorbell_mb_->req_seq, __ATOMIC_ACQUIRE);
+            if (cur_seq > last_seen_seq) {
+                last_seen_seq = cur_seq;
+                last_active   = std::chrono::steady_clock::now();
+                doorbell_serve_request(cur_seq);
+                continue;
+            }
+            const auto idle_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - last_active).count();
+            if (idle_us < 2000) {
+                for (int k = 0; k < 16; ++k) cpu_spin_pause();
+            } else {
+                std::this_thread::sleep_for(std::chrono::microseconds(50));
+            }
+        }
+    }
+
+    void doorbell_serve_request(uint64_t req_seq) {
+        std::lock_guard<std::mutex> dlk(doorbell_mu_);
+        if (!h_doorbell_mb_ || !d_slot_pool_ || !h_slot_table_ || !doorbell_dma_stream_) return;
+
+        const uint32_t layer_idx = h_doorbell_mb_->layer_idx;
+        const uint32_t num_reqs  = std::min<uint32_t>(h_doorbell_mb_->num_reqs, kStrataDoorbellMaxReqs);
+        const uint32_t prio_u32  = h_doorbell_mb_->priority;
+        const BeStrataNvmePriority prio = (prio_u32 == 1u)
+            ? BeStrataNvmePriority::P1_DEMAND_W2
+            : BeStrataNvmePriority::P0_DEMAND_W13;
+
+        uint32_t req_eids[kStrataDoorbellMaxReqs];
+        for (uint32_t i = 0u; i < num_reqs; ++i) req_eids[i] = h_doorbell_mb_->req_eids[i];
+
+        if (layer_idx >= num_layers_) {
+            __atomic_store_n(&h_doorbell_mb_->ack_status, 1u, __ATOMIC_RELEASE);
+            __atomic_store_n(&h_doorbell_mb_->ack_seq, req_seq, __ATOMIC_RELEASE);
+            return;
+        }
+
+        /* 1. Deduplicate valid local experts and identify cold misses. */
+        scratch_unique_eids_.clear();
+        scratch_miss_eids_.clear();
+        for (uint32_t i = 0u; i < num_reqs; ++i) {
+            const uint32_t eid = req_eids[i];
+            if (eid >= experts_per_layer_ || !has_descriptor_[flat_index(layer_idx, eid)]) continue;
+            if (!scratch_unique_seen_[eid]) {
+                scratch_unique_seen_[eid] = 1u;
+                scratch_unique_eids_.push_back(eid);
+            }
+        }
+
+        scratch_dirty_flat_.clear();
+        BatchLockGuard lease(&evict_policy_, &scratch_locked_slots_, &loan_slots_, num_vram_slots_);
+        for (uint32_t eid : scratch_unique_eids_) {
+            const int32_t cur = h_slot_table_[flat_index(layer_idx, eid)];
+            if (cur >= 0) lease.lock(cur);
+            else          scratch_miss_eids_.push_back(eid);
+        }
+
+        uint32_t status = 0u;
+        uint32_t cold_served = 0u;
+        if (!scratch_miss_eids_.empty()) {
+            BeStrataNvmeArbiter::ScopedDemand demand_guard(
+                &nvme_arbiter_, prio, static_cast<uint64_t>(scratch_miss_eids_.size()));
+
+            const size_t total_misses = scratch_miss_eids_.size();
+            size_t mi = 0u;
+            const uint32_t max_wave = std::max<uint32_t>(1u, num_staging_slots_ / 2u);
+            while (mi < total_misses && status == 0u) {
+                const uint32_t wave_n   = static_cast<uint32_t>(std::min<size_t>(max_wave, total_misses - mi));
+                const uint32_t capped_n = std::min<uint32_t>(wave_n, 64u);
+                uint32_t wave_stg[64];
+                uint32_t actual_n = 0u;
+                for (uint32_t w = 0u; w < capped_n; ++w) {
+                    const int32_t sid = acquire_staging_slot_blocking(layer_idx);
+                    if (sid < 0) { status = 2u; break; }
+                    wave_stg[actual_n++] = static_cast<uint32_t>(sid);
+                }
+                if (status != 0u) {
+                    for (uint32_t k = 0u; k < actual_n; ++k) set_staging_state(wave_stg[k], StagingState::FREE);
+                    break;
+                }
+
+                uint8_t done_uring[64] = {};
+#if defined(BE_STRATA_HAS_RAW_URING)
+                if (telemetry_.uring_enabled && !uring_.retired && uring_.fd >= 0) {
+                    keepalive_.notify_activity();
+                    uint32_t queued = 0u;
+                    uint32_t q_widx[64];
+                    uint64_t q_pad[64];
+                    uint64_t q_len[64];
+                    for (uint32_t w = 0u; w < actual_n; ++w) {
+                        const uint32_t eid             = scratch_miss_eids_[mi + w];
+                        const BeStrataExpertDesc& desc = descriptors_[flat_index(layer_idx, eid)];
+                        if (desc.extent_count != 1u) continue;
+                        const BeStrataDiskExtent& ext = desc.extents[0];
+                        if (ext.file_idx >= shards_.size() || !shards_[ext.file_idx].direct_io) continue;
+                        const BeStrataShardFile& sh = shards_[ext.file_idx];
+                        const uint64_t align = (sh.dio_align >= 512u) ? sh.dio_align : 512ULL;
+                        const uint64_t mask  = align - 1ULL;
+                        const uint64_t a_off = ext.file_offset & ~mask;
+                        const uint64_t pad   = ext.file_offset - a_off;
+                        const uint64_t a_end = (ext.file_offset + ext.byte_length + mask) & ~mask;
+                        const uint64_t a_len = a_end - a_off;
+                        if (a_len > slot_stride_bytes_) continue;
+                        if (uring_.queue_read_sqe(
+                                sh.fd, a_off, static_cast<uint32_t>(a_len),
+                                staging_slot_ptr(wave_stg[w]), URING_TAG_DEMAND | static_cast<uint64_t>(queued))) {
+                            q_widx[queued] = w;
+                            q_pad[queued]  = pad;
+                            q_len[queued]  = ext.byte_length;
+                            ++queued;
+                        }
+                    }
+                    if (queued > 0u) {
+                        if (uring_.submit_and_wait_all(queued, queued)) {
+                            telemetry_.uring_batches++;
+                            uint32_t reaped = 0u;
+                            while (reaped < queued) {
+                                const bool ok = uring_.reap_completions(true, [&](uint64_t raw_tag, int32_t cres) {
+                                    const uint64_t domain = raw_tag & URING_TAG_MASK;
+                                    const uint64_t tag    = raw_tag & URING_IDX_MASK;
+                                    if (domain == URING_TAG_PREFETCH) { this->finish_uring_cqe(raw_tag, cres); return; }
+                                    if (domain != URING_TAG_DEMAND) return;
+                                    ++reaped;
+                                    if (tag >= queued) return;
+                                    const uint32_t w   = q_widx[tag];
+                                    const uint32_t sid = wave_stg[w];
+                                    if (cres > 0 && static_cast<uint64_t>(cres) >= q_pad[tag] + q_len[tag]) {
+                                        uint8_t* buf = staging_slot_ptr(sid);
+                                        if (q_pad[tag] > 0u) std::memmove(buf, buf + q_pad[tag], static_cast<size_t>(q_len[tag]));
+                                        done_uring[w]                 = 1u;
+                                        telemetry_.nvme_read_bytes   += static_cast<uint64_t>(cres);
+                                        telemetry_.nvme_logical_bytes += q_len[tag];
+                                    }
+                                }, queued - reaped);
+                                if (!ok) { telemetry_.uring_enabled = false; break; }
+                            }
+                        } else {
+                            telemetry_.uring_enabled = false;
+                        }
+                    }
+                }
+#endif
+                for (uint32_t w = 0u; w < actual_n; ++w) {
+                    const uint32_t eid             = scratch_miss_eids_[mi + w];
+                    const uint32_t sid             = wave_stg[w];
+                    const BeStrataExpertDesc& desc = descriptors_[flat_index(layer_idx, eid)];
+                    bool io_ok = (done_uring[w] != 0u);
+                    if (!io_ok) {
+                        uint64_t reads = 0u, bytes = 0u;
+                        io_ok = strata_gpu_read_expert_direct(
+                            shards_, desc, staging_slot_ptr(sid), slot_stride_bytes_,
+                            demand_unaligned_bounce_, sizeof(demand_unaligned_bounce_),
+                            &reads, &bytes);
+                        if (io_ok) {
+                            telemetry_.nvme_read_bytes    += bytes;
+                            telemetry_.nvme_logical_bytes += desc.total_bytes;
+                        }
+                    }
+                    if (!io_ok) { status = 3u; set_staging_state(sid, StagingState::FREE); continue; }
+
+                    bool did_evict = false;
+                    const int32_t gpu_slot = admit_gpu_slot_preserving_protected(layer_idx, eid, desc, &did_evict);
+                    if (gpu_slot < 0) { status = 4u; set_staging_state(sid, StagingState::FREE); continue; }
+
+                    uint8_t* dst = slot_device_ptr(gpu_slot);
+                    if (!dst) { status = 5u; set_staging_state(sid, StagingState::FREE); continue; }
+
+                    telemetry_.h2d_transfers++;
+                    telemetry_.h2d_bytes += desc.total_bytes;
+                    (void)cudaMemcpyAsync(dst, staging_slot_ptr(sid), desc.total_bytes,
+                                          cudaMemcpyHostToDevice, doorbell_dma_stream_);
+                    set_host_slot_entry_tracked(layer_idx, eid, gpu_slot);
+                    lease.lock(gpu_slot);
+                    ++cold_served;
+                }
+
+                /* Sync dedicated doorbell DMA stream (NEVER touches compute_stream!) and free staging slots. */
+                (void)cudaStreamSynchronize(doorbell_dma_stream_);
+                for (uint32_t w = 0u; w < actual_n; ++w) {
+                    set_staging_state(wave_stg[w], StagingState::FREE);
+                }
+                mi += actual_n;
+            }
+        }
+
+        /* 2. Sync dirty `d_slot_table_` entries on doorbell_dma_stream_ before releasing GPU. */
+        if (!scratch_dirty_flat_.empty()) {
+            for (size_t flat : scratch_dirty_flat_) {
+                (void)cudaMemcpyAsync(d_slot_table_ + flat, h_slot_table_ + flat,
+                                      sizeof(int32_t), cudaMemcpyHostToDevice, doorbell_dma_stream_);
+            }
+            scratch_dirty_flat_.clear();
+            (void)cudaStreamSynchronize(doorbell_dma_stream_);
+        }
+
+        /* 3. Write resolved device pointers & slots into HOST_NUMA mailbox and publish ack_seq! */
+        for (uint32_t i = 0u; i < num_reqs; ++i) {
+            const uint32_t eid = req_eids[i];
+            telemetry_.lookups++;
+            if (eid < experts_per_layer_) {
+                const int32_t  slot = h_slot_table_[flat_index(layer_idx, eid)];
+                const uint8_t* ptr  = slot_device_ptr(slot);
+                h_doorbell_mb_->resolved_slots[i] = slot;
+                h_doorbell_mb_->resolved_ptrs[i]  = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ptr));
+                if (was_demand_miss(eid) && scratch_unique_seen_[eid] == 1u) {
+                    telemetry_.nvme_misses++;
+                    scratch_unique_seen_[eid] = 2u;
+                } else {
+                    telemetry_.vram_hits++;
+                    if (slot >= 0) record_slot_hit(slot);
+                    scratch_unique_seen_[eid] = 2u;
+                }
+            } else {
+                h_doorbell_mb_->resolved_slots[i] = -1;
+                h_doorbell_mb_->resolved_ptrs[i]  = 0ULL;
+            }
+        }
+        h_doorbell_mb_->cold_served = cold_served;
+        telemetry_.doorbell_cold_rings++;
+
+        std::atomic_thread_fence(std::memory_order_release);
+        __atomic_store_n(&h_doorbell_mb_->ack_status, status, __ATOMIC_RELEASE);
+        __atomic_store_n(&h_doorbell_mb_->ack_seq, req_seq, __ATOMIC_RELEASE);
+
+        /* 4. Train corouted-next & lookahead AFTER GPU is unblocked! */
+        if (!scratch_unique_eids_.empty()) {
+            lookahead_router_.observe_routing(
+                layer_idx, scratch_unique_eids_.data(), static_cast<uint32_t>(scratch_unique_eids_.size()));
+            if (corouted_next_on_) {
+                corouted_next_.observe_layer_step(
+                    layer_idx, scratch_unique_eids_.data(), static_cast<uint32_t>(scratch_unique_eids_.size()));
+            }
+        }
+        for (uint32_t u : scratch_unique_eids_) scratch_unique_seen_[u] = 0u;
+    }
+#endif /* BE_STRATA_GPU_HAS_CUDA */
+
     SparkStrataGpuConfig                  cfg_{};
     uint32_t                              num_layers_          = 0u;
     uint32_t                              experts_per_layer_   = 0u;
@@ -3780,6 +5556,33 @@ private:
     std::vector<uint32_t>                 scratch_markov_touched_;
     std::vector<std::pair<uint32_t, uint32_t>> scratch_markov_ranked_;
     std::vector<size_t>                   scratch_dirty_flat_;
+
+    /* Wave 24B Hardware-Physics State: Arbiter, corouted-next, Non-Uniform Caps, Workspace Loan, Doorbell */
+    BeStrataNvmeArbiter                   nvme_arbiter_{};
+    BeStrataCoroutedNext                  corouted_next_{};
+    bool                                  corouted_next_on_     = true;
+    bool                                  nonuniform_on_        = false;
+    std::vector<uint32_t>                 nonuniform_layer_caps_;
+
+    uint8_t*                              d_loan_pool_          = nullptr;
+    uint32_t                              loaned_num_slots_     = 0u;
+    size_t                                loaned_bytes_         = 0u;
+    uint64_t                              loan_clock_           = 0ULL;
+    std::vector<LoanSlotMeta>             loan_slots_;
+
+    bool                                  doorbell_enabled_     = false;
+    uint32_t                              doorbell_timeout_ms_  = kStrataDoorbellDefaultTimeoutMs;
+    std::atomic<bool>                     doorbell_stop_{false};
+    std::atomic<bool>                     doorbell_test_pause_{false};
+    std::mutex                            doorbell_mu_;
+    std::thread                           doorbell_thread_;
+#if BE_STRATA_GPU_HAS_CUDA
+    cudaStream_t                          doorbell_dma_stream_  = nullptr;
+    BeStrataDoorbellMailbox*              h_doorbell_mb_        = nullptr;
+    BeStrataDoorbellMailbox*              d_doorbell_mb_        = nullptr;
+    uint64_t*                             d_doorbell_seq_state_ = nullptr;
+    BeStrataDoorbellPoolDesc*             d_doorbell_pool_desc_ = nullptr;
+#endif
 };
 
 } /* inline namespace cuda_abi / host_abi */
