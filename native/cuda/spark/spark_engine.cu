@@ -2455,6 +2455,7 @@ struct Glm54Runtime;
 struct Kimi31Runtime;
 #if defined(__CUDACC__)
 struct Mistral5Runtime;
+struct Inkling2Runtime;
 #else
 struct Mistral5Runtime {
     bool loaded = false;
@@ -2464,6 +2465,17 @@ struct Mistral5Runtime {
     void free_gpu() {}
     bool has_native_spec() const { return false; }
     template <class... A> bool prepare_spec_rollback(A&&...) { return true; }
+    template <class... A> bool generate_mtp_spec(A&&...) { return false; }
+};
+struct Inkling2Runtime {
+    bool loaded = false;
+    template <class... A> bool load(A&&...) { return false; }
+    template <class... A> bool forward_rows(A&&...) { return false; }
+    template <class... A> void reset_state(A&&...) {}
+    void free_gpu() {}
+    bool has_native_spec() const { return false; }
+    template <class... A> bool prepare_spec_rollback(A&&...) { return true; }
+    template <class... A> void mtp_commit_taps(A&&...) {}
     template <class... A> bool generate_mtp_spec(A&&...) { return false; }
 };
 #endif
@@ -3168,7 +3180,7 @@ struct be_engine {
     /* Native 5-Layer DFlash2 Block-Diffusion Speculative Drafter */
     bloodengine::spark::dflash2::SparkDFlash2Drafter df2;
 
-    /* Frontier Modular Runtimes (1=Qwen4-35B, 2=Hy4.1-Flash, 3=Ling-3.3-Flash, 4=DeepSeek-V4.1-1214, 5=GLM-5.4, 6=Kimi-K3.1, 7=Mistral-5) */
+    /* Frontier Modular Runtimes (1=Qwen4-35B, 2=Hy4.1-Flash, 3=Ling-3.3-Flash, 4=DeepSeek-V4.1-1214, 5=GLM-5.4, 6=Kimi-K3.1, 7=Mistral-5, 8=Inkling-2) */
     uint32_t         frontier_kind = 0u;
     Qwen4Runtime*    qwen4_rt      = nullptr;
     Hy41Runtime*     hy41_rt       = nullptr;
@@ -3177,6 +3189,7 @@ struct be_engine {
     Glm54Runtime*    glm54_rt      = nullptr;
     Kimi31Runtime*   kimi31_rt     = nullptr;
     Mistral5Runtime* mistral5_rt   = nullptr;
+    Inkling2Runtime* inkling2_rt   = nullptr;
 
     /* 0-ULP 8-Band Cauchy-Schwarz Certified Shortlist LM Head (TP=1 & TP=2/3/4 Block-16!) */
     bloodengine::spark::fast::SparkCertifiedLmHead cert_head;
@@ -4741,6 +4754,7 @@ static inline bool launch_gguf_dp4a_linear(
 #include "spark_frontier_glm54.cuh"
 #include "spark_frontier_kimi31.cuh"
 #include "spark_frontier_mistral5.cuh"
+#include "spark_frontier_inkling2.cuh"
 
 #if defined(__CUDACC__)
 /* Zero-Spill Single-Exit PDL Strata Slot-Indirect MoE & TP Block-16 Logits Unshuffle Kernels */
@@ -5128,6 +5142,8 @@ static bool forward_causal_internal(
             ok_f = e->kimi31_rt->forward_rows(e, d_ids, h_ids, M, start_pos, d_start_pos, compute_logits);
         } else if (e->frontier_kind == 7u && e->mistral5_rt) {
             ok_f = e->mistral5_rt->forward_rows(e, d_ids, h_ids, M, start_pos, d_start_pos, compute_logits);
+        } else if (e->frontier_kind == 8u && e->inkling2_rt) {
+            ok_f = e->inkling2_rt->forward_rows(e, d_ids, h_ids, M, start_pos, d_start_pos, compute_logits);
         }
         if (ok_f && !d_start_pos && slot < be_engine::kMaxSparkBatchSlots) {
             e->slot_recurrent_pos[slot] = start_pos + M;
@@ -7632,6 +7648,12 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             e->can_graph_decode = false;
             e->mistral5_rt = new Mistral5Runtime();
             if (!e->mistral5_rt->load(e, ts, cfg, root_cfg, mpath, is_params_json, tot_bytes, kv_tot)) return BE_ERR_IO_FAILED;
+        } else if (mt == "inkling2_loop" || mt == "inkling2_loop_text" || mt == "inkling2" ||
+                   root_cfg.get_str("model_type", "") == "inkling2_loop") {
+            e->frontier_kind = 8u;
+            e->can_graph_decode = false;
+            e->inkling2_rt = new Inkling2Runtime();
+            if (!e->inkling2_rt->load(e, ts, cfg, root_cfg, mpath, tot_bytes, kv_tot)) return BE_ERR_IO_FAILED;
         } else if (mt == "bert") {
             e->is_bert = true;
             ts.find_left_out_files("");
@@ -9509,6 +9531,7 @@ extern "C" void be_engine_free(be_engine_t *e) {
     if (e->glm54_rt)  { e->glm54_rt->free_gpu();  delete e->glm54_rt;  e->glm54_rt  = nullptr; }
     if (e->kimi31_rt)   { e->kimi31_rt->free_gpu();   delete e->kimi31_rt;   e->kimi31_rt   = nullptr; }
     if (e->mistral5_rt) { e->mistral5_rt->free_gpu(); delete e->mistral5_rt; e->mistral5_rt = nullptr; }
+    if (e->inkling2_rt) { e->inkling2_rt->free_gpu(); delete e->inkling2_rt; e->inkling2_rt = nullptr; }
     if (e->roce) be_roce_close(e->roce);
     e->prof_destroy();
     cudaStreamDestroy(e->stream);
@@ -9542,6 +9565,7 @@ extern "C" int32_t be_engine_reset_state(be_engine_t *e) {
     if (e->glm54_rt)  e->glm54_rt->reset_state(e);
     if (e->kimi31_rt)   e->kimi31_rt->reset_state(e);
     if (e->mistral5_rt) e->mistral5_rt->reset_state(e);
+    if (e->inkling2_rt) e->inkling2_rt->reset_state(e);
     std::memset(e->slot_recurrent_pos, 0, sizeof(e->slot_recurrent_pos));
     e->df2_restored_pos = 0u;
     e->step_rec_snap_failed = false;
@@ -10119,6 +10143,23 @@ static size_t spark_state_tail_bytes(const be_engine* e, uint32_t seq_len) {
                 if (nd.d_idx_k_sc)  total += static_cast<size_t>(seq_len) * sizeof(float);
             }
         }
+    } else if (e->frontier_kind == 8u && e->inkling2_rt && e->inkling2_rt->loaded) {
+        const auto* rt = e->inkling2_rt;
+        const uint32_t n_grp = (rt->HD + 31u) >> 5u;
+        const uint32_t kv_dim = rt->H_kv * rt->HD;
+        for (const auto& V : rt->visits) {
+            const uint32_t rows = (V.ring_mask != 0u) ? V.kv_cap : std::min<uint32_t>(seq_len, V.kv_cap);
+            if (rt->use_bf16_kv) {
+                if (V.d_k_bf16) total += static_cast<size_t>(rows) * kv_dim * sizeof(__nv_bfloat16);
+                if (V.d_v_bf16) total += static_cast<size_t>(rows) * kv_dim * sizeof(__nv_bfloat16);
+            } else {
+                if (V.d_k_fp8) total += static_cast<size_t>(rows) * kv_dim;
+                if (V.d_k_sc)  total += static_cast<size_t>(rows) * rt->H_kv * n_grp * sizeof(float);
+                if (V.d_v_fp8) total += static_cast<size_t>(rows) * kv_dim;
+                if (V.d_v_sc)  total += static_cast<size_t>(rows) * rt->H_kv * n_grp * sizeof(float);
+            }
+        }
+        if (rt->d_conv_slab) total += rt->conv_slab_elems * sizeof(float);
     }
     return total;
 #else
@@ -10380,6 +10421,27 @@ static bool spark_copy_state_tail(
                 }
             }
             if (restore) { rt->has_last_h = false; }
+        } else if (e->frontier_kind == 8u && e->inkling2_rt && e->inkling2_rt->loaded) {
+            auto* rt = e->inkling2_rt;
+            const uint32_t n_grp  = (rt->HD + 31u) >> 5u;
+            const uint32_t kv_dim = rt->H_kv * rt->HD;
+            for (auto& V : rt->visits) {
+                const uint32_t rows = (V.ring_mask != 0u) ? V.kv_cap : std::min<uint32_t>(seq_len, V.kv_cap);
+                if (rt->use_bf16_kv) {
+                    const size_t kb = static_cast<size_t>(rows) * kv_dim * sizeof(__nv_bfloat16);
+                    if (V.d_k_bf16 && !xfer_dev(V.d_k_bf16, kb, false, true)) return false;
+                    if (V.d_v_bf16 && !xfer_dev(V.d_v_bf16, kb, false, true)) return false;
+                } else {
+                    const size_t kb = static_cast<size_t>(rows) * kv_dim;
+                    const size_t sb = static_cast<size_t>(rows) * rt->H_kv * n_grp * sizeof(float);
+                    if (V.d_k_fp8 && !xfer_dev(V.d_k_fp8, kb, false, false)) return false;
+                    if (V.d_k_sc  && !xfer_dev(V.d_k_sc,  sb, true,  false)) return false;
+                    if (V.d_v_fp8 && !xfer_dev(V.d_v_fp8, kb, false, false)) return false;
+                    if (V.d_v_sc  && !xfer_dev(V.d_v_sc,  sb, true,  false)) return false;
+                }
+            }
+            if (rt->d_conv_slab && !xfer_dev(rt->d_conv_slab, rt->conv_slab_elems * sizeof(float), true, false)) return false;
+            if (restore) { rt->mtp_ctx_len = 0u; }
         }
 #else
         return false;
@@ -10770,6 +10832,7 @@ static bool prepare_frontier_rollback(be_engine* e, bool* ok) {
     else if (e->frontier_kind == 3u && e->ling33_rt && e->ling33_rt->has_native_spec()) *ok = e->ling33_rt->prepare_spec_rollback(e);
     else if (e->frontier_kind == 6u && e->kimi31_rt && e->kimi31_rt->has_native_spec()) *ok = e->kimi31_rt->prepare_spec_rollback(e);
     else if (e->frontier_kind == 7u && e->mistral5_rt && e->mistral5_rt->has_native_spec()) *ok = e->mistral5_rt->prepare_spec_rollback(e);
+    else if (e->frontier_kind == 8u && e->inkling2_rt && e->inkling2_rt->has_native_spec()) *ok = e->inkling2_rt->prepare_spec_rollback(e);
     else return true;
     if (!*ok) fprintf(stderr, "Spark: warning: not enough memory for recurrent rollback snapshot; disabling speculation\n");
     if (e->roce && e->opts.tp_world_size > 1u) {
@@ -11481,6 +11544,8 @@ extern "C" int32_t be_engine_generate(
                 e->glm54_rt->commit_taps(e, cur, chunk);
             } else if (e->frontier_kind == 6u && e->kimi31_rt && enable_ngram_spec && e->kimi31_rt->has_native_spec()) {
                 e->kimi31_rt->dflash_commit_taps(e, cur, chunk);
+            } else if (e->frontier_kind == 8u && e->inkling2_rt && enable_ngram_spec && e->inkling2_rt->has_native_spec()) {
+                e->inkling2_rt->mtp_commit_taps(e, cur, chunk);
             }
             if (need_df_chunk) {
                 df2_commit_taps(e, chunk);
@@ -12023,7 +12088,8 @@ extern "C" int32_t be_engine_generate(
         (e->frontier_kind == 4u && e->ds41_rt   && e->ds41_rt->has_native_spec()) ||
         (e->frontier_kind == 5u && e->glm54_rt    && e->glm54_rt->has_native_spec()) ||
         (e->frontier_kind == 6u && e->kimi31_rt   && e->kimi31_rt->has_native_spec()) ||
-        (e->frontier_kind == 7u && e->mistral5_rt && e->mistral5_rt->has_native_spec()))) {
+        (e->frontier_kind == 7u && e->mistral5_rt && e->mistral5_rt->has_native_spec()) ||
+        (e->frontier_kind == 8u && e->inkling2_rt && e->inkling2_rt->has_native_spec()))) {
         if (e->frontier_kind == 1u && e->qwen4_rt) {
             /* Qwen4 Native 1-Step MTP Speculative Decoding (0-ULP Greedy AR Parity!) */
             while (gen < max_new_tokens && pos + 1u < e->opts.max_seq_len) {
@@ -12038,6 +12104,27 @@ extern "C" int32_t be_engine_generate(
                 ++dec_steps;
                 st.spec_draft_tokens += 1u;
                 if (accepted) st.spec_accepted_tokens += 1u;
+                for (uint32_t k = 0u; k < n_emit && gen < max_new_tokens; ++k) {
+                    out_tokens[gen++] = emitted[k];
+                    history.push_back(emitted[k]);
+                    next_tok = emitted[k];
+                    ++pos;
+                    if (e->is_eos(next_tok, eos_token_id)) break;
+                }
+            }
+        } else if (e->frontier_kind == 8u && e->inkling2_rt) {
+            /* Inkling-2-Mini Native `mtp.safetensors` Speculative Decoding (0-ULP Greedy AR Parity + Zero-Replay Conv Rollback!) */
+            while (gen < max_new_tokens && pos + 1u < e->opts.max_seq_len) {
+                if (e->is_eos(next_tok, eos_token_id)) break;
+                int32_t emitted[8]{};
+                uint32_t n_emit = 0u, n_draft = 0u, n_acc = 0u;
+                const uint32_t max_em = std::min<uint32_t>(8u, max_new_tokens - gen);
+                if (!e->inkling2_rt->generate_mtp_spec(e, next_tok, pos, max_em, eos_token_id, emitted, n_emit, n_draft, n_acc)) {
+                    return e->roce_fault ? BE_ERR_COMM_FAILED : BE_ERR_DISPATCH_FAILED;
+                }
+                ++dec_steps;
+                st.spec_draft_tokens += n_draft;
+                st.spec_accepted_tokens += n_acc;
                 for (uint32_t k = 0u; k < n_emit && gen < max_new_tokens; ++k) {
                     out_tokens[gen++] = emitted[k];
                     history.push_back(emitted[k]);
@@ -12189,6 +12276,27 @@ extern "C" int32_t be_engine_generate(
                     if (e->is_eos(next_tok, eos_token_id)) break;
                 }
             }
+        } else if (e->frontier_kind == 8u && e->inkling2_rt) {
+            /* Inkling-2-Mini Native `mtp.safetensors` Speculative Decoding (0-ULP Greedy AR Parity + Zero-Replay Conv Rollback!) */
+            while (gen < max_new_tokens && pos + 1u < e->opts.max_seq_len) {
+                if (e->is_eos(next_tok, eos_token_id)) break;
+                int32_t emitted[8]{};
+                uint32_t n_emit = 0u, n_draft = 0u, n_acc = 0u;
+                const uint32_t max_em = std::min<uint32_t>(8u, max_new_tokens - gen);
+                if (!e->inkling2_rt->generate_mtp_spec(e, next_tok, pos, max_em, eos_token_id, emitted, n_emit, n_draft, n_acc)) {
+                    return e->roce_fault ? BE_ERR_COMM_FAILED : BE_ERR_DISPATCH_FAILED;
+                }
+                ++dec_steps;
+                st.spec_draft_tokens += n_draft;
+                st.spec_accepted_tokens += n_acc;
+                for (uint32_t k = 0u; k < n_emit && gen < max_new_tokens; ++k) {
+                    out_tokens[gen++] = emitted[k];
+                    history.push_back(emitted[k]);
+                    next_tok = emitted[k];
+                    ++pos;
+                    if (e->is_eos(next_tok, eos_token_id)) break;
+                }
+            }
         } else if (e->frontier_kind == 5u && e->glm54_rt) {
             /* GLM-5.4 Native HD=64 DFlash2 SpecDec (0-ULP Greedy AR Parity + Rollback-Free SWA-128 Ring!) */
             std::vector<int32_t> draft;
@@ -12311,6 +12419,27 @@ extern "C" int32_t be_engine_generate(
                 uint32_t n_emit = 0u, n_draft = 0u, n_acc = 0u;
                 const uint32_t max_em = std::min<uint32_t>(4u, max_new_tokens - gen);
                 if (!e->mistral5_rt->generate_mtp_spec(e, next_tok, pos, max_em, eos_token_id, emitted, n_emit, n_draft, n_acc)) {
+                    return e->roce_fault ? BE_ERR_COMM_FAILED : BE_ERR_DISPATCH_FAILED;
+                }
+                ++dec_steps;
+                st.spec_draft_tokens += n_draft;
+                st.spec_accepted_tokens += n_acc;
+                for (uint32_t k = 0u; k < n_emit && gen < max_new_tokens; ++k) {
+                    out_tokens[gen++] = emitted[k];
+                    history.push_back(emitted[k]);
+                    next_tok = emitted[k];
+                    ++pos;
+                    if (e->is_eos(next_tok, eos_token_id)) break;
+                }
+            }
+        } else if (e->frontier_kind == 8u && e->inkling2_rt) {
+            /* Inkling-2-Mini Native `mtp.safetensors` Speculative Decoding (0-ULP Greedy AR Parity + Zero-Replay Conv Rollback!) */
+            while (gen < max_new_tokens && pos + 1u < e->opts.max_seq_len) {
+                if (e->is_eos(next_tok, eos_token_id)) break;
+                int32_t emitted[8]{};
+                uint32_t n_emit = 0u, n_draft = 0u, n_acc = 0u;
+                const uint32_t max_em = std::min<uint32_t>(8u, max_new_tokens - gen);
+                if (!e->inkling2_rt->generate_mtp_spec(e, next_tok, pos, max_em, eos_token_id, emitted, n_emit, n_draft, n_acc)) {
                     return e->roce_fault ? BE_ERR_COMM_FAILED : BE_ERR_DISPATCH_FAILED;
                 }
                 ++dec_steps;
@@ -13156,6 +13285,8 @@ extern "C" int32_t be_engine_prefill_greedy(
             e->glm54_rt->commit_taps(e, cur_pos, chunk);
         } else if (e->frontier_kind == 6u && e->kimi31_rt && enable_spec != 0u && e->kimi31_rt->has_native_spec()) {
             e->kimi31_rt->dflash_commit_taps(e, cur_pos, chunk);
+        } else if (e->frontier_kind == 8u && e->inkling2_rt && enable_spec != 0u && e->inkling2_rt->has_native_spec()) {
+            e->inkling2_rt->mtp_commit_taps(e, cur_pos, chunk);
         }
         if (need_df_chunk) {
             df2_commit_taps(e, chunk);
@@ -13560,6 +13691,23 @@ extern "C" int32_t be_engine_decode_step_greedy(
                 if (out_accepted) *out_accepted = n_acc;
                 return BE_OK;
             }
+        } else if (e->frontier_kind == 8u && e->inkling2_rt && e->inkling2_rt->has_native_spec() && spec_room && e->step_frontier_ok) {
+            int32_t emitted[8]{};
+            uint32_t n_emit = 0u, n_draft = 0u, n_acc = 0u;
+            const uint32_t max_em = std::min<uint32_t>(8u, std::min<uint32_t>(max_b, budget));
+            if (!e->inkling2_rt->generate_mtp_spec(e, cur_token, pos, max_em, -1, emitted, n_emit, n_draft, n_acc)) {
+                return e->roce_fault ? BE_ERR_COMM_FAILED : BE_ERR_DISPATCH_FAILED;
+            }
+            if (n_emit > 0u) {
+                for (uint32_t k = 0u; k < n_emit; ++k) {
+                    out_tokens[k] = emitted[k];
+                    e->step_history.push_back(emitted[k]);
+                }
+                *out_count = n_emit;
+                if (out_drafted) *out_drafted = n_draft;
+                if (out_accepted) *out_accepted = n_acc;
+                return BE_OK;
+            }
         } else if (e->frontier_kind == 5u && e->glm54_rt && e->glm54_rt->has_native_spec()) {
             std::vector<int32_t> draft;
             uint32_t K = (spec_room && budget > 1u) ? e->glm54_rt->choose_spec_depth(budget, e->opts.draft_k) : 0u;
@@ -13675,6 +13823,23 @@ extern "C" int32_t be_engine_decode_step_greedy(
             uint32_t n_emit = 0u, n_draft = 0u, n_acc = 0u;
             const uint32_t max_em = std::min<uint32_t>(4u, std::min<uint32_t>(max_b, budget));
             if (!e->mistral5_rt->generate_mtp_spec(e, cur_token, pos, max_em, -1, emitted, n_emit, n_draft, n_acc)) {
+                return e->roce_fault ? BE_ERR_COMM_FAILED : BE_ERR_DISPATCH_FAILED;
+            }
+            if (n_emit > 0u) {
+                for (uint32_t k = 0u; k < n_emit; ++k) {
+                    out_tokens[k] = emitted[k];
+                    e->step_history.push_back(emitted[k]);
+                }
+                *out_count = n_emit;
+                if (out_drafted) *out_drafted = n_draft;
+                if (out_accepted) *out_accepted = n_acc;
+                return BE_OK;
+            }
+        } else if (e->frontier_kind == 8u && e->inkling2_rt && e->inkling2_rt->has_native_spec() && spec_room && e->step_frontier_ok) {
+            int32_t emitted[8]{};
+            uint32_t n_emit = 0u, n_draft = 0u, n_acc = 0u;
+            const uint32_t max_em = std::min<uint32_t>(8u, std::min<uint32_t>(max_b, budget));
+            if (!e->inkling2_rt->generate_mtp_spec(e, cur_token, pos, max_em, -1, emitted, n_emit, n_draft, n_acc)) {
                 return e->roce_fault ? BE_ERR_COMM_FAILED : BE_ERR_DISPATCH_FAILED;
             }
             if (n_emit > 0u) {
@@ -14286,6 +14451,8 @@ extern "C" int32_t be_engine_prefill_sampled_slot(
                     e->glm54_rt->commit_taps(e, cur_pos, chunk);
                 } else if (e->frontier_kind == 6u && e->kimi31_rt && e->kimi31_rt->has_native_spec()) {
                     e->kimi31_rt->dflash_commit_taps(e, cur_pos, chunk);
+                } else if (e->frontier_kind == 8u && e->inkling2_rt && e->inkling2_rt->has_native_spec()) {
+                    e->inkling2_rt->mtp_commit_taps(e, cur_pos, chunk);
                 }
             }
             if (need_df_chunk) {
@@ -14330,6 +14497,8 @@ extern "C" int32_t be_engine_prefill_sampled_slot(
                 e->glm54_rt->commit_taps(e, last_pos, 1u);
             } else if (e->frontier_kind == 6u && e->kimi31_rt && e->kimi31_rt->has_native_spec()) {
                 e->kimi31_rt->dflash_commit_taps(e, last_pos, 1u);
+            } else if (e->frontier_kind == 8u && e->inkling2_rt && e->inkling2_rt->has_native_spec()) {
+                e->inkling2_rt->mtp_commit_taps(e, last_pos, 1u);
             }
         }
         if (use_df2) {
@@ -14362,6 +14531,8 @@ extern "C" int32_t be_engine_prefill_sampled_slot(
                     e->glm54_rt->commit_taps(e, cur_pos, last_chunk);
                 } else if (e->frontier_kind == 6u && e->kimi31_rt && e->kimi31_rt->has_native_spec()) {
                     e->kimi31_rt->dflash_commit_taps(e, cur_pos, last_chunk);
+                } else if (e->frontier_kind == 8u && e->inkling2_rt && e->inkling2_rt->has_native_spec()) {
+                    e->inkling2_rt->mtp_commit_taps(e, cur_pos, last_chunk);
                 }
             }
             if (need_df_chunk) {
@@ -14387,6 +14558,8 @@ extern "C" int32_t be_engine_prefill_sampled_slot(
                     e->glm54_rt->commit_taps(e, start_pos, 1u);
                 } else if (e->frontier_kind == 6u && e->kimi31_rt && e->kimi31_rt->has_native_spec()) {
                     e->kimi31_rt->dflash_commit_taps(e, start_pos, 1u);
+                } else if (e->frontier_kind == 8u && e->inkling2_rt && e->inkling2_rt->has_native_spec()) {
+                    e->inkling2_rt->mtp_commit_taps(e, start_pos, 1u);
                 }
             }
             if (use_df2) {
