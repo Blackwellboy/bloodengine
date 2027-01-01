@@ -2727,7 +2727,9 @@ struct Ds41Runtime {
         uint32_t M;
         uint32_t compute_logits;
         uint32_t num_segs;
+        uint32_t index_split;   /* blocks per row in the key search, see index_graph_key */
         bool operator<(const Ds41GraphKey& o) const noexcept {
+            if (index_split != o.index_split) return index_split < o.index_split;
             if (M != o.M) return M < o.M;
             if (compute_logits != o.compute_logits) return compute_logits < o.compute_logits;
             return num_segs < o.num_segs;
@@ -2948,6 +2950,7 @@ struct Ds41Runtime {
     uint8_t* d_is_img     = nullptr; /* [M_cap] */
 
     uint32_t splitk_m_cap = 0;
+    size_t   split_o_floats = 0;      /* room in d_split_o */
     float*   d_split_o    = nullptr; /* [M_cap, H_loc, n_splits, 512] */
     float*   d_split_m    = nullptr; /* [M_cap, H_loc, n_splits] */
     float*   d_split_l    = nullptr; /* [M_cap, H_loc, n_splits] */
@@ -3015,6 +3018,7 @@ struct Ds41Runtime {
     bool     dsp_conf_explicit   = false;
     bool     dsp_last_cap_draft  = false;
     bool     dsp_last_cap_verify = false;
+    bool     graph_replayed      = false; /* the last forward_rows ran a graph recorded earlier */
 
     BeMatrix       dsp_main_proj{};
     __nv_bfloat16* d_dsp_main_norm_bf16  = nullptr;
@@ -3343,6 +3347,26 @@ struct Ds41Runtime {
         return true;
     }
 
+    /* Share the key search of 1 to 8 rows between several blocks. BE_DS41_SPLIT_INDEX=0 turns it off. */
+    static bool split_index_on() {
+        static const bool on = [] {
+            const char* v = std::getenv("BE_DS41_SPLIT_INDEX");
+            return v == nullptr || std::atoi(v) != 0;
+        }();
+        return on;
+    }
+    int index_splits(uint32_t M, int keys) const {
+        if (!split_index_on() || M > 8u || d_split_o == nullptr || splitk_m_cap < M) return 1;
+        return bloodengine::spark::ds41::ds41_index_splits(keys);
+    }
+    /* Recorded graphs keep their number of blocks, so a graph is recorded again when the chat outgrows it */
+    uint32_t index_graph_key(uint32_t M, const bloodengine::spark::ds41::Ds41GraphStepMeta& meta) const {
+        const int full = std::min(meta.kv_c_len[3], bloodengine::spark::ds41::kCandidateThreshold);
+        return static_cast<uint32_t>(index_splits(M, meta.kv_c_len[0])) |
+               (static_cast<uint32_t>(index_splits(M, full)) << 8) |
+               ((split_index_on() && meta.l20_use_cands != 0) ? 1u << 16 : 0u);
+    }
+
     bool ensure_splitk_scratch(uint32_t M) {
         using namespace bloodengine::spark::ds41;
         const uint32_t m_pad = std::max<uint32_t>(M, 8u);
@@ -3364,7 +3388,8 @@ struct Ds41Runtime {
             if (d_split_l) { cudaFree(d_split_l); d_split_l = nullptr; }
             return false;
         }
-        splitk_m_cap = m_pad;
+        splitk_m_cap   = m_pad;
+        split_o_floats = mh_sp * kHeadDim;
         return true;
     }
 
@@ -4990,25 +5015,50 @@ struct Ds41Runtime {
             if (li == static_cast<uint32_t>(kCandidateSourceLayer)) {
                 const bool launch_l20_cand = (d_meta_eff != nullptr) ? cand_possible : (meta_host.l20_use_cands != 0);
                 if (launch_l20_cand && d_l20_cand_blocks != nullptr && d_l20_cand_counts != nullptr) {
+                    /* Score the blocks on the whole chip first; the scores sit in d_split_o like the lists below */
+                    const int    score_stride = static_cast<int>((active_kp->cap + 7u) / 8u);
+                    const bool   split_scores = split_index_on() && M <= 8u && meta_host.l20_use_cands != 0 &&
+                                                splitk_m_cap >= M && static_cast<size_t>(M) * score_stride <= split_o_floats;
+                    if (split_scores) {
+                        k_ds41_csa2_l20_score_blocks<<<dim3(std::max(8u, 96u / M), M), 256, 0, e->stream>>>(
+                            d_iq_bf16, d_iw_bf16, active_kp->d_ik_bf16, active_kp->d_ik_fp4,
+                            d_split_o, score_stride,
+                            static_cast<int>(eff_start_pos), static_cast<int>(M), active_c_len, d_meta_eff);
+                        e->cur_launches++;
+                    }
                     k_ds41_csa2_l20_cand_blocks<<<M, 256, 0, e->stream>>>(
                         d_iq_bf16, d_iw_bf16,
                         active_kp->d_ik_bf16, active_kp->d_ik_fp4,
                         nullptr, d_l20_cand_blocks, d_l20_cand_counts,
-                        static_cast<int>(eff_start_pos), static_cast<int>(M), active_c_len, d_meta_eff);
+                        static_cast<int>(eff_start_pos), static_cast<int>(M), active_c_len, d_meta_eff,
+                        split_scores ? d_split_o : nullptr, score_stride);
                     e->cur_launches++;
                 }
             }
             const bool pass_cands = (L.kv_src == 3) && (d_l20_cand_blocks != nullptr) &&
                                     ((d_meta_eff != nullptr) ? cand_possible : (meta_host.l20_use_cands != 0));
             if (active_kp->d_ik_fp4 != nullptr && active_kp->d_ik_bf16 == nullptr) {
-                k_ds41_csa2_score_topk512_mxfp4<<<M, 128, 0, e->stream>>>(
+                /* One row's keys shared by several blocks, as many as its number of keys needs. The lists sit
+                 * in d_split_o, which the split attention below overwrites afterwards. */
+                const int  nsp = index_splits(M, pass_cands ? std::min(active_c_len, kCandidateThreshold) : active_c_len);
+                float*   part_sc = (nsp > 1) ? d_split_o : nullptr;
+                int32_t* part_id = (nsp > 1) ? reinterpret_cast<int32_t*>(d_split_o + static_cast<size_t>(M) * nsp * kIndexTopK) : nullptr;
+                k_ds41_csa2_score_topk512_mxfp4<<<dim3(M, static_cast<unsigned>(nsp)), 128, 0, e->stream>>>(
                     d_iq_bf16, d_iw_bf16, active_kp->d_ik_fp4,
                     pass_cands ? d_l20_cand_blocks : nullptr,
                     pass_cands ? d_l20_cand_counts : nullptr,
                     d_topk_idx,
                     static_cast<int>(eff_start_pos), static_cast<int>(M),
-                    L.ratio, active_c_len, kCandidateTopKBlocks, d_meta_eff, L.kv_src);
+                    L.ratio, active_c_len, kCandidateTopKBlocks, d_meta_eff, L.kv_src,
+                    nsp, part_sc, part_id);
                 e->cur_launches++;
+                if (nsp > 1) {
+                    k_ds41_csa2_merge_split_topk512<<<M, 128, 0, e->stream>>>(
+                        part_sc, part_id, d_topk_idx,
+                        static_cast<int>(eff_start_pos), static_cast<int>(M),
+                        L.ratio, active_c_len, nsp, d_meta_eff, L.kv_src);
+                    e->cur_launches++;
+                }
             } else {
                 k_ds41_csa2_score_topk512<<<M, 256, 0, e->stream>>>(
                     d_iq_bf16, d_iw_bf16,
@@ -7498,8 +7548,9 @@ struct Ds41Runtime {
         };
 
         bool ran_graph = false;
+        graph_replayed = false;
         if (want_graph) {
-            const Ds41GraphKey gkey{M, compute_logits ? 1u : 0u, num_segs};
+            const Ds41GraphKey gkey{M, compute_logits ? 1u : 0u, num_segs, index_graph_key(M, meta)};
             auto it = graphs.find(gkey);
             if (it != graphs.end() && it->second.num_segs == num_segs) {
                 /* Fast Replay Path! */
@@ -7511,6 +7562,7 @@ struct Ds41Runtime {
                         if (!run_host_gap(si)) return false;
                     }
                 }
+                graph_replayed = true;
                 ran_graph = true;
             } else {
                 /* Capture + Immediate Single Replay per Segment (zero duplicate KV writes!) */
@@ -9040,13 +9092,12 @@ struct Ds41Runtime {
         save_verify_snapshot(e, pos, W);
 
         /* 2. Run Wave 10D M=2..8 verify CUDA Graph (compute_logits=false -> exact d_x_norm_bf16[0..W-1]) */
-        const uint32_t n_segs = engram_is_ssd() ? 3u : 1u;
-        dsp_last_cap_verify = (graphs.find(Ds41GraphKey{W, 0u, n_segs}) == graphs.end());
         cudaMemcpyAsync(e->d_tok_in, verify_in, static_cast<size_t>(W) * sizeof(int32_t),
                         cudaMemcpyHostToDevice, e->stream);
         if (!forward_rows(e, e->d_tok_in, verify_in, W, pos, nullptr, /*compute_logits=*/false)) {
             return false;
         }
+        dsp_last_cap_verify = !graph_replayed;
 
         /* 3. Exact 0-ULP BF16->F32 + shared run_lm_head_argmax(W) (matches AR M=1 bit-for-bit!) */
         const size_t WD = static_cast<size_t>(W) * hidden_size;
