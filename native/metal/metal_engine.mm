@@ -26,6 +26,7 @@
 #include "../include/be_mflashkv_mac.h"
 #include "../include/be_metal_aot.h"
 #include "../include/bloodengine_engine_abi.h"
+#include "../common/be_ct_scales.h"
 #include "../common/be_gguf_iq_grids.h"
 #include "metal_nax_int8.h"
 #include "metal_cleanroom_speedups.h"
@@ -7711,40 +7712,60 @@ static bool load_mtl_matrix(
         }
     }
 
-    /* 2. Compressed-Tensors W8A16 pack-quantized (.weight_packed I32 [N, K/4] + .weight_scale [N, 1]) */
-    if (ts.count(pref + ".weight_packed") && ts.count(pref + ".weight_scale")) {
-        const auto& tw = ts.at(pref + ".weight_packed");
-        const auto& ts_ = ts.at(pref + ".weight_scale");
-        out.kind = 4;
-        out.wpr = (uint32_t)tw.shape.back();
-        out.bits = (uint32_t)(((uint64_t)out.wpr * 32ULL) / (uint64_t)K);
-        out.gs = ((K % 128u) == 0u) ? 128u : (((K % 64u) == 0u) ? 64u : (((K % 32u) == 0u) ? 32u : 16u));
-        uint32_t gpr = K / out.gs;
-        float zp = (out.bits == 8u) ? 128.0f : 8.0f;
-
-        size_t wb = (size_t)N * out.wpr * 4;
-        out.w = [dev newBufferWithLength:wb options:MTLResourceStorageModeShared];
-        if (!g_mtl_fds.read_at(tw.file, tw.off + (uint64_t)sub_r0 * out.wpr * 4, [out.w contents], wb)) return false;
-
-        std::vector<uint8_t> rs(ts_.len);
-        if (!g_mtl_fds.read_at(ts_.file, ts_.off, rs.data(), ts_.len)) return false;
-        uint32_t s_cols = (ts_.shape.size() >= 2) ? (uint32_t)ts_.shape[1] : 1u;
-        size_t sc_cnt = (size_t)N * gpr;
-        out.s = [dev newBufferWithLength:sc_cnt * 2 options:MTLResourceStorageModeShared];
-        out.b = [dev newBufferWithLength:sc_cnt * 2 options:MTLResourceStorageModeShared];
+    /* Compressed-Tensors integer scales and zero points, as affine scales and biases. Sets gs, s and b. */
+    auto ct_scales = [&](uint64_t file_rows, uint32_t bits) {
+        auto read = [&](const char* suffix, std::vector<uint8_t>& raw, std::string& dtype) {
+            auto t = ts.find(pref + suffix);
+            if (t == ts.end()) return true;
+            raw.resize(t->second.len);
+            dtype = t->second.dtype;
+            return bool(g_mtl_fds.read_at(t->second.file, t->second.off, raw.data(), raw.size()));
+        };
+        std::vector<uint8_t> rs, rz, ro;
+        std::string ds_type, dz_type, do_type;
+        if (!read(".weight_scale", rs, ds_type) || !read(".weight_zero_point", rz, dz_type) ||
+            !read(".weight_g_idx", ro, do_type)) return false;
+        BeCtScales sc;
+        const char* why = be_ct_scales(ts.at(pref + ".weight_scale").shape, file_rows, K, bits, dz_type, std::move(rz), do_type, ro, sc);
+        if (!why && sc.rows > 1u && (uint64_t)sub_r0 + N > sc.rows) why = "the scales don't fit the weight";
+        if (why) {
+            fprintf(stderr, "Metal: %s.weight_scale: %s\n", pref.c_str(), why);
+            return false;
+        }
+        out.gs = sc.kept_group(K);
+        const uint32_t gpr = K / out.gs;
+        const size_t cnt = (size_t)N * gpr;
+        out.s = [dev newBufferWithLength:cnt * 2 options:MTLResourceStorageModeShared];
+        out.b = [dev newBufferWithLength:cnt * 2 options:MTLResourceStorageModeShared];
         uint16_t* ds = (uint16_t*)[out.s contents];
         uint16_t* db = (uint16_t*)[out.b contents];
         for (uint32_t r = 0; r < N; ++r) {
             for (uint32_t g = 0; g < gpr; ++g) {
-                uint32_t sc_c = (s_cols > 1u) ? ((g * out.gs) * s_cols / K) : 0u;
-                float sc = mtl_elem_to_f32(rs.data(), ts_.dtype, (size_t)(sub_r0 + r) * s_cols + sc_c);
-                ds[(size_t)r * gpr + g] = mtl_f32_to_bf16(sc);
-                db[(size_t)r * gpr + g] = mtl_f32_to_bf16(-zp * sc);
+                const uint64_t sr = (uint64_t)sub_r0 + r, sk = (uint64_t)g * out.gs;
+                const float v = mtl_elem_to_f32(rs.data(), ds_type, sc.index(sr, sk));
+                const uint16_t s = mtl_f32_to_bf16(v);
+                ds[(size_t)r * gpr + g] = s;
+                db[(size_t)r * gpr + g] = mtl_f32_to_bf16(sc.bias(sr, sk, s));
             }
         }
-        tot += wb + sc_cnt * 4;
+        tot += cnt * 4;
+        return true;
+    };
+
+    /* 2. Compressed-Tensors pack-quantized (.weight_packed I32 [N, K*bits/32] + .weight_scale) */
+    if (ts.count(pref + ".weight_packed") && ts.count(pref + ".weight_scale")) {
+        const auto& tw = ts.at(pref + ".weight_packed");
+        out.kind = 4;
+        out.wpr = (uint32_t)tw.shape.back();
+        out.bits = (uint32_t)(((uint64_t)out.wpr * 32ULL) / (uint64_t)K);
+        if (out.bits < 2u || out.bits > 8u || (uint64_t)out.wpr * 32ULL != (uint64_t)K * out.bits) return false;
+        size_t wb = (size_t)N * out.wpr * 4;
+        out.w = [dev newBufferWithLength:wb options:MTLResourceStorageModeShared];
+        if (!g_mtl_fds.read_at(tw.file, tw.off + (uint64_t)sub_r0 * out.wpr * 4, [out.w contents], wb)) return false;
+        if (!ct_scales(tw.shape[0], out.bits)) return false;
+        tot += wb;
         if (out.gs == 64u && out.bits >= 2u && out.bits <= 8u) {
-            out.b_eff = mtl_build_beff_bf16(dev, out.s, out.b, sc_cnt, out.bits, tot);
+            out.b_eff = mtl_build_beff_bf16(dev, out.s, out.b, (size_t)N * (K / out.gs), out.bits, tot);
         }
         attach_bias();
         return true;
@@ -7820,29 +7841,16 @@ static bool load_mtl_matrix(
 
     /* 3b. Compressed-Tensors int-quantized W8A8 / W8A16 (.weight I8 [N, K] + .weight_scale) */
     if (tw.dtype == "I8" && ts.count(pref + ".weight_scale")) {
-        const auto& ts_ = ts.at(pref + ".weight_scale");
+        if (K % 4u) return false;
         std::vector<int8_t> ri8((size_t)N * K);
         if (!g_mtl_fds.read_at(tw.file, tw.off + (uint64_t)sub_r0 * K, ri8.data(), ri8.size())) return false;
-        std::vector<uint8_t> rsc(ts_.len);
-        if (!g_mtl_fds.read_at(ts_.file, ts_.off, rsc.data(), ts_.len)) return false;
-        size_t sc_len = 1; for (auto d : ts_.shape) sc_len *= d;
         out.kind = 4; out.bits = 8u; out.wpr = K / 4u;
-        out.gs = ((K % 128u) == 0u) ? 128u : (((K % 64u) == 0u) ? 64u : 16u);
-        uint32_t gpr = K / out.gs;
-        size_t wb = (size_t)N * out.wpr * 4, sc_cnt = (size_t)N * gpr;
+        size_t wb = (size_t)N * out.wpr * 4;
         out.w = [dev newBufferWithLength:wb options:MTLResourceStorageModeShared];
-        out.s = [dev newBufferWithLength:sc_cnt * 2 options:MTLResourceStorageModeShared];
-        out.b = [dev newBufferWithLength:sc_cnt * 2 options:MTLResourceStorageModeShared];
         uint8_t* du8 = (uint8_t*)[out.w contents];
         for (size_t i = 0; i < ri8.size(); ++i) du8[i] = (uint8_t)((int)ri8[i] + 128);
-        uint16_t* ds = (uint16_t*)[out.s contents]; uint16_t* db = (uint16_t*)[out.b contents];
-        for (uint32_t r = 0; r < N; ++r) {
-            size_t si = (sc_len > 1u) ? std::min<size_t>(sub_r0 + r, sc_len - 1u) : 0u;
-            float sc = mtl_elem_to_f32(rsc.data(), ts_.dtype, si);
-            uint16_t bs = mtl_f32_to_bf16(sc), bb = mtl_f32_to_bf16(-128.0f * sc);
-            for (uint32_t g = 0; g < gpr; ++g) { ds[(size_t)r * gpr + g] = bs; db[(size_t)r * gpr + g] = bb; }
-        }
-        tot += wb + sc_cnt * 4; attach_bias(); return true;
+        if (!ct_scales(tw.shape[0], 8u)) return false;
+        tot += wb; attach_bias(); return true;
     }
 
     /* 3c. Compressed-Tensors MXFP8 (.weight F8_E4M3 + .weight_scale U8/F8_E8M0 [N, K/32]) */
