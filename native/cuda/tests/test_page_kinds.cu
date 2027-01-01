@@ -746,9 +746,18 @@ static void test_weight_pool_invariants() {
         if (p_big) {
             PK_CHECK((reinterpret_cast<uintptr_t>(p_big) % 4096u) == 0u,
                      "Fallback 4096 B alignment violation");
+#ifdef __CUDACC__
+            uint8_t tail_byte = 0u;
+            PK_CHECK(cudaMemset(p_big, 0x5C, big_bytes) == cudaSuccess,
+                     "Fallback cudaMemset failed");
+            PK_CHECK(cudaMemcpy(&tail_byte, static_cast<const uint8_t*>(p_big) + big_bytes - 1u,
+                                1u, cudaMemcpyDeviceToHost) == cudaSuccess && tail_byte == 0x5Cu,
+                     "Fallback device buffer write/read verify failed");
+#else
             std::memset(p_big, 0x5Cu, big_bytes);
             PK_CHECK(static_cast<const uint8_t*>(p_big)[big_bytes - 1u] == 0x5Cu,
                      "Fallback buffer write/read verify failed");
+#endif
         }
 
         /* Exhaust remaining arena capacity and force additional spills into fallback */
@@ -759,7 +768,18 @@ static void test_weight_pool_invariants() {
             PK_CHECK(p != nullptr, "Spill alloc %d failed", s);
             if (p) {
                 PK_CHECK((reinterpret_cast<uintptr_t>(p) % 256u) == 0u, "Spill alignment failed");
+#ifdef __CUDACC__
+                const uintptr_t p_addr = reinterpret_cast<uintptr_t>(p);
+                const uintptr_t b_lo   = reinterpret_cast<uintptr_t>(backing.data());
+                const uintptr_t b_hi   = b_lo + backing.size();
+                if (p_addr >= b_lo && p_addr < b_hi) {
+                    std::memset(p, 0x33u, sz);
+                } else {
+                    PK_CHECK(cudaMemset(p, 0x33, sz) == cudaSuccess, "Spill cudaMemset failed");
+                }
+#else
                 std::memset(p, 0x33u, sz);
+#endif
             }
             extra_total += sz;
         }

@@ -43,6 +43,12 @@ static std::atomic<bool>     g_track_heap{false};
 static std::atomic<uint64_t> g_heap_alloc_count{0u};
 static std::atomic<uint64_t> g_heap_alloc_bytes{0u};
 
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wmismatched-new-delete"
+#endif
+
+__attribute__((noinline))
 void* operator new(std::size_t sz) {
     if (g_track_heap.load(std::memory_order_relaxed)) {
         g_heap_alloc_count.fetch_add(1u, std::memory_order_relaxed);
@@ -53,25 +59,34 @@ void* operator new(std::size_t sz) {
     return p;
 }
 
+__attribute__((noinline))
 void* operator new[](std::size_t sz) {
     return ::operator new(sz);
 }
 
+__attribute__((noinline))
 void operator delete(void* p) noexcept {
     std::free(p);
 }
 
+__attribute__((noinline))
 void operator delete[](void* p) noexcept {
     std::free(p);
 }
 
+__attribute__((noinline))
 void operator delete(void* p, std::size_t) noexcept {
     std::free(p);
 }
 
+__attribute__((noinline))
 void operator delete[](void* p, std::size_t) noexcept {
     std::free(p);
 }
+
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 
 namespace {
 

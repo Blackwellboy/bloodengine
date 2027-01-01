@@ -1504,7 +1504,7 @@ static void verify_prefill_sorted_run_chunker() {
             do { cand = rng.next_u32() % E; } while (used[cand]);
             used[cand] = 1u;
             all_ids[static_cast<size_t>(m) * top_k + k] = static_cast<int32_t>(cand);
-            if (cand >= ep_start && cand < ep_end) ++exp_cnt[cand - ep_start];
+            if (static_cast<int32_t>(cand) >= static_cast<int32_t>(ep_start) && cand < ep_end) ++exp_cnt[cand - ep_start];
         }
     }
 
