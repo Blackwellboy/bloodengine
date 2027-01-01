@@ -7,7 +7,7 @@
 #ifndef BLOODENGINE_SPARK_BRIDGE_H
 #define BLOODENGINE_SPARK_BRIDGE_H
 
-#include "bloodengine_abi.h"
+#include "../../../native/include/bloodengine_abi.h"
 
 int32_t be_spark_probe(be_device_info_t *out_info);
 int32_t be_spark_rmsnorm_f32(
@@ -70,6 +70,17 @@ int32_t be_spark_run_infer_cluster(
     const uint8_t *peer_host, size_t peer_host_len,
     uint32_t roce_port,
     uint32_t enable_spec,
+    int32_t *out_tokens, size_t out_cap,
+    be_spark_infer_stats_t *out_stats);
+
+/* Additive C ABI v2 entry points */
+int32_t be_spark_abi_v2_layout(be_spark_abi_v2_layout_t *out_layout);
+int32_t be_spark_validate_opts_v2(const be_spark_engine_opts_v2 *opts);
+int32_t be_spark_run_infer_v2(
+    const uint8_t *model_path, size_t model_path_len,
+    const int32_t *prompt_ids, size_t prompt_len,
+    uint32_t max_new_tokens,
+    const be_spark_engine_opts_v2 *opts_v2,
     int32_t *out_tokens, size_t out_cap,
     be_spark_infer_stats_t *out_stats);
 

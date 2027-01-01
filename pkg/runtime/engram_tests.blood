@@ -1,0 +1,175 @@
+namespace bloodengine.runtime
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_engram_head_row_probe(
+    t_prev2: i32,
+    t_prev1: i32,
+    t_cur: i32,
+    head_idx: u32,
+    total_rows: u64,
+) -> u64 {
+    engram_head_row(t_prev2, t_prev1, t_cur, head_idx, total_rows)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_engram_ngram_row_probe(
+    tokens: [i32],
+    pos: u64,
+    ngram_order: u32,
+    num_rows: u64,
+) -> u64 {
+    engram_ngram_row(tokens, pos, ngram_order, num_rows)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_engram_plan_16heads(
+    tokens: [i32],
+    start_pos: u64,
+    count: u64,
+    hist_prev2: i32,
+    hist_prev1: i32,
+    total_rows: u64,
+    mut out_rows: Vec<u64>,
+) -> u32 {
+    plan_unique_engram_head_rows(tokens, start_pos, count, hist_prev2, hist_prev1, total_rows, mut out_rows)
+}
+
+test "engram parity: engram_head_row matches C be_engram_head_row bit-for-bit across odd, large, and negative token IDs" {
+    let i32_min: i32 = -2_147_483_647i32 - 1i32
+    let i32_max: i32 = 2_147_483_647i32
+
+    // Exact ground-truth vectors compiled directly from native/include/be_engram.h (be_engram_head_row)
+    assert zero_alloc_engram_head_row_probe(0i32, 0i32, 0i32, 0u32, 1_048_576u64) == 52_655u64
+    assert zero_alloc_engram_head_row_probe(137i32, 317i32, 1025i32, 0u32, 1_048_576u64) == 35_567u64
+    assert zero_alloc_engram_head_row_probe(137i32, 317i32, 1025i32, 7u32, 1_048_576u64) == 505_028u64
+    assert zero_alloc_engram_head_row_probe(137i32, 317i32, 1025i32, 8u32, 1_048_576u64) == 566_364u64
+    assert zero_alloc_engram_head_row_probe(137i32, 317i32, 1025i32, 15u32, 1_048_576u64) == 1_048_174u64
+    assert zero_alloc_engram_head_row_probe(120_002i32, 129_264i32, 248_000i32, 3u32, 1_000_003u64) == 211_609u64
+    assert zero_alloc_engram_head_row_probe(120_002i32, 129_264i32, 248_000i32, 11u32, 1_000_003u64) == 737_521u64
+    assert zero_alloc_engram_head_row_probe(-1i32, i32_min, i32_max, 0u32, 4_097u64) == 127u64
+    assert zero_alloc_engram_head_row_probe(-1i32, i32_min, i32_max, 8u32, 4_097u64) == 2_265u64
+    assert zero_alloc_engram_head_row_probe(-1i32, i32_min, i32_max, 15u32, 137u64) == 121u64
+    assert zero_alloc_engram_head_row_probe(317i32, 1025i32, 4097i32, 16u32, 4_097u64) == 204u64
+    assert zero_alloc_engram_head_row_probe(317i32, 1025i32, 4097i32, 31u32, 4_097u64) == 3_967u64
+    assert zero_alloc_engram_head_row_probe(137i32, 317i32, 1025i32, 9u32, 15u64) == 14u64
+    assert zero_alloc_engram_head_row_probe(137i32, 317i32, 1025i32, 9u32, 1u64) == 0u64
+    assert zero_alloc_engram_head_row_probe(137i32, 317i32, 1025i32, 9u32, 0u64) == 0u64
+
+    // Heads 0..7 are strict 2-grams (independent of t_prev2); heads 8..15 depend on t_prev2!
+    let h: u32 = 0u32
+    while h < 8u32 {
+        assert engram_head_row(111i32, 317i32, 1025i32, h, 1_000_003u64)
+            == engram_head_row(999_999i32, 317i32, 1025i32, h, 1_000_003u64)
+        h += 1u32
+    }
+    assert engram_head_row(111i32, 317i32, 1025i32, 8u32, 1_000_003u64)
+        != engram_head_row(999_999i32, 317i32, 1025i32, 8u32, 1_000_003u64)
+}
+
+test "engram parity: engram_ngram_row matches C be_engram_ngram_row and engram_head_row across orders 0..5" {
+    let i32_min: i32 = -2_147_483_647i32 - 1i32
+    let i32_max: i32 = 2_147_483_647i32
+    let toks: Vec<i32> = [
+        0i32, 1i32, 137i32, 317i32, 1025i32, 4097i32,
+        120_002i32, 129_264i32, 248_000i32, -1i32, i32_min, i32_max,
+    ]
+
+    // Exact ground-truth vectors compiled directly from native/include/be_engram.h (be_engram_ngram_row)
+    assert zero_alloc_engram_ngram_row_probe(toks, 0u64, 0u32, 1_000_003u64) == 45_035u64
+    assert zero_alloc_engram_ngram_row_probe(toks, 1u64, 0u32, 1_000_003u64) == 40_263u64
+    assert zero_alloc_engram_ngram_row_probe(toks, 2u64, 0u32, 1_000_003u64) == 44_622u64
+    assert zero_alloc_engram_ngram_row_probe(toks, 5u64, 0u32, 1_000_003u64) == 3_323u64
+    assert zero_alloc_engram_ngram_row_probe(toks, 9u64, 0u32, 1_000_003u64) == 22_289u64
+    assert zero_alloc_engram_ngram_row_probe(toks, 11u64, 0u32, 1_000_003u64) == 59_515u64
+    assert zero_alloc_engram_ngram_row_probe(toks, 99u64, 0u32, 1_000_003u64) == 59_515u64
+
+    assert zero_alloc_engram_ngram_row_probe(toks, 0u64, 2u32, 1_000_003u64) == 45_035u64
+    assert zero_alloc_engram_ngram_row_probe(toks, 1u64, 2u32, 1_000_003u64) == 40_263u64
+    assert zero_alloc_engram_ngram_row_probe(toks, 2u64, 2u32, 1_000_003u64) == 2_841u64
+    assert zero_alloc_engram_ngram_row_probe(toks, 5u64, 2u32, 1_000_003u64) == 13_203u64
+    assert zero_alloc_engram_ngram_row_probe(toks, 9u64, 2u32, 1_000_003u64) == 33_009u64
+    assert zero_alloc_engram_ngram_row_probe(toks, 11u64, 2u32, 1_000_003u64) == 14_955u64
+
+    assert zero_alloc_engram_ngram_row_probe(toks, 0u64, 3u32, 1_000_003u64) == 560_799u64
+    assert zero_alloc_engram_ngram_row_probe(toks, 1u64, 3u32, 1_000_003u64) == 551_509u64
+    assert zero_alloc_engram_ngram_row_probe(toks, 2u64, 3u32, 1_000_003u64) == 504_681u64
+    assert zero_alloc_engram_ngram_row_probe(toks, 5u64, 3u32, 1_000_003u64) == 527_252u64
+    assert zero_alloc_engram_ngram_row_probe(toks, 9u64, 3u32, 1_000_003u64) == 501_167u64
+    assert zero_alloc_engram_ngram_row_probe(toks, 11u64, 3u32, 1_000_003u64) == 527_889u64
+    assert zero_alloc_engram_ngram_row_probe(toks, 99u64, 3u32, 1_000_003u64) == 527_889u64
+
+    assert zero_alloc_engram_ngram_row_probe(toks, 0u64, 4u32, 1_000_003u64) == 562_117u64
+    assert zero_alloc_engram_ngram_row_probe(toks, 2u64, 4u32, 1_000_003u64) == 511_716u64
+    assert zero_alloc_engram_ngram_row_probe(toks, 5u64, 4u32, 1_000_003u64) == 525_452u64
+    assert zero_alloc_engram_ngram_row_probe(toks, 9u64, 4u32, 1_000_003u64) == 560_392u64
+    assert zero_alloc_engram_ngram_row_probe(toks, 11u64, 4u32, 1_000_003u64) == 513_910u64
+
+    assert zero_alloc_engram_ngram_row_probe(toks, 0u64, 5u32, 1_000_003u64) == 560_319u64
+    assert zero_alloc_engram_ngram_row_probe(toks, 5u64, 5u32, 1_000_003u64) == 559_320u64
+    assert zero_alloc_engram_ngram_row_probe(toks, 11u64, 5u32, 1_000_003u64) == 507_962u64
+
+    // Exact equivalence: order=3 == engram_head_row(..., head=8), order=2 == engram_head_row(..., head=0)
+    let odd_sizes: Vec<u64> = [1u64, 7u64, 15u64, 16u64, 17u64, 137u64, 317u64, 1025u64, 4097u64, 1_048_576u64]
+    let p: u64 = 2u64
+    while p < toks.len() {
+        for nr in odd_sizes {
+            assert engram_ngram_row(toks, p, 3u32, nr)
+                == engram_head_row(toks[p - 2u64], toks[p - 1u64], toks[p], 8u32, nr)
+            assert engram_ngram_row(toks, p, 2u32, nr)
+                == engram_head_row(0i32, toks[p - 1u64], toks[p], 0u32, nr)
+        }
+        p += 1u64
+    }
+}
+
+test "engram parity: DeepSeek-V4.1 and Hy4.1 rolling XOR Euclidean remainder and 16-head zero-alloc planner" {
+    // Euclidean remainder must wrap negative signed 64-bit hashes into [0, prime)
+    assert engram_rem_euclid_i64(-1i64, 137i64) == 136i64
+    assert engram_rem_euclid_i64(-137i64, 137i64) == 0i64
+    assert engram_rem_euclid_i64(-138i64, 137i64) == 136i64
+    assert engram_rem_euclid_i64(4097i64, 317i64) == 293i64
+    assert engram_rem_euclid_i64(42i64, 0i64) == 0i64
+
+    // Hy4.1 2-gram / 3-gram rolling XOR hashes + rem_euclid row mapping
+    let (hz2, hz3) = engram_hy41_pair_hashes(1025i64, 317i64, 137i64, 131_542_3911i64, 2_654_435_761i64, 1_597_334_677i64)
+    let hr2 = engram_rolling_xor_row(hz2, 100_003i64, 0i64)
+    let hr3 = engram_rolling_xor_row(hz3, 100_019i64, 100_003i64)
+    assert hr2 < 100_003u64
+    assert hr3 >= 100_003u64 && hr3 < 200_022u64
+
+    // DeepSeek-V4.1 2/3/4-gram rolling XOR hashes (including negative signed 64-bit wrap)
+    let (dz2, dz3, dz4) = engram_ds41_ngram_hashes(
+        129_263i64, 4097i64, 317i64, 137i64,
+        -7_046_029_254_386_353_131i64,
+        -4_658_895_280_553_007_687i64,
+        -7_723_592_293_110_705_685i64,
+        2_862_933_555_777_941_757i64,
+    )
+    let dr2 = engram_rolling_xor_row(dz2, 1_000_003i64, 0i64)
+    let dr3 = engram_rolling_xor_row(dz3, 1_000_033i64, 1_000_003i64)
+    let dr4 = engram_rolling_xor_row(dz4, 1_000_037i64, 2_000_036i64)
+    assert dr2 < 1_000_003u64
+    assert dr3 >= 1_000_003u64 && dr3 < 2_000_036u64
+    assert dr4 >= 2_000_036u64 && dr4 < 3_000_073u64
+
+    // Zero-alloc 16-head planner matching BeEngramStore::gather_bf16
+    let prompt: Vec<i32> = [100i32, 117i32, 134i32, 100i32, 117i32, 134i32, 4097i32]
+    let out_rows: Vec<u64> = Vec.with_capacity(112u64)
+    let uniq = zero_alloc_engram_plan_16heads(prompt, 0u64, prompt.len(), 1i32, 2i32, 1_000_003u64, mut out_rows)
+    assert uniq == out_rows.len().to_u32()
+    // 7 * 16 = 112 raw head lookups; repeated (100,117,134) motif deduplicates!
+    assert uniq >= 64u32 && uniq < 112u32
+    let i: u64 = 1u64
+    while i < out_rows.len() {
+        assert out_rows[i - 1u64] < out_rows[i]
+        i += 1u64
+    }
+    let h: u32 = 0u32
+    while h < ENGRAM_NUM_HEADS {
+        let r0 = engram_head_row(1i32, 2i32, 100i32, h, 1_000_003u64)
+        let r_last = engram_head_row(117i32, 134i32, 4097i32, h, 1_000_003u64)
+        assert engram_rows_contains(out_rows, r0)
+        assert engram_rows_contains(out_rows, r_last)
+        h += 1u32
+    }
+}

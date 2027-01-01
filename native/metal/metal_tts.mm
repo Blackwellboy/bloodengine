@@ -21,6 +21,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <Accelerate/Accelerate.h>
+#include "../include/be_metal_aot.h"
 #include "../common/be_parakeet_common.h"
 
 #include <chrono>
@@ -663,6 +664,11 @@ struct MtlTtsCtx {
     id<MTLDevice> dev = nil;
     id<MTLCommandQueue> queue = nil;
     id<MTLLibrary> lib = nil, lib4 = nil;
+    std::unique_ptr<BeMetalAotLibraryCache> aot_cache;
+    BeMetalLoadResult base_lib_res;
+    BeMetalLoadResult nax_lib_res;
+    double shader_load_ms = 0.0;
+    bool metal_aot_enabled = true;
     bool has_nax = false;
     id<MTLComputePipelineState> p_lin, p_ln, p_sdpa, p_adain, p_im2c, p_c2im, p_dwt, p_util, p_cat4;
     id<MTLComputePipelineState> p_stft, p_istft, p_sine, p_xfade;
@@ -670,17 +676,39 @@ struct MtlTtsCtx {
     id<MTLBuffer> dummy = nil, b_xh = nil;
     size_t x_cap = 0;
 
-    bool init() {
+    void print_aot_telemetry() const {
+        BeMetalAotStats st = aot_cache ? aot_cache->stats() : BeMetalAotStats{};
+        printf("METAL_AOT engine=tts enabled=%d nax=%d tier=%s nax_tier=%s shader_load_ms=%.2f lib_ms=%.2f pso_ms=%.2f aot_hits=%llu archive_hits=%llu pso_misses=%llu jit=%llu\n",
+               metal_aot_enabled ? 1 : 0, has_nax ? 1 : 0,
+               be_metal_load_tier_name(base_lib_res.tier),
+               has_nax ? be_metal_load_tier_name(nax_lib_res.tier) : "none",
+               shader_load_ms,
+               (double)st.library_load_us / 1000.0,
+               (double)st.pso_build_us / 1000.0,
+               (unsigned long long)st.aot_hits,
+               (unsigned long long)st.archive_hits,
+               (unsigned long long)st.pso_misses,
+               (unsigned long long)st.jit_fallbacks);
+    }
+
+    bool init(bool metal_aot_on = true) {
+        metal_aot_enabled = metal_aot_on && !be_metal_force_jit();
         dev = MTLCreateSystemDefaultDevice();
         if (!dev) return false;
         queue = [dev newCommandQueue];
+        aot_cache = std::make_unique<BeMetalAotLibraryCache>(dev);
+
+        auto t_sh0 = std::chrono::steady_clock::now();
         NSError* err = nil;
-        lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:kMetalTtsMSL]
-                                options:[[MTLCompileOptions alloc] init] error:&err];
-        if (!lib) { fprintf(stderr, "TTS MSL error: %s\n", [[err localizedDescription] UTF8String]); return false; }
-        auto mk = [&](const char* n) {
-            id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:n]];
-            return fn ? [dev newComputePipelineStateWithFunction:fn error:nil] : nil;
+        BeMetalLoadOptions lo;
+        lo.want_nax               = false;
+        lo.fast_math              = true;
+        lo.force_jit              = !metal_aot_on;
+        lo.background_aot_compile = metal_aot_on;
+        lib = aot_cache->load_library("tts", kMetalTtsMSL, std::strlen(kMetalTtsMSL), lo, &base_lib_res, &err);
+        if (!lib) { fprintf(stderr, "TTS MSL error: %s\n", err ? [[err localizedDescription] UTF8String] : "unknown"); return false; }
+        auto mk = [&](const char* n) -> id<MTLComputePipelineState> {
+            return aot_cache->get_pso("tts", lib, n, false);
         };
         p_lin   = mk("be_tts_linear_f16_sg");
         p_ln    = mk("be_tts_layernorm");
@@ -697,33 +725,32 @@ struct MtlTtsCtx {
         p_xfade = mk("be_tts_stream_xfade");
         dummy   = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
 
-        const char* no_nax = getenv("BE_EMULATE_NO_NAX");
-        if (!no_nax || atoi(no_nax) == 0) {
-            NSString* arch = nil;
-            if ([dev respondsToSelector:@selector(architecture)]) {
-                id aobj = [dev performSelector:@selector(architecture)];
-                if ([aobj respondsToSelector:@selector(name)]) arch = [aobj performSelector:@selector(name)];
-            }
-            if (arch && [arch hasPrefix:@"applegpu_g"]) {
-                int gen = atoi([arch UTF8String] + 10);
-                has_nax = (gen >= ([arch hasSuffix:@"p"] ? 18 : 17));
-            }
-            if (has_nax) {
-                MTLCompileOptions* o4 = [[MTLCompileOptions alloc] init];
-                o4.languageVersion = (MTLLanguageVersion)0x40000;
-                NSError* e4 = nil;
-                lib4 = [dev newLibraryWithSource:[NSString stringWithUTF8String:kMetalTtsNaxMSL] options:o4 error:&e4];
-                if (lib4) {
-                    p_nax_f2h = [dev newComputePipelineStateWithFunction:[lib4 newFunctionWithName:@"be_tts_nax_f32_to_f16"] error:nil];
-                    p_nax_f16 = [dev newComputePipelineStateWithFunction:[lib4 newFunctionWithName:@"be_tts_nax_f16_64x128"] error:nil];
-                    if (!p_nax_f16) has_nax = false;
-                } else {
-                    fprintf(stderr, "[TTS-NAX] Metal 4.0 compile failed: %s\n", e4 ? [[e4 localizedDescription] UTF8String] : "unknown");
-                    has_nax = false;
-                }
+        has_nax = be_metal_device_supports_nax(dev);
+        if (has_nax) {
+            BeMetalLoadOptions lo4;
+            lo4.want_nax               = true;
+            lo4.fast_math              = true;
+            lo4.force_jit              = !metal_aot_on;
+            lo4.background_aot_compile = metal_aot_on;
+            NSError* e4 = nil;
+            lib4 = aot_cache->load_library("tts", kMetalTtsNaxMSL, std::strlen(kMetalTtsNaxMSL), lo4, &nax_lib_res, &e4);
+            if (lib4) {
+                auto mk4 = [&](const char* n) -> id<MTLComputePipelineState> {
+                    return aot_cache->get_pso("tts", lib4, n, true);
+                };
+                p_nax_f2h = mk4("be_tts_nax_f32_to_f16");
+                p_nax_f16 = mk4("be_tts_nax_f16_64x128");
+                if (!p_nax_f2h || !p_nax_f16) has_nax = false;
+            } else {
+                fprintf(stderr, "[TTS-NAX] Metal 4.0 compile failed: %s\n", e4 ? [[e4 localizedDescription] UTF8String] : "unknown");
+                has_nax = false;
             }
         }
-        return (p_lin != nil && p_adain != nil && p_c2im != nil && p_xfade != nil);
+        shader_load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_sh0).count();
+        if (metal_aot_enabled) (void)aot_cache->save_archives();
+        bool ok = (p_lin != nil && p_adain != nil && p_c2im != nil && p_xfade != nil);
+        if (ok) print_aot_telemetry();
+        return ok;
     }
 
     void ensure_x(size_t elems) {
@@ -2118,10 +2145,16 @@ static int run_kokoro_tts(MtlTtsCtx& ctx, const std::string& model_dir, const st
         return audio;
     };
 
-    auto run_all = [&](bool emit_stream) -> std::vector<float> {
+    auto run_all = [&](bool emit_stream, double* out_ttfa_ms) -> std::vector<float> {
         std::vector<float> stitched;
         TtsFrameStreamer streamer;
+        auto t_start = std::chrono::steady_clock::now();
+        bool got_first = false;
         auto on_frame = [&](uint32_t fidx, const float* pcm, uint32_t cnt) {
+            if (!got_first) {
+                got_first = true;
+                if (out_ttfa_ms) *out_ttfa_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
+            }
             stitched.insert(stitched.end(), pcm, pcm + cnt);
             if (emit_stream) {
                 double sq = 0.0;
@@ -2140,9 +2173,10 @@ static int run_kokoro_tts(MtlTtsCtx& ctx, const std::string& model_dir, const st
         return stitched;
     };
 
-    if (profile_ms) (void)run_all(false); /* warmup */
+    if (profile_ms) (void)run_all(false, nullptr); /* warmup */
+    double ttfa_ms = 0.0;
     auto t0 = std::chrono::steady_clock::now();
-    auto audio = run_all(stream_frames);
+    auto audio = run_all(stream_frames, &ttfa_ms);
     double synth_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     double audio_sec = (double)audio.size() / 24000.0;
 
@@ -2155,11 +2189,13 @@ static int run_kokoro_tts(MtlTtsCtx& ctx, const std::string& model_dir, const st
     double rms = audio.empty() ? 0.0 : sqrt(sq / (double)audio.size());
     if (!out_wav.empty()) write_wav_24k_pcm16(out_wav, audio);
 
-    printf("METAL_KOKORO_TTS device=%s nax=%d voice=%s lang=%s stream=%d chunks=%zu wt=%.2fGB load=%.1fms phonemes=%u audio=%.2fs synth=%.2fms rtfx=%.1fx finite=%zu/%zu rms=%.4f peak=%.4f\n",
+    printf("METAL_KOKORO_TTS device=%s nax=%d voice=%s lang=%s stream=%d chunks=%zu wt=%.2fGB load=%.1fms phonemes=%u audio=%.2fs ttfa=%.2fms synth=%.2fms rtfx=%.1fx rtf=%.4f finite=%zu/%zu rms=%.4f peak=%.4f\n",
            [[ctx.dev name] UTF8String], ctx.has_nax ? 1 : 0, voice_name.c_str(), lang.c_str(),
            stream_frames ? 1 : 0, chunk_id_list.size(),
-           (double)wt / (1024.0 * 1024.0 * 1024.0), load_ms, total_phonemes, audio_sec, synth_ms,
-           (synth_ms > 0.0 ? audio_sec * 1000.0 / synth_ms : 0.0), fin, audio.size(), rms, peak);
+           (double)wt / (1024.0 * 1024.0 * 1024.0), load_ms, total_phonemes, audio_sec, ttfa_ms, synth_ms,
+           (synth_ms > 0.0 ? audio_sec * 1000.0 / synth_ms : 0.0),
+           (audio_sec > 0.0 ? (synth_ms / 1000.0) / audio_sec : 0.0),
+           fin, audio.size(), rms, peak);
     return (fin == audio.size() && rms > 0.005) ? 0 : 1;
 }
 
@@ -2170,13 +2206,17 @@ int main(int argc, char** argv) {
     @autoreleasepool {
         std::string model_dir, text = "Hello world. BloodEngine delivers native Apple Silicon neural speech synthesis.", voice = "af_heart", lang = "en", out_wav;
         float speed = 1.0f;
-        bool selftest = false, profile_ms = false, stream_frames = false;
+        bool selftest = false, profile_ms = false, stream_frames = false, metal_aot_on = true;
+        auto parse_bool_str = [](const std::string& v) -> bool {
+            return (v != "0" && v != "off" && v != "OFF" && v != "false" && v != "FALSE" && v != "no");
+        };
         for (int i = 1; i < argc; ++i) {
             std::string a = argv[i];
             if (a == "--help" || a == "-h") {
                 printf("BloodEngine Metal Neural TTS Engine (Kokoro-82M 24 kHz)\n"
                        "Usage: %s [--selftest] --model <kokoro-dir> [--text \"...\"] [--voice af_heart]\n"
-                       "          [--lang en|zh|ja|es|fr] [--speed 1.0] [--stream-frames] [--out out.wav] [--profile-ms]\n", argv[0]);
+                       "          [--lang en|zh|ja|es|fr] [--speed 1.0] [--stream-frames] [--out out.wav]\n"
+                       "          [--metal-aot <on|off>] [--profile-ms]\n", argv[0]);
                 return 0;
             }
             else if (a == "--selftest") selftest = true;
@@ -2187,10 +2227,12 @@ int main(int argc, char** argv) {
             else if (a == "--lang" && i + 1 < argc) lang = argv[++i];
             else if (a == "--speed" && i + 1 < argc) speed = (float)atof(argv[++i]);
             else if (a == "--out" && i + 1 < argc) out_wav = argv[++i];
-            else if (a == "--profile-ms") profile_ms = true;
+            else if (a == "--metal-aot" && i + 1 < argc) metal_aot_on = parse_bool_str(argv[++i]);
+            else if (a.rfind("--metal-aot=", 0) == 0) metal_aot_on = parse_bool_str(a.substr(12));
+            else if (a == "--profile-ms" || a == "--profile") profile_ms = true;
         }
         MtlTtsCtx ctx;
-        if (!ctx.init()) { fprintf(stderr, "Metal TTS init failed\n"); return 1; }
+        if (!ctx.init(metal_aot_on)) { fprintf(stderr, "Metal TTS init failed\n"); return 1; }
 
         if (selftest) {
             /* 1. Verify AdaIN1d + Snake1D vs FP64 CPU */

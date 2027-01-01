@@ -25,6 +25,7 @@
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include "../include/be_metal_aot.h"
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -1101,6 +1102,25 @@ kernel void be_diff_time_interleave_3d(
         uint tc_c = is_odd ? (p.C + c) : c;
         out_vol[gid] = tc_vol[(ulong(tc_c) * T_rest + tr) * p.HW + s];
     }
+}
+
+/* Qwen-Image-2.1 VAE DupUp parameterless residual upsample shortcut: dst += dup_up(src) */
+struct Q21DupUpP { uint C_in; uint C_out; uint H; uint W; uint ft; uint repeats; };
+kernel void be_diff_qwen21_dup_up_add(
+    device const float *src [[buffer(0)]],
+    device float *dst [[buffer(1)]],
+    constant Q21DupUpP &p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]])
+{
+    uint H2 = p.H * 2u, W2 = p.W * 2u;
+    if (gid >= p.C_out * H2 * W2) return;
+    uint ox = gid % W2, t = gid / W2;
+    uint oy = t % H2, oc = t / H2;
+    uint iy = oy >> 1u, dy = oy & 1u;
+    uint ix = ox >> 1u, dx = ox & 1u;
+    uint flat_slot = ((oc * p.ft + (p.ft - 1u)) * 2u + dy) * 2u + dx;
+    uint ic = flat_slot / p.repeats;
+    dst[gid] += src[(ulong(ic) * p.H + iy) * p.W + ix];
 }
 )MSL";
 
@@ -2427,6 +2447,11 @@ struct MtlDiffCtx {
     id<MTLCommandQueue> queue = nil;
     id<MTLLibrary> lib = nil;
     id<MTLLibrary> lib4 = nil;
+    std::unique_ptr<BeMetalAotLibraryCache> aot_cache;
+    BeMetalLoadResult base_lib_res;
+    BeMetalLoadResult nax_lib_res;
+    double shader_load_ms = 0.0;
+    bool metal_aot_enabled = true;
     bool has_m5_nax = false;
     bool force_nax_fp16 = false;
     id<MTLComputePipelineState> p_qsgemm, p_qgemv, p_embed;
@@ -2434,7 +2459,7 @@ struct MtlDiffCtx {
     id<MTLComputePipelineState> p_act_pair, p_swiglu, p_uact, p_res_g, p_add_row, p_slice, p_concat;
     id<MTLComputePipelineState> p_lora_dn, p_lora_up;
     id<MTLComputePipelineState> p_gn2d, p_wrms, p_im2c2d, p_im2c3d, p_scat, p_trans, p_up2x;
-    id<MTLComputePipelineState> p_ext3d, p_ins3d, p_tint3d;
+    id<MTLComputePipelineState> p_ext3d, p_ins3d, p_tint3d, p_q21_dup;
     /* Metal 4.0 M5 NAX pipelines */
     id<MTLComputePipelineState> p_nax_qx = nil, p_nax_f2bf = nil, p_nax_f2f16 = nil;
     id<MTLComputePipelineState> p_nax_deq_i8 = nil, p_nax_deq_f16 = nil;
@@ -2448,21 +2473,42 @@ struct MtlDiffCtx {
     size_t im2col_cap = 0, conv_tile_cap = 0, lora_tmp_cap = 0;
     size_t nax_x_cap = 0, nax_xrow_cap = 0, nax_w_cap = 0, nax_wrow_cap = 0, fa_qkv_cap = 0;
 
-    bool init() {
+    void print_aot_telemetry() const {
+        BeMetalAotStats st = aot_cache ? aot_cache->stats() : BeMetalAotStats{};
+        std::printf("METAL_AOT engine=diffusion enabled=%d nax=%d tier=%s nax_tier=%s shader_load_ms=%.2f lib_ms=%.2f pso_ms=%.2f aot_hits=%llu archive_hits=%llu pso_misses=%llu jit=%llu\n",
+                    metal_aot_enabled ? 1 : 0, has_m5_nax ? 1 : 0,
+                    be_metal_load_tier_name(base_lib_res.tier),
+                    has_m5_nax ? be_metal_load_tier_name(nax_lib_res.tier) : "none",
+                    shader_load_ms,
+                    static_cast<double>(st.library_load_us) / 1000.0,
+                    static_cast<double>(st.pso_build_us) / 1000.0,
+                    static_cast<unsigned long long>(st.aot_hits),
+                    static_cast<unsigned long long>(st.archive_hits),
+                    static_cast<unsigned long long>(st.pso_misses),
+                    static_cast<unsigned long long>(st.jit_fallbacks));
+    }
+
+    bool init(bool metal_aot_on = true) {
+        metal_aot_enabled = metal_aot_on && !be_metal_force_jit();
         dev = MTLCreateSystemDefaultDevice();
         if (!dev) return false;
         queue = [dev newCommandQueue];
+        aot_cache = std::make_unique<BeMetalAotLibraryCache>(dev);
+
+        auto t_sh0 = std::chrono::steady_clock::now();
         NSError* err = nil;
-        lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:kMetalDiffMSL]
-                                options:[[MTLCompileOptions alloc] init]
-                                  error:&err];
+        BeMetalLoadOptions lo;
+        lo.want_nax               = false;
+        lo.fast_math              = true;
+        lo.force_jit              = !metal_aot_on;
+        lo.background_aot_compile = metal_aot_on;
+        lib = aot_cache->load_library("diffusion", kMetalDiffMSL, std::strlen(kMetalDiffMSL), lo, &base_lib_res, &err);
         if (!lib) {
-            std::fprintf(stderr, "MSL compile error: %s\n", [[err localizedDescription] UTF8String]);
+            std::fprintf(stderr, "MSL compile error: %s\n", err ? [[err localizedDescription] UTF8String] : "unknown");
             return false;
         }
-        auto mk = [&](const char* name) {
-            id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:name]];
-            return [dev newComputePipelineStateWithFunction:fn error:nil];
+        auto mk = [&](const char* name) -> id<MTLComputePipelineState> {
+            return aot_cache->get_pso("diffusion", lib, name, false);
         };
         p_qsgemm  = mk("be_diff_qsgemm_f16");
         p_qgemv   = mk("be_diff_qgemm_direct");
@@ -2495,60 +2541,49 @@ struct MtlDiffCtx {
         p_ext3d   = mk("be_diff_extract_frame_3d");
         p_ins3d   = mk("be_diff_insert_frame_3d");
         p_tint3d  = mk("be_diff_time_interleave_3d");
+        p_q21_dup = mk("be_diff_qwen21_dup_up_add");
         dummy = [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
         std::memset([dummy contents], 0, 256);
-        ensure_im2col(4096ULL * 10368ULL);
-        ensure_conv_tile(4096ULL * 1024ULL);
 
         const char* env_fp16 = std::getenv("BE_DIFF_NAX_FP16");
         force_nax_fp16 = (env_fp16 && std::atoi(env_fp16) != 0);
 
         /* Detect Apple10+ M5 NAX (macOS 26.2+ & Apple M5+, respecting BE_EMULATE_NO_NAX=1) */
-        const char* no_nax = std::getenv("BE_EMULATE_NO_NAX");
-        if (!no_nax || std::atoi(no_nax) == 0) {
-            NSString* arch = nil;
-            if ([dev respondsToSelector:@selector(architecture)]) {
-                id aobj = [dev performSelector:@selector(architecture)];
-                if ([aobj respondsToSelector:@selector(name)]) arch = [aobj performSelector:@selector(name)];
-            }
-            if (arch && [arch hasPrefix:@"applegpu_g"]) {
-                const char* s = [arch UTF8String] + 10;
-                int gen = std::atoi(s);
-                bool ends_p = ([arch hasSuffix:@"p"]);
-                has_m5_nax = (gen >= (ends_p ? 18 : 17));
-            }
-            if (has_m5_nax) {
-                MTLCompileOptions* o4 = [[MTLCompileOptions alloc] init];
-#if defined(__MAC_26_0) || defined(MTLLanguageVersion4_0)
-                o4.languageVersion = (MTLLanguageVersion)0x40000;
-#else
-                o4.languageVersion = (MTLLanguageVersion)0x40000;
-#endif
-                NSError* e4 = nil;
-                lib4 = [dev newLibraryWithSource:[NSString stringWithUTF8String:kMetalDiffNaxMSL] options:o4 error:&e4];
-                if (lib4) {
-                    auto mk4 = [&](const char* nm) -> id<MTLComputePipelineState> {
-                        id<MTLFunction> fn = [lib4 newFunctionWithName:[NSString stringWithUTF8String:nm]];
-                        return fn ? [dev newComputePipelineStateWithFunction:fn error:nil] : nil;
-                    };
-                    p_nax_qx          = mk4("be_diff_nax_quant_x_row_i8");
-                    p_nax_f2bf        = mk4("be_diff_nax_f32_to_bf16");
-                    p_nax_f2f16       = mk4("be_diff_nax_f32_to_f16");
-                    p_nax_deq_i8      = mk4("be_diff_nax_deq_row_i8");
-                    p_nax_deq_f16     = mk4("be_diff_nax_deq_f16");
-                    p_nax_i8_64x128   = mk4("be_diff_nax_i8_fullk_64x128");
-                    p_nax_bf16_64x128 = mk4("be_diff_nax_bf16_64x128");
-                    p_nax_f16_64x128  = mk4("be_diff_nax_f16_64x128");
-                    p_nax_fa_d64      = mk4("be_diff_nax_fa_d64");
-                    p_nax_fa_d128     = mk4("be_diff_nax_fa_d128");
-                    p_nax_fa_d256     = mk4("be_diff_nax_fa_d256");
-                    if (!p_nax_i8_64x128 || !p_nax_bf16_64x128 || !p_nax_f16_64x128) has_m5_nax = false;
-                } else {
-                    std::fprintf(stderr, "[DIFF-NAX] Metal 4.0 compile failed: %s\n", e4 ? [[e4 localizedDescription] UTF8String] : "unknown");
-                    has_m5_nax = false;
-                }
+        has_m5_nax = be_metal_device_supports_nax(dev);
+        if (has_m5_nax) {
+            BeMetalLoadOptions lo4;
+            lo4.want_nax               = true;
+            lo4.fast_math              = true;
+            lo4.force_jit              = !metal_aot_on;
+            lo4.background_aot_compile = metal_aot_on;
+            NSError* e4 = nil;
+            lib4 = aot_cache->load_library("diffusion", kMetalDiffNaxMSL, std::strlen(kMetalDiffNaxMSL), lo4, &nax_lib_res, &e4);
+            if (lib4) {
+                auto mk4 = [&](const char* nm) -> id<MTLComputePipelineState> {
+                    return aot_cache->get_pso("diffusion", lib4, nm, true);
+                };
+                p_nax_qx          = mk4("be_diff_nax_quant_x_row_i8");
+                p_nax_f2bf        = mk4("be_diff_nax_f32_to_bf16");
+                p_nax_f2f16       = mk4("be_diff_nax_f32_to_f16");
+                p_nax_deq_i8      = mk4("be_diff_nax_deq_row_i8");
+                p_nax_deq_f16     = mk4("be_diff_nax_deq_f16");
+                p_nax_i8_64x128   = mk4("be_diff_nax_i8_fullk_64x128");
+                p_nax_bf16_64x128 = mk4("be_diff_nax_bf16_64x128");
+                p_nax_f16_64x128  = mk4("be_diff_nax_f16_64x128");
+                p_nax_fa_d64      = mk4("be_diff_nax_fa_d64");
+                p_nax_fa_d128     = mk4("be_diff_nax_fa_d128");
+                p_nax_fa_d256     = mk4("be_diff_nax_fa_d256");
+                if (!p_nax_i8_64x128 || !p_nax_bf16_64x128 || !p_nax_f16_64x128) has_m5_nax = false;
+            } else {
+                std::fprintf(stderr, "[DIFF-NAX] Metal 4.0 compile failed: %s\n", e4 ? [[e4 localizedDescription] UTF8String] : "unknown");
+                has_m5_nax = false;
             }
         }
+        shader_load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_sh0).count();
+        if (metal_aot_enabled) (void)aot_cache->save_archives();
+        ensure_im2col(4096ULL * 10368ULL);
+        ensure_conv_tile(4096ULL * 1024ULL);
+        print_aot_telemetry();
         return true;
     }
 
@@ -4745,7 +4780,8 @@ static int run_wan_pipeline_mtl(
     MtlDiffCtx& ctx, const std::string& dit_path, const std::string& t5_path,
     const std::string& vae_path, const std::vector<int32_t>& tok_ids, uint32_t L_txt,
     uint32_t num_frames, uint32_t H_vid, uint32_t W_vid, uint32_t steps, float flow_shift,
-    float cfg_scale, float teacache_thresh, uint64_t seed, const std::string& requant, const std::string& out_path)
+    float cfg_scale, float teacache_thresh, uint64_t seed, const std::string& requant,
+    const std::string& out_path, const std::string& psnr_ref = "")
 {
     uint32_t D = 1536u, NH = 12u, HD = 128u, FFN = 8960u, N_BLKS = 30u;
     const uint32_t T_lat = (num_frames > 1u) ? ((num_frames - 1u) / 4u + 1u) : 1u;
@@ -4768,29 +4804,35 @@ static int run_wan_pipeline_mtl(
         auto tl0 = std::chrono::steady_clock::now();
         SafetensorStore st;
         if (!st.index_path(dit_path)) return 1;
-        const bool is_diff_dit = st.has("blocks.0.attn1.to_q.weight") || st.has("blocks.0.attn1.to_q.scales");
+        std::string wp;
+        if (st.has("model.diffusion_model.blocks.0.self_attn.q.weight") ||
+            st.has("model.diffusion_model.blocks.0.attn1.to_q.weight") ||
+            st.has("model.diffusion_model.blocks.0.self_attn.q.scales")) {
+            wp = "model.diffusion_model.";
+        }
+        const bool is_diff_dit = st.has(wp + "blocks.0.attn1.to_q.weight") || st.has(wp + "blocks.0.attn1.to_q.scales");
         uint32_t det_d = 0, det_k = 0, det_ffn = 0;
-        if (linear_shape_from_st(st, is_diff_dit ? "blocks.0.attn1.to_q" : "blocks.0.self_attn.q", det_d, det_k) && det_d > 0) {
+        if (linear_shape_from_st(st, wp + (is_diff_dit ? "blocks.0.attn1.to_q" : "blocks.0.self_attn.q"), det_d, det_k) && det_d > 0) {
             D = det_d; NH = D / 128u; HD = 128u;
         }
-        if (linear_shape_from_st(st, is_diff_dit ? "blocks.0.ffn.net.0.proj" : "blocks.0.ffn.0", det_ffn, det_k) && det_ffn > 0) FFN = det_ffn;
-        N_BLKS = count_indexed_blocks(st, "blocks.", is_diff_dit ? ".attn1.to_q" : ".self_attn.q", 64u);
+        if (linear_shape_from_st(st, wp + (is_diff_dit ? "blocks.0.ffn.net.0.proj" : "blocks.0.ffn.0"), det_ffn, det_k) && det_ffn > 0) FFN = det_ffn;
+        N_BLKS = count_indexed_blocks(st, wp + "blocks.", is_diff_dit ? ".attn1.to_q" : ".self_attn.q", 64u);
         if (N_BLKS == 0u) N_BLKS = 30u;
 
         MtlLinear patch_emb, t_emb0, t_emb2, t_proj1, txt_emb0, txt_emb2, head_lin;
         id<MTLBuffer> head_mod = nil;
-        load_mtl_linear(ctx.dev, st, "patch_embedding", D, 64u, patch_emb, dit_bytes, "none");
-        load_mtl_linear_alias(ctx.dev, st, "time_embedding.0", "condition_embedder.time_embedder.linear_1", D, 256u, t_emb0, dit_bytes, "none");
-        load_mtl_linear_alias(ctx.dev, st, "time_embedding.2", "condition_embedder.time_embedder.linear_2", D, D,    t_emb2, dit_bytes, "none");
-        load_mtl_linear_alias(ctx.dev, st, "time_projection.1", "condition_embedder.time_proj", 6u * D, D, t_proj1, dit_bytes, "none");
-        load_mtl_linear_alias(ctx.dev, st, "text_embedding.0", "condition_embedder.text_embedder.linear_1", D, 4096u, txt_emb0, dit_bytes, requant);
-        load_mtl_linear_alias(ctx.dev, st, "text_embedding.2", "condition_embedder.text_embedder.linear_2", D, D,     txt_emb2, dit_bytes, requant);
-        load_mtl_linear_alias(ctx.dev, st, "head.head", "proj_out", 64u, D, head_lin, dit_bytes, "none");
-        head_mod = load_vec_f32_mtl(ctx.dev, st, is_diff_dit ? "scale_shift_table" : "head.modulation", dit_bytes);
+        load_mtl_linear(ctx.dev, st, wp + "patch_embedding", D, 64u, patch_emb, dit_bytes, "none");
+        load_mtl_linear_alias(ctx.dev, st, wp + "time_embedding.0", wp + "condition_embedder.time_embedder.linear_1", D, 256u, t_emb0, dit_bytes, "none");
+        load_mtl_linear_alias(ctx.dev, st, wp + "time_embedding.2", wp + "condition_embedder.time_embedder.linear_2", D, D,    t_emb2, dit_bytes, "none");
+        load_mtl_linear_alias(ctx.dev, st, wp + "time_projection.1", wp + "condition_embedder.time_proj", 6u * D, D, t_proj1, dit_bytes, "none");
+        load_mtl_linear_alias(ctx.dev, st, wp + "text_embedding.0", wp + "condition_embedder.text_embedder.linear_1", D, 4096u, txt_emb0, dit_bytes, requant);
+        load_mtl_linear_alias(ctx.dev, st, wp + "text_embedding.2", wp + "condition_embedder.text_embedder.linear_2", D, D,     txt_emb2, dit_bytes, requant);
+        load_mtl_linear_alias(ctx.dev, st, wp + "head.head", wp + "proj_out", 64u, D, head_lin, dit_bytes, "none");
+        head_mod = load_vec_f32_mtl(ctx.dev, st, wp + (is_diff_dit ? "scale_shift_table" : "head.modulation"), dit_bytes);
 
         std::vector<MtlWanBlock> blks(N_BLKS);
         for (uint32_t i = 0; i < N_BLKS; ++i) {
-            std::string bp = "blocks." + std::to_string(i);
+            std::string bp = wp + "blocks." + std::to_string(i);
             load_mtl_linear_alias(ctx.dev, st, bp + ".self_attn.q", bp + ".attn1.to_q", D, D, blks[i].sq, dit_bytes, requant);
             load_mtl_linear_alias(ctx.dev, st, bp + ".self_attn.k", bp + ".attn1.to_k", D, D, blks[i].sk, dit_bytes, requant);
             load_mtl_linear_alias(ctx.dev, st, bp + ".self_attn.v", bp + ".attn1.to_v", D, D, blks[i].sv, dit_bytes, requant);
@@ -5100,12 +5142,16 @@ static int run_wan_pipeline_mtl(
         FILE* f = std::fopen(out_path.c_str(), "wb");
         if (f) { std::fwrite(vid_thwc.data(), 4, vid_thwc.size(), f); std::fclose(f); }
     }
+    double psnr = 0.0, cos_sim = 0.0;
+    bool has_ref = compute_psnr_cosine(vid_thwc, psnr_ref, psnr, cos_sim);
 
-    std::printf("DIFF_RESULT engine=Metal backend=%s pipeline=wan2.1(%uL,D=%u) mode=txt2vid quant=%s video=%ux%ux%u steps=%u teacache_skips=%u wt=%.2fGB te_ms=%.1f dit_load_ms=%.1f dit_ms=%.1f (%.1fms/step) vae3d_ms=%.1f finite=%zu/%zu rgb_mean=%.4f rgb_std=%.4f temp_corr=%.4f motion_mae=%.4f\n",
+    std::printf("DIFF_RESULT engine=Metal backend=%s pipeline=wan2.1(%uL,D=%u) mode=txt2vid quant=%s video=%ux%ux%u steps=%u teacache_skips=%u wt=%.2fGB te_ms=%.1f dit_load_ms=%.1f dit_ms=%.1f (%.1fms/step) vae3d_ms=%.1f finite=%zu/%zu rgb_mean=%.4f rgb_std=%.4f temp_corr=%.4f motion_mae=%.4f",
                 ctx.has_m5_nax ? (ctx.force_nax_fp16 ? "M5-NAX-FP16" : "M5-NAX-INT8") : "Metal3",
                 N_BLKS, D, qlabel, F_out, W_vid, H_vid, steps, tea_skips, static_cast<double>(dit_bytes) / (1024.0 * 1024.0 * 1024.0),
                 te_ms, dit_load_ms, dit_ms, dit_ms / std::max(1u, steps), vae_ms,
                 finite_cnt, vid_thwc.size(), mean, stdv, temporal_corr, motion_mae);
+    if (has_ref) std::printf(" psnr=%.2fdB cos=%.6f", psnr, cos_sim);
+    std::printf("\n");
     return (finite_cnt == vid_thwc.size() && stdv > 0.01) ? 0 : 2;
 }
 
@@ -5137,9 +5183,9 @@ static bool dir_has_safetensors(const std::string& path) {
     return found;
 }
 
-static int run_metal_diff_selftest() {
+static int run_metal_diff_selftest(bool metal_aot_on = true) {
     MtlDiffCtx ctx;
-    if (!ctx.init() || !ctx.p_qsgemm || !ctx.p_flash_sdpa || !ctx.p_rhalf || !ctx.p_rms_mod) return 1;
+    if (!ctx.init(metal_aot_on) || !ctx.p_qsgemm || !ctx.p_flash_sdpa || !ctx.p_rhalf || !ctx.p_rms_mod) return 1;
 
     /* 1. Verify ALL 10 Quant Codecs at M=73, N=192, K=256 (hits M5 NAX 119 TOPS INT8 & FP16 & Metal 3!) */
     const uint32_t M = 73u, N = 192u, K = 256u;
@@ -5374,18 +5420,22 @@ int main(int argc, char** argv) {
         uint32_t txt_len = 0, height = 0, width = 0, frames = 5, steps = 4;
         float shift = 3.0f, guidance = -1.0f, teacache = 0.0f;
         uint64_t seed = 42ULL;
-        bool selftest = false, direct_io = true, profile_ms = false, kv_edit = false;
+        bool selftest = false, direct_io = true, profile_ms = false, kv_edit = false, metal_aot_on = true;
+        auto parse_bool_str = [](const std::string& v) -> bool {
+            return (v != "0" && v != "off" && v != "OFF" && v != "false" && v != "FALSE" && v != "no");
+        };
 
         for (int i = 1; i < argc; ++i) {
             std::string a = argv[i];
             auto nxt = [&]() -> const char* { return (i + 1 < argc) ? argv[++i] : ""; };
             if (a == "--help" || a == "-h") {
                 printf("BloodEngine Metal Multi-Family & Multi-Quant Diffusion Engine\n"
-                       "Families: auto | flux2 | zimage | flux1 | flux3 | ideogram4 | qwen_image | ernie_image | wan\n"
+                       "Families: auto | flux2 | zimage | flux1 | flux3 | ideogram4 | qwen_image | qwen_image21 | ernie_image | wan\n"
                        "Requant:  none | q2 | q3 | q4 | q5 | q6 | q8 | int8 | fp8 | fp8_blk128 | mxfp4 | nvfp4 | nf4 | f16 | bf16\n"
                        "Usage: %s [--selftest] --model <dir> [--arch auto] [--mode txt2img|edit|txt2vid]\n"
                        "  [--transformer <dir>] [--text-encoder <dir>] [--text-encoder-2 <dir>] [--uncond-transformer <dir>] [--vae <dir>]\n"
                        "  [--lora <path[:scale]>] [--requant <fmt>] [--guidance <f>] [--teacache <f>] [--kv-edit]\n"
+                       "  [--metal-aot <on|off>] [--profile-ms]\n"
                        "  [--steps <N>] [--height <H>] [--width <W>] [--frames <F>] [--seed <S>] [--psnr-ref <rgb.f32>] [--out <path>]\n", argv[0]);
                 return 0;
             }
@@ -5422,12 +5472,14 @@ int main(int argc, char** argv) {
             else if (a == "--out") out_path = nxt();
             else if (a == "--psnr-ref") psnr_ref = nxt();
             else if (a == "--lora") lora_specs.push_back(nxt());
-            else if (a == "--direct-io" || a == "--dio") { std::string v = nxt(); direct_io = (v != "0" && v != "off" && v != "false"); }
-            else if (a == "--profile-ms") profile_ms = true;
+            else if (a == "--direct-io" || a == "--dio") direct_io = parse_bool_str(nxt());
+            else if (a == "--metal-aot") metal_aot_on = parse_bool_str(nxt());
+            else if (a.rfind("--metal-aot=", 0) == 0) metal_aot_on = parse_bool_str(a.substr(12));
+            else if (a == "--profile-ms" || a == "--profile") profile_ms = true;
         }
         (void)direct_io; (void)profile_ms;
 
-        if (selftest) return run_metal_diff_selftest();
+        if (selftest) return run_metal_diff_selftest(metal_aot_on);
 
         if (dit_path.empty() || vae_path.empty()) {
             std::fprintf(stderr, "Usage: be_metal_diffusion --model <dir> [--arch auto] [--requant <fmt>] [--lora <path[:scale]>]\n");
@@ -5437,7 +5489,7 @@ int main(int argc, char** argv) {
         if (pipeline == "auto") pipeline = detect_diffusion_pipeline(dit_path);
 
         MtlDiffCtx ctx;
-        if (!ctx.init()) return 1;
+        if (!ctx.init(metal_aot_on)) return 1;
 
         LoraBank lora_bank;
         for (const auto& ls : lora_specs) {
@@ -5452,6 +5504,18 @@ int main(int argc, char** argv) {
         std::vector<int32_t> ids2 = parse_csv_ids(ids2_str);
         if (height == 0u) height = (pipeline == "wan") ? 128u : 512u;
         if (width == 0u)  width  = (pipeline == "wan") ? 128u : 512u;
+        {
+            const uint32_t fh = height & ~15u, fw = width & ~15u;
+            if (fh == 0u || fw == 0u) {
+                std::fprintf(stderr, "Image size %ux%u is too small: both sides must be at least 16\n", width, height);
+                return 2;
+            }
+            if (fh != height || fw != width) {
+                std::fprintf(stderr, "Image size %ux%u rounded down to %ux%u (multiples of 16)\n", width, height, fw, fh);
+            }
+            height = fh;
+            width  = fw;
+        }
 
         if (pipeline == "flux2") {
             if (txt_len == 0u) txt_len = 64u;
@@ -5477,6 +5541,10 @@ int main(int argc, char** argv) {
             if (ids.empty()) ids = { 151644, 872, 198, 32, 43990, 17912, 7007, 916, 16127, 36004, 151645, 198, 151644, 77091, 198 };
             float g = (guidance < 0.0f) ? 4.5f : guidance;
             return run_ideogram4_pipeline_mtl(ctx, dit_path, uncond_path, te_path, vae_path, ids, txt_len, height, width, steps, g, seed, requant, out_path, psnr_ref);
+        } else if (pipeline == "qwen_image21") {
+            if (txt_len == 0u) txt_len = 64u;
+            if (ids.empty()) ids = { 151644, 872, 198, 32, 43990, 17912, 7007, 916, 16127, 36004, 151645, 198, 151644, 77091, 198 };
+            return run_qwen_image21_pipeline_mtl(ctx, dit_path, te_path, vae_path, ids, txt_len, height, width, steps, seed, requant, out_path, psnr_ref);
         } else if (pipeline == "qwen_image") {
             if (txt_len == 0u) txt_len = 64u;
             if (ids.empty()) ids = { 151644, 872, 198, 32, 43990, 17912, 7007, 916, 16127, 36004, 151645, 198, 151644, 77091, 198 };
@@ -5490,7 +5558,7 @@ int main(int argc, char** argv) {
             if (txt_len == 0u) txt_len = 128u;
             if (ids.empty()) ids = { 295, 14625, 1134, 4888, 259, 262, 5773, 47004, 281, 41580, 1 };
             float g = (guidance < 0.0f) ? 1.0f : guidance;
-            return run_wan_pipeline_mtl(ctx, dit_path, te_path, vae_path, ids, txt_len, frames, height, width, steps, shift, g, teacache, seed, requant, out_path);
+            return run_wan_pipeline_mtl(ctx, dit_path, te_path, vae_path, ids, txt_len, frames, height, width, steps, shift, g, teacache, seed, requant, out_path, psnr_ref);
         }
         std::fprintf(stderr, "Unknown --pipeline %s\n", pipeline.c_str());
         return 2;

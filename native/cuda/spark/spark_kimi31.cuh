@@ -2798,59 +2798,213 @@ void k_k31_df2_mla_swa_sdpa(
     BE_PDL_TAIL();
 }
 
-/* 5F. DFlash2 256-Rank Markov Candidate Selector Residual Logits:
- *     Adds dot(sel_h + pred_cb[prev_tok], succ_cb[v]) to base_logits[v] for all local vocab rows v.
- *     Grid: (V_loc + 3) / 4, Block: 128 (4 warps x 32 lanes). Law-7 0-ULP! */
-__global__ __launch_bounds__(128, 4)
-void k_k31_df2_selector_add_logits(
-    float*               __restrict__ logits,    /* [V_loc] updated in-place */
-    const float*         __restrict__ sel_h,     /* [rank] (256) */
-    const __nv_bfloat16* __restrict__ pred_cb,   /* [V_full, rank] BF16 */
-    const __nv_bfloat16* __restrict__ succ_cb,   /* [V_loc, rank]  BF16 (Block-16 aligned with lm_head!) */
-    const int32_t*       __restrict__ d_prev_tok,/* [1] */
-    uint32_t V_loc, uint32_t V_full, uint32_t rank)
+/* 5F. DFlash2 256-Rank CP-Trilinear Markov Candidate Selector over Top-32 Base Logits
+ *     (Kimi-K3.1 DFlash2: selector_top_k=32, selector_rank=256).
+ *     1) Extract local Top-32 per draft slot with exact Block-16 global vocab IDs.
+ *     2) Merge [W, depth, 32] AllGathered candidates across TP=2/3/4 into global Top-32.
+ *     3) Single-block 256-thread sequential CP-trilinear Markov chain:
+ *        s_ph[r] = pred_cb[prev, r] * sel_h[slot, r];
+ *        score[k] = cand.val + dot(s_ph, succ_cb[cand.id]). Law-7 0-ULP! */
+struct alignas(8) K31TopKCand {
+    float   val;
+    int32_t id;
+};
+
+__global__ __launch_bounds__(256, 2)
+void k_k31_df2_extract_top32(
+    const float* __restrict__ logits,   /* [depth, vocab_loc] */
+    K31TopKCand* __restrict__ top_out,  /* [depth, 32] */
+    uint32_t depth, uint32_t vocab_loc, uint32_t b16_rank, uint32_t b16_ws)
 {
     BE_PDL_ENTRY();
-    const uint32_t tid  = threadIdx.x;
-    const uint32_t warp = tid >> 5u;
-    const uint32_t lane = tid & 31u;
-    const uint32_t v    = blockIdx.x * 4u + warp;
+    const uint32_t row = blockIdx.x;
+    if (row < depth) {
+        const float* lr = logits + static_cast<size_t>(row) * vocab_loc;
+        float   t0 = -1e30f, t1 = -1e30f;
+        int32_t i0 = -1,     i1 = -1;
+        for (uint32_t i = threadIdx.x; i < vocab_loc; i += 256u) {
+            const float lv = __ldg(&lr[i]);
+            const int32_t gid = (b16_ws > 1u)
+                ? static_cast<int32_t>((((i >> 4u) * b16_ws + b16_rank) << 4u) + (i & 15u))
+                : static_cast<int32_t>(i);
+            if (lv > t0 || (lv == t0 && (i0 < 0 || gid < i0))) {
+                t1 = t0; i1 = i0;
+                t0 = lv; i0 = gid;
+            } else if (lv > t1 || (lv == t1 && (i1 < 0 || gid < i1))) {
+                t1 = lv; i1 = gid;
+            }
+        }
+        __shared__ float   c_val[512];
+        __shared__ int32_t c_id[512];
+        __shared__ float   s_val[256];
+        __shared__ int32_t s_pos[256];
+        c_val[threadIdx.x]        = t0; c_id[threadIdx.x]        = i0;
+        c_val[threadIdx.x + 256u] = t1; c_id[threadIdx.x + 256u] = i1;
+        __syncthreads();
 
-    if (rank <= 256u) {
-        __shared__ float s_q[256];
-        const int32_t ptok = d_prev_tok ? d_prev_tok[0] : -1;
-        const bool ok_pt   = (ptok >= 0 && static_cast<uint32_t>(ptok) < V_full);
-        for (uint32_t i = tid; i < rank; i += 128u) {
-            float q = sel_h[i];
-            if (ok_pt) q += __bfloat162float(__ldg(&pred_cb[static_cast<size_t>(ptok) * rank + i]));
-            s_q[i] = q;
+        for (uint32_t k = 0u; k < kDf2SelTopK; ++k) {
+            float   bv = c_val[threadIdx.x];
+            int32_t bp = static_cast<int32_t>(threadIdx.x);
+            const float   v2 = c_val[threadIdx.x + 256u];
+            const int32_t p2 = static_cast<int32_t>(threadIdx.x + 256u);
+            if (v2 > bv || (v2 == bv && c_id[p2] >= 0 && (c_id[bp] < 0 || c_id[p2] < c_id[bp]))) {
+                bv = v2; bp = p2;
+            }
+            s_val[threadIdx.x] = bv;
+            s_pos[threadIdx.x] = bp;
+            __syncthreads();
+
+            for (uint32_t st = 128u; st > 0u; st >>= 1u) {
+                if (threadIdx.x < st) {
+                    const float   va = s_val[threadIdx.x], vb = s_val[threadIdx.x + st];
+                    const int32_t pa = s_pos[threadIdx.x], pb = s_pos[threadIdx.x + st];
+                    if (vb > va || (vb == va && c_id[pb] >= 0 && (c_id[pa] < 0 || c_id[pb] < c_id[pa]))) {
+                        s_val[threadIdx.x] = vb;
+                        s_pos[threadIdx.x] = pb;
+                    }
+                }
+                __syncthreads();
+            }
+            if (threadIdx.x == 0u) {
+                const int32_t pos = s_pos[0];
+                top_out[row * kDf2SelTopK + k] = K31TopKCand{ c_val[pos], c_id[pos] };
+                c_val[pos] = -1e30f;
+                c_id[pos]  = -1;
+            }
+            __syncthreads();
+        }
+    }
+    BE_PDL_TAIL();
+}
+
+__global__ __launch_bounds__(128, 2)
+void k_k31_df2_merge_top32_tp(
+    const K31TopKCand* __restrict__ all_cands, /* [W, depth, 32] */
+    K31TopKCand*       __restrict__ out,       /* [depth, 32] */
+    uint32_t depth, uint32_t W)
+{
+    BE_PDL_ENTRY();
+    const uint32_t row = blockIdx.x;
+    if (row < depth) {
+        const uint32_t tid   = threadIdx.x;
+        const uint32_t n_tot = W * kDf2SelTopK;
+        __shared__ float   s_v[128];
+        __shared__ int32_t s_id[128];
+        if (tid < n_tot) {
+            const uint32_t r = tid >> 5u;
+            const uint32_t k = tid & 31u;
+            const K31TopKCand c = all_cands[(r * depth + row) * kDf2SelTopK + k];
+            s_v[tid]  = c.val;
+            s_id[tid] = c.id;
+        } else {
+            s_v[tid]  = -1e30f;
+            s_id[tid] = -1;
         }
         __syncthreads();
 
-        if (v < V_loc) {
-            const __nv_bfloat16* sr = succ_cb + static_cast<size_t>(v) * rank;
-            float acc = 0.0f;
-            if ((rank & 7u) == 0u && ((reinterpret_cast<uintptr_t>(sr) & 15ULL) == 0ULL)) {
-                const uint32_t r8 = rank >> 3u;
-                const uint4* s4 = reinterpret_cast<const uint4*>(sr);
-                for (uint32_t i = lane; i < r8; i += 32u) {
-                    const uint4 wv = k31_ld_stream_u4(s4 + i);
-                    const float4 x0 = *reinterpret_cast<const float4*>(&s_q[(i << 3u) + 0u]);
-                    const float4 x1 = *reinterpret_cast<const float4*>(&s_q[(i << 3u) + 4u]);
-                    const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.x));
-                    const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.y));
-                    const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.z));
-                    const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.w));
-                    acc = fmaf(f0.x, x0.x, fmaf(f0.y, x0.y, fmaf(f1.x, x0.z, fmaf(f1.y, x0.w, acc))));
-                    acc = fmaf(f2.x, x1.x, fmaf(f2.y, x1.y, fmaf(f3.x, x1.z, fmaf(f3.y, x1.w, acc))));
+        if (tid == 0u) {
+            for (uint32_t k = 0u; k < kDf2SelTopK; ++k) {
+                int32_t best = -1;
+                float   bv   = -1e30f;
+                int32_t bi   = 0x7FFFFFFF;
+                for (uint32_t j = 0u; j < n_tot; ++j) {
+                    if (s_id[j] >= 0 && (best < 0 || s_v[j] > bv || (s_v[j] == bv && s_id[j] < bi))) {
+                        best = static_cast<int32_t>(j);
+                        bv = s_v[j];
+                        bi = s_id[j];
+                    }
                 }
-            } else {
-                for (uint32_t i = lane; i < rank; i += 32u) {
-                    acc = fmaf(__bfloat162float(__ldg(&sr[i])), s_q[i], acc);
+                if (best >= 0) {
+                    out[row * kDf2SelTopK + k] = K31TopKCand{ bv, bi };
+                    s_v[best]  = -1e30f;
+                    s_id[best] = -1;
+                } else {
+                    out[row * kDf2SelTopK + k] = K31TopKCand{ -1e30f, -1 };
                 }
             }
-            const float dot = k31_warp_sum(acc);
-            if (lane == 0u) logits[v] += dot;
+        }
+    }
+    BE_PDL_TAIL();
+}
+
+__global__ __launch_bounds__(256, 1)
+void k_k31_df2_markov_select(
+    const K31TopKCand*   __restrict__ top32,      /* [depth, 32] */
+    const float*         __restrict__ sel_h,      /* nullable: [depth, rank] FP32 */
+    const __nv_bfloat16* __restrict__ pred_cb,    /* nullable: [V_full, rank] BF16 */
+    const __nv_bfloat16* __restrict__ succ_cb,    /* nullable: [V_full, rank] BF16 */
+    const int32_t*       __restrict__ d_anchor_id,/* [1] prev token */
+    uint32_t depth, uint32_t V_full, uint32_t sel_rank, uint32_t sel_top_k,
+    int32_t*             __restrict__ out_ids)    /* [depth] */
+{
+    BE_PDL_ENTRY();
+    __shared__ float   s_scores[32];
+    __shared__ int32_t s_cids[32];
+    __shared__ float   s_ph[kDf2SelRank];
+    __shared__ int32_t s_prev;
+
+    const uint32_t tid   = threadIdx.x;
+    const uint32_t lane  = tid & 31u;
+    const uint32_t wid   = tid >> 5u; /* 0..7 -> 4 passes = 32 candidates in parallel */
+    const uint32_t eff_k = (sel_top_k > 0u && sel_top_k <= kDf2SelTopK) ? sel_top_k : kDf2SelTopK;
+    const bool has_markov = (sel_h != nullptr && pred_cb != nullptr && succ_cb != nullptr &&
+                             sel_rank > 0u && sel_rank <= kDf2SelRank);
+
+    if (tid == 0u) s_prev = d_anchor_id ? d_anchor_id[0] : -1;
+    __syncthreads();
+
+    for (uint32_t row = 0u; row < depth; ++row) {
+        const int32_t prev = s_prev;
+        if (has_markov && tid < sel_rank) {
+            const float pv = (prev >= 0 && static_cast<uint32_t>(prev) < V_full)
+                ? __bfloat162float(__ldg(&pred_cb[static_cast<size_t>(prev) * sel_rank + tid]))
+                : 0.0f;
+            const float hv = __ldg(&sel_h[static_cast<size_t>(row) * sel_rank + tid]);
+            s_ph[tid] = pv * hv;
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (uint32_t pass = 0u; pass < 4u; ++pass) {
+            const uint32_t k = wid + pass * 8u;
+            if (k < eff_k) {
+                const K31TopKCand cand = top32[row * kDf2SelTopK + k];
+                float edge = 0.0f;
+                if (has_markov && cand.id >= 0 && static_cast<uint32_t>(cand.id) < V_full) {
+                    const __nv_bfloat16* sc = succ_cb + static_cast<size_t>(cand.id) * sel_rank;
+                    float sum = 0.0f;
+                    for (uint32_t r = lane; r < sel_rank; r += 32u) {
+                        sum = fmaf(s_ph[r], __bfloat162float(__ldg(&sc[r])), sum);
+                    }
+                    edge = k31_warp_sum(sum);
+                }
+                if (lane == 0u) {
+                    s_scores[k] = cand.val + edge;
+                    s_cids[k]   = cand.id;
+                }
+            } else if (lane == 0u) {
+                s_scores[k] = -1e30f;
+                s_cids[k]   = -1;
+            }
+        }
+        __syncthreads();
+
+        if (tid == 0u) {
+            float   best_s  = -1e30f;
+            int32_t best_id = 0;
+            bool    found   = false;
+            for (uint32_t k = 0u; k < eff_k; ++k) {
+                const int32_t cid = s_cids[k];
+                const float   sc  = s_scores[k];
+                if (cid < 0) continue;
+                if (!found || sc > best_s || (sc == best_s && cid < best_id)) {
+                    found   = true;
+                    best_s  = sc;
+                    best_id = cid;
+                }
+            }
+            out_ids[row] = best_id;
+            s_prev       = best_id;
         }
         __syncthreads();
     }

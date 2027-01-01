@@ -25,6 +25,7 @@
 #include <arpa/inet.h>
 #include <cerrno>
 #include <dirent.h>
+#include <errno.h>
 #include <ifaddrs.h>
 #include <netdb.h>
 #include <netinet/in.h>
@@ -150,6 +151,9 @@ void be_roce_launch_reduce_mxfp8_ws4(
     void* out_bf16, size_t elems, uint32_t rank, cudaStream_t stream);
 void be_roce_launch_bcast_bytes_zerosync(
     BeRoceGpuCtx* ctx, void* d_buf, uint32_t nbytes, uint32_t root_rank, cudaStream_t stream);
+void be_roce_launch_allgather_bytes_zerosync(
+    BeRoceGpuCtx* ctx, const void* d_in_local, void* d_out_full,
+    uint32_t chunk_bytes, uint64_t dst_off, uint64_t rank_stride, cudaStream_t stream);
 }
 
 #if defined(BE_HAS_IBVERBS)
@@ -258,6 +262,11 @@ static int64_t roce_env_timeout_ms(const char* name, int64_t def_ms, int64_t min
 static int64_t roce_collective_timeout_ms() {
     static const int64_t ms = roce_env_timeout_ms("BE_ROCE_TIMEOUT_MS", 30000, 500, 600000);
     return ms;
+}
+
+/* A 64-byte control exchange can wait for a rank that is still loading, so it keeps its 20 minutes. */
+static int64_t roce_exchange_timeout_ms(size_t nbytes) {
+    return nbytes == 64u ? 1200000 : roce_collective_timeout_ms();
 }
 
 /* Optional overall bootstrap deadline in ms. Unset or <= 0 preserves upstream behavior:
@@ -392,7 +401,9 @@ static bool tcp_bootstrap_star(
             if (cli < 0) {
                 if (errno == EINTR) continue;
                 ::close(srv);
-                for (int i = 0; i < kMaxWorld; ++i) if (out_fds[i] >= 0) { ::close(out_fds[i]); out_fds[i] = -1; }
+                for (int i = 0; i < kMaxWorld; ++i) {
+                    if (out_fds[i] >= 0) { ::close(out_fds[i]); out_fds[i] = -1; }
+                }
                 return false;
             }
             ::setsockopt(cli, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
@@ -463,6 +474,29 @@ static bool tcp_bootstrap_star(
         out_fds[0] = cli;
         return true;
     }
+}
+
+static void configure_peer_watchdog_sock(int fd) noexcept {
+    if (fd < 0) return;
+    int one = 1;
+    (void)::setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+    (void)::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+#if defined(__linux__)
+    int idle = 5;
+    int intvl = 2;
+    int cnt = 3;
+    (void)::setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+    (void)::setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl));
+    (void)::setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt));
+#ifdef TCP_USER_TIMEOUT
+    unsigned int user_timeout_ms = 10000u;
+    if (const char* env = std::getenv("BE_ROCE_WATCHDOG_MS")) {
+        long v = std::strtol(env, nullptr, 10);
+        if (v >= 3000L && v <= 120000L) user_timeout_ms = static_cast<unsigned int>(v);
+    }
+    (void)::setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &user_timeout_ms, sizeof(user_timeout_ms));
+#endif
+#endif
 }
 
 static std::string netdev_for_ib(const char* dev) {
@@ -750,6 +784,7 @@ struct Rail {
     int                 pending_send = 0;
     uint64_t            init_pkt_seq_err = 0;
     uint64_t            init_roce_retrans = 0;
+    const std::atomic<bool>* rail_stop_flag = nullptr;
 
     bool init_local(const std::string& name,
                     void* h_send[kRingSlots],
@@ -931,10 +966,11 @@ struct Rail {
         const std::atomic<bool>* stop_flag = nullptr)
     {
         const int64_t timeout_ms = roce_collective_timeout_ms();
+        const std::atomic<bool>* eff_stop = stop_flag ? stop_flag : rail_stop_flag;
         auto t_spin = std::chrono::steady_clock::now();
         uint64_t spins = 0;
         while (pending_send >= 24) {
-            if (stop_flag && stop_flag->load(std::memory_order_relaxed)) return false;
+            if (eff_stop && eff_stop->load(std::memory_order_relaxed)) return false;
             if (!poll_send_cq()) return false;
             cpu_relax();
             if ((++spins & 65535ULL) == 0ULL &&
@@ -1109,7 +1145,151 @@ struct be_roce_comm {
     bool           slot_ever_used[kRingSlots]{false, false, false, false};
 
     std::atomic<bool> stop_proxy{false};
+    std::atomic<bool> stop_watcher{false};
     std::thread       proxy_thread;
+    std::thread       watcher_thread;
+    int               ctrl_fds[kMaxWorld]{-1, -1, -1, -1};
+    int               wake_pipe[2]{-1, -1};
+
+    void watcher_loop() {
+        struct pollfd pfds[kMaxWorld + 1];
+        int peer_ranks[kMaxWorld];
+        int nfds = 0;
+        if (wake_pipe[0] >= 0) {
+            pfds[nfds].fd = wake_pipe[0];
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            ++nfds;
+        }
+        const int first_peer_idx = nfds;
+        for (int i = 0; i < kMaxWorld; ++i) {
+            if (ctrl_fds[i] >= 0) {
+                pfds[nfds].fd = ctrl_fds[i];
+                pfds[nfds].events = POLLIN
+#ifdef POLLRDHUP
+                                  | POLLRDHUP
+#endif
+                                  ;
+                pfds[nfds].revents = 0;
+                peer_ranks[nfds - first_peer_idx] = i;
+                ++nfds;
+            }
+        }
+        if (nfds <= first_peer_idx) return;
+
+        auto last_hb = std::chrono::steady_clock::now();
+        const int sflags = MSG_DONTWAIT
+#ifdef MSG_NOSIGNAL
+                         | MSG_NOSIGNAL
+#endif
+                         ;
+
+        while (!stop_watcher.load(std::memory_order_acquire)) {
+            const auto now = std::chrono::steady_clock::now();
+            if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_hb).count() >= 500) {
+                last_hb = now;
+                const char hb = 'H';
+                for (int i = first_peer_idx; i < nfds; ++i) {
+                    ssize_t sw = ::send(pfds[i].fd, &hb, 1, sflags);
+                    (void)sw;
+                }
+            }
+            for (int i = 0; i < nfds; ++i) pfds[i].revents = 0;
+            int rc = ::poll(pfds, static_cast<nfds_t>(nfds), 250);
+            if (stop_watcher.load(std::memory_order_acquire)) break;
+            if (rc < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (rc == 0) continue;
+            if (first_peer_idx > 0 && (pfds[0].revents & (POLLIN | POLLHUP | POLLERR))) {
+                break; /* clean shutdown wakeup */
+            }
+            bool peer_lost = false;
+            bool clean_bye = false;
+            int lost_rank = -1;
+            short lost_revents = 0;
+            int lost_so_err = 0;
+            for (int i = first_peer_idx; i < nfds; ++i) {
+                const short ev = pfds[i].revents;
+                if (ev == 0) continue;
+                bool dead = (ev & (POLLERR | POLLNVAL)) != 0;
+                if (dead) {
+                    socklen_t sl = sizeof(lost_so_err);
+                    (void)::getsockopt(pfds[i].fd, SOL_SOCKET, SO_ERROR, &lost_so_err, &sl);
+                }
+                if (!dead && (ev & (POLLIN | POLLHUP
+#ifdef POLLRDHUP
+                                  | POLLRDHUP
+#endif
+                                   )) != 0) {
+                    char buf[64];
+                    ssize_t n = ::recv(pfds[i].fd, buf, sizeof(buf), MSG_DONTWAIT);
+                    if (n > 0) {
+                        for (ssize_t k = 0; k < n; ++k) {
+                            if (buf[k] == 'Q') {
+                                peer_lost = true;
+                                clean_bye = true;
+                                lost_rank = peer_ranks[i - first_peer_idx];
+                                lost_revents = ev;
+                                break;
+                            }
+                        }
+                        if (clean_bye) break;
+                        /* Heartbeat 'H' bytes received: peer is alive unless peer also closed write half! */
+                        if ((ev & POLLHUP) != 0
+#ifdef POLLRDHUP
+                            || (ev & POLLRDHUP) != 0
+#endif
+                        ) {
+                            dead = true;
+                        }
+                    } else if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+                        dead = true;
+                        if (n < 0) lost_so_err = errno;
+                    } else if ((ev & POLLHUP) != 0
+#ifdef POLLRDHUP
+                               || (ev & POLLRDHUP) != 0
+#endif
+                    ) {
+                        dead = true;
+                    }
+                }
+                if (dead) {
+                    peer_lost = true;
+                    lost_rank = peer_ranks[i - first_peer_idx];
+                    lost_revents = ev;
+                    break;
+                }
+            }
+            if (peer_lost) {
+                if (!stop_watcher.load(std::memory_order_acquire)) {
+                    if (!clean_bye) {
+                        std::fprintf(stderr,
+                                     "[spark_roce] rank=%u/%u WATCHDOG: peer rank=%d TCP link lost (revents=0x%x so_err=%d); faulting immediately\n",
+                                     rank, world_size, lost_rank,
+                                     static_cast<unsigned>(static_cast<uint16_t>(lost_revents)), lost_so_err);
+                    }
+                    if (h_ctx) {
+                        __atomic_store_n(const_cast<uint32_t*>(&h_ctx->fault), 1u, __ATOMIC_RELEASE);
+                    }
+                    stop_proxy.store(true, std::memory_order_release);
+                    /* Propagate peer-loss / teardown across the bootstrap star so sibling workers exit in < 1 ms too! */
+                    const char bye_byte = 'Q';
+                    for (int i = 0; i < kMaxWorld; ++i) {
+                        if (i != lost_rank && ctrl_fds[i] >= 0) {
+                            if (clean_bye) {
+                                ssize_t sw = ::send(ctrl_fds[i], &bye_byte, 1, sflags);
+                                (void)sw;
+                            }
+                            (void)::shutdown(ctrl_fds[i], SHUT_RDWR);
+                        }
+                    }
+                }
+                break;
+            }
+        }
+    }
 
     const Rail* first_rail() const noexcept {
         if (num_cw_rails > 0u)  return &cw_rails[0];
@@ -1145,7 +1325,7 @@ struct be_roce_comm {
             return true;
         };
 
-        const int64_t timeout_ms = roce_collective_timeout_ms();
+        const int64_t timeout_ms = roce_exchange_timeout_ms(nbytes);
         auto check_timeout = [&](uint64_t& spins) -> bool {
             if (stop_proxy.load(std::memory_order_relaxed)) return false;
             cpu_relax();
@@ -1524,6 +1704,7 @@ struct be_roce_comm {
             return true;
         };
 
+        const int64_t timeout_ms = roce_collective_timeout_ms();
         auto check_timeout = [&](uint64_t& spins) -> bool {
             if (stop_proxy.load(std::memory_order_relaxed)) return false;
             cpu_relax();
@@ -1531,8 +1712,8 @@ struct be_roce_comm {
                 for (uint32_t r = 0; r < num_cw_rails; ++r)  if (!cw_rails[r].poll_send_cq()) return false;
                 for (uint32_t r = 0; r < num_ccw_rails; ++r) if (!ccw_rails[r].poll_send_cq()) return false;
                 if ((spins & 65535ULL) == 0ULL &&
-                    std::chrono::duration_cast<std::chrono::seconds>(
-                        std::chrono::steady_clock::now() - t0).count() >= 30) {
+                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - t0).count() >= timeout_ms) {
                     return false;
                 }
             }
@@ -1783,7 +1964,9 @@ struct be_roce_comm {
                 else if (op == 1u && world_size == 3u) ok = execute_rs3_step(slot, nbytes, next_seq);
                 else                                   ok = execute_ring_step(slot, nbytes, next_seq);
                 if (!ok) {
-                    __atomic_store_n(const_cast<uint32_t*>(&h_ctx->fault), 2u, __ATOMIC_RELEASE);
+                    if (__atomic_load_n(const_cast<const uint32_t*>(&h_ctx->fault), __ATOMIC_ACQUIRE) == 0u) {
+                        __atomic_store_n(const_cast<uint32_t*>(&h_ctx->fault), 2u, __ATOMIC_RELEASE);
+                    }
                     break;
                 }
                 cur_seq = next_seq;
@@ -1816,7 +1999,7 @@ struct be_roce_comm {
         dma_fence();
         __atomic_store_n(const_cast<uint64_t*>(&h_ctx->gpu_ready_seq), seq, __ATOMIC_RELEASE);
 
-        const int64_t timeout_ms = roce_collective_timeout_ms();
+        const int64_t timeout_ms = roce_exchange_timeout_ms(nbytes);
         auto t0 = std::chrono::steady_clock::now();
         uint64_t spins = 0;
         while (__atomic_load_n(const_cast<const uint64_t*>(&h_ctx->cpu_done_seq), __ATOMIC_ACQUIRE) < seq) {
@@ -1825,7 +2008,9 @@ struct be_roce_comm {
             if ((++spins & 65535ULL) == 0ULL) {
                 if (std::chrono::duration_cast<std::chrono::milliseconds>(
                         std::chrono::steady_clock::now() - t0).count() >= timeout_ms) {
-                    __atomic_store_n(const_cast<uint32_t*>(&h_ctx->fault), 2u, __ATOMIC_RELEASE);
+                    if (__atomic_load_n(const_cast<const uint32_t*>(&h_ctx->fault), __ATOMIC_ACQUIRE) == 0u) {
+                        __atomic_store_n(const_cast<uint32_t*>(&h_ctx->fault), 2u, __ATOMIC_RELEASE);
+                    }
                     return false;
                 }
             }
@@ -2278,7 +2463,18 @@ extern "C" int32_t be_roce_init(const be_roce_config_t *cfg, be_roce_comm_t **ou
         if (!tcp_barrier_fds()) { close_fds(); be_roce_close(c); return BE_ERR_COMM_FAILED; }
     }
 
-    close_fds();
+    /* Keep bootstrap TCP control sockets alive for 2-second peer-loss watchdog (TCP_USER_TIMEOUT + SO_KEEPALIVE + poll). */
+    for (int i = 0; i < kMaxWorld; ++i) {
+        c->ctrl_fds[i] = fds[i];
+        fds[i] = -1;
+        if (c->ctrl_fds[i] >= 0) configure_peer_watchdog_sock(c->ctrl_fds[i]);
+    }
+    if (::pipe(c->wake_pipe) != 0) {
+        c->wake_pipe[0] = -1;
+        c->wake_pipe[1] = -1;
+    }
+    for (uint32_t i = 0; i < c->num_cw_rails;  ++i) c->cw_rails[i].rail_stop_flag  = &c->stop_proxy;
+    for (uint32_t i = 0; i < c->num_ccw_rails; ++i) c->ccw_rails[i].rail_stop_flag = &c->stop_proxy;
 
     const Rail* r0 = c->first_rail();
     const char* topo_str = (ws == 2u) ? "TP2_DIRECT"
@@ -2287,7 +2483,7 @@ extern "C" int32_t be_roce_init(const be_roce_config_t *cfg, be_roce_comm_t **ou
                                 ? "TP3_OPEN_CHAIN"
                                 : (c->tp3_has_routed_edge ? "TP3_RING_L3" : "TP3_RING_DIRECT"));
     std::fprintf(stderr,
-                 "[spark_roce] rank=%u/%u READY topo=%s relay=%d: cw_rails=%u ccw_rails=%u active_mtu=%u inline=%uB pkt_seq_err0=%llu retrans0=%llu\n",
+                 "[spark_roce] rank=%u/%u READY topo=%s relay=%d: cw_rails=%u ccw_rails=%u active_mtu=%u inline=%uB watchdog=2s pkt_seq_err0=%llu retrans0=%llu\n",
                  c->rank, c->world_size, topo_str,
                  (c->tp3_topo == Tp3Topology::Chain) ? static_cast<int>(c->tp3_relay_rank) : -1,
                  c->num_cw_rails, c->num_ccw_rails,
@@ -2296,8 +2492,10 @@ extern "C" int32_t be_roce_init(const be_roce_config_t *cfg, be_roce_comm_t **ou
                  r0 ? static_cast<unsigned long long>(r0->init_pkt_seq_err) : 0ULL,
                  r0 ? static_cast<unsigned long long>(r0->init_roce_retrans) : 0ULL);
 
+    c->stop_watcher.store(false, std::memory_order_relaxed);
     c->stop_proxy.store(false, std::memory_order_relaxed);
-    c->proxy_thread = std::thread([c]() { c->proxy_loop(); });
+    c->watcher_thread = std::thread([c]() { c->watcher_loop(); });
+    c->proxy_thread   = std::thread([c]() { c->proxy_loop(); });
 
     *out_comm = c;
     return BE_OK;
@@ -2319,12 +2517,20 @@ extern "C" int32_t be_roce_get_topology(
 
 extern "C" void be_roce_close(be_roce_comm_t *c) {
     if (!c) return;
-    /* Signal fault & stop proxy BEFORE cudaDeviceSynchronize() so any waiting GPU kernel exits immediately! */
-    c->stop_proxy.store(true, std::memory_order_relaxed);
+    /* Stop peer-loss watcher immediately (before closing ctrl_fds so clean shutdown never logs a false peer loss),
+     * then signal fault & stop proxy BEFORE cudaDeviceSynchronize() so any waiting GPU kernel exits immediately! */
+    c->stop_watcher.store(true, std::memory_order_release);
+    if (c->wake_pipe[1] >= 0) {
+        const char wake_byte = 1;
+        ssize_t wr = ::write(c->wake_pipe[1], &wake_byte, 1);
+        (void)wr;
+    }
+    c->stop_proxy.store(true, std::memory_order_release);
     if (c->h_ctx) {
         __atomic_store_n(const_cast<uint32_t*>(&c->h_ctx->fault), 1u, __ATOMIC_RELEASE);
     }
-    if (c->proxy_thread.joinable()) c->proxy_thread.join();
+    if (c->watcher_thread.joinable()) c->watcher_thread.join();
+    if (c->proxy_thread.joinable())   c->proxy_thread.join();
     cudaDeviceSynchronize();
 
     uint64_t tot_pse = 0ULL, tot_ret = 0ULL;
@@ -2368,6 +2574,23 @@ extern "C" void be_roce_close(be_roce_comm_t *c) {
     }
     if (c->d_bar) cudaFree(c->d_bar);
     if (c->h_ctx) cudaFreeHost(c->h_ctx);
+    const char bye_byte = 'Q';
+    const int sflags = MSG_DONTWAIT
+#ifdef MSG_NOSIGNAL
+                     | MSG_NOSIGNAL
+#endif
+                     ;
+    for (int i = 0; i < kMaxWorld; ++i) {
+        if (c->ctrl_fds[i] >= 0) {
+            ssize_t sw = ::send(c->ctrl_fds[i], &bye_byte, 1, sflags);
+            (void)sw;
+            ::close(c->ctrl_fds[i]);
+            c->ctrl_fds[i] = -1;
+        }
+    }
+    for (int i = 0; i < 2; ++i) {
+        if (c->wake_pipe[i] >= 0) { ::close(c->wake_pipe[i]); c->wake_pipe[i] = -1; }
+    }
     delete c;
 }
 
@@ -2926,48 +3149,54 @@ extern "C" int32_t be_roce_broadcast_bytes(
 extern "C" int32_t be_roce_allgather_fp8(
     be_roce_comm_t *c, const void *d_in_local, void *d_out_full, size_t local_bytes, void *cuda_stream)
 {
-    if (!c || local_bytes > c->buf_bytes) return BE_ERR_INVALID_ARG;
+    if (!c || !d_in_local || !d_out_full) return BE_ERR_INVALID_ARG;
     cudaStream_t st = static_cast<cudaStream_t>(cuda_stream);
+    if (local_bytes == 0ULL) return BE_OK;
     if (c->world_size <= 1u) {
-        cudaMemcpyAsync(d_out_full, d_in_local, local_bytes, cudaMemcpyDeviceToDevice, st);
+        if (d_out_full != d_in_local) {
+            cudaMemcpyAsync(d_out_full, d_in_local, local_bytes, cudaMemcpyDeviceToDevice, st);
+        }
         return BE_OK;
     }
-    /* Drain all in-flight GPU stream/device collectives before reading dev_seq or writing h_send! */
-    cudaDeviceSynchronize();
     if (__atomic_load_n(const_cast<const uint32_t*>(&c->h_ctx->fault), __ATOMIC_ACQUIRE) != 0u) {
         return BE_ERR_COMM_FAILED;
     }
-    const int s = static_cast<int>(__atomic_load_n(const_cast<const uint64_t*>(&c->h_ctx->dev_seq), __ATOMIC_ACQUIRE) & 3ULL);
-    be_roce_launch_stage_to_nic(c->d_send[s], d_in_local, local_bytes, st);
-    cudaEventRecord(c->ev, st);
-    cudaEventSynchronize(c->ev);
-
-    int done_slot = 0;
-    if (!c->host_exchange_bytes(done_slot, local_bytes)) return BE_ERR_COMM_FAILED;
-
-    uint8_t* out_u8 = static_cast<uint8_t*>(d_out_full);
-    cudaMemcpyAsync(out_u8 + c->rank * local_bytes, d_in_local, local_bytes, cudaMemcpyDeviceToDevice, st);
-    const uint32_t ws = c->world_size;
-    be_roce_launch_copy_from_nic(out_u8 + ((c->rank + 1u) % ws) * local_bytes, c->d_recv[done_slot][0], local_bytes, st);
-    if (ws >= 3u) {
-        be_roce_launch_copy_from_nic(out_u8 + ((c->rank + ws - 1u) % ws) * local_bytes, c->d_recv[done_slot][1], local_bytes, st);
-    }
-    if (ws == 4u) {
-        be_roce_launch_copy_from_nic(out_u8 + ((c->rank + 2u) % ws) * local_bytes, c->d_recv[done_slot][2], local_bytes, st);
+    const size_t max_chunk = c->buf_bytes & ~15ULL;
+    if (max_chunk == 0ULL) return BE_ERR_INVALID_ARG;
+    const uint8_t* pin = static_cast<const uint8_t*>(d_in_local);
+    size_t off = 0ULL;
+    while (off < local_bytes) {
+        const size_t chunk = std::min(max_chunk, local_bytes - off);
+        be_roce_launch_allgather_bytes_zerosync(
+            c->d_ctx, pin + off, d_out_full,
+            static_cast<uint32_t>(chunk), static_cast<uint64_t>(off),
+            static_cast<uint64_t>(local_bytes), st);
+        off += chunk;
     }
     return BE_OK;
 }
 
 static int32_t exchange_ctrl_64b(be_roce_comm_t *c, const void *msg_64b, int& done_slot) {
     /* Drain any asynchronous GPU collectives before accessing dev_seq or h_send[s]! */
-    if (cudaDeviceSynchronize() != cudaSuccess) return BE_ERR_COMM_FAILED;
-    if (__atomic_load_n(const_cast<const uint32_t*>(&c->h_ctx->fault), __ATOMIC_ACQUIRE) != 0u) {
+    cudaError_t ce = cudaDeviceSynchronize();
+    if (ce != cudaSuccess) {
+        std::fprintf(stderr, "[spark_roce] rank=%u exchange_ctrl_64b: cudaDeviceSynchronize failed: %s (%d)\n",
+                     c->rank, cudaGetErrorString(ce), static_cast<int>(ce));
+        return BE_ERR_COMM_FAILED;
+    }
+    const uint32_t flt = __atomic_load_n(const_cast<const uint32_t*>(&c->h_ctx->fault), __ATOMIC_ACQUIRE);
+    if (flt != 0u) {
+        std::fprintf(stderr, "[spark_roce] rank=%u exchange_ctrl_64b: preexisting fault=%u\n", c->rank, flt);
         return BE_ERR_COMM_FAILED;
     }
     const int s = static_cast<int>(__atomic_load_n(const_cast<const uint64_t*>(&c->h_ctx->dev_seq), __ATOMIC_ACQUIRE) & 3ULL);
     std::memcpy(c->h_send[s], msg_64b, 64);
     dma_fence();
-    if (!c->host_exchange_bytes(done_slot, 64)) return BE_ERR_COMM_FAILED;
+    if (!c->host_exchange_bytes(done_slot, 64)) {
+        std::fprintf(stderr, "[spark_roce] rank=%u exchange_ctrl_64b: host_exchange_bytes failed (fault=%u)\n",
+                     c->rank, __atomic_load_n(const_cast<const uint32_t*>(&c->h_ctx->fault), __ATOMIC_ACQUIRE));
+        return BE_ERR_COMM_FAILED;
+    }
     return BE_OK;
 }
 

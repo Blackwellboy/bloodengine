@@ -260,17 +260,50 @@ static uint64_t read_memavailable_kb() {
  * releases all decoys immediately on scope exit with zero net UMA overhead! */
 struct BeFastPageGuard {
     std::vector<void*> decoys;
-    BeFastPageGuard() {
+    static uint64_t estimate_model_kb(const char* path, uint32_t tp_ws) {
+        if (!path || !path[0]) return 0ULL;
+        struct stat st{};
+        if (stat(path, &st) != 0) return 0ULL;
+        uint64_t total_bytes = 0ULL;
+        if (S_ISREG(st.st_mode)) {
+            total_bytes = static_cast<uint64_t>(st.st_size);
+        } else if (S_ISDIR(st.st_mode)) {
+            DIR* d = opendir(path);
+            if (d) {
+                while (struct dirent* ent = readdir(d)) {
+                    const char* n = ent->d_name;
+                    const size_t nl = strlen(n);
+                    if ((nl > 12 && strcmp(n + nl - 12, ".safetensors") == 0) ||
+                        (nl > 5  && strcmp(n + nl - 5,  ".gguf") == 0)) {
+                        std::string fp = std::string(path) + "/" + n;
+                        struct stat fst{};
+                        if (stat(fp.c_str(), &fst) == 0 && S_ISREG(fst.st_mode)) {
+                            total_bytes += static_cast<uint64_t>(fst.st_size);
+                        }
+                    }
+                }
+                closedir(d);
+            }
+        }
+        const uint32_t div = std::max<uint32_t>(1u, tp_ws);
+        return (total_bytes / div) >> 10u;
+    }
+    explicit BeFastPageGuard(const char* model_path = nullptr, uint32_t tp_ws = 1u) {
         const char* env = std::getenv("BE_FAST_PAGES");
         if (env && env[0] == '0') return;
         int is_uma = 0;
         if (cudaDeviceGetAttribute(&is_uma, cudaDevAttrIntegrated, 0) != cudaSuccess || !is_uma) return;
-        constexpr uint64_t kKeepFreeKb = 24ULL << 20; /* Never drain below 24 GiB MemAvailable */
+        constexpr uint64_t kKeepFreeKb = 24ULL << 20; /* Never drain below 24 GiB headroom after model weights */
         constexpr size_t   kSlabBytes  = 1ULL << 30;  /* 1 GiB decoy slabs */
         constexpr int      kMaxSlabs   = 12;
-        for (int i = 0; i < kMaxSlabs; ++i) {
+        const uint64_t est_rank_kb = estimate_model_kb(model_path, tp_ws);
+        const uint64_t init_avail_kb = read_memavailable_kb();
+        if (init_avail_kb <= est_rank_kb + kKeepFreeKb + (1ULL << 20)) return;
+        const uint64_t budget_slabs = (init_avail_kb - est_rank_kb - kKeepFreeKb) >> 20u;
+        const int max_slabs = static_cast<int>(std::min<uint64_t>(static_cast<uint64_t>(kMaxSlabs), budget_slabs));
+        for (int i = 0; i < max_slabs; ++i) {
             uint64_t avail_kb = read_memavailable_kb();
-            if (avail_kb <= kKeepFreeKb + (1ULL << 20)) break;
+            if (avail_kb <= est_rank_kb + kKeepFreeKb + (1ULL << 20)) break;
             void* p = nullptr;
             if (cudaMalloc(&p, kSlabBytes) != cudaSuccess || !p) break;
             cudaMemset(p, 0, kSlabBytes); /* Full physical page fault drains fragmented buddy pages for +10-12% UMA BW! */
@@ -5142,8 +5175,9 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
     cudaMalloc(&e->d_lt_ws, 4ULL << 20);
 #endif
 
-    /* Zero-Root GB10 UMA Fast-Page Decoy Drain held across RoCE slabs + weights + KV + prewarm, released on return! */
-    BeFastPageGuard fast_page_guard;
+    /* Zero-Root GB10 UMA Fast-Page Decoy Drain held across RoCE slabs + weights + KV + prewarm, released on return!
+     * Headroom-aware: automatically skips/shrinks decoys on >85 GiB/rank frontier models to avoid UMA pressure. */
+    BeFastPageGuard fast_page_guard(opts->model_path, e->opts.tp_world_size);
     const uint32_t ws = e->opts.tp_world_size;
     if ((ws != 1u && ws != 2u && ws != 3u && ws != 4u) || e->opts.tp_rank >= ws) {
         fprintf(stderr, "Invalid Spark TP rank %u for world size %u (expected 1..4 ranks)\n", e->opts.tp_rank, ws);
@@ -6578,6 +6612,10 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
     }
 
     /* Allocate Zero-Copy M_PAD=8 Scratch Buffers */
+    if (e->frontier_kind >= 5u && !std::getenv("BE_PREFILL_CHUNK") && e->max_m > 2048u) {
+        /* 400B+ Frontier models (GLM-5.4, Kimi-K3.1) saturate GB10 TC at M=2048; cap scratch to save ~3-6 GiB UMA! */
+        e->max_m = 2048u;
+    }
     uint32_t max_moe_act = 0;
     for (const auto& L : e->layers) {
         if (L.is_moe) max_moe_act = std::max(max_moe_act, std::max(e->info.top_k, 1u) * L.moe_inter_loc);
@@ -6587,7 +6625,9 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
         ? std::max(e->mla_kv_lora + e->mla_pe_dim, e->q_heads_loc * (e->mla_nope_dim + e->mla_v_dim)) : 0u;
     uint32_t max_h = std::max(e->info.hidden_size, e->vis_hidden);
     uint32_t max_q = std::max(std::max(e->q_heads_loc * e->info.head_dim * 2u, 3u * max_h), std::max(e->vis_hidden, max_mla));
-    uint32_t max_i = std::max(std::max(e->inter_loc, e->info.intermediate_size), std::max(std::max(e->vis_inter, max_q), max_moe_act));
+    uint32_t max_i = (e->frontier_kind >= 5u)
+        ? std::max(std::max(e->inter_loc, max_h), max_moe_act)
+        : std::max(std::max(e->inter_loc, e->info.intermediate_size), std::max(std::max(e->vis_inter, max_q), max_moe_act));
     uint32_t alloc_m = (std::max(e->max_m, 17u) + 15u) & ~15u;
     e->alloc_m_rows = alloc_m;
     cudaMalloc(&e->d_tok_in, alloc_m * 4);
@@ -6595,13 +6635,15 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
     cudaMalloc(&e->d_argmax, 32u * 4);
     cudaMalloc(&e->d_argmax_pairs, 32u * sizeof(uint64_t));
     cudaMalloc(&e->d_x,     static_cast<size_t>(alloc_m) * max_h * 4);
-    cudaMalloc(&e->d_x_bf16, static_cast<size_t>(alloc_m) * max_h * 2);
     cudaMalloc(&e->d_norm,  static_cast<size_t>(alloc_m) * max_h * 4);
-    cudaMalloc(&e->d_q,     static_cast<size_t>(alloc_m) * max_q * 4);
-    cudaMalloc(&e->d_k,     static_cast<size_t>(alloc_m) * max_q * 4);
-    cudaMalloc(&e->d_v,     static_cast<size_t>(alloc_m) * max_q * 4);
-    cudaMalloc(&e->d_agate, static_cast<size_t>(alloc_m) * max_q * 4);
-    cudaMalloc(&e->d_attn,  static_cast<size_t>(alloc_m) * max_q * 4);
+    if (e->frontier_kind < 5u) {
+        cudaMalloc(&e->d_x_bf16, static_cast<size_t>(alloc_m) * max_h * 2);
+        cudaMalloc(&e->d_q,     static_cast<size_t>(alloc_m) * max_q * 4);
+        cudaMalloc(&e->d_k,     static_cast<size_t>(alloc_m) * max_q * 4);
+        cudaMalloc(&e->d_v,     static_cast<size_t>(alloc_m) * max_q * 4);
+        cudaMalloc(&e->d_agate, static_cast<size_t>(alloc_m) * max_q * 4);
+        cudaMalloc(&e->d_attn,  static_cast<size_t>(alloc_m) * max_q * 4);
+    }
     cudaMalloc(&e->d_o,     static_cast<size_t>(alloc_m) * max_h * 4);
     cudaMalloc(&e->d_gate,  static_cast<size_t>(alloc_m) * max_i * 4);
     cudaMalloc(&e->d_up,    static_cast<size_t>(alloc_m) * max_i * 4);
@@ -6874,6 +6916,16 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
         uint64_t b_bytes = static_cast<uint64_t>(opts->ssd_cache_mb ? opts->ssd_cache_mb : 512u) << 20;
         if (be_ssd_cache_init(&e->ssd_cache, opts->ssd_cache_dir, b_bytes, 256u, opts->use_direct_io) == 0) {
             e->has_ssd_cache = true;
+        }
+    }
+
+    /* Align all TP ranks after weight load & prewarm so first-prompt TTFT excludes cross-rank load skew. */
+    if (e->opts.tp_world_size > 1u && e->roce) {
+        uint8_t ready_msg[64]{};
+        memcpy(ready_msg, "BE_LOAD_READY_V1", 16);
+        int all_ready = 0;
+        if (be_roce_agree_ctrl_64b(e->roce, ready_msg, &all_ready) != BE_OK || !all_ready) {
+            return BE_ERR_COMM_FAILED;
         }
     }
 
@@ -7229,6 +7281,32 @@ static bool copy_prefix(be_engine* e, uint32_t seq, uint8_t* host, bool restore)
     return true;
 }
 
+/* Slice a shorter dst_seq prefix directly from an already-downloaded src_seq host KV buffer (0 extra GPU D2H!). */
+static bool slice_prefix(const be_engine* e, uint32_t src_seq, const uint8_t* src_host,
+                         uint32_t dst_seq, uint8_t* dst_host)
+{
+    if (!e || !src_host || !dst_host || dst_seq == 0u || dst_seq > src_seq) return false;
+    const size_t kvh = e->kv_heads_loc, hd = e->info.head_dim, gph = hd >> 5u;
+    const size_t data = kvh * (e->opts.kv_mode == BE_KV_FP8_DEFAULT ? hd :
+                              e->opts.kv_mode == BE_KV_BF16 ? hd * 2 : gph * 16);
+    const size_t scales = e->opts.kv_mode == BE_KV_BF16 ? 0 : kvh * gph * 4;
+    for (size_t li = 0u; li < e->layers.size(); ++li) {
+        for (uint32_t loop = 0u; loop < e->num_loops; ++loop) {
+            auto copy_part = [&](size_t stride) {
+                if (!stride) return;
+                memcpy(dst_host, src_host, static_cast<size_t>(dst_seq) * stride);
+                src_host += static_cast<size_t>(src_seq) * stride;
+                dst_host += static_cast<size_t>(dst_seq) * stride;
+            };
+            copy_part(data);
+            copy_part(data);
+            copy_part(scales);
+            copy_part(scales);
+        }
+    }
+    return true;
+}
+
 static int32_t save_prefix(be_engine* e, const char* path, uint32_t seq_len, double* out_ms,
                            const int32_t* prompt) {
     if (!e || !path || seq_len == 0 || seq_len > e->opts.max_seq_len) return BE_ERR_INVALID_ARG;
@@ -7241,7 +7319,7 @@ static int32_t save_prefix(be_engine* e, const char* path, uint32_t seq_len, dou
     if (posix_memalign(&buf, 4096, tot_aligned) != 0) return BE_ERR_ALLOC_FAILED;
     memset(buf, 0, tot_aligned);
     SsdKvHeader* hdr = static_cast<SsdKvHeader*>(buf);
-    hdr->magic = 0x42454B33u; /* BEK3 (128-bit content + token-prefix verification) */
+    hdr->magic = 0x42454B34u; /* BEK4 (128-bit content + token-prefix verification) */
     hdr->kv_mode = e->opts.kv_mode;
     hdr->num_layers = e->info.num_layers;
     hdr->seq_len = seq_len;
@@ -7256,8 +7334,7 @@ static int32_t save_prefix(be_engine* e, const char* path, uint32_t seq_len, dou
     }
     uint8_t* payload = static_cast<uint8_t*>(buf) + sizeof(*hdr);
     if (!copy_prefix(e, seq_len, payload, false)) { free(buf); return BE_ERR_IO_FAILED; }
-    hdr->checksum  = be_ssd_fnv1a_64(payload, pay);
-    hdr->checksum2 = be_ssd_mix_64(payload, pay);
+    be_ssd_sum_128(payload, pay, &hdr->checksum, &hdr->checksum2);
     int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_DIRECT, 0644);
     if (fd < 0) fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) { free(buf); return BE_ERR_IO_FAILED; }
@@ -7298,7 +7375,7 @@ static int32_t load_prefix(be_engine* e, const char* path, uint32_t* out_seq_len
     if (prompt && seq_len < prompt_len) {
         be_ssd_hash_tokens_128(prompt, seq_len, e->prefix_model, &exp_tok_lo, &exp_tok_hi);
     }
-    if (hdr->magic != 0x42454B33u || hdr->model != e->prefix_model ||
+    if (hdr->magic != 0x42454B34u || hdr->model != e->prefix_model ||
         hdr->kv_mode != e->opts.kv_mode || hdr->num_layers != e->info.num_layers ||
         !pay || hdr->payload_bytes != pay || sz != 4096 + be_ssd_align_up(pay) ||
         (prompt && ((!hdr->tokens && !hdr->tokens_hi) || seq_len >= prompt_len ||
@@ -7306,8 +7383,9 @@ static int32_t load_prefix(be_engine* e, const char* path, uint32_t* out_seq_len
         free(buf); return BE_ERR_ABI_MISMATCH;
     }
     uint8_t* payload = static_cast<uint8_t*>(buf) + sizeof(*hdr);
-    if (hdr->checksum != be_ssd_fnv1a_64(payload, pay) ||
-        hdr->checksum2 != be_ssd_mix_64(payload, pay) ||
+    uint64_t sum_lo = 0, sum_hi = 0;
+    be_ssd_sum_128(payload, pay, &sum_lo, &sum_hi);
+    if (hdr->checksum != sum_lo || hdr->checksum2 != sum_hi ||
         !copy_prefix(e, seq_len, payload, true)) {
         free(buf); return BE_ERR_IO_FAILED;
     }
@@ -7360,30 +7438,89 @@ extern "C" int32_t be_engine_generate(
     be_engine_reset_state(e);
 
     /* Optional SSD Prefix Restore:
-     * 1) Bounded O(1) oldest-cache evicting SSD cache pool (`opts.ssd_cache_dir`), OR
+     * 1) Bounded O(1) oldest-cache evicting SSD cache pool (`opts.ssd_cache_dir`) with
+     *    exact + longest-prefix partial-match lookup (walking back on 4K / 256-token
+     *    boundaries + active cached prefix lengths via single O(seq) rolling FNV-1a pass!), OR
      * 2) Single explicit prefix file (`ssd_prefix_path`). */
     uint32_t start_pos = 0;
     const uint32_t seq = prompt_len - 1u;
     const size_t pay = (e->opts.tp_world_size == 1 || e->roce) ? prefix_bytes(e, seq) : 0;
     const bool use_file = pay && !e->has_ssd_cache && ssd_prefix_path && ssd_prefix_path[0];
-    uint64_t pfx_key = 0, parent_key = 0, pfx_tok_lo = 0, pfx_tok_hi = 0;
+    uint64_t pfx_key = 0, parent_key = 0, hit_key = 0, pfx_tok_lo = 0, pfx_tok_hi = 0;
     if (pay && e->has_ssd_cache) {
-        auto key = [&](uint32_t n) {
-            return e->prefix_model ^ be_ssd_fnv1a_64(prompt_ids, size_t(n) * sizeof(*prompt_ids));
-        };
-        pfx_key = key(seq);
-        if (prompt_len > 4) parent_key = key(seq / 2);
-        be_ssd_hash_tokens_128(prompt_ids, seq, e->prefix_model, &pfx_tok_lo, &pfx_tok_hi);
-        std::vector<uint8_t> buf(pay);
-        size_t bytes = 0;
-        uint32_t tokens = 0;
-        auto t0 = std::chrono::steady_clock::now();
-        if (be_ssd_cache_get_tagged(&e->ssd_cache, pfx_key, e->prefix_model, pfx_tok_lo, pfx_tok_hi, seq,
-                                    buf.data(), pay, &bytes, &tokens) == 0 &&
-            bytes == pay && tokens == seq && copy_prefix(e, seq, buf.data(), true)) {
-            start_pos = st.prefix_hit_tokens = seq;
-            st.ssd_load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        std::vector<uint32_t> cand_lens;
+        cand_lens.reserve(64u + e->ssd_cache.active_entries);
+        cand_lens.push_back(seq);
+        /* Every 256-token boundary (includes all 4096-token boundaries!) strictly below seq */
+        for (uint32_t b = 256u; b < seq; b += 256u) cand_lens.push_back(b);
+        /* Also include exact lengths of active cached prefixes for this model (hits odd/unaligned turns!) */
+        if (e->ssd_cache.slots) {
+            for (uint32_t si = 0u; si < e->ssd_cache.max_slots; ++si) {
+                const be_ssd_slot_meta_t& sm = e->ssd_cache.slots[si];
+                if (sm.active && sm.model_tag == e->prefix_model && sm.token_count > 0u && sm.token_count < seq) {
+                    cand_lens.push_back(sm.token_count);
+                }
+            }
         }
+        std::sort(cand_lens.begin(), cand_lens.end());
+        cand_lens.erase(std::unique(cand_lens.begin(), cand_lens.end()), cand_lens.end());
+
+        /* Single O(seq) rolling FNV-1a pass computing exact keys for every candidate length + parent_key */
+        const uint32_t half_seq = (prompt_len > 4u) ? (seq / 2u) : 0u;
+        std::vector<uint64_t> cand_keys(cand_lens.size(), 0u);
+        {
+            const uint8_t* raw_p = reinterpret_cast<const uint8_t*>(prompt_ids);
+            uint64_t h = 14695981039346656037ULL;
+            size_t ci = 0u;
+            for (uint32_t t = 0u; t < seq; ++t) {
+                const uint8_t* tp = raw_p + static_cast<size_t>(t) * sizeof(*prompt_ids);
+                for (size_t b = 0u; b < sizeof(*prompt_ids); ++b) {
+                    h ^= static_cast<uint64_t>(tp[b]);
+                    h *= 1099511628211ULL;
+                }
+                const uint32_t len_now = t + 1u;
+                if (half_seq && len_now == half_seq) parent_key = e->prefix_model ^ h;
+                while (ci < cand_lens.size() && cand_lens[ci] == len_now) {
+                    cand_keys[ci++] = e->prefix_model ^ h;
+                }
+            }
+        }
+        pfx_key = cand_keys.back();
+        be_ssd_hash_tokens_128(prompt_ids, seq, e->prefix_model, &pfx_tok_lo, &pfx_tok_hi);
+
+        /* Probe descending (exact seq first, then longest partial prefix hit) using O(1) RAM index filter */
+        auto t0 = std::chrono::steady_clock::now();
+        bool any_in_index = false;
+        for (size_t ri = cand_lens.size(); ri > 0u; --ri) {
+            const size_t   idx    = ri - 1u;
+            const uint32_t cand_n = cand_lens[idx];
+            const uint64_t cand_k = cand_keys[idx];
+            const uint32_t slot   = be_ssd_find_by_key(&e->ssd_cache, cand_k);
+            if (slot == BE_SSD_NONE) continue;
+            if (e->ssd_cache.slots[slot].model_tag != e->prefix_model ||
+                e->ssd_cache.slots[slot].token_count != cand_n) {
+                continue;
+            }
+            any_in_index = true;
+            const size_t cand_pay = prefix_bytes(e, cand_n);
+            if (!cand_pay) continue;
+            uint64_t c_lo = pfx_tok_lo, c_hi = pfx_tok_hi;
+            if (cand_n != seq) {
+                be_ssd_hash_tokens_128(prompt_ids, cand_n, e->prefix_model, &c_lo, &c_hi);
+            }
+            std::vector<uint8_t> buf(cand_pay);
+            size_t bytes = 0;
+            uint32_t tokens = 0;
+            if (be_ssd_cache_get_tagged(&e->ssd_cache, cand_k, e->prefix_model, c_lo, c_hi, cand_n,
+                                        buf.data(), cand_pay, &bytes, &tokens) == 0 &&
+                bytes == cand_pay && tokens == cand_n && copy_prefix(e, cand_n, buf.data(), true)) {
+                start_pos = st.prefix_hit_tokens = cand_n;
+                hit_key = cand_k;
+                st.ssd_load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                break;
+            }
+        }
+        if (!any_in_index && start_pos == 0u) e->ssd_cache.misses++;
     } else if (use_file) {
         if (load_prefix(e, ssd_prefix_path, &start_pos, &st.ssd_load_ms, prompt_ids, prompt_len) == BE_OK)
             st.prefix_hit_tokens = start_pos;
@@ -7400,12 +7537,14 @@ extern "C" int32_t be_engine_generate(
             *out_len = 0;
             return BE_ERR_COMM_FAILED;
         }
-        if (!agree) start_pos = st.prefix_hit_tokens = 0;
+        if (!agree) { start_pos = st.prefix_hit_tokens = 0; hit_key = 0; }
     }
     const auto vote_time = std::chrono::steady_clock::now() - t_vote;
 
-    /* 1. Prefill */
-    const bool use_df2 = (enable_ngram_spec != 0u) && e->df2.loaded && (start_pos == 0u);
+    /* 1. Prefill (keep DFlash2 active on BOTH cold prefill AND exact/partial prefix hits:
+     *    e->df2.reset_kv() re-anchors relative drafter kv_len=0 at start_pos so suffix tokens
+     *    [start_pos..prompt_len) cleanly populate fresh drafter KV slots with zero stale reads!) */
+    const bool use_df2 = (enable_ngram_spec != 0u) && e->df2.loaded;
     if (use_df2) {
         e->df2.reset_kv();
         e->df2.reset_active_vocab();
@@ -7452,15 +7591,38 @@ extern "C" int32_t be_engine_generate(
     st.prefill_tok_s = (st.ttft_ms > 0.0) ? (static_cast<double>(pf_toks) / (st.ttft_ms / 1000.0)) : 0.0;
     e->prof_print("prefill", st.ttft_ms, 1u);
 
-    /* Optional SSD Prefix Save (O(1) oldest-cache evicting pool OR single direct file) */
-    if (!start_pos && pay && e->has_ssd_cache) {
+    /* Optional SSD Prefix Save (O(1) oldest-cache evicting pool OR single direct file).
+     * Saves on BOTH cold misses (start_pos == 0) AND partial hits (0 < start_pos < seq) so
+     * multi-turn prefixes extend incrementally, plus an aligned 4K/256-token checkpoint when
+     * budget headroom >= 2x payload so divergent future turns hit cleanly! */
+    if (start_pos < seq && pay && e->has_ssd_cache) {
         auto t0 = std::chrono::steady_clock::now();
         std::vector<uint8_t> buf(pay);
-        if (copy_prefix(e, seq, buf.data(), false))
-            (void)be_ssd_cache_put_tagged(&e->ssd_cache, pfx_key, parent_key, seq,
+        if (copy_prefix(e, seq, buf.data(), false)) {
+            const uint64_t save_parent = hit_key ? hit_key : parent_key;
+            (void)be_ssd_cache_put_tagged(&e->ssd_cache, pfx_key, save_parent, seq,
                                           e->prefix_model, pfx_tok_lo, pfx_tok_hi, buf.data(), pay, 0u);
+            const uint32_t ckpt_n = (seq >= 4096u) ? (seq & ~4095u) : (seq & ~255u);
+            if (ckpt_n > 0u && ckpt_n < seq && ckpt_n != start_pos) {
+                const uint64_t ckpt_key = e->prefix_model ^ be_ssd_fnv1a_64(prompt_ids, static_cast<size_t>(ckpt_n) * sizeof(*prompt_ids));
+                const size_t   ckpt_pay = prefix_bytes(e, ckpt_n);
+                const uint64_t need_2x  = be_ssd_align_up(sizeof(be_ssd_entry_hdr_t) + pay) +
+                                          be_ssd_align_up(sizeof(be_ssd_entry_hdr_t) + ckpt_pay);
+                if (ckpt_pay > 0u && e->ssd_cache.budget_bytes >= need_2x &&
+                    be_ssd_find_by_key(&e->ssd_cache, ckpt_key) == BE_SSD_NONE) {
+                    std::vector<uint8_t> cbuf(ckpt_pay);
+                    if (slice_prefix(e, seq, buf.data(), ckpt_n, cbuf.data())) {
+                        uint64_t c_lo = 0u, c_hi = 0u;
+                        be_ssd_hash_tokens_128(prompt_ids, ckpt_n, e->prefix_model, &c_lo, &c_hi);
+                        (void)be_ssd_cache_put_tagged(&e->ssd_cache, ckpt_key,
+                                                      (hit_key && start_pos < ckpt_n) ? hit_key : 0u,
+                                                      ckpt_n, e->prefix_model, c_lo, c_hi, cbuf.data(), ckpt_pay, 0u);
+                    }
+                }
+            }
+        }
         st.ssd_save_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    } else if (!start_pos && use_file) {
+    } else if (start_pos < seq && use_file) {
         save_prefix(e, ssd_prefix_path, seq, &st.ssd_save_ms, prompt_ids);
     }
     if (e->has_ssd_cache) {
@@ -7850,14 +8012,19 @@ extern "C" int32_t be_engine_generate(
                 }
             }
         } else if (e->frontier_kind == 3u && e->ling33_rt) {
-            /* Ling-3.3 Native DSpark Speculative Decoding (0-ULP Greedy AR Parity + KDA Rollback!) */
+            /* Ling-3.3 Native DSpark Speculative Decoding (Rule-0 Adaptive K=1..15 + 0-ULP Greedy Parity + KDA Rollback!) */
             std::vector<int32_t> draft, verify_in;
-            const uint32_t max_k = (e->opts.draft_k > 0u) ? std::min<uint32_t>(e->opts.draft_k, 4u) : 4u;
             while (gen < max_new_tokens && pos + 1u < e->opts.max_seq_len) {
                 if (e->is_eos(next_tok, eos_token_id)) break;
-                const uint32_t rem_tok = max_new_tokens - gen;
-                const uint32_t ctx_rem = e->opts.max_seq_len - 1u - pos;
-                const uint32_t K = std::min(max_k, (std::min(rem_tok, ctx_rem) > 1u) ? (std::min(rem_tok, ctx_rem) - 1u) : 0u);
+                const uint32_t budget = std::min(max_new_tokens - gen, e->opts.max_seq_len - 1u - pos);
+                uint32_t K = e->ling33_rt->choose_spec_depth(budget, e->opts.draft_k);
+                if (e->roce && e->opts.tp_world_size > 1u && e->opts.draft_k == 0u) {
+                    uint32_t ctrl_k[16]{};
+                    ctrl_k[0] = K;
+                    check_roce_rc(e, be_roce_bcast_ctrl_64b(e->roce, ctrl_k), "l33_k_sync");
+                    if (e->roce_fault) return BE_ERR_COMM_FAILED;
+                    K = ctrl_k[0];
+                }
                 draft.clear();
                 if (K > 0u && e->ling33_rt->dspark_propose(e, next_tok, pos, K, draft) && !draft.empty()) {
                     const uint32_t kd = static_cast<uint32_t>(draft.size());
@@ -7866,7 +8033,7 @@ extern "C" int32_t be_engine_generate(
                     verify_in.clear();
                     verify_in.push_back(next_tok);
                     for (int32_t dt : draft) verify_in.push_back(dt);
-                    e->ling33_rt->save_recurrent_state(e);
+                    e->ling33_rt->save_recurrent_state(e, W);
                     if (!put_tokens(e, verify_in.data(), W)) return BE_ERR_DISPATCH_FAILED;
                     if (!e->ling33_rt->forward_rows(e, e->d_tok_in, verify_in.data(), W, pos, nullptr, false)) return BE_ERR_COMM_FAILED;
                     k_eng_rmsnorm_rows<<<W, 256, 0, e->stream>>>(
@@ -7895,10 +8062,12 @@ extern "C" int32_t be_engine_generate(
                         if (!e->ling33_rt->forward_rows(e, e->d_tok_in, verify_in.data(), acc + 1u, pos, nullptr, false)) return BE_ERR_COMM_FAILED;
                     }
                     e->ling33_rt->dspark_commit_taps(e, pos, acc + 1u);
+                    e->ling33_rt->observe_spec(kd, acc);
                     st.spec_accepted_tokens += acc;
                     pos += acc + 1u;
                     next_tok = bonus;
                 } else {
+                    if (e->roce_fault) return BE_ERR_COMM_FAILED;
                     if (!put_tokens(e, &next_tok, 1u)) return BE_ERR_DISPATCH_FAILED;
                     if (!e->ling33_rt->forward_rows(e, e->d_tok_in, &next_tok, 1u, pos, nullptr, true)) return BE_ERR_COMM_FAILED;
                     e->ling33_rt->dspark_commit_taps(e, pos, 1u);
@@ -7972,14 +8141,19 @@ extern "C" int32_t be_engine_generate(
                 }
             }
         } else if (e->frontier_kind == 6u && e->kimi31_rt) {
-            /* Kimi-K3.1 Native 5L MLA DFlash2 SpecDec (0-ULP Greedy AR Parity + KDA Rollback!) */
+            /* Kimi-K3.1 Native 5L MLA DFlash2 SpecDec (Rule-0 Adaptive K=1..8 2-Block Chaining + 0-ULP Parity + KDA Rollback!) */
             std::vector<int32_t> draft, verify_in;
-            const uint32_t max_k = (e->opts.draft_k > 0u) ? std::min<uint32_t>(e->opts.draft_k, 4u) : 4u;
             while (gen < max_new_tokens && pos + 1u < e->opts.max_seq_len) {
                 if (e->is_eos(next_tok, eos_token_id)) break;
-                const uint32_t rem_tok = max_new_tokens - gen;
-                const uint32_t ctx_rem = e->opts.max_seq_len - 1u - pos;
-                const uint32_t K = std::min(max_k, (std::min(rem_tok, ctx_rem) > 1u) ? (std::min(rem_tok, ctx_rem) - 1u) : 0u);
+                const uint32_t budget = std::min(max_new_tokens - gen, e->opts.max_seq_len - 1u - pos);
+                uint32_t K = e->kimi31_rt->choose_spec_depth(budget, e->opts.draft_k);
+                if (e->roce && e->opts.tp_world_size > 1u && e->opts.draft_k == 0u) {
+                    uint32_t ctrl_k[16]{};
+                    ctrl_k[0] = K;
+                    check_roce_rc(e, be_roce_bcast_ctrl_64b(e->roce, ctrl_k), "k31_k_sync");
+                    if (e->roce_fault) return BE_ERR_COMM_FAILED;
+                    K = ctrl_k[0];
+                }
                 draft.clear();
                 if (K > 0u && e->kimi31_rt->dflash_propose(e, next_tok, pos, K, draft) && !draft.empty()) {
                     const uint32_t kd = static_cast<uint32_t>(draft.size());
@@ -7988,7 +8162,7 @@ extern "C" int32_t be_engine_generate(
                     verify_in.clear();
                     verify_in.push_back(next_tok);
                     for (int32_t dt : draft) verify_in.push_back(dt);
-                    e->kimi31_rt->save_recurrent_state(e);
+                    e->kimi31_rt->save_recurrent_state(e, W);
                     if (!put_tokens(e, verify_in.data(), W)) return BE_ERR_DISPATCH_FAILED;
                     if (!e->kimi31_rt->forward_rows(e, e->d_tok_in, verify_in.data(), W, pos, nullptr, false)) return BE_ERR_COMM_FAILED;
                     k_eng_rmsnorm_rows<<<W, 256, 0, e->stream>>>(
@@ -8017,10 +8191,12 @@ extern "C" int32_t be_engine_generate(
                         if (!e->kimi31_rt->forward_rows(e, e->d_tok_in, verify_in.data(), acc + 1u, pos, nullptr, false)) return BE_ERR_COMM_FAILED;
                     }
                     e->kimi31_rt->dflash_commit_taps(e, pos, acc + 1u);
+                    e->kimi31_rt->observe_spec(kd, acc);
                     st.spec_accepted_tokens += acc;
                     pos += acc + 1u;
                     next_tok = bonus;
                 } else {
+                    if (e->roce_fault) return BE_ERR_COMM_FAILED;
                     if (!put_tokens(e, &next_tok, 1u)) return BE_ERR_DISPATCH_FAILED;
                     if (!e->kimi31_rt->forward_rows(e, e->d_tok_in, &next_tok, 1u, pos, nullptr, true)) return BE_ERR_COMM_FAILED;
                     e->kimi31_rt->dflash_commit_taps(e, pos, 1u);

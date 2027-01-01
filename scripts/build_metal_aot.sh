@@ -32,7 +32,7 @@ Usage: build_metal_aot.sh [options]
 
 Options:
   --out-dir <dir>       Output directory for .metallib and .sha256 manifests (default: build/metallib)
-  --targets <list>      Comma-separated targets: all,tts,audio,decision,omnimodal,diffusion,engine (default: all)
+  --targets <list>      Comma-separated targets: all,tts,audio,decision,omnimodal,frontier_families,diffusion,engine (default: all)
   --jobs <N>            Parallel metal compilation workers (default: auto)
   --no-fast-math        Compile with -fno-fast-math instead of -ffast-math
   --no-per-target       Emit only combined be_metal_{base|nax}.metallib bundles
@@ -175,6 +175,9 @@ TARGET_FILES = {
         ("audio_tower", "metal_audio_tower.h"),
         ("vit", "metal_vit.h"),
     ],
+    "frontier_families": [
+        ("frontier_families", "metal_frontier_families.h"),
+    ],
     "diffusion": [
         ("diffusion", "metal_diffusion.mm"),
         ("diffusion_mflux", "metal_diffusion_mflux.h"),
@@ -184,9 +187,12 @@ TARGET_FILES = {
         ("nax_int8", "metal_nax_int8.h"),
         ("gguf_fp4", "metal_gguf_fp4.h"),
         ("mla_frontier", "metal_mla_frontier.h"),
+        ("frontier_families", "metal_frontier_families.h"),
+        ("omnimodal", "metal_omnimodal_towers.h"),
         ("exl3", "metal_exl3.h"),
         ("dflash2", "metal_dflash2.h"),
         ("dspark", "metal_dspark.h"),
+        ("dfly2", "metal_dfly2.h"),
         ("mtp", "metal_mtp.h"),
     ],
 }
