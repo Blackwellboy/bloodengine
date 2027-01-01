@@ -2399,6 +2399,7 @@ struct be_engine {
     bool embed_rmsnorm = false;
     bool rmsnorm_unit_offset = false;
     bool has_sandwich_norm = false;
+    bool post_norm_only = false;
     bool has_attn_gate = false;
     bool has_qk_norm = false;
     bool moe_norm_topk = true;
@@ -4009,7 +4010,7 @@ static bool forward_causal_internal(
     /* Optional 2x-lighter BF16 prefill residual stream for dense pure-attention FP8 prefill (M >= 17, 0 loss before FP8!) */
     bool use_bf16_x_pf = false;
 #ifdef BE_HAS_CUBLASLT
-    if (M >= 17u && e->d_x_bf16 && H <= 8192u && (H & 31u) == 0u &&
+    if (M >= 17u && !e->post_norm_only && e->d_x_bf16 && H <= 8192u && (H & 31u) == 0u &&
         (e->opts.tp_world_size <= 1u || (M >= 256u && e->fp8_pf.roce_c0_mxfp8_bf16x_fn != nullptr)) &&
         !std::getenv("BE_NO_BF16_PF_RES")) {
         bool all_dense_fp8 = !e->layers.empty();
@@ -4048,7 +4049,7 @@ static bool forward_causal_internal(
         float* lk_scale = L.d_k_scale ? (L.d_k_scale + kv_sc_off) : nullptr;
         float* lv_scale = L.d_v_scale ? (L.d_v_scale + kv_sc_off) : nullptr;
         e->prof_mark(be_engine::PB_NORM_HC);
-        if (!prev_fused_next_norm) {
+        if (!prev_fused_next_norm && !e->post_norm_only) {
             x_q8_ready = false;
             bool ran_mega_in_norm = false;
             const bool l_sep_ag = !L.fused_q_gate && e->has_attn_gate && L.agate_proj.kind != MAT_NONE;
@@ -4250,7 +4251,11 @@ static bool forward_causal_internal(
                 bf16_attn_pf = ok;
             }
 #endif
-            if (!bf16_attn_pf) {
+            if (e->post_norm_only) {
+                run_linear(e, L.q_proj, e->d_x, e->d_q, M);
+                run_linear(e, L.k_proj, e->d_x, e->d_k, M);
+                run_linear(e, L.v_proj, e->d_x, e->d_v, M);
+            } else if (!bf16_attn_pf) {
                 if (M <= 16u && x_q8_ready && !x_q8_is_h32 && dp4a_qkva_ok(L, has_sep_agate)) {
                     /* 1-Launch Unified 0-ULP M=1..16 Fused Q+K+V[+AGate] DP4A (252 GB/s, zero redundant quant!) */
                     bloodengine::spark::dp4a::launch_dp4a_affine_qkva_fused_g64(
@@ -4478,7 +4483,18 @@ static bool forward_causal_internal(
                             e->d_gate, e->d_q, e->d_agate, M, e->q_heads_loc, HD);
                         e->cur_launches++;
                     }
-                    if (e->has_qk_norm || L.d_q_norm) {
+                    const bool split_qk = e->post_norm_only && L.qk_norm_full_row && e->opts.tp_world_size > 1u;
+                    if (split_qk) {
+                        // Reuse the idle attention output for two FP32 sums per token.
+                        const uint32_t ws = e->opts.tp_world_size, rank = e->opts.tp_rank;
+                        const uint32_t nq = e->q_heads_loc * HD, nk = e->kv_heads_loc * HD;
+                        const uint32_t k_start = (rank * e->info.num_kv_heads / ws) * HD;
+                        k_eng_qk_squares<<<dim3(M, 2), 256, 0, e->stream>>>(e->d_q, e->d_k, e->d_attn, nq, nk);
+                        if (!check_roce_rc(e, be_roce_allreduce_f32(e->roce, e->d_attn, 2u * M, e->stream), "qk_norm")) return false;
+                        k_eng_qk_scale<<<dim3(M, 2), 256, 0, e->stream>>>(
+                            e->d_q, e->d_k, L.d_q_norm + rank * nq, L.d_k_norm + k_start, e->d_attn, nq, nk, ws, e->rms_eps);
+                        e->cur_launches += 3u;
+                    } else if (e->has_qk_norm || L.d_q_norm) {
                         if (L.qk_norm_full_row) {
                             k_eng_rmsnorm_rows<<<M, 256, 0, e->stream>>>(e->d_q, L.d_q_norm, e->d_q, M, e->q_heads_loc * HD, e->rms_eps, e->rmsnorm_unit_offset ? 1u : 0u);
                         } else {
@@ -4487,7 +4503,7 @@ static bool forward_causal_internal(
                         }
                         e->cur_launches++;
                     }
-                    if (e->has_qk_norm || L.d_k_norm) {
+                    if (!split_qk && (e->has_qk_norm || L.d_k_norm)) {
                         if (L.qk_norm_full_row) {
                             k_eng_rmsnorm_rows<<<M, 256, 0, e->stream>>>(e->d_k, L.d_k_norm, e->d_k, M, e->kv_heads_loc * HD, e->rms_eps, e->rmsnorm_unit_offset ? 1u : 0u);
                         } else {
@@ -4643,6 +4659,33 @@ static bool forward_causal_internal(
                 e->fp8_pf.invalidate_x_cache();
             }
 #endif
+            if (e->post_norm_only) {
+                // OLMo 2 normalizes each complete projection before adding it.
+                // The fused residual paths would normalize the MLP input as well.
+                auto add_projection = [&](const BeMatrix& w, const float* input, float* out, const float* norm) {
+                    run_linear(e, w, input, out, M);
+                    if (!roce_allreduce_hidden(e, out, M, H)) return false;
+                    k_eng_rmsnorm_rows<<<M, 256, 0, e->stream>>>(out, norm, out, M, H, e->post_norm_eps, 0u);
+                    const size_t n = static_cast<size_t>(M) * H;
+                    k_eng_add_scaled_f32<<<static_cast<unsigned>((n + 255) / 256), 256, 0, e->stream>>>(
+                        e->d_x, out, e->residual_mult, n);
+                    e->cur_launches += 2u;
+#ifdef BE_HAS_CUBLASLT
+                    e->fp8_pf.invalidate_x_cache();
+#endif
+                    return true;
+                };
+                if (!add_projection(L.o_proj, e->d_attn, e->d_o, L.d_post_attn_norm)) return false;
+                e->prof_mark(be_engine::PB_MOE_MLP);
+                run_linear(e, L.gate_proj, e->d_x, e->d_gate, M);
+                run_linear(e, L.up_proj, e->d_x, e->d_up, M);
+                const size_t mid = static_cast<size_t>(M) * L.gate_proj.N;
+                k_eng_mlp_act_f32<<<static_cast<unsigned>((mid + 255) / 256), 256, 0, e->stream>>>(
+                    e->d_gate, e->d_up, e->d_act, mid, e->mlp_act, 10.0f);
+                e->cur_launches++;
+                if (!add_projection(L.down_proj, e->d_act, e->d_down, L.d_post_ff_norm)) return false;
+                goto after_res2_norm;
+            }
             bool ran_o_res_norm = false;
             const BeMatrix* pf_ff_w  = (!L.is_moe) ? &L.gate_proj : nullptr;
 #ifdef BE_HAS_CUBLASLT
@@ -6216,6 +6259,8 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
         } else {
             /* Causal LLM (Llama, Qwen2/3, Qwen3-MoE, Qwen3.5 GDN, Gemma-2/3, Muse-Glimmer, LFM2/2.5) */
             const bool is_gemma3 = mt == "gemma3" || mt == "gemma3_text";
+            e->post_norm_only = mt == "olmo2";
+            if (e->post_norm_only) config_hash ^= 256u; // Ignore pre-norm snapshots.
             const int64_t c_layers = cfg->get_i64("num_hidden_layers", 1);
             const int64_t c_hidden = cfg->get_i64("hidden_size", 1024);
             if (c_layers <= 0) return bad_cfg_dim("num_hidden_layers", c_layers);
@@ -6678,8 +6723,10 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                     load_vec_f32(ts, ap + ".k_norm.weight", &L.d_k_norm, &kn_len, &tot_bytes);
                     if (!L.d_q_norm) load_vec_f32(ts, ap + ".q_layernorm.weight", &L.d_q_norm, &qn_len, &tot_bytes);
                     if (!L.d_k_norm) load_vec_f32(ts, ap + ".k_layernorm.weight", &L.d_k_norm, &kn_len, &tot_bytes);
-                    if (qn_len > HD && qn_len == e->info.num_q_heads * HD) L.qk_norm_full_row = true;
-                    if (ws > 1 && L.qk_norm_full_row) {
+                    const bool full_qk = e->post_norm_only && qn_len == e->info.num_q_heads * HD &&
+                                         kn_len == e->info.num_kv_heads * HD;
+                    L.qk_norm_full_row = full_qk || (qn_len > HD && qn_len == e->info.num_q_heads * HD);
+                    if (ws > 1 && L.qk_norm_full_row && !full_qk) {
                         fprintf(stderr, "Spark TP%u cannot split %s full-row Q/K normalization across heads\n",
                                 ws, ap.c_str());
                         return BE_ERR_UNAVAILABLE;
