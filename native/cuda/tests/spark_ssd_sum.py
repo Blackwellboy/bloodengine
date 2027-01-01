@@ -86,6 +86,13 @@ int main(int argc, char** argv) {
     assert(be_ssd_block_get_iov(&c, 7, 9, back, 2) == -4);
     assert(be_ssd_block_put_iov(&c, 7, 9, out, 3) == 0 && be_ssd_block_get_iov(&c, 7, 9, back, 2) == 0 && c.block_writes == 2);
     assert(be_ssd_block_put_iov(&c, 7, 9, out, 3) == 0 && c.block_writes == 2);
+    /* A block that was cut short, in its header or later, is not complete: the next save replaces it. */
+    for (int i = 0; i < 2; ++i) {
+        assert(truncate(path, i ? 4096 : 24) == 0);
+        assert(be_ssd_block_get_iov(&c, 7, 9, back, 2) != 0);
+        assert(be_ssd_block_put_iov(&c, 7, 9, out, 3) == 0 && c.block_writes == (uint64_t)(3 + i));
+        assert(be_ssd_block_get_iov(&c, 7, 9, back, 2) == 0 && !memcmp(a, b, big));
+    }
     free(a); free(b);
     be_ssd_cache_free(&c);
 }

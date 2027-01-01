@@ -1022,16 +1022,19 @@ static inline int be_ssd_block_put_iov(
     if (!c || !iovs || n_iovs == 0u) return -1;
     char bpath[592];
     be_ssd_block_path(c, block_hash, bpath, sizeof(bpath));
-    FILE *old = fopen(bpath, "rb");
-    if (old) {
-        uint32_t head[2] = { 0u, 0u };
-        const int same = fread(head, sizeof(head), 1, old) == 1 && head[0] == BE_SSD_BLK_MAGIC && head[1] == BE_SSD_BLK_VERSION;
-        fclose(old);
-        if (same) return 0; /* Content-addressed deduplication: already persisted on SSD! A block of another version is replaced. */
-    }
     size_t payload_bytes = 0u;
     for (size_t i = 0u; i < n_iovs; ++i) payload_bytes += iovs[i].len;
     if (payload_bytes == 0u) return -1;
+    /* Content-addressed deduplication: a complete block of this version is already on the SSD. One that was cut short is replaced. */
+    FILE *old = fopen(bpath, "rb");
+    if (old) {
+        be_ssd_blk_hdr_t oh;
+        const int same = fread(&oh, sizeof(oh), 1, old) == 1 && oh.magic == BE_SSD_BLK_MAGIC && oh.version == BE_SSD_BLK_VERSION &&
+                         oh.payload_bytes == (uint64_t)payload_bytes && fseek(old, 0, SEEK_END) == 0 &&
+                         (uint64_t)ftell(old) >= sizeof(oh) + (uint64_t)payload_bytes;
+        fclose(old);
+        if (same) return 0;
+    }
     be_ssd_sum_state_t sum;
     be_ssd_sum_128_init(&sum, (uint64_t)payload_bytes);
     for (size_t i = 0u; i < n_iovs; ++i) {
