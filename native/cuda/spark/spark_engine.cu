@@ -9347,7 +9347,10 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                                  [](const auto& L) { return L.kind == LAYER_ATTN || L.kind == LAYER_MLA; }) &&
                      !ts.dio.fds.empty();
 #endif
-    const uint64_t identity[] = { 3ULL, config_hash, e->opts.weight_mode, e->opts.kv_mode,
+    // Older Qwen4 snapshots counted 64-token blocks. Reject them even
+    // when a short prompt happens to give both layouts the same size.
+    const uint64_t layout = e->frontier_kind == 1u ? 4ULL : 3ULL;
+    const uint64_t identity[] = { layout, config_hash, e->opts.weight_mode, e->opts.kv_mode,
         e->opts.tp_world_size, e->opts.tp_rank, e->kv_heads_loc, e->info.head_dim,
         e->info.num_layers, e->num_loops, e->frontier_kind };
     uint64_t model = be_ssd_fnv1a_64(identity, sizeof(identity));
@@ -10019,7 +10022,8 @@ static size_t spark_state_tail_bytes(const be_engine* e, uint32_t seq_len) {
         const size_t kvh = rt->Hkv_loc, hd = rt->Hd, gph = hd >> 5u;
         const size_t kv_d = kvh * (e->opts.kv_mode == BE_KV_FP8_DEFAULT ? hd : (e->opts.kv_mode == BE_KV_BF16 ? hd * 2u : gph * 16u));
         const size_t kv_s = (e->opts.kv_mode == BE_KV_BF16) ? 0u : (kvh * gph * sizeof(float));
-        const uint32_t idx_blks = (seq_len + 63u) >> 6u;
+        // The indexer pools complete blocks only. Raw keys cover the remainder.
+        const uint32_t idx_blks = seq_len / rt->idx_block_size;
         for (const auto& L : rt->layers) {
             if (!L.is_qsa) {
                 if (L.d_gdn_conv_st) total += gdn_cb;
@@ -10258,7 +10262,7 @@ static bool spark_copy_state_tail(
             const size_t kvh = rt->Hkv_loc, hd = rt->Hd, gph = hd >> 5u;
             const size_t kv_d = kvh * (e->opts.kv_mode == BE_KV_FP8_DEFAULT ? hd : (e->opts.kv_mode == BE_KV_BF16 ? hd * 2u : gph * 16u));
             const size_t kv_s = (e->opts.kv_mode == BE_KV_BF16) ? 0u : (kvh * gph * sizeof(float));
-            const uint32_t idx_blks = (seq_len + 63u) >> 6u;
+            const uint32_t idx_blks = seq_len / rt->idx_block_size;
             const bool kv_bf16 = (e->opts.kv_mode == BE_KV_BF16);
             for (auto& L : rt->layers) {
                 if (!L.is_qsa) {

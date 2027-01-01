@@ -3702,8 +3702,9 @@ struct Qwen4Runtime {
             idx_hq       = static_cast<uint32_t>(c->get_i64("indexer_num_heads", c->get_i64("index_n_heads", kQwen4IdxQHeads)));
             idx_hd       = static_cast<uint32_t>(c->get_i64("indexer_head_dim",  c->get_i64("index_head_dim", kQwen4IdxHeadDim)));
             idx_block_size = static_cast<uint32_t>(c->get_i64("indexer_block_size", kQwen4IdxBlockSize));
+            if (idx_block_size == 0u) idx_block_size = kQwen4IdxBlockSize;
             const uint32_t idx_budget = static_cast<uint32_t>(c->get_i64("indexer_budget", kQwen4IdxBudget));
-            idx_top_k    = (idx_block_size > 0u) ? (idx_budget / idx_block_size) : kQwen4IdxTopK;
+            idx_top_k    = idx_budget / idx_block_size;
             if (idx_top_k == 0u) idx_top_k = kQwen4IdxTopK;
 
             e->output_mult   = static_cast<float>(c->get_f64("output_multiplier", 1.0));
