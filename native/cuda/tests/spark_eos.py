@@ -61,6 +61,7 @@ static void add_recurrent_state(be_engine_t* e) {
 #undef cudaStreamSynchronize
 #define cudaStreamSynchronize(s) step()
 #define be_engine_reset_state(e) ((e)->df2.loaded = (e)->opts.draft_path != nullptr)
+#define be_engine_reset_slot_state(e, slot) be_engine_reset_state(e)  // The scripted CLI uses one slot.
 #undef df2_commit_taps
 #undef df2_propose
 #define df2_commit_taps(...) ((void)0)
