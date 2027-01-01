@@ -14982,7 +14982,13 @@ kernel void be_m5_nax_bf16_coop(
                 if (max_seq_auto) {
                     max_seq = auto_ctx;
                 } else if (max_batch > 1u && (uint64_t)max_batch * max_seq * per_tok_kv > kv_budget && max_seq > auto_ctx) {
-                    max_seq = auto_ctx;
+                    /* The context was asked for by name: keep it and hold fewer chats at once (the server queues the rest). */
+                    const uint32_t fit = (uint32_t)std::max<uint64_t>(1ULL, kv_budget / ((uint64_t)max_seq * per_tok_kv));
+                    if (fit < max_batch) {
+                        fprintf(stderr, "METAL_KV_BUDGET: --max-context %u for %u chats at once needs %.1f GB of KV cache, the budget is %.1f GB: keeping the context, %u chat%s at once\n",
+                                max_seq, max_batch, (double)max_batch * max_seq * per_tok_kv / 1e9, (double)kv_budget / 1e9, fit, fit == 1u ? "" : "s");
+                        max_batch = fit;
+                    }
                 }
             }
             const bool is_gguf_gemma = (arch == "gemma2" || arch == "gemma3" || arch == "gemma3n");
@@ -15811,7 +15817,13 @@ kernel void be_m5_nax_bf16_coop(
                 if (max_seq_auto) {
                     max_seq = auto_ctx;
                 } else if (max_batch > 1u && (uint64_t)max_batch * max_seq * per_tok_kv > kv_budget && max_seq > auto_ctx) {
-                    max_seq = auto_ctx;
+                    /* The context was asked for by name: keep it and hold fewer chats at once (the server queues the rest). */
+                    const uint32_t fit = (uint32_t)std::max<uint64_t>(1ULL, kv_budget / ((uint64_t)max_seq * per_tok_kv));
+                    if (fit < max_batch) {
+                        fprintf(stderr, "METAL_KV_BUDGET: --max-context %u for %u chats at once needs %.1f GB of KV cache, the budget is %.1f GB: keeping the context, %u chat%s at once\n",
+                                max_seq, max_batch, (double)max_batch * max_seq * per_tok_kv / 1e9, (double)kv_budget / 1e9, fit, fit == 1u ? "" : "s");
+                        max_batch = fit;
+                    }
                 }
             }
             {
