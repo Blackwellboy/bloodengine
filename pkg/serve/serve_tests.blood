@@ -5148,6 +5148,8 @@ test "wave17a-p0-live-http-sse: skip_special_tokens=false live decode, multi-EOS
     st_rec.attach_tokenizer(move ltok3)
     let prefill_calls: u32 = 0u32
     let saw_closer_prefill = false
+    let first_prompt: Vec<i32> = []
+    let closed_len: u32 = 0u32
 
     let rec_resp = dispatch_http_request_with(
         mut st_rec,
@@ -5158,10 +5160,21 @@ test "wave17a-p0-live-http-sse: skip_special_tokens=false live decode, multi-EOS
             .Prefill { prompt_ids, .. } => {
                 prefill_calls += 1u32
                 if prefill_calls == 1u32 {
+                    first_prompt = prompt_ids.view_of().to_vec()
                     .Prefill { res: LivePrefillResult { ok: true, first_token: 91i32, stats: LiveStepTelemetry.zero() } }
                 } else {
-                    if prompt_ids == [92i32] {
+                    // The closing tag comes after the whole conversation so far: the prompt, the first token, the loop.
+                    let n = prompt_ids.len()
+                    let pn = first_prompt.len()
+                    if n > pn + 2u64
+                        && prompt_ids.slice(0u64, pn) == first_prompt
+                        && prompt_ids[pn] == 91i32
+                        && prompt_ids[pn + 1u64] == 6i32
+                        && prompt_ids[n - 2u64] == 6i32
+                        && prompt_ids[n - 1u64] == 92i32
+                    {
                         saw_closer_prefill = true
+                        closed_len = n.to_u32()
                     }
                     // After `</think>` is prefilled into KV cache, engine emits visible `"Done"`!
                     .Prefill { res: LivePrefillResult { ok: true, first_token: 4i32, stats: LiveStepTelemetry.zero() } }
@@ -5186,6 +5199,139 @@ test "wave17a-p0-live-http-sse: skip_special_tokens=false live decode, multi-EOS
     assert rec_resp.status == 200u16
     assert saw_closer_prefill && prefill_calls == 2u32
     assert std.text.from_utf8_lossy(rec_resp.body).contains("\"content\":\"Done\"")
+
+    // No room left for an answer behind the closing tag: the reply ends with "length", and nothing more is read.
+    let .Ok(ltok_full) = parse_tokenizer_json(live_tok_json) else { assert false; return }
+    let st_full = HttpServerState.new(HttpServerConfig { model_id: "Qwen/Qwen3-32B", model_arch: "qwen3", prefix_cache_mode: "off", max_context: closed_len })
+    st_full.attach_live_engine(1705u64)
+    st_full.attach_tokenizer(move ltok_full)
+    let reads_full: u32 = 0u32
+    let full_resp = dispatch_http_request_with(
+        mut st_full,
+        make_test_http_req(.Post, "/v1/chat/completions", "{\"model\":\"Qwen/Qwen3-32B\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":256}", [], true),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { .. } => .Avail { ok: true },
+            .Prefill { .. } => {
+                reads_full += 1u32
+                .Prefill { res: LivePrefillResult { ok: true, first_token: 91i32, stats: LiveStepTelemetry.zero() } }
+            },
+            .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: [6i32, 6i32, 6i32, 6i32], stats: LiveStepTelemetry.zero() } },
+            .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+            _ => .Reset { code: 0i32 },
+        }
+    }
+    assert full_resp.status == 200u16 && reads_full == 1u32
+    assert std.text.from_utf8_lossy(full_resp.body).contains("\"finish_reason\":\"length\"")
+
+    // 4. The same over the concurrent loop that serves streams: the thinking is closed once, and the answer arrives.
+    let .Ok(ltok4) = parse_tokenizer_json(live_tok_json) else { assert false; return }
+    let st_loop = HttpServerState.new(HttpServerConfig { host: "127.0.0.1", port: 0u16, model_id: "Qwen/Qwen3-32B", model_arch: "qwen3", prefix_cache_mode: "off" })
+    st_loop.attach_live_engine(1704u64)
+    st_loop.attach_tokenizer(move ltok4)
+    provide { std.sys.Net.Live } {
+        let srv = ConcurrentBatchServerLoop.bind(st_loop.config)?
+        let cli = std.sys.Net.connect(std.sys.SocketAddr.localhost(srv.bound_port), .None) catch { e => { srv.close(); fail e } }
+        std.sys.Net.set_nonblocking(cli, true) catch { e => { std.sys.Net.close_quiet(move cli); srv.close(); fail e } }
+        let body = "{\"model\":\"Qwen/Qwen3-32B\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":256,\"stream\":true}"
+        let wire = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n${body}"
+        let _ = try std.sys.Net.send(cli, std.bytes.of_str(wire))
+        let rx = std.bytes.Bytes.with_capacity(4096u64)
+        let prompt4: Vec<i32> = []
+        let closers: u32 = 0u32
+        let whole = false
+        let spins: u32 = 0u32
+        while srv.total_completed_requests == 0u64 && spins < 4000u32 {
+            let _ = srv.poll_and_step(mut st_loop, { cmd =>
+                match cmd {
+                    .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 1704u64 },
+                    .Prefill { prompt_ids, .. } => {
+                        if prompt_ids[prompt_ids.len() - 1u64] != 92i32 {
+                            prompt4 = prompt_ids.view_of().to_vec()
+                            .Prefill { res: LivePrefillResult { ok: true, first_token: 91i32, stats: LiveStepTelemetry.zero() } }
+                        } else {
+                            closers += 1u32
+                            let pn = prompt4.len()
+                            whole = prompt_ids.len() > pn + 2u64
+                                && prompt_ids.slice(0u64, pn) == prompt4
+                                && prompt_ids[pn] == 91i32
+                                && prompt_ids[prompt_ids.len() - 2u64] == 6i32
+                            .Prefill { res: LivePrefillResult { ok: true, first_token: 4i32, stats: LiveStepTelemetry.zero() } }
+                        }
+                    },
+                    .Decode { .. } => {
+                        let toks: Vec<i32> = if closers > 0u32 { [99i32] } else { [6i32, 6i32, 6i32, 6i32] }
+                        .Decode { res: LiveDecodeResult { ok: true, tokens: toks, stats: LiveStepTelemetry.zero() } }
+                    },
+                    .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+                    .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+                    .ResetSession { .. } => .Reset { code: 0i32 },
+                    .PhysFootprint => .Footprint { bytes: 0u64 },
+                    .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+                    .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+                }
+            }, |_| .Unavailable)
+            let _ = recv_nb_into_buf(cli, mut rx)
+            spins += 1u32
+        }
+        let _ = recv_nb_into_buf(cli, mut rx)
+        let sse = std.text.from_utf8_lossy(rx.view_of())
+        std.sys.Net.close_quiet(move cli)
+        srv.close()
+        assert closers == 1u32 && whole
+        let shown = sse.contains("\"content\":\"Done\"") || (sse.contains("\"content\":\"Don\"") && sse.contains("\"content\":\"e\""))
+        assert shown && sse.contains("\"finish_reason\":\"stop\"")
+
+        // 5. And over a single connection: the reply's first token is part of what goes back too.
+        let .Ok(ltok5) = parse_tokenizer_json(live_tok_json) else { assert false; return }
+        let st_one = HttpServerState.new(HttpServerConfig { model_id: "Qwen/Qwen3-32B", model_arch: "qwen3", prefix_cache_mode: "off" })
+        st_one.attach_live_engine(1706u64)
+        st_one.attach_tokenizer(move ltok5)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        let port = std.sys.Net.local_port(listener) catch { e => { std.sys.Net.close_quiet(move listener); fail e } }
+        let cone = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { e => { std.sys.Net.close_quiet(move listener); fail e } }
+        std.sys.Net.send(cone, std.bytes.of_str(wire)) catch { e => { std.sys.Net.close_quiet(move cone); std.sys.Net.close_quiet(move listener); fail e } }
+        let peer = std.sys.Net.accept(listener) catch { e => { std.sys.Net.close_quiet(move cone); std.sys.Net.close_quiet(move listener); fail e } }
+        let prompt5: Vec<i32> = []
+        let closers5: u32 = 0u32
+        let whole5 = false
+        serve_single_tcp_connection_with(move peer, mut st_one, true) { cmd =>
+            match cmd {
+                .IsAvailable { .. } => .Avail { ok: true },
+                .Prefill { prompt_ids, .. } => {
+                    if prompt_ids[prompt_ids.len() - 1u64] != 92i32 {
+                        prompt5 = prompt_ids.view_of().to_vec()
+                        .Prefill { res: LivePrefillResult { ok: true, first_token: 91i32, stats: LiveStepTelemetry.zero() } }
+                    } else {
+                        closers5 += 1u32
+                        let pn = prompt5.len()
+                        whole5 = prompt_ids.len() > pn + 2u64
+                            && prompt_ids.slice(0u64, pn) == prompt5
+                            && prompt_ids[pn] == 91i32
+                            && prompt_ids[pn + 1u64] == 6i32
+                            && prompt_ids[prompt_ids.len() - 2u64] == 6i32
+                        .Prefill { res: LivePrefillResult { ok: true, first_token: 4i32, stats: LiveStepTelemetry.zero() } }
+                    }
+                },
+                .Decode { .. } => {
+                    let toks: Vec<i32> = if closers5 > 0u32 { [99i32] } else { [6i32, 6i32, 6i32, 6i32] }
+                    .Decode { res: LiveDecodeResult { ok: true, tokens: toks, stats: LiveStepTelemetry.zero() } }
+                },
+                .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+                .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+                .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+                .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+                .ResetSession { .. } => .Reset { code: 0i32 },
+                .PhysFootprint => .Footprint { bytes: 0u64 },
+            }
+        } catch { e => { std.sys.Net.close_quiet(move cone); std.sys.Net.close_quiet(move listener); fail e } }
+        let r5 = recv_all_loopback(cone) catch { e => { std.sys.Net.close_quiet(move cone); std.sys.Net.close_quiet(move listener); fail e } }
+        std.sys.Net.close_quiet(move cone)
+        std.sys.Net.close_quiet(move listener)
+        let sse5 = std.text.from_utf8_lossy(r5)
+        assert closers5 == 1u32 && whole5
+        assert sse5.contains("\"finish_reason\":\"stop\"")
+    }
 }
 
 // ============================================================================

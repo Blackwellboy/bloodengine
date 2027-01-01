@@ -4888,6 +4888,22 @@ priv fn clone_emitted_logprob_vec(lps: [LiveEmittedTokenLogprob]) -> Vec<LiveEmi
     out
 }
 
+/// Prompt for going on after a thinking loop was closed: `.Prefill` takes a whole prompt, so the closing tag
+/// alone would drop the question and the thinking. The engine keeps what it has already read of it.
+priv fn think_recovery_prompt(history_ids: [i32], closer_ids: [i32]) -> Vec<i32> {
+    let out: Vec<i32> = Vec.with_capacity(history_ids.len() + closer_ids.len())
+    for h in history_ids { out.push(h) }
+    for c in closer_ids { out.push(c) }
+    out
+}
+
+/// Reply limit once the thinking was closed: the tag takes room in the context too. Equal to `emitted` when nothing
+/// more fits, so the reply ends with "length".
+priv fn reply_limit_after_closer(limit: u32, emitted: u32, max_context: u32, read_tokens: u32) -> u32 {
+    let room: u32 = if max_context > read_tokens { max_context - read_tokens } else { 0u32 }
+    if limit - emitted < room { limit } else { emitted + room }
+}
+
 priv fn append_turn_event_aligned(
     raw_ev: TurnStreamEvent,
     reason_lps: [LiveEmittedTokenLogprob],
@@ -5992,16 +6008,22 @@ priv fn execute_live_turn_seeded_with(
                     if has_tok {
                         let closer_ids = state.tokenizers[0].encode(closer)
                         if !closer_ids.is_empty() {
-                            let pf_rec = match on_engine(.Prefill {
-                                engine_handle: state.engine_handle,
-                                session_id: session_id,
-                                prompt_ids: closer_ids.view_of().to_vec(),
-                            }) {
-                                .Prefill { res } => res,
-                                _ => LivePrefillResult { ok: false, first_token: -1i32, stats: LiveStepTelemetry.zero() },
+                            let rec_ids = think_recovery_prompt(full_history_ids, closer_ids)
+                            eff_max_tokens = reply_limit_after_closer(eff_max_tokens, emitted_tokens, eff_ctx, rec_ids.len().to_u32())
+                            let pf_rec = if emitted_tokens >= eff_max_tokens {
+                                LivePrefillResult { ok: false, first_token: -1i32, stats: LiveStepTelemetry.zero() }
+                            } else {
+                                match on_engine(.Prefill {
+                                    engine_handle: state.engine_handle,
+                                    session_id: session_id,
+                                    prompt_ids: rec_ids.view_of().to_vec(),
+                                }) {
+                                    .Prefill { res } => res,
+                                    _ => LivePrefillResult { ok: false, first_token: -1i32, stats: LiveStepTelemetry.zero() },
+                                }
                             }
                             if pf_rec.ok {
-                                for cid_tok in closer_ids { kv_tokens.push(cid_tok) }
+                                kv_tokens = rec_ids.view_of().to_vec()
                             }
                             if pf_rec.ok && pf_rec.first_token >= 0i32 {
                                 if !parsed.ignore_eos && resolved_stops.eos_token_ids.contains(pf_rec.first_token) {
@@ -6029,7 +6051,7 @@ priv fn execute_live_turn_seeded_with(
                                     }
                                 }
                             } else {
-                                last_tok = closer_ids[closer_ids.len() - 1u64]
+                                eff_max_tokens = emitted_tokens
                             }
                         }
                     }
@@ -6316,16 +6338,22 @@ priv fn execute_live_turn_seeded_with(
                     if has_tok {
                         let closer_ids = state.tokenizers[0].encode(closer)
                         if !closer_ids.is_empty() {
-                            let pf_rec = match on_engine(.Prefill {
-                                engine_handle: state.engine_handle,
-                                session_id: session_id,
-                                prompt_ids: closer_ids.view_of().to_vec(),
-                            }) {
-                                .Prefill { res } => res,
-                                _ => LivePrefillResult { ok: false, first_token: -1i32, stats: LiveStepTelemetry.zero() },
+                            let rec_ids = think_recovery_prompt(full_history_ids, closer_ids)
+                            eff_max_tokens = reply_limit_after_closer(eff_max_tokens, emitted_tokens, eff_ctx, rec_ids.len().to_u32())
+                            let pf_rec = if emitted_tokens >= eff_max_tokens {
+                                LivePrefillResult { ok: false, first_token: -1i32, stats: LiveStepTelemetry.zero() }
+                            } else {
+                                match on_engine(.Prefill {
+                                    engine_handle: state.engine_handle,
+                                    session_id: session_id,
+                                    prompt_ids: rec_ids.view_of().to_vec(),
+                                }) {
+                                    .Prefill { res } => res,
+                                    _ => LivePrefillResult { ok: false, first_token: -1i32, stats: LiveStepTelemetry.zero() },
+                                }
                             }
                             if pf_rec.ok {
-                                for cid_tok in closer_ids { kv_tokens.push(cid_tok) }
+                                kv_tokens = rec_ids.view_of().to_vec()
                             }
                             if pf_rec.ok && pf_rec.first_token >= 0i32 {
                                 if !parsed.ignore_eos && resolved_stops.eos_token_ids.contains(pf_rec.first_token) {
@@ -6353,7 +6381,7 @@ priv fn execute_live_turn_seeded_with(
                                     }
                                 }
                             } else {
-                                last_tok = closer_ids[closer_ids.len() - 1u64]
+                                eff_max_tokens = emitted_tokens
                             }
                         }
                     }
@@ -10036,6 +10064,7 @@ priv fn try_stream_live_tcp_request(
         state.last_phys_footprint_bytes = pf.stats.phys_footprint_bytes
     }
 
+    let full_history_ids: Vec<i32> = prompt_ids.view_of().to_vec()
     let ct_hdr = if is_ollama { "application/x-ndjson" } else { "text/event-stream" }
     let disconnected = !try_send_bytes(peer, build_streaming_http_headers(ct_hdr, req_id_hdr, cors_origin))
 
@@ -10155,6 +10184,7 @@ priv fn try_stream_live_tcp_request(
             stopped_early = true
         } else {
             emitted_tokens += 1u32
+            full_history_ids.push(last_tok)
             let piece = if has_tok {
                 let flush_lp = parsed.logprobs || parsed.top_logprobs > 0u32 || parsed.completion_logprobs > 0u32
                 decode_live_stream_piece_aligned(mut sdec_opt[0], state.tokenizers[0], last_tok, flush_lp)
@@ -10188,16 +10218,22 @@ priv fn try_stream_live_tcp_request(
                     if has_tok {
                         let closer_ids = state.tokenizers[0].encode(closer)
                         if !closer_ids.is_empty() {
-                            let pf_rec = match on_engine(.Prefill {
-                                engine_handle: state.engine_handle,
-                                session_id: session_id,
-                                prompt_ids: closer_ids.view_of().to_vec(),
-                            }) {
-                                .Prefill { res } => res,
-                                _ => LivePrefillResult { ok: false, first_token: -1i32, stats: LiveStepTelemetry.zero() },
+                            let rec_ids = think_recovery_prompt(full_history_ids, closer_ids)
+                            eff_max_tokens = reply_limit_after_closer(eff_max_tokens, emitted_tokens, eff_ctx, rec_ids.len().to_u32())
+                            let pf_rec = if emitted_tokens >= eff_max_tokens {
+                                LivePrefillResult { ok: false, first_token: -1i32, stats: LiveStepTelemetry.zero() }
+                            } else {
+                                match on_engine(.Prefill {
+                                    engine_handle: state.engine_handle,
+                                    session_id: session_id,
+                                    prompt_ids: rec_ids.view_of().to_vec(),
+                                }) {
+                                    .Prefill { res } => res,
+                                    _ => LivePrefillResult { ok: false, first_token: -1i32, stats: LiveStepTelemetry.zero() },
+                                }
                             }
                             if pf_rec.ok {
-                                for cid_tok in closer_ids { kv_tokens.push(cid_tok) }
+                                kv_tokens = rec_ids.view_of().to_vec()
                             }
                             if pf_rec.ok && pf_rec.first_token >= 0i32 {
                                 if !parsed.ignore_eos && resolved_stops.eos_token_ids.contains(pf_rec.first_token) {
@@ -10206,6 +10242,7 @@ priv fn try_stream_live_tcp_request(
                                 } else if emitted_tokens < eff_max_tokens {
                                     let _ = rep_det.observe_token(pf_rec.first_token, current_repetition_context(pipe))
                                     last_tok = pf_rec.first_token
+                                    full_history_ids.push(last_tok)
                                     emitted_tokens += 1u32
                                     let p_rec = decode_live_stream_piece(mut sdec_opt[0], state.tokenizers[0], last_tok)
                                     if !p_rec.is_empty() {
@@ -10221,7 +10258,7 @@ priv fn try_stream_live_tcp_request(
                                     }
                                 }
                             } else {
-                                last_tok = closer_ids[closer_ids.len() - 1u64]
+                                eff_max_tokens = emitted_tokens
                             }
                         }
                     }
@@ -10536,6 +10573,7 @@ priv fn try_stream_live_tcp_request(
                 break
             }
             last_tok = tok_id
+            full_history_ids.push(last_tok)
             emitted_tokens += 1u32
             let piece = if has_tok {
                 let flush_lp = parsed.logprobs || parsed.top_logprobs > 0u32 || parsed.completion_logprobs > 0u32
@@ -10570,16 +10608,22 @@ priv fn try_stream_live_tcp_request(
                     if has_tok {
                         let closer_ids = state.tokenizers[0].encode(closer)
                         if !closer_ids.is_empty() {
-                            let pf_rec = match on_engine(.Prefill {
-                                engine_handle: state.engine_handle,
-                                session_id: session_id,
-                                prompt_ids: closer_ids.view_of().to_vec(),
-                            }) {
-                                .Prefill { res } => res,
-                                _ => LivePrefillResult { ok: false, first_token: -1i32, stats: LiveStepTelemetry.zero() },
+                            let rec_ids = think_recovery_prompt(full_history_ids, closer_ids)
+                            eff_max_tokens = reply_limit_after_closer(eff_max_tokens, emitted_tokens, eff_ctx, rec_ids.len().to_u32())
+                            let pf_rec = if emitted_tokens >= eff_max_tokens {
+                                LivePrefillResult { ok: false, first_token: -1i32, stats: LiveStepTelemetry.zero() }
+                            } else {
+                                match on_engine(.Prefill {
+                                    engine_handle: state.engine_handle,
+                                    session_id: session_id,
+                                    prompt_ids: rec_ids.view_of().to_vec(),
+                                }) {
+                                    .Prefill { res } => res,
+                                    _ => LivePrefillResult { ok: false, first_token: -1i32, stats: LiveStepTelemetry.zero() },
+                                }
                             }
                             if pf_rec.ok {
-                                for cid_tok in closer_ids { kv_tokens.push(cid_tok) }
+                                kv_tokens = rec_ids.view_of().to_vec()
                             }
                             if pf_rec.ok && pf_rec.first_token >= 0i32 {
                                 if !parsed.ignore_eos && resolved_stops.eos_token_ids.contains(pf_rec.first_token) {
@@ -10588,6 +10632,7 @@ priv fn try_stream_live_tcp_request(
                                 } else if emitted_tokens < eff_max_tokens {
                                     let _ = rep_det.observe_token(pf_rec.first_token, current_repetition_context(pipe))
                                     last_tok = pf_rec.first_token
+                                    full_history_ids.push(last_tok)
                                     emitted_tokens += 1u32
                                     let p_rec = decode_live_stream_piece(mut sdec_opt[0], state.tokenizers[0], last_tok)
                                     if !p_rec.is_empty() {
@@ -10603,7 +10648,7 @@ priv fn try_stream_live_tcp_request(
                                     }
                                 }
                             } else {
-                                last_tok = closer_ids[closer_ids.len() - 1u64]
+                                eff_max_tokens = emitted_tokens
                             }
                         }
                     }
@@ -11348,6 +11393,7 @@ priv struct BatchStreamRuntime {
     syntax: ReasoningSyntax,
     pipe: StreamingTurnPipeline,
     rep_det: RepetitionLoopDetector,
+    think_closer_due: bool,
     sdec_opt: Vec<TokenizerStreamDecoder>,
     fsm_opt: Vec<CompiledJsonSchemaFsm>,
     vis_text: str,
@@ -11930,7 +11976,62 @@ priv fn feed_batch_slot_token(
         }
         append_stream_event_to_tx(mut rt, mut state.framer, ev, r_lps, v_lps, mut tx)
     }
+    if rep_r.action == .EmitThinkRecoveryCloser && has_tok && !rt.stopped_early {
+        rt.think_closer_due = true
+    }
     true
+}
+
+/// The thinking went round in circles: close it, and let the engine go on from the conversation so far plus the tag.
+/// Returns true if the engine wrote a token.
+priv fn close_batch_slot_thinking(
+    mut srv: ConcurrentBatchServerLoop,
+    idx: u64,
+    mut state: HttpServerState,
+    on_engine: LiveEngineCmd -> LiveEngineReply,
+) -> bool {
+    srv.peers[idx].stream_opt[0].think_closer_due = false
+    let closer = reasoning_delimiters(srv.peers[idx].stream_opt[0].syntax).1
+    let closer_ids = state.tokenizers[0].encode(closer)
+    if closer.is_empty() || closer_ids.is_empty() {
+        return false
+    }
+    let pre_tail = srv.peers[idx].stream_opt[0].sdec_opt[0].flush(state.tokenizers[0])
+    let pieces: Vec<str> = [pre_tail, closer]
+    for piece in pieces {
+        if piece.is_empty() { continue }
+        let st_before = srv.peers[idx].stream_opt[0].pipe.reasoning.state
+        let ev = sanitize_post_parse_turn_event(srv.peers[idx].stream_opt[0].pipe.feed(piece))
+        let (r_lps, v_lps) = align_pending_logprobs_for_event(mut srv.peers[idx].stream_opt[0].pending_lps, ev, st_before, srv.peers[idx].stream_opt[0].pipe)
+        append_stream_event_to_tx(mut srv.peers[idx].stream_opt[0], mut state.framer, ev, r_lps, v_lps, mut srv.peers[idx].tx_buf)
+    }
+    let rec_ids = think_recovery_prompt(srv.peers[idx].stream_opt[0].full_history_ids, closer_ids)
+    let emitted = srv.peers[idx].stream_opt[0].emitted_tokens
+    let limit = reply_limit_after_closer(
+        srv.peers[idx].stream_opt[0].eff_max_tokens,
+        emitted,
+        effective_max_context(state, srv.peers[idx].stream_opt[0].parsed),
+        rec_ids.len().to_u32(),
+    )
+    srv.peers[idx].stream_opt[0].eff_max_tokens = limit
+    if emitted >= limit {
+        return false
+    }
+    let pf_rec = match on_engine(.Prefill {
+        engine_handle: state.engine_handle,
+        session_id: srv.peers[idx].stream_opt[0].session_id,
+        prompt_ids: rec_ids.view_of().to_vec(),
+    }) {
+        .Prefill { res } => res,
+        _ => LivePrefillResult { ok: false, first_token: -1i32, stats: LiveStepTelemetry.zero() },
+    }
+    if !pf_rec.ok || pf_rec.first_token < 0i32 {
+        srv.peers[idx].stream_opt[0].eff_max_tokens = emitted
+        return false
+    }
+    srv.peers[idx].stream_opt[0].kv_tokens = rec_ids
+    srv.peers[idx].stream_opt[0].decode_us = srv.peers[idx].stream_opt[0].decode_us + pf_rec.stats.ttft_or_step_us
+    feed_batch_slot_token(mut state, mut srv.peers[idx].stream_opt[0], pf_rec.first_token, .None, mut srv.peers[idx].tx_buf)
 }
 
 priv fn finalize_batch_stream_slot(
@@ -12556,6 +12657,7 @@ priv fn try_admit_streaming_request_into_batch(
         syntax: syntax,
         pipe: pipe,
         rep_det: RepetitionLoopDetector.new(),
+        think_closer_due: false,
         sdec_opt: sdec_opt,
         fsm_opt: fsm_opt,
         vis_text: "",
@@ -13169,7 +13271,22 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
         let all_slot_params: Vec<LiveBatchSlotSampleParams> = []
         let any_non_greedy = false
 
+        let closed_now: Vec<u64> = []
         for didx in decode_peers {
+            if didx < srv.peers.len() && !srv.peers[didx].stream_opt.is_empty() && srv.peers[didx].stream_opt[0].think_closer_due {
+                let _ = close_batch_slot_thinking(mut srv, didx, mut state, on_engine)
+                srv.peers[didx].stream_opt[0].step_idx += 1u64
+                closed_now.push(didx)
+                if srv.peers[didx].stream_opt[0].stopped_early
+                    || srv.peers[didx].stream_opt[0].emitted_tokens >= srv.peers[didx].stream_opt[0].eff_max_tokens
+                {
+                    finalize_batch_stream_slot(mut srv, didx, mut state, on_engine)
+                }
+            }
+        }
+
+        for didx in decode_peers {
+            if closed_now.contains(didx) { continue }
             if didx < srv.peers.len() && !srv.peers[didx].stream_opt.is_empty() {
                 let rt = srv.peers[didx].stream_opt[0]
                 if rt.use_live_engine && rt.has_first_tok && !rt.stopped_early && rt.emitted_tokens < rt.eff_max_tokens && !rt.wants_logprobs {
@@ -13239,7 +13356,7 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
 
         let b_cursor: u64 = 0u64
         for didx in decode_peers {
-            if didx >= srv.peers.len() || srv.peers[didx].stream_opt.is_empty() {
+            if closed_now.contains(didx) || didx >= srv.peers.len() || srv.peers[didx].stream_opt.is_empty() {
                 continue
             }
             let rt_live = srv.peers[didx].stream_opt[0].use_live_engine
@@ -13397,6 +13514,7 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
                         emitted_this_tick += 1u32
                     }
                     if srv.peers[didx].stream_opt[0].stopped_early
+                        || srv.peers[didx].stream_opt[0].think_closer_due
                         || srv.peers[didx].stream_opt[0].emitted_tokens >= srv.peers[didx].stream_opt[0].eff_max_tokens
                     {
                         break
