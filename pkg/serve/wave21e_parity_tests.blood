@@ -1,0 +1,1131 @@
+namespace bloodengine.serve
+
+// ============================================================================
+// Wave 21E — Multi-Repo API, Tokenizer, Streaming, Serving Parity & Live-Serve Bug Tests
+// ============================================================================
+
+priv fn w21e_push_gguf_str(mut b: std.bytes.Bytes, s: str) {
+    let raw = std.bytes.of_str(s)
+    b.push_u64_le(raw.len())
+    b.push_bytes(raw)
+}
+
+priv fn w21e_build_deepseek_v2_lite_chat_gguf() -> Vec<u8> {
+    // Synthetic GGUF v3 mirroring DeepSeek-V2-Lite-Chat.Q4_K_M.gguf:
+    // - general.architecture = "deepseek2"
+    // - tokenizer.ggml.add_bos_token = true, bos_token_id = 0 ("<｜begin▁of▁sentence｜>")
+    // - tokenizer.ggml.eos_token_id = 1 ("<｜end▁of▁sentence｜>")
+    // - tokenizer.chat_template = non-thinking User:/Assistant: template
+    let toks: Vec<str> = [
+        "<｜begin▁of▁sentence｜>",
+        "<｜end▁of▁sentence｜>",
+        "h",
+        "e",
+        "l",
+        "o",
+        "he",
+        "ll",
+        "hell",
+        "hello",
+        "User:",
+        "Assistant:",
+        "Ġ",
+        "Ċ",
+        "w",
+        "r",
+        "d",
+        "Ġworld",
+    ]
+    let tok_types: Vec<i32> = [
+        3i32, 3i32, 1i32, 1i32, 1i32, 1i32, 1i32, 1i32, 1i32, 1i32,
+        1i32, 1i32, 1i32, 1i32, 1i32, 1i32, 1i32, 1i32,
+    ]
+    let merges: Vec<str> = ["h e", "l l", "he ll", "hell o"]
+    let tpl = "{% for message in messages %}{% if message['role'] == 'user' %}User: {{ message['content'] }}\n\nAssistant:{% endif %}{% endfor %}"
+
+    let b = std.bytes.Bytes.with_capacity(2048u64)
+    b.push_str("GGUF")
+    b.push_u32_le(3u32)
+    b.push_u64_le(0u64) // tensor_count
+    b.push_u64_le(9u64) // kv_count
+
+    // 1. general.architecture = "deepseek2"
+    w21e_push_gguf_str(mut b, "general.architecture")
+    b.push_u32_le(8u32)
+    w21e_push_gguf_str(mut b, "deepseek2")
+
+    // 2. tokenizer.ggml.model = "gpt2"
+    w21e_push_gguf_str(mut b, "tokenizer.ggml.model")
+    b.push_u32_le(8u32)
+    w21e_push_gguf_str(mut b, "gpt2")
+
+    // 3. tokenizer.ggml.tokens
+    w21e_push_gguf_str(mut b, "tokenizer.ggml.tokens")
+    b.push_u32_le(9u32)
+    b.push_u32_le(8u32)
+    b.push_u64_le(toks.len())
+    for t in toks { w21e_push_gguf_str(mut b, t) }
+
+    // 4. tokenizer.ggml.token_type
+    w21e_push_gguf_str(mut b, "tokenizer.ggml.token_type")
+    b.push_u32_le(9u32)
+    b.push_u32_le(5u32)
+    b.push_u64_le(tok_types.len())
+    for tt in tok_types { b.push_u32_le(tt.to_u32()) }
+
+    // 5. tokenizer.ggml.merges
+    w21e_push_gguf_str(mut b, "tokenizer.ggml.merges")
+    b.push_u32_le(9u32)
+    b.push_u32_le(8u32)
+    b.push_u64_le(merges.len())
+    for mg in merges { w21e_push_gguf_str(mut b, mg) }
+
+    // 6. tokenizer.ggml.bos_token_id = 0
+    w21e_push_gguf_str(mut b, "tokenizer.ggml.bos_token_id")
+    b.push_u32_le(4u32)
+    b.push_u32_le(0u32)
+
+    // 7. tokenizer.ggml.eos_token_id = 1
+    w21e_push_gguf_str(mut b, "tokenizer.ggml.eos_token_id")
+    b.push_u32_le(4u32)
+    b.push_u32_le(1u32)
+
+    // 8. tokenizer.ggml.add_bos_token = true (BOOL = 7)
+    w21e_push_gguf_str(mut b, "tokenizer.ggml.add_bos_token")
+    b.push_u32_le(7u32)
+    b.push_bytes([1u8])
+
+    // 9. tokenizer.chat_template = non-thinking User:/Assistant: template (STRING = 8)
+    w21e_push_gguf_str(mut b, "tokenizer.chat_template")
+    b.push_u32_le(8u32)
+    w21e_push_gguf_str(mut b, tpl)
+
+    b.into_vec()
+}
+
+priv fn w21e_recv_nb(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    let tmp = std.bytes.Bytes.with_capacity(4096u64)
+    let got = false
+    let r = try std.sys.Net.recv_upto(fd, mut tmp, 4096u64)
+    if r is .Ok(n) {
+        if n > 0u64 {
+            rx.push_bytes(tmp.view_of())
+            got = true
+        }
+    }
+    got
+}
+
+test "wave21e-live-bug3: concurrent BatchScheduler prefix-cache auto skips LoadPrefixSsd while another slot is active" {
+    let tok_json: [u8] = "{\"model\":{\"type\":\"BPE\",\"unk_token\":\"<unk>\",\"ignore_merges\":false,\"vocab\":{\"<unk>\":0,\"hi\":1,\"A\":2,\"B\":3,\"C\":4,\"D\":5},\"merges\":[]},\"added_tokens\":[{\"id\":99,\"content\":\"<|im_end|>\",\"special\":true}],\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false},\"decoder\":{\"type\":\"ByteLevel\"}}"
+    let .Ok(tok) = parse_tokenizer_json(tok_json) else { assert false; return }
+
+    let st = HttpServerState.new(HttpServerConfig {
+        host: "127.0.0.1",
+        port: 0u16,
+        model_id: "w21e-bug3-pfx",
+        model_arch: "qwen3",
+        prefix_cache_mode: "auto",
+        max_batch_slots: 16u32,
+    })
+    st.attach_tokenizer(move tok)
+    st.attach_live_engine(2103u64)
+
+    let load_prefix_calls: u32 = 0u32
+
+    provide { std.sys.Net.Live } {
+        let srv = ConcurrentBatchServerLoop.bind(st.config)?
+        let port = srv.bound_port
+
+        let client_fds = Vec.new_linear<std.os.Fd>()
+        let client_rx: Vec<std.bytes.Bytes> = []
+
+        // Client 0 connects while engine is completely idle (`active_batch_slots == 0`):
+        // prefix-cache auto MAY probe `LoadPrefixSsd` safely.
+        let c0 = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch {
+            e => {
+                client_fds.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+                srv.close()
+                fail e
+            }
+        }
+        let _ = try std.sys.Net.set_nonblocking(c0, true)
+        let body0 = "{\"model\":\"w21e-bug3-pfx\",\"prompt\":\"hi\",\"enable_thinking\":false,\"stream\":true,\"max_tokens\":8}"
+        let wire0 = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${body0.len()}\r\n\r\n${body0}"
+        let _ = try std.sys.Net.send(c0, std.bytes.of_str(wire0))
+        std.Vec.push_linear(mut client_fds, move c0)
+        client_rx.push(std.bytes.Bytes.with_capacity(4096u64))
+
+        let spins: u32 = 0u32
+        while srv.active_batch_slots() != 1u32 && spins < 300u32 {
+            let _ = srv.poll_and_step(mut st, |cmd| match cmd {
+                .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2103u64 },
+                .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 2i32, stats: LiveStepTelemetry.zero() } },
+                .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: [3i32], stats: LiveStepTelemetry.zero() } },
+                .DecodeBatch { last_tokens, .. } => {
+                    let outs: Vec<i32> = []
+                    for _ in last_tokens { outs.push(3i32) }
+                    .DecodeBatch { res: LiveDecodeBatchResult { supported: true, ok: true, tokens: outs, stats: LiveStepTelemetry.zero() } }
+                },
+                .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+                .LoadPrefixSsd { .. } => {
+                    load_prefix_calls += 1u32
+                    .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } }
+                },
+                .ResetSession { .. } => .Reset { code: 0i32 },
+                .PhysFootprint => .Footprint { bytes: 0u64 },
+                .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+            }, |_| .Unavailable)
+            let _ = w21e_recv_nb(client_fds.view_linear()[0], mut client_rx[0])
+            spins += 1u32
+        }
+        assert srv.active_batch_slots() == 1u32
+        let loads_after_c0 = load_prefix_calls
+        assert loads_after_c0 >= 1u32
+
+        // Client 1 connects concurrently while Client 0 is STILL active in `BatchScheduler`!
+        // `LoadPrefixSsd` MUST NOT be called (never clobber slot 0's live KV cache!).
+        let c1 = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch {
+            e => {
+                client_fds.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+                srv.close()
+                fail e
+            }
+        }
+        let _ = try std.sys.Net.set_nonblocking(c1, true)
+        let body1 = "{\"model\":\"w21e-bug3-pfx\",\"prompt\":\"hi\",\"enable_thinking\":false,\"stream\":true,\"max_tokens\":4}"
+        let wire1 = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${body1.len()}\r\n\r\n${body1}"
+        let _ = try std.sys.Net.send(c1, std.bytes.of_str(wire1))
+        std.Vec.push_linear(mut client_fds, move c1)
+        client_rx.push(std.bytes.Bytes.with_capacity(4096u64))
+
+        let saw_two_concurrent = false
+        spins = 0u32
+        while (srv.active_batch_slots() > 0u32 || !saw_two_concurrent) && spins < 600u32 {
+            let _ = srv.poll_and_step(mut st, |cmd| match cmd {
+                .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2103u64 },
+                .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 2i32, stats: LiveStepTelemetry.zero() } },
+                .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: [3i32], stats: LiveStepTelemetry.zero() } },
+                .DecodeBatch { last_tokens, .. } => {
+                    let outs: Vec<i32> = []
+                    for _ in last_tokens { outs.push(3i32) }
+                    .DecodeBatch { res: LiveDecodeBatchResult { supported: true, ok: true, tokens: outs, stats: LiveStepTelemetry.zero() } }
+                },
+                .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+                .LoadPrefixSsd { .. } => {
+                    load_prefix_calls += 1u32
+                    .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } }
+                },
+                .ResetSession { .. } => .Reset { code: 0i32 },
+                .PhysFootprint => .Footprint { bytes: 0u64 },
+                .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+            }, |_| .Unavailable)
+            if srv.active_batch_slots() >= 2u32 {
+                saw_two_concurrent = true
+            }
+            let ci: u64 = 0u64
+            while ci < client_fds.len() {
+                let _ = w21e_recv_nb(client_fds.view_linear()[ci], mut client_rx[ci])
+                ci += 1u64
+            }
+            spins += 1u32
+        }
+
+        // Critical BUG #3 assertion: Client 1 admitted concurrently with slot 0 triggered ZERO `LoadPrefixSsd` calls!
+        assert saw_two_concurrent
+        assert load_prefix_calls == loads_after_c0
+        assert srv.active_batch_slots() == 0u32
+
+        client_fds.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+        srv.close()
+    }
+}
+
+test "wave21e-live-bug4: chunked >2048-token SSE prefill passes cumulative prefix [0..end_pos] on chunk 1+" {
+    // Simple deterministic single-char vocab so a 2600-char prompt produces >2600 tokens (>2048 prefill chunk).
+    let tok_json: [u8] = "{\"model\":{\"type\":\"BPE\",\"unk_token\":\"<unk>\",\"ignore_merges\":false,\"vocab\":{\"<unk>\":0,\"a\":2,\"b\":3,\"c\":4,\"x\":5},\"merges\":[]},\"added_tokens\":[{\"id\":99,\"content\":\"<|im_end|>\",\"special\":true}],\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false},\"decoder\":{\"type\":\"ByteLevel\"}}"
+    let .Ok(tok) = parse_tokenizer_json(tok_json) else { assert false; return }
+
+    let st = HttpServerState.new(HttpServerConfig {
+        host: "127.0.0.1",
+        port: 0u16,
+        model_id: "w21e-bug4-chunked",
+        model_arch: "qwen3",
+        max_context: 8192u32,
+        prefix_cache_mode: "off",
+        max_batch_slots: 16u32,
+    })
+    st.attach_tokenizer(move tok)
+    st.attach_live_engine(2104u64)
+
+    // Distinct marker `a` at the very start of user content, followed by 2600 `x` tokens, ending with `b`.
+    let long_prompt = "a"
+    let ri: u32 = 0u32
+    while ri < 2600u32 {
+        long_prompt.push("x")
+        ri += 1u32
+    }
+    long_prompt.push("b")
+
+    let prefill_lens: Vec<u64> = []
+    let prefill_firsts: Vec<i32> = []
+    let prefill_lasts: Vec<i32> = []
+
+    provide { std.sys.Net.Live } {
+        let srv = ConcurrentBatchServerLoop.bind(st.config)?
+        let port = srv.bound_port
+
+        let c0 = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch {
+            e => { srv.close(); fail e }
+        }
+        let _ = try std.sys.Net.set_nonblocking(c0, true)
+        let body = "{\"model\":\"w21e-bug4-chunked\",\"prompt\":\"${long_prompt}\",\"enable_thinking\":false,\"stream\":true,\"max_tokens\":2}"
+        let wire = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n${body}"
+        let _ = try std.sys.Net.send(c0, std.bytes.of_str(wire))
+        let rx = std.bytes.Bytes.with_capacity(8192u64)
+
+        let spins: u32 = 0u32
+        while spins < 800u32 {
+            let _ = srv.poll_and_step(mut st, |cmd| match cmd {
+                .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2104u64 },
+                .Prefill { prompt_ids, .. } => {
+                    prefill_lens.push(prompt_ids.len())
+                    prefill_firsts.push(if prompt_ids.is_empty() { -1i32 } else { prompt_ids[0] })
+                    prefill_lasts.push(if prompt_ids.is_empty() { -1i32 } else { prompt_ids[prompt_ids.len() - 1u64] })
+                    .Prefill { res: LivePrefillResult { ok: true, first_token: 4i32, stats: LiveStepTelemetry.zero() } }
+                },
+                .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: [99i32], stats: LiveStepTelemetry.zero() } },
+                .DecodeBatch { last_tokens, .. } => {
+                    let outs: Vec<i32> = []
+                    for _ in last_tokens { outs.push(99i32) }
+                    .DecodeBatch { res: LiveDecodeBatchResult { supported: true, ok: true, tokens: outs, stats: LiveStepTelemetry.zero() } }
+                },
+                .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+                .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+                .ResetSession { .. } => .Reset { code: 0i32 },
+                .PhysFootprint => .Footprint { bytes: 0u64 },
+                .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+            }, |_| .Unavailable)
+            let _ = w21e_recv_nb(c0, mut rx)
+            let txt = std.text.from_utf8_lossy(rx.view_of())
+            if txt.contains("data: [DONE]") && srv.active_batch_slots() == 0u32 {
+                break
+            }
+            spins += 1u32
+        }
+
+        // Critical BUG #4 assertions:
+        // - Must split into >= 2 chunks (`chunk 0 == 2048`, `chunk 1 == full prompt > 2600`).
+        // - Chunk 1 MUST start with the exact same `prompt_ids[0]` as Chunk 0 (cumulative `[0..end_pos]`),
+        //   NOT a tail slice `[2048..end_pos]`!
+        assert prefill_lens.len() >= 2u64
+        assert prefill_lens[0] == 2048u64
+        assert prefill_lens[1] > 2600u64
+        assert prefill_firsts[1] == prefill_firsts[0]
+        assert prefill_firsts[0] != 5i32 // start of prompt is NOT the middle `x` fill!
+
+        let wire_out = std.text.from_utf8_lossy(rx.view_of())
+        assert wire_out.contains("HTTP/1.1 200 OK")
+        assert wire_out.contains("\"content\":\"c\"")
+        assert wire_out.contains("data: [DONE]")
+
+        std.sys.Net.close_quiet(move c0)
+        srv.close()
+    }
+}
+
+test "wave21e-live-bug5: DeepSeek-V2-Lite-Chat non-R1 detection, GGUF chat_template + add_bos_token=true & /tokenize BOS" {
+    // 1. Model classification: DeepSeek-V2 / V2-Lite-Chat / V3 are NOT R1 reasoning models!
+    assert is_explicitly_non_reasoning_model("deepseek2", "DeepSeek-V2-Lite-Chat.Q4_K_M.gguf")
+    assert is_explicitly_non_reasoning_model("deepseek", "deepseek-ai/DeepSeek-V3-0324")
+    assert !is_explicitly_non_reasoning_model("deepseek2", "DeepSeek-R1-Distill-Qwen-7B")
+    assert !is_explicitly_non_reasoning_model("deepseek_v41", "deepseek-ai/DeepSeek-V4.1-1214")
+    assert auto_detect_reasoning_syntax_opt("deepseek2", "DeepSeek-V2-Lite-Chat.Q4_K_M.gguf") == .None
+    assert auto_detect_reasoning_syntax_opt("deepseek_v41", "DeepSeek-V4.1") == .Some(.DeepSeekThink)
+    assert detect_chat_template_family("deepseek2", "DeepSeek-V2-Lite-Chat.Q4_K_M.gguf") == .DeepSeekV2Chat
+    assert detect_chat_template_family("deepseek", "DeepSeek-V3-0324") == .DeepSeekV3Chat
+
+    // 2. HF `post_processor.TemplateProcessing` with exact DeepSeek-V2-Lite-Chat `bos_token_id = 100000`
+    let ds_bos_json: [u8] = "{\"model\":{\"type\":\"BPE\",\"unk_token\":null,\"vocab\":{\"hello\":5,\"<｜begin▁of▁sentence｜>\":100000},\"merges\":[]},\"added_tokens\":[{\"id\":100000,\"content\":\"<｜begin▁of▁sentence｜>\",\"special\":true}],\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false},\"decoder\":{\"type\":\"ByteLevel\"},\"post_processor\":{\"type\":\"TemplateProcessing\",\"single\":[{\"SpecialToken\":{\"id\":\"<｜begin▁of▁sentence｜>\",\"type_id\":0}},{\"Sequence\":{\"id\":\"A\",\"type_id\":0}}],\"special_tokens\":{\"<｜begin▁of▁sentence｜>\":{\"id\":\"<｜begin▁of▁sentence｜>\",\"ids\":[100000],\"tokens\":[\"<｜begin▁of▁sentence｜>\"]}}}}"
+    let .Ok(ds_tok) = parse_tokenizer_json(ds_bos_json) else { assert false; return }
+    assert ds_tok.add_bos_token
+    assert ds_tok.bos_id == .Some(100000i32)
+
+    // 3. Synthetic DeepSeek-V2-Lite-Chat GGUF with `add_bos_token = true`, `bos_token_id = 0`, `tokenizer.chat_template`
+    let gguf_bytes = w21e_build_deepseek_v2_lite_chat_gguf()
+    let st = HttpServerState.new(HttpServerConfig {
+        model_id: "DeepSeek-V2-Lite-Chat.Q4_K_M.gguf",
+        model_arch: "generic",
+        prefix_cache_mode: "off",
+    })
+    assert st.attach_tokenizer_from_gguf_bytes(gguf_bytes).is_ok()
+    assert st.config.model_arch == "deepseek2"
+    assert !st.tokenizers.is_empty()
+    assert st.tokenizers[0].add_bos_token
+    assert st.tokenizers[0].bos_id == .Some(0i32)
+    assert st.tokenizers[0].chat_template.contains("User:")
+
+    // 4. `/tokenize` honors GGUF `add_bos_token = true` by default and respects explicit `add_special_tokens: false`!
+    let tok_default = dispatch_http_request(
+        mut st,
+        make_test_http_req(.Post, "/tokenize", "{\"content\":\"hello\"}", [], true),
+    )
+    assert tok_default.status == 200u16
+    let tok_def_body = std.text.from_utf8_lossy(tok_default.body)
+    assert tok_def_body.contains("\"tokens\":[0,9]")
+
+    let tok_nospec = dispatch_http_request(
+        mut st,
+        make_test_http_req(.Post, "/tokenize", "{\"content\":\"hello\",\"add_special_tokens\":false}", [], true),
+    )
+    assert tok_nospec.status == 200u16
+    let tok_no_body = std.text.from_utf8_lossy(tok_nospec.body)
+    assert tok_no_body.contains("\"tokens\":[9]")
+
+    // 5. `/v1/chat/apply-template` uses DeepSeek-V2 `User: ...\n\nAssistant:` framing (NOT ChatML / NOT `<think>`!)
+    let tpl_resp = dispatch_http_request(
+        mut st,
+        make_test_http_req(
+            .Post,
+            "/v1/chat/apply-template",
+            "{\"model\":\"DeepSeek-V2-Lite-Chat.Q4_K_M.gguf\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}]}",
+            [],
+            true,
+        ),
+    )
+    assert tpl_resp.status == 200u16
+    let tpl_body = std.text.from_utf8_lossy(tpl_resp.body)
+    assert tpl_body.contains("User: hello")
+    assert tpl_body.contains("Assistant:")
+    assert !tpl_body.contains("<|im_start|>")
+    assert !tpl_body.contains("Reasoning Effort:")
+    assert !tpl_body.contains("<think>")
+
+    // 6. Live `/v1/chat/completions`: prompt starts with single BOS `0` (no double BOS!) and normal reply
+    //    goes to `"content":"hello"`, NEVER dumped into `"reasoning_content"`!
+    st.attach_live_engine(2105u64)
+    let captured_prompt: Vec<i32> = []
+    let chat_resp = dispatch_http_request_with(
+        mut st,
+        make_test_http_req(
+            .Post,
+            "/v1/chat/completions",
+            "{\"model\":\"DeepSeek-V2-Lite-Chat.Q4_K_M.gguf\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"max_tokens\":8}",
+            [],
+            true,
+        ),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2105u64 },
+            .Prefill { prompt_ids, .. } => {
+                for pid in prompt_ids { captured_prompt.push(pid) }
+                .Prefill { res: LivePrefillResult { ok: true, first_token: 9i32, stats: LiveStepTelemetry.zero() } }
+            },
+            .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: [1i32], stats: LiveStepTelemetry.zero() } },
+            .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+            .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+            .ResetSession { .. } => .Reset { code: 0i32 },
+            .PhysFootprint => .Footprint { bytes: 0u64 },
+            .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+            .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+        }
+    }
+    assert chat_resp.status == 200u16
+    assert captured_prompt.len() >= 2u64
+    assert captured_prompt[0] == 0i32
+    assert captured_prompt[1] != 0i32 // zero duplicate BOS!
+    let chat_body = std.text.from_utf8_lossy(chat_resp.body)
+    assert chat_body.contains("\"content\":\"hello\"")
+    assert !chat_body.contains("\"reasoning_content\"")
+}
+
+test "wave21e-utf8-monotonic: 4-byte emoji/Korean split streaming, zero-holdback monotonic Metaspace & grapheme tail safety" {
+    // 1. ByteLevel 1-byte/2-byte split streaming of Korean + 4-byte emoji + ZWJ family + flag -> ZERO U+FFFD!
+    let sample = "한국어 🚀 👨‍👩‍👧‍👦 🇺🇸!"
+    let raw = std.bytes.of_str(sample)
+    // Build byte-level token vocab mapping each byte `b` to its GPT-2 byte-unicode token string.
+    let bl_table = build_byte_level_unicode_table()
+    let vocab_entries = ""
+    let bval: u32 = 0u32
+    while bval < 256u32 {
+        let enc = bl_table[bval.to_u64()]
+        if bval > 0u32 { vocab_entries.push(",") }
+        vocab_entries.push(std.json.encode(enc))
+        vocab_entries.push(":${bval}")
+        bval += 1u32
+    }
+    let bl_json = "{\"model\":{\"type\":\"BPE\",\"unk_token\":null,\"vocab\":{${vocab_entries}},\"merges\":[]},\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false},\"decoder\":{\"type\":\"ByteLevel\"}}"
+    let .Ok(bl_tok) = parse_tokenizer_json(std.bytes.of_str(bl_json)) else { assert false; return }
+
+    let dec = TokenizerStreamDecoder.for_tokenizer(bl_tok)
+    let accum = ""
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let d = dec.decode_stream_delta(bl_tok, raw[i].to_i32(), false)
+        assert !d.contains("\u{FFFD}")
+        accum.push(d)
+        i += 1u64
+    }
+    let tail = dec.flush(bl_tok)
+    assert !tail.contains("\u{FFFD}")
+    accum.push(tail)
+    assert accum == sample
+
+    // 2. Monotonic zero-holdback Metaspace/SentencePiece (`clean_up_tokenization_spaces == false`):
+    //    Token 1 ("▁hello") MUST emit IMMEDIATELY on step 1 (zero 24-char holdback stall!),
+    //    while 4-byte UTF-8 `<0xF0><0x9F><0x9A><0x80>` ("🚀") buffers cleanly with zero U+FFFD!
+    let sp_json: [u8] = "{\"model\":{\"type\":\"BPE\",\"unk_token\":\"<unk>\",\"byte_fallback\":true,\"vocab\":{\"<unk>\":0,\"▁hello\":1,\"▁world\":2,\"<0xF0>\":3,\"<0x9F>\":4,\"<0x9A>\":5,\"<0x80>\":6},\"merges\":[]},\"pre_tokenizer\":{\"type\":\"Metaspace\",\"replacement\":\"▁\",\"prepend_scheme\":\"first\"},\"decoder\":{\"type\":\"Sequence\",\"decoders\":[{\"type\":\"ByteFallback\"},{\"type\":\"Metaspace\",\"replacement\":\"▁\",\"prepend_scheme\":\"first\"}]}}"
+    let .Ok(sp_tok) = parse_tokenizer_json(sp_json) else { assert false; return }
+    assert !sp_tok.clean_up_tokenization_spaces
+    let sp_dec = TokenizerStreamDecoder.for_tokenizer(sp_tok)
+    assert sp_dec.prefix_diff.holdback_chars == 0u64
+
+    let d1 = sp_dec.decode_stream_delta(sp_tok, 1i32, false)
+    assert d1 == "hello" // Zero TTFT holdback stall!
+    let d2 = sp_dec.decode_stream_delta(sp_tok, 2i32, false)
+    assert d2 == " world"
+    // Split 4-byte rocket emoji byte-by-byte across 4 steps
+    let e1 = sp_dec.decode_stream_delta(sp_tok, 3i32, false)
+    let e2 = sp_dec.decode_stream_delta(sp_tok, 4i32, false)
+    let e3 = sp_dec.decode_stream_delta(sp_tok, 5i32, false)
+    let e4 = sp_dec.decode_stream_delta(sp_tok, 6i32, false)
+    assert !e1.contains("\u{FFFD}") && !e2.contains("\u{FFFD}") && !e3.contains("\u{FFFD}") && !e4.contains("\u{FFFD}")
+    let e_fin = sp_dec.flush(sp_tok)
+    assert !e_fin.contains("\u{FFFD}")
+    let combined = "${d1}${d2}${e1}${e2}${e3}${e4}${e_fin}"
+    assert combined == "hello world🚀"
+
+    // 3. Direct grapheme tail safety helper: defers trailing ZWJ `U+200D` and unpaired Regional Indicator `🇺`!
+    let zwj_partial = "ok👨\u{200D}"
+    let cut_zwj = utf8_byte_offset_trimming_deferred_grapheme_tail(zwj_partial)
+    assert cut_zwj < zwj_partial.len()
+    let flag_half = "hi\u{1F1FA}"
+    let cut_flag = utf8_byte_offset_trimming_deferred_grapheme_tail(flag_half)
+    assert cut_flag == 2u64
+    let flag_full = "hi\u{1F1FA}\u{1F1F8}"
+    assert utf8_byte_offset_trimming_deferred_grapheme_tail(flag_full) == flag_full.len()
+}
+
+test "wave21e-stops-usage-timings: stop-sequence holdback never leaks partial stop and stream_options.include_usage emits timings" {
+    // 1. 1-byte stop-sequence lookahead holdback: `"END_TURN"` never leaks `"END_"` into emitted deltas!
+    let pipe = StreamingTurnPipeline.new(.Disabled, .None, .Disabled, 64u32, "", ["END_TURN"], true)
+    let input = "Answer: okEND_TURNtrailing"
+    let raw = std.bytes.of_str(input)
+    let vis_total = ""
+    let stopped = false
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let ch = std.text.from_utf8_lossy(raw[i..(i + 1u64)])
+        let ev = pipe.feed(ch)
+        assert !ev.visible_delta.contains("END_")
+        vis_total.push(ev.visible_delta)
+        if ev.stopped_by_sequence {
+            stopped = true
+            break
+        }
+        i += 1u64
+    }
+    assert stopped
+    assert vis_total == "Answer: ok"
+
+    // 2. OpenAI `stream_options: {"include_usage": true}` final usage chunk emits `prompt_tokens_details`,
+    //    `completion_tokens_details.reasoning_tokens`, AND `timings` (both buffered SSE and live TCP SSE)!
+    let tok_json: [u8] = "{\"model\":{\"type\":\"BPE\",\"unk_token\":\"<unk>\",\"ignore_merges\":false,\"vocab\":{\"<unk>\":0,\"hi\":1,\"<think>\":2,\"plan\":3,\"</think>\":4,\"OK\":5},\"merges\":[]},\"added_tokens\":[{\"id\":99,\"content\":\"<|im_end|>\",\"special\":true}],\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false},\"decoder\":{\"type\":\"ByteLevel\"}}"
+    let .Ok(tok) = parse_tokenizer_json(tok_json) else { assert false; return }
+
+    let st = HttpServerState.new(HttpServerConfig {
+        host: "127.0.0.1",
+        port: 0u16,
+        model_id: "qwen3-timings",
+        model_arch: "qwen3",
+        prefix_cache_mode: "off",
+    })
+    st.attach_tokenizer(move tok)
+    st.attach_live_engine(2106u64)
+
+    let step_idx: u32 = 0u32
+    let req_body = "{\"model\":\"qwen3-timings\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true,\"stream_options\":{\"include_usage\":true},\"max_tokens\":16}"
+    let sse_resp = dispatch_http_request_with(
+        mut st,
+        make_test_http_req(.Post, "/v1/chat/completions", req_body, [], true),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2106u64 },
+            .Prefill { .. } => {
+                step_idx = 0u32
+                .Prefill { res: LivePrefillResult {
+                    ok: true,
+                    first_token: 2i32, // `<think>`
+                    stats: LiveStepTelemetry { ttft_or_step_us: 2500.0, ..LiveStepTelemetry.zero() },
+                } }
+            },
+            .Decode { .. } => {
+                let nxt = match step_idx {
+                    0u32 => 3i32, // `plan`
+                    1u32 => 4i32, // `</think>`
+                    2u32 => 5i32, // `OK`
+                    _ => 99i32,   // `<|im_end|>`
+                }
+                step_idx += 1u32
+                .Decode { res: LiveDecodeResult {
+                    ok: true,
+                    tokens: [nxt],
+                    stats: LiveStepTelemetry { ttft_or_step_us: 1000.0, ..LiveStepTelemetry.zero() },
+                } }
+            },
+            .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+            .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+            .ResetSession { .. } => .Reset { code: 0i32 },
+            .PhysFootprint => .Footprint { bytes: 0u64 },
+            .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+            .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+        }
+    }
+    assert sse_resp.status == 200u16
+    let sse_txt = std.text.from_utf8_lossy(sse_resp.body)
+    assert sse_txt.contains("\"choices\":[]")
+    assert sse_txt.contains("\"completion_tokens_details\":{\"reasoning_tokens\":")
+    assert sse_txt.contains("\"timings\":{")
+    assert sse_txt.contains("\"prompt_n\":")
+    assert sse_txt.contains("\"prompt_ms\":")
+    assert sse_txt.contains("\"predicted_n\":")
+    assert sse_txt.contains("\"predicted_per_second\":")
+    assert sse_txt.contains("\"cache_n\":")
+    assert sse_txt.contains("data: [DONE]")
+
+    // Verify `prompt_tokens_details.cached_tokens` + `completion_tokens_details.reasoning_tokens` + `timings` together
+    let usage_frame = format_openai_usage_sse_chunk_with_timings(
+        "chatcmpl-w21e",
+        "qwen3-timings",
+        64u32,
+        16u32,
+        4u32,
+        32u32,
+        OpenAiTimings.from_turn(64u32, 32u32, 16u32, 2500.0, 4000.0),
+    )
+    assert usage_frame.contains("\"choices\":[]")
+    assert usage_frame.contains("\"prompt_tokens_details\":{\"cached_tokens\":32}")
+    assert usage_frame.contains("\"completion_tokens_details\":{\"reasoning_tokens\":4}")
+    assert usage_frame.contains("\"cache_n\":32")
+    assert usage_frame.contains("\"predicted_n\":16")
+}
+
+test "wave21e-tools-params-effort: tool_choice, parallel_tool_calls early stop, full sampling/logit_bias, GLM-5/dual-control/Bailing" {
+    // 1. Exhaustive request JSON parameter parsing -> `ParsedInferenceRequest` & `ValidatedSamplingParams`
+    let st_tc = HttpServerState.new(HttpServerConfig {
+        model_id: "qwen3-tools",
+        model_arch: "qwen3",
+        prefix_cache_mode: "off",
+    })
+    let param_body = "{\"model\":\"glm-5-9b\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"temperature\":0.7,\"top_p\":0.9,\"top_k\":40,\"min_p\":0.05,\"typical_p\":0.95,\"tfs_z\":0.9,\"presence_penalty\":0.4,\"frequency_penalty\":0.3,\"repetition_penalty\":1.12,\"dry_multiplier\":0.8,\"dry_base\":1.75,\"dry_allowed_length\":2,\"xtc_probability\":0.2,\"xtc_threshold\":0.15,\"logit_bias\":{\"42\":100.0,\"7\":-100.0,\"13\":2.5},\"reasoning_effort\":\"high\",\"extra_body\":{\"chat_template_kwargs\":{\"reasoning_strength\":0.8}}}"
+    let .Ok(parsed) = extract_inference_request(st_tc, std.bytes.of_str(param_body), false) else { assert false; return }
+    assert parsed.reasoning_effort == .High
+    assert parsed.validated_sampling.top_k == 40i32
+    assert parsed.validated_sampling.min_p > 0.04 && parsed.validated_sampling.min_p < 0.06
+    assert parsed.validated_sampling.typical_p > 0.94 && parsed.validated_sampling.typical_p < 0.96
+    assert parsed.validated_sampling.tfs_z > 0.89 && parsed.validated_sampling.tfs_z < 0.91
+    assert parsed.validated_sampling.presence_penalty > 0.39 && parsed.validated_sampling.presence_penalty < 0.41
+    assert parsed.validated_sampling.frequency_penalty > 0.29 && parsed.validated_sampling.frequency_penalty < 0.31
+    assert parsed.validated_sampling.repetition_penalty > 1.11 && parsed.validated_sampling.repetition_penalty < 1.13
+    assert parsed.validated_sampling.dry_multiplier > 0.79
+    assert parsed.validated_sampling.xtc_probability > 0.19
+    assert parsed.validated_sampling.logit_bias.len() == 3u64
+    // Verify exact `[-100.0, 100.0]` boundaries parse cleanly and out-of-range values fail closed (HTTP 400)!
+    let saw_pos_bound = false
+    let saw_neg_bound = false
+    let saw_mid = false
+    for lb in parsed.validated_sampling.logit_bias {
+        if lb.token_id == 42u32 && lb.bias == 100.0f32 { saw_pos_bound = true }
+        if lb.token_id == 7u32 && lb.bias == -100.0f32 { saw_neg_bound = true }
+        if lb.token_id == 13u32 && lb.bias > 2.4f32 && lb.bias < 2.6f32 { saw_mid = true }
+    }
+    assert saw_pos_bound && saw_neg_bound && saw_mid
+    let bad_lb = "{\"model\":\"glm-5-9b\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"logit_bias\":{\"42\":150.0}}"
+    assert extract_inference_request(st_tc, std.bytes.of_str(bad_lb), false).is_err()
+
+    // 2. `tool_choice: "none"` strips tools from rendered prompt; named function filters tools + injects directive!
+    let tools_json = "[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Weather\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}}}}},{\"type\":\"function\",\"function\":{\"name\":\"get_time\",\"description\":\"Time\",\"parameters\":{\"type\":\"object\",\"properties\":{\"tz\":{\"type\":\"string\"}}}}}]"
+
+    let .Ok(p_none) = extract_inference_request(
+        st_tc,
+        std.bytes.of_str("{\"model\":\"qwen3-tools\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":${tools_json},\"tool_choice\":\"none\"}"),
+        false,
+    ) else { assert false; return }
+    let plan_none = prepare_rendered_prompt_plan(mut st_tc, p_none, "qwen3-tools")
+    assert !plan_none.rendered_prompt.contains("get_weather")
+    assert !plan_none.rendered_prompt.contains("get_time")
+
+    let .Ok(p_named) = extract_inference_request(
+        st_tc,
+        std.bytes.of_str("{\"model\":\"qwen3-tools\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":${tools_json},\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"get_weather\"}}}"),
+        false,
+    ) else { assert false; return }
+    let plan_named = prepare_rendered_prompt_plan(mut st_tc, p_named, "qwen3-tools")
+    assert plan_named.rendered_prompt.contains("get_weather")
+    assert !plan_named.rendered_prompt.contains("get_time")
+    assert plan_named.rendered_prompt.contains("Tool choice is required: you must invoke the tool 'get_weather'.")
+
+    // 3. `parallel_tool_calls: false` halts decode immediately after first dispatched tool call (early stop!)
+    let tok_json: [u8] = "{\"model\":{\"type\":\"BPE\",\"unk_token\":\"<unk>\",\"ignore_merges\":false,\"vocab\":{\"<unk>\":0,\"hi\":1,\"<tool_call>\":2,\"{\\\"name\\\":\\\"get_weather\\\",\\\"arguments\\\":{\\\"city\\\":\\\"NYC\\\"}}\":3,\"</tool_call>\":4,\"EXTRA_UNUSED\":5},\"merges\":[]},\"added_tokens\":[{\"id\":99,\"content\":\"<|im_end|>\",\"special\":true}],\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false},\"decoder\":{\"type\":\"ByteLevel\"}}"
+    let .Ok(tok) = parse_tokenizer_json(tok_json) else { assert false; return }
+    st_tc.attach_tokenizer(move tok)
+    st_tc.attach_live_engine(2107u64)
+
+    let decode_calls: u32 = 0u32
+    let ptc_resp = dispatch_http_request_with(
+        mut st_tc,
+        make_test_http_req(
+            .Post,
+            "/v1/chat/completions",
+            "{\"model\":\"qwen3-tools\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"enable_thinking\":false,\"tools\":${tools_json},\"parallel_tool_calls\":false,\"max_tokens\":32}",
+            [],
+            true,
+        ),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2107u64 },
+            .Prefill { .. } => {
+                decode_calls = 0u32
+                .Prefill { res: LivePrefillResult { ok: true, first_token: 2i32, stats: LiveStepTelemetry.zero() } }
+            },
+            .Decode { .. } => {
+                decode_calls += 1u32
+                let nxt = if decode_calls == 1u32 { 3i32 } else if decode_calls == 2u32 { 4i32 } else { 5i32 }
+                .Decode { res: LiveDecodeResult { ok: true, tokens: [nxt], stats: LiveStepTelemetry.zero() } }
+            },
+            .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+            .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+            .ResetSession { .. } => .Reset { code: 0i32 },
+            .PhysFootprint => .Footprint { bytes: 0u64 },
+            .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+            .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+        }
+    }
+    assert ptc_resp.status == 200u16
+    assert decode_calls <= 4u32 // Stopped immediately after `</tool_call>` left stop-holdback (never burned remaining ~28 tokens up to max_tokens=32!)
+    let ptc_body = std.text.from_utf8_lossy(ptc_resp.body)
+    assert ptc_body.contains("\"finish_reason\":\"tool_calls\"")
+    assert ptc_body.contains("\"name\":\"get_weather\"")
+
+    // 4. `tool_choice: "required"` returns HTTP 422 when model emits plain text without a tool call
+    let req_err = dispatch_http_request_with(
+        mut st_tc,
+        make_test_http_req(
+            .Post,
+            "/v1/chat/completions",
+            "{\"model\":\"qwen3-tools\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"enable_thinking\":false,\"tools\":${tools_json},\"tool_choice\":\"required\",\"max_tokens\":8}",
+            [],
+            true,
+        ),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2107u64 },
+            .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 1i32, stats: LiveStepTelemetry.zero() } },
+            .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: [99i32], stats: LiveStepTelemetry.zero() } },
+            .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+            .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+            .ResetSession { .. } => .Reset { code: 0i32 },
+            .PhysFootprint => .Footprint { bytes: 0u64 },
+            .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+            .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+        }
+    }
+    assert req_err.status == 422u16
+
+    // 5. `ReasoningEffortPolicy` + `ChatTemplateFamily.Glm5` + dual-control resolution + Bailing directive
+    let pol_glm5 = reasoning_effort_policy_for_model("glm5", "zai-org/GLM-5-9B")
+    assert pol_glm5 is .Some(p) && p.family_name == "glm5" && p.supported_efforts.contains("max")
+    let pol_muse = reasoning_effort_policy_for_model("muse_glimmer", "Muse-Glimmer-42B")
+    assert pol_muse is .Some(p) && p.template_key == "reasoning_strength"
+    assert detect_chat_template_family("glm5", "zai-org/GLM-5-9B") == .Glm5
+
+    let cache = RenderMemoCache.new(8u32)
+    let glm5_ren = cache.render_incremental(
+        .Glm5,
+        [ChatMessage { role: "user", content: "solve" }],
+        [],
+        ChatRenderOptions { add_generation_prompt: true, enable_thinking: true, reasoning_effort: .XHigh },
+    )
+    assert glm5_ren.prompt.contains("[gMASK]<sop>")
+    assert glm5_ren.prompt.contains("Reasoning Effort: Max")
+    assert glm5_ren.prompt.ends_with("<|assistant|><think>")
+
+    // Dual-control conflict guard: explicit `enable_thinking: false` NEVER inherits bundle `High`!
+    let dc_off = resolve_dual_control_reasoning(
+        DualControlReasoningRequest { explicit_enable_thinking: .Some(false), explicit_effort: .None },
+        BundleReasoningDefaults { default_enable_thinking: .Some(true), default_effort: .Some(.High) },
+    )
+    assert !dc_off.enable_thinking && dc_off.reasoning_effort == .None && dc_off.synthesize_enable_thinking_kwarg == .Some(false)
+
+    // Bundle default `enable_thinking: Some(true)` synthesizes `.None` so template default governs!
+    let dc_bundle = resolve_dual_control_reasoning(
+        DualControlReasoningRequest {},
+        BundleReasoningDefaults { default_enable_thinking: .Some(true), default_effort: .Some(.High) },
+    )
+    assert dc_bundle.enable_thinking && dc_bundle.reasoning_effort == .High && dc_bundle.synthesize_enable_thinking_kwarg == .None
+
+    // Bailing template directive detection & legacy prepend
+    assert bailing_template_reads_enable_thinking("{% if enable_thinking is defined %}ok{% endif %}")
+    assert !bailing_template_reads_enable_thinking("{% for m in messages %}{{ m.content }}{% endfor %}")
+    let b_msgs: Vec<ChatMessage> = [ChatMessage { role: "user", content: "hello" }]
+    let b_kwarg = apply_bailing_thinking_directive(b_msgs, .TemplateReadsKwarg)
+    assert b_kwarg.len() == 1u64
+    let b_legacy = apply_bailing_thinking_directive(b_msgs, .LegacyPrepend { enable_thinking: false })
+    assert b_legacy.len() == 2u64 && b_legacy[0].role == "system" && b_legacy[0].content == "detailed thinking off"
+}
+
+test "wave21e-anthropic-responses-ollama: Anthropic budget+SSE, Responses previous_response_id+details, Ollama /api/generate thinking & /api/show" {
+    let tok_json: [u8] = "{\"model\":{\"type\":\"BPE\",\"unk_token\":\"<unk>\",\"ignore_merges\":false,\"vocab\":{\"<unk>\":0,\"hi\":1,\"<think>\":2,\"t1\":3,\"t2\":4,\"t3\":5,\"</think>\":6,\"Answer\":7,\"<tool_call>\":8,\"{\\\"name\\\":\\\"lookup\\\",\\\"arguments\\\":{\\\"q\\\":\\\"ai\\\"}}\":9,\"</tool_call>\":10},\"merges\":[]},\"added_tokens\":[{\"id\":99,\"content\":\"<|im_end|>\",\"special\":true}],\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false},\"decoder\":{\"type\":\"ByteLevel\"}}"
+    let .Ok(tok) = parse_tokenizer_json(tok_json) else { assert false; return }
+
+    let st = HttpServerState.new(HttpServerConfig {
+        model_id: "qwen3-5door",
+        model_arch: "qwen3",
+        prefix_cache_mode: "off",
+    })
+    st.attach_tokenizer(move tok)
+    st.attach_live_engine(2108u64)
+
+    // 1. Anthropic `thinking.budget_tokens` actively signals `budget_exhausted` at exact token budget
+    //    so live decode injects `</think>` and transitions cleanly into visible text!
+    let pipe_b = StreamingTurnPipeline.new(.Qwen3Think, .Medium, .Enabled, 64u32, "", [], true)
+    pipe_b.set_reasoning_token_budget(2u32)
+    let e_open = pipe_b.feed("<think>")
+    let e_r1 = pipe_b.feed("step1 ")
+    let e_r2 = pipe_b.feed("step2 ")
+    let e_close = pipe_b.feed("</think>final")
+    assert e_open.reasoning_delta.is_empty() && !e_open.budget_exhausted
+    assert e_r1.reasoning_delta == "step1 " && !e_r1.budget_exhausted
+    assert e_r2.reasoning_delta == "step2 " && e_r2.budget_exhausted
+    assert e_close.reasoning_delta.is_empty() && e_close.visible_delta == "final" && !e_close.budget_exhausted
+
+    // 2. Anthropic `/v1/messages` SSE: system block array + `cache_control` + `thinking` + `tool_use` + `tool_result`
+    let step_a: u32 = 0u32
+    let anth_body = "{\"model\":\"qwen3-5door\",\"max_tokens\":32,\"stream\":true,\"system\":[{\"type\":\"text\",\"text\":\"Be helpful.\",\"cache_control\":{\"type\":\"ephemeral\"}}],\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":8},\"tools\":[{\"name\":\"lookup\",\"description\":\"Lookup\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"string\"}}}}],\"messages\":[{\"role\":\"user\",\"content\":\"find ai\"},{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"lookup\",\"input\":{\"q\":\"prev\"}}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_1\",\"content\":\"done\"}]}]}"
+    let anth_resp = dispatch_http_request_with(
+        mut st,
+        make_test_http_req(.Post, "/v1/messages", anth_body, [], true),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2108u64 },
+            .Prefill { .. } => {
+                step_a = 0u32
+                .Prefill { res: LivePrefillResult { ok: true, first_token: 2i32, stats: LiveStepTelemetry.zero() } }
+            },
+            .Decode { .. } => {
+                let nxt = match step_a {
+                    0u32 => 3i32, // `t1`
+                    1u32 => 6i32, // `</think>`
+                    2u32 => 7i32, // `Answer`
+                    3u32 => 8i32, // `<tool_call>`
+                    4u32 => 9i32, // json
+                    5u32 => 10i32, // `</tool_call>`
+                    _ => 99i32,
+                }
+                step_a += 1u32
+                .Decode { res: LiveDecodeResult { ok: true, tokens: [nxt], stats: LiveStepTelemetry.zero() } }
+            },
+            .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+            .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+            .ResetSession { .. } => .Reset { code: 0i32 },
+            .PhysFootprint => .Footprint { bytes: 0u64 },
+            .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+            .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+        }
+    }
+    assert anth_resp.status == 200u16
+    let anth_sse = std.text.from_utf8_lossy(anth_resp.body)
+    assert anth_sse.contains("event: message_start")
+    assert anth_sse.contains("event: content_block_start")
+    assert anth_sse.contains("\"type\":\"thinking_delta\"")
+    assert anth_sse.contains("\"type\":\"text_delta\"")
+    assert anth_sse.contains("\"type\":\"input_json_delta\"")
+    assert anth_sse.contains("event: content_block_stop")
+    assert anth_sse.contains("event: message_delta")
+    assert anth_sse.contains("event: message_stop")
+
+    // 3. OpenAI `/v1/responses`: turn 1 non-stream -> `previous_response_id` stateful turn 2 SSE with `prompt_tokens_details` + `completion_tokens_details`!
+    let r1 = dispatch_http_request_with(
+        mut st,
+        make_test_http_req(
+            .Post,
+            "/v1/responses",
+            "{\"model\":\"qwen3-5door\",\"instructions\":\"Be brief.\",\"input\":\"hi\",\"reasoning\":{\"effort\":\"high\"},\"max_output_tokens\":16}",
+            [],
+            true,
+        ),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2108u64 },
+            .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 7i32, stats: LiveStepTelemetry.zero() } },
+            .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: [99i32], stats: LiveStepTelemetry.zero() } },
+            .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+            .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+            .ResetSession { .. } => .Reset { code: 0i32 },
+            .PhysFootprint => .Footprint { bytes: 0u64 },
+            .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+            .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+        }
+    }
+    assert r1.status == 200u16
+    assert !st.response_store.entries.is_empty()
+    let prev_id = st.response_store.entries[st.response_store.entries.len() - 1u64].id.clone()
+
+    let step_r2: u32 = 0u32
+    let r2_body = "{\"model\":\"qwen3-5door\",\"previous_response_id\":\"${prev_id}\",\"stream\":true,\"input\":[{\"type\":\"function_call\",\"call_id\":\"fc_1\",\"name\":\"lookup\",\"arguments\":\"{\\\"q\\\":\\\"ai\\\"}\"},{\"type\":\"function_call_output\",\"call_id\":\"fc_1\",\"output\":\"found\"}],\"max_output_tokens\":16}"
+    let r2 = dispatch_http_request_with(
+        mut st,
+        make_test_http_req(.Post, "/v1/responses", r2_body, [], true),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2108u64 },
+            .Prefill { .. } => {
+                step_r2 = 0u32
+                .Prefill { res: LivePrefillResult { ok: true, first_token: 2i32, stats: LiveStepTelemetry.zero() } }
+            },
+            .Decode { .. } => {
+                let nxt = match step_r2 {
+                    0u32 => 3i32,
+                    1u32 => 6i32,
+                    2u32 => 7i32,
+                    _ => 99i32,
+                }
+                step_r2 += 1u32
+                .Decode { res: LiveDecodeResult { ok: true, tokens: [nxt], stats: LiveStepTelemetry.zero() } }
+            },
+            .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+            .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+            .ResetSession { .. } => .Reset { code: 0i32 },
+            .PhysFootprint => .Footprint { bytes: 0u64 },
+            .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+            .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+        }
+    }
+    assert r2.status == 200u16
+    let r2_sse = std.text.from_utf8_lossy(r2.body)
+    assert r2_sse.contains("event: response.created")
+    assert r2_sse.contains("event: response.output_text.delta")
+    assert r2_sse.contains("event: response.completed")
+    assert r2_sse.contains("\"completion_tokens_details\":{\"reasoning_tokens\":")
+
+    // 4. Ollama `/api/generate` (streaming NDJSON with `thinking` deltas + final `done:true` timing + options mapping) & `/api/show`
+    let step_og: u32 = 0u32
+    let og_body = "{\"model\":\"qwen3-5door\",\"prompt\":\"hi\",\"stream\":true,\"think\":true,\"options\":{\"temperature\":0.6,\"top_p\":0.9,\"top_k\":40,\"min_p\":0.05,\"num_predict\":16,\"seed\":42,\"stop\":[\"STOP\"]}}"
+    let og_resp = dispatch_http_request_with(
+        mut st,
+        make_test_http_req(.Post, "/api/generate", og_body, [], true),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2108u64 },
+            .Prefill { .. } => {
+                step_og = 0u32
+                .Prefill { res: LivePrefillResult { ok: true, first_token: 2i32, stats: LiveStepTelemetry.zero() } }
+            },
+            .Decode { .. } => {
+                let nxt = match step_og {
+                    0u32 => 3i32, // `t1`
+                    1u32 => 6i32, // `</think>`
+                    2u32 => 7i32, // `Answer`
+                    _ => 99i32,
+                }
+                step_og += 1u32
+                .Decode { res: LiveDecodeResult { ok: true, tokens: [nxt], stats: LiveStepTelemetry.zero() } }
+            },
+            .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+            .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+            .ResetSession { .. } => .Reset { code: 0i32 },
+            .PhysFootprint => .Footprint { bytes: 0u64 },
+            .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+            .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+        }
+    }
+    assert og_resp.status == 200u16
+    let og_ndjson = std.text.from_utf8_lossy(og_resp.body)
+    let og_think_acc = ""
+    let og_resp_acc = ""
+    for line in og_ndjson.split("\n") {
+        let lt = line.trim()
+        if lt.is_empty() { continue }
+        let lc = std.json.Cursor.new(std.bytes.of_str(lt))
+        og_think_acc.push(lc.str_or("thinking", "")?)
+        og_resp_acc.push(lc.str_or("response", "")?)
+    }
+    assert og_think_acc == "t1"
+    assert og_resp_acc == "Answer"
+    assert og_ndjson.contains("\"done\":true")
+    assert og_ndjson.contains("\"prompt_eval_count\":")
+    assert og_ndjson.contains("\"eval_count\":")
+    assert og_ndjson.contains("\"total_duration\":")
+
+    // Non-streaming `/api/generate` also emits single JSON line with `"thinking":"t1"` + `"response":"Answer"`
+    let step_og_ns: u32 = 0u32
+    let og_ns_body = "{\"model\":\"qwen3-5door\",\"prompt\":\"hi\",\"stream\":false,\"think\":true}"
+    let og_ns_resp = dispatch_http_request_with(
+        mut st,
+        make_test_http_req(.Post, "/api/generate", og_ns_body, [], true),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2108u64 },
+            .Prefill { .. } => {
+                step_og_ns = 0u32
+                .Prefill { res: LivePrefillResult { ok: true, first_token: 2i32, stats: LiveStepTelemetry.zero() } }
+            },
+            .Decode { .. } => {
+                let nxt = match step_og_ns {
+                    0u32 => 3i32,
+                    1u32 => 6i32,
+                    2u32 => 7i32,
+                    _ => 99i32,
+                }
+                step_og_ns += 1u32
+                .Decode { res: LiveDecodeResult { ok: true, tokens: [nxt], stats: LiveStepTelemetry.zero() } }
+            },
+            .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+            .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+            .ResetSession { .. } => .Reset { code: 0i32 },
+            .PhysFootprint => .Footprint { bytes: 0u64 },
+            .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+            .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+        }
+    }
+    assert og_ns_resp.status == 200u16
+    let og_ns_txt = std.text.from_utf8_lossy(og_ns_resp.body)
+    assert og_ns_txt.contains("\"thinking\":\"t1\"")
+    assert og_ns_txt.contains("\"response\":\"Answer\"")
+    assert og_ns_txt.contains("\"done\":true")
+
+    // Ollama `/api/show` reports truthful capabilities (including `"thinking"` for qwen3!) and `/api/tags` returns model
+    let show_resp = dispatch_http_request(mut st, make_test_http_req(.Post, "/api/show", "{\"name\":\"qwen3-5door\"}", [], true))
+    assert show_resp.status == 200u16
+    let show_body = std.text.from_utf8_lossy(show_resp.body)
+    assert show_body.contains("\"capabilities\":[\"completion\",\"tools\",\"thinking\"")
+    let tags_resp = dispatch_http_request(mut st, make_test_http_req(.Get, "/api/tags", "", [], true))
+    assert tags_resp.status == 200u16
+    assert std.text.from_utf8_lossy(tags_resp.body).contains("qwen3-5door")
+}
+
+test "wave21e-parsers-multimodal-issue65: developer role, malformed tool fallback, zero-arg GLM, Mistral bare array, Gemma4 <, argument_order, MediaDigest & Issue #65" {
+    // 1. Mixed-case `developer` role normalization -> `system` across templates
+    let dev_msgs: Vec<ChatMessage> = [
+        ChatMessage { role: "Developer", content: "Always verify." },
+        ChatMessage { role: "user", content: "ping" },
+    ]
+    let folded = fold_strict_alternation_messages(.ChatMlQwen, dev_msgs)
+    assert folded[0].role == "system" && folded[0].content == "Always verify."
+    let cache = RenderMemoCache.new(16u32)
+    let r_dsv4 = cache.render_incremental(.DeepSeekV4, dev_msgs, [], ChatRenderOptions { add_generation_prompt: true })
+    let r_dsv2 = cache.render_incremental(.DeepSeekV2Chat, dev_msgs, [], ChatRenderOptions { add_generation_prompt: true })
+    let r_qwen = cache.render_incremental(.ChatMlQwen, dev_msgs, [], ChatRenderOptions { add_generation_prompt: true })
+    let r_g4 = cache.render_incremental(.Gemma34, dev_msgs, [], ChatRenderOptions { add_generation_prompt: true })
+    assert r_dsv4.prompt.contains("Always verify.") && !r_dsv4.prompt.contains("Developer")
+    assert r_dsv2.prompt.contains("User: Always verify.\n\nping") && !r_dsv2.prompt.contains("Developer")
+    assert r_qwen.prompt.contains("<|im_start|>system\nAlways verify.<|im_end|>")
+    assert r_g4.prompt.contains("Always verify.")
+
+    // 2. Malformed/truncated tool JSON fail-safe fallback emits raw content instead of dropping/crashing!
+    let tp_bad = StreamingToolParser.new(true)
+    tp_bad.set_fallback_raw_on_malformed(true)
+    let d_bad1 = tp_bad.feed("<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Par")
+    let d_bad2 = tp_bad.finish()
+    let raw_recovered = "${d_bad1.visible_delta}${d_bad2.visible_delta}"
+    assert d_bad1.tool_calls.is_empty() && d_bad2.tool_calls.is_empty()
+    assert raw_recovered.contains("<tool_call>") && raw_recovered.contains("get_weather")
+
+    // 3. Zero-arg GLM tool call `<tool_call>list_mailboxes</tool_call>` parses even without allowlist!
+    let tp_glm = StreamingToolParser.new(true)
+    let dg1 = tp_glm.feed("<tool_call>list_mailboxes</tool_call>")
+    let dg2 = tp_glm.finish()
+    let glm_calls: Vec<(str, str)> = []
+    for c in dg1.tool_calls { glm_calls.push((c.name.clone(), c.arguments_json.clone())) }
+    for c in dg2.tool_calls { glm_calls.push((c.name.clone(), c.arguments_json.clone())) }
+    assert glm_calls.len() == 1u64
+    assert glm_calls[0].0 == "list_mailboxes" && glm_calls[0].1 == "{}"
+
+    // 4. Mistral bare JSON array fallback (declared tool -> parsed; markdown link / unknown tool -> byte-exact visible pass-through!)
+    let tp_mis = StreamingToolParser.new(true)
+    tp_mis.set_bare_json_array_fallback(true)
+    tp_mis.set_allowed_tool_names(["get_weather"])
+    tp_mis.set_enforce_allowlist(true)
+    let dm1 = tp_mis.feed("See [docs](https://example.com) and [{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Seoul\"}}]")
+    let dm2 = tp_mis.finish()
+    let mis_vis = "${dm1.visible_delta}${dm2.visible_delta}"
+    let mis_calls: Vec<(str, str)> = []
+    for c in dm1.tool_calls { mis_calls.push((c.name.clone(), c.arguments_json.clone())) }
+    for c in dm2.tool_calls { mis_calls.push((c.name.clone(), c.arguments_json.clone())) }
+    assert mis_vis.contains("[docs](https://example.com)")
+    assert mis_calls.len() == 1u64
+    assert mis_calls[0].0 == "get_weather" && mis_calls[0].1.contains("Seoul")
+
+    // 5. Gemma-4 stray `<` before `<|channel>thought` does not desync reasoning parser
+    let g4_rp = StreamingReasoningParser.new(.Gemma4Thought, .Medium, .Enabled, 64u32, "", [])
+    let g4_d1 = g4_rp.feed("x < 5 <|channel>thought\ncheck<channel|>done")
+    let g4_d2 = g4_rp.finish()
+    assert "${g4_d1.reasoning_delta}${g4_d2.reasoning_delta}" == "check"
+    assert "${g4_d1.visible_delta}${g4_d2.visible_delta}" == "x < 5 done"
+
+    // 6. `argument_order` preservation through `reorder_json_object_by_key_order` and multi-turn history rendering
+    let reordered = reorder_json_object_by_key_order(
+        "{\"b\":2,\"a\":1,\"c\":3}",
+        ["c", "a", "b"],
+    )
+    assert reordered == "{\"c\":3,\"a\":1,\"b\":2}"
+    let tc_ord = ParsedToolCall {
+        id: "call_ord",
+        name: "search",
+        arguments_json: "{\"b\":2,\"a\":1,\"c\":3}",
+        argument_order: ["c", "a", "b"],
+    }
+    let ord_msgs: Vec<ChatMessage> = [
+        ChatMessage { role: "user", content: "go" },
+        ChatMessage { role: "assistant", content: "", tool_calls: [tc_ord] },
+    ]
+    let r_ord_ds = cache.render_incremental(.DeepSeekV4, ord_msgs, [], ChatRenderOptions { add_generation_prompt: false })
+    let ic = r_ord_ds.prompt.find("name=\"c\"")?
+    let ia = r_ord_ds.prompt.find("name=\"a\"")?
+    let ib = r_ord_ds.prompt.find("name=\"b\"")?
+    assert ic < ia && ia < ib
+
+    // 7. Structured multimodal extraction -> `pkg/runtime/media_digest.blood` (`ChronologicalMediaSpan` + `ItemEmbedCache`)!
+    //    Includes OpenAI `image_url` (base64 data URI + opt-in local path inside `allowed_local_root`),
+    //    `input_audio` (base64 WAV), Anthropic `image` source block, AND strict SSRF / traversal rejection!
+    let mm_body = "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,iVBORw0KGgo=\"}},{\"type\":\"input_audio\",\"input_audio\":{\"data\":\"UklGRg==\",\"format\":\"wav\"}},{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/jpeg\",\"data\":\"/9j/4AAQ\"}}]}]}"
+    let .Ok(env) = extract_multimodal_envelope(mm_body) else { assert false; return }
+    assert env.image_count == 2u32 && env.audio_count == 1u32
+    let spans = env.to_chronological_media_spans()
+    let reqs = env.to_media_span_requests()
+    assert spans.len() == 3u64 && reqs.len() == 3u64
+    let runtime_digests = bloodengine.runtime.compute_chronological_media_prefix_digests(spans)
+    assert runtime_digests.len() == 3u64
+    assert runtime_digests[2] == env.combined_media_hash
+
+    let embed_cache = bloodengine.runtime.ItemEmbedCache.new(16u32, 1_048_576u64)
+    let miss0 = embed_cache.lookup_or_insert(reqs[0])
+    let hit0 = embed_cache.lookup_or_insert(reqs[0])
+    assert !miss0.hit && hit0.hit
+    assert embed_cache.hits == 1u64
+
+    // Opt-in local media path inside `allowed_local_root` succeeds; default SSRF & traversal `..` FAIL CLOSED!
+    let local_body = "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"/data/media/cat.png\"}}]}]}"
+    assert extract_multimodal_envelope(local_body).is_err() // Default root "" blocks local paths (SSRF-safe)!
+    let .Ok(env_local) = extract_multimodal_envelope_with_local_root(local_body, "/data/media") else { assert false; return }
+    assert env_local.image_count == 1u32 && env_local.attachments[0].source_kind == .LocalPath
+    assert env_local.attachments[0].local_path == "/data/media/cat.png"
+
+    let trav_body = "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"/data/media/../etc/passwd\"}}]}]}"
+    assert extract_multimodal_envelope_with_local_root(trav_body, "/data/media").is_err()
+
+    // 8. Issue #65 strict honesty contract: default `allow_stub_placeholders: false` returns non-200 (`503`)
+    //    across all 4 inference doors when no live engine is attached!
+    let st_honest = HttpServerState.new(HttpServerConfig { model_id: "honest-model" })
+    assert !st_honest.config.allow_stub_placeholders
+    let r_oa = dispatch_http_request(mut st_honest, make_test_http_req(.Post, "/v1/chat/completions", "{\"model\":\"honest-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", [], true))
+    let r_an = dispatch_http_request(mut st_honest, make_test_http_req(.Post, "/v1/messages", "{\"model\":\"honest-model\",\"max_tokens\":8,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", [], true))
+    let r_rs = dispatch_http_request(mut st_honest, make_test_http_req(.Post, "/v1/responses", "{\"model\":\"honest-model\",\"input\":\"hi\"}", [], true))
+    let r_oc = dispatch_http_request(mut st_honest, make_test_http_req(.Post, "/api/chat", "{\"model\":\"honest-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", [], true))
+    let r_og = dispatch_http_request(mut st_honest, make_test_http_req(.Post, "/api/generate", "{\"model\":\"honest-model\",\"prompt\":\"hi\"}", [], true))
+    assert r_oa.status == 503u16
+    assert r_an.status == 503u16
+    assert r_rs.status == 503u16
+    assert r_oc.status == 503u16
+    assert r_og.status == 503u16
+}

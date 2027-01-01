@@ -142,33 +142,65 @@ pub fn reasoning_close_aliases(syntax: ReasoningSyntax) -> Vec<str> {
     }
 }
 
-/// Explicit allowlist auto-detection returning `Option<ReasoningSyntax>`.
-/// Explicitly returns `.None` for non-reasoning / vision-OCR / v1.0 models (`deepseekocr`,
-/// `deepseekvlv2`, `zaya1vl`, `apertus` 1.0) and unrecognized architectures!
-pub fn auto_detect_reasoning_syntax_opt(arch: str, model_id: str) -> Option<ReasoningSyntax> {
+/// Return `true` iff `(arch, model_id)` explicitly identifies a non-reasoning model family
+/// (OCR, vision-only v2, Apertus 1.0, or non-R1 DeepSeek-V2 / DeepSeek-V2-Lite / DeepSeek-V3 chat models)
+/// that must NEVER be assigned an R1 `<think>` parser or have normal output routed to `reasoning_content`!
+pub fn is_explicitly_non_reasoning_model(arch: str, model_id: str) -> bool {
     let a = std.text.ascii_lower_str(arch)
     let m = std.text.ascii_lower_str(model_id)
 
-    // Explicit non-reasoning exclusions (never fabricate a reasoning parser on OCR/VL/v1.0 models!)
     if a.contains("deepseekocr") || a.contains("deepseek_ocr") || m.contains("deepseekocr") || m.contains("deepseek-ocr") || m.contains("deepseek_ocr") {
-        return .None
+        return true
     }
     if a.contains("deepseekvlv2") || a.contains("deepseek_vl_v2") || a.contains("deepseek_vl2")
         || m.contains("deepseekvlv2") || m.contains("deepseek-vl-v2") || m.contains("deepseek-vl2") || m.contains("deepseek_vl_v2")
     {
-        return .None
+        return true
     }
     if a.contains("zaya1vl") || a.contains("zaya_1_vl") || m.contains("zaya1vl") || m.contains("zaya1-vl") || m.contains("zaya-1-vl") {
-        return .None
+        return true
     }
     if a.contains("apertus") || m.contains("apertus") {
-        if a.contains("1p5") || a.contains("1.5") || a.contains("1_5")
+        let is_1p5 = a.contains("1p5") || a.contains("1.5") || a.contains("1_5")
             || m.contains("1p5") || m.contains("1.5") || m.contains("1_5")
-        {
-            return .Some(.Apertus1p5)
+        if !is_1p5 {
+            return true
         }
-        // Apertus 1.0 does not emit `<|inner_prefix|>` reasoning channels.
+    }
+    // Non-R1 DeepSeek-V2 / DeepSeek-V2-Lite / DeepSeek-V2.5 / base DeepSeek-V3 chat models
+    // (explicitly exclude any model with `r1`, `reason`, `think`, `v3.1`, `v3.2`, `v4`, `dsv4`, `distill`).
+    let is_ds_v2_or_v3 = a == "deepseek2"
+        || a.contains("deepseek_v2") || a.contains("deepseek-v2") || a.contains("deepseek2")
+        || m.contains("deepseek-v2") || m.contains("deepseek_v2") || m.contains("deepseek2")
+        || a == "deepseek_v3" || a == "deepseek-v3"
+        || m.contains("deepseek-v3") || m.contains("deepseek_v3")
+    if is_ds_v2_or_v3 {
+        let has_reason_marker = a.contains("r1") || m.contains("r1")
+            || a.contains("reason") || m.contains("reason")
+            || a.contains("think") || m.contains("think")
+            || a.contains("v3.1") || m.contains("v3.1") || a.contains("v31") || m.contains("v31")
+            || a.contains("v3.2") || m.contains("v3.2") || a.contains("v32") || m.contains("v32")
+            || a.contains("v4") || m.contains("v4") || m.contains("dsv4")
+            || m.contains("distill")
+        if !has_reason_marker {
+            return true
+        }
+    }
+    false
+}
+
+/// Explicit allowlist auto-detection returning `Option<ReasoningSyntax>`.
+/// Explicitly returns `.None` for non-reasoning / vision-OCR / v1.0 / DeepSeek-V2-Lite-Chat models
+/// and unrecognized architectures!
+pub fn auto_detect_reasoning_syntax_opt(arch: str, model_id: str) -> Option<ReasoningSyntax> {
+    if is_explicitly_non_reasoning_model(arch, model_id) {
         return .None
+    }
+    let a = std.text.ascii_lower_str(arch)
+    let m = std.text.ascii_lower_str(model_id)
+
+    if a.contains("apertus") || m.contains("apertus") {
+        return .Some(.Apertus1p5)
     }
 
     if a.contains("muse_glimmer") || a.contains("muse-glimmer") || m.contains("muse-glimmer") || m.contains("muse_glimmer") || m.contains("glimmer") {
@@ -897,6 +929,18 @@ pub fn StreamingReasoningParser.new(
         visible_tool_open_tags: vt_opens,
         visible_tool_close_tags: vt_closes,
         active_visible_tool_close: [],
+    }
+}
+
+/// Override the reasoning token budget explicitly (e.g. from Anthropic `thinking.budget_tokens`).
+@inline
+pub fn StreamingReasoningParser.set_token_budget(
+    mut parser: StreamingReasoningParser,
+    budget: u32,
+) {
+    parser.token_budget = budget
+    if budget > 0u32 && parser.reasoning_tokens_emitted >= budget {
+        parser.budget_exhausted = true
     }
 }
 
@@ -3556,9 +3600,12 @@ priv fn parse_glm_tool_body(body: str, schemas: [ToolSchemaDef], allowed_names: 
         }
     }
 
-    // Zero-arg declared tool call (`<tool_call>get_time</tool_call>` or `<tool_calls>get_time:opensource</tool_calls>`)!
+    // Zero-arg tool call (`<tool_call>list_mailboxes</tool_call>` or `<tool_calls>get_time:opensource</tool_calls>`):
+    // accept any clean identifier when no allowlist is configured, or any declared tool when allowlist/schemas exist!
     let bare_name = strip_opensource_suffix(t)
-    if is_bare_tool_ident(bare_name) && matches_declared_tool_list(bare_name, allowed_names, schemas) {
+    if is_bare_tool_ident(bare_name)
+        && ((allowed_names.is_empty() && schemas.is_empty()) || matches_declared_tool_list(bare_name, allowed_names, schemas))
+    {
         return .Some(ParsedToolCall { name: bare_name, arguments_json: "{}", argument_order: [] })
     }
     .None
@@ -4543,6 +4590,8 @@ pub struct StreamingToolParser {
     pub parallel_tool_calls: bool,
     pub strip_only: bool,
     pub enforce_allowlist: bool = false,
+    pub fallback_raw_on_malformed: bool = false,
+    pub bare_json_array_fallback: bool = false,
     pub unbalanced_fallback: str,
     pub active_kind: ActiveToolBlockKind,
     pub active_raw_open_tag: Vec<u8>,
@@ -4725,6 +4774,21 @@ pub fn StreamingToolParser.set_strip_only(mut parser: StreamingToolParser, strip
     parser.strip_only = strip_only
 }
 
+/// Enable fail-safe raw-content recovery on malformed/truncated JSON tool blocks:
+/// when a closed or EOF-truncated tool block fails to parse any valid call (and wasn't rejected
+/// solely for undeclared tool name or parallel cap), emits the raw block text verbatim as
+/// `visible_delta` instead of silently dropping it!
+pub fn StreamingToolParser.set_fallback_raw_on_malformed(mut parser: StreamingToolParser, enabled: bool) {
+    parser.fallback_raw_on_malformed = enabled
+}
+
+/// Enable Mistral VL-history bare JSON array tool-call fallback (`[{"name":"<declared>","arguments":{...}}]`):
+/// buffers `[...]` ONLY when it matches a declared tool name and completes on string-aware bracket
+/// balance; markdown links, unknown names, or incomplete arrays flush verbatim as visible prose!
+pub fn StreamingToolParser.set_bare_json_array_fallback(mut parser: StreamingToolParser, enabled: bool) {
+    parser.bare_json_array_fallback = enabled
+}
+
 priv fn canonicalize_tool_name(parser: StreamingToolParser, raw_name: str) -> str {
     for allowed in parser.allowed_tool_names {
         if std.text.eq_ignore_ascii_case(allowed, raw_name) {
@@ -4850,6 +4914,9 @@ pub fn StreamingToolParser.feed_bytes_fast(
         return false
     }
     if !parser.allowed_tool_names.is_empty() || !parser.tool_schemas.is_empty() {
+        return false
+    }
+    if parser.bare_json_array_fallback {
         return false
     }
     if valid_utf8_prefix_len(chunk) != chunk.len() {
@@ -5652,6 +5719,102 @@ priv fn inspect_bare_declared_call_at(
     (1u8, 0u64, "", "")
 }
 
+/// Inspect `hay` at `pos` (where `hay[pos] == '['`) for a Mistral VL-history bare JSON tool array
+/// `[{"name": "<declared_tool>", "arguments": {...}}, ...]`:
+/// - `(0u8, 0u64)`: definitely NOT a bare declared-tool array (flush ordinary text / markdown link!)
+/// - `(1u8, 0u64)`: valid incomplete prefix at `hay.len()` -> hold back from `pos`!
+/// - `(2u8, end_pos)`: complete string-aware bracket-balanced `[...]` array containing a declared tool!
+priv fn inspect_bare_json_array_tool_at(
+    parser: StreamingToolParser,
+    hay: [u8],
+    pos: u64,
+    prev_byte: u8,
+) -> (u8, u64) {
+    let n = hay.len()
+    if !parser.bare_json_array_fallback || pos >= n || hay[pos] != 91u8 {
+        return (0u8, 0u64)
+    }
+    if parser.allowed_tool_names.is_empty() && parser.tool_schemas.is_empty() {
+        return (0u8, 0u64)
+    }
+    let b_before = if pos > 0u64 { hay[pos - 1u64] } else { prev_byte }
+    if b_before != 0u8 && !is_ascii_ws(b_before) && b_before != 62u8 && b_before != 58u8 {
+        return (0u8, 0u64)
+    }
+    let r = pos + 1u64
+    while r < n && is_ascii_ws(hay[r]) { r += 1u64 }
+    if r == n { return (1u8, 0u64) }
+    if hay[r] != 123u8 { return (0u8, 0u64) }
+    r += 1u64
+    while r < n && is_ascii_ws(hay[r]) { r += 1u64 }
+    if r == n { return (1u8, 0u64) }
+    let name_key: [u8] = "\"name\""
+    let rem = n - r
+    let cmp_len = if rem < name_key.len() { rem } else { name_key.len() }
+    let k: u64 = 0u64
+    while k < cmp_len {
+        if hay[r + k] != name_key[k] { return (0u8, 0u64) }
+        k += 1u64
+    }
+    if rem < name_key.len() { return (1u8, 0u64) }
+    r += name_key.len()
+    while r < n && is_ascii_ws(hay[r]) { r += 1u64 }
+    if r == n { return (1u8, 0u64) }
+    if hay[r] != 58u8 { return (0u8, 0u64) }
+    r += 1u64
+    while r < n && is_ascii_ws(hay[r]) { r += 1u64 }
+    if r == n { return (1u8, 0u64) }
+    if hay[r] != 34u8 { return (0u8, 0u64) }
+    let ns = r + 1u64
+    let ne = ns
+    while ne < n && hay[ne] != 34u8 {
+        if hay[ne] == 92u8 || hay[ne] == 10u8 || hay[ne] == 13u8 { return (0u8, 0u64) }
+        ne += 1u64
+    }
+    let cand_name = bytes_to_str_lossless(hay[ns..ne])
+    if ne == n {
+        let is_pfx = for an in parser.allowed_tool_names {
+            if an.len() >= cand_name.len() && std.text.eq_ignore_ascii_case(an[0u64..cand_name.len()], cand_name) {
+                break true
+            }
+        } else {
+            for sc in parser.tool_schemas {
+                if sc.name.len() >= cand_name.len() && std.text.eq_ignore_ascii_case(sc.name[0u64..cand_name.len()], cand_name) {
+                    break true
+                }
+            } else {
+                false
+            }
+        }
+        return if is_pfx { (1u8, 0u64) } else { (0u8, 0u64) }
+    }
+    if !matches_declared_tool_list(cand_name, parser.allowed_tool_names, parser.tool_schemas) {
+        return (0u8, 0u64)
+    }
+    // Scan string-aware balanced `[...]` to completion!
+    let depth: u32 = 0u32
+    let in_str = false
+    let esc = false
+    let si = pos
+    while si < n {
+        let c = hay[si]
+        if in_str {
+            if esc { esc = false } else if c == 92u8 { esc = true } else if c == 34u8 { in_str = false }
+        } else {
+            if c == 34u8 { in_str = true }
+            else if c == 91u8 { depth += 1u32 }
+            else if c == 93u8 {
+                depth -= 1u32
+                if depth == 0u32 {
+                    return (2u8, si + 1u64)
+                }
+            }
+        }
+        si += 1u64
+    }
+    (1u8, 0u64)
+}
+
 priv fn outside_json_at_offset(parser: StreamingToolParser, hay: [u8], pos: u64) -> bool {
     let d = parser.visible_json_brace_depth
     let istr = parser.visible_in_json_str
@@ -5764,11 +5927,27 @@ pub fn StreamingToolParser.feed_bytes(
                 oi += 1u64
             }
 
-            // Scan for plain-word Harmony/Muse `to=<tool_name><|...` and Step-3.7 bare `fn_name({...})`!
+            // Scan for plain-word Harmony/Muse `to=<tool_name><|...`, Step-3.7 bare `fn_name({...})`,
+            // and Mistral bare JSON array `[{"name":"<declared>","arguments":{...}}]`!
             let partial_hold_from = std.u64.MAX
             let scan_idx: u64 = 0u64
             while scan_idx < parser.holdback.len() && scan_idx <= best_pos {
                 let sb = parser.holdback[scan_idx]
+                if sb == 91u8
+                    && !parser.strip_only
+                    && parser.bare_json_array_fallback
+                    && outside_json_at_offset(parser, parser.holdback, scan_idx)
+                {
+                    let ainfo = inspect_bare_json_array_tool_at(parser, parser.holdback, scan_idx, parser.last_visible_byte)
+                    if ainfo.0 == 2u8 && scan_idx < best_pos {
+                        best_pos = scan_idx
+                        best_len = ainfo.1 - scan_idx
+                        is_strip = false
+                        best_special_mode = 3u8
+                    } else if ainfo.0 == 1u8 && scan_idx < partial_hold_from {
+                        partial_hold_from = scan_idx
+                    }
+                }
                 if (sb == 60u8 || sb == 99u8 || sb == 116u8) && outside_json_at_offset(parser, parser.holdback, scan_idx) {
                     let hinfo = inspect_plain_harmony_tool_at(parser.holdback, scan_idx, parser.last_visible_byte)
                     if hinfo.0 == 2u8 && scan_idx < best_pos {
@@ -5835,7 +6014,17 @@ pub fn StreamingToolParser.feed_bytes(
                     emit_visible_respecting_cap_ws(mut parser, parser.holdback[0u64..best_pos], mut vis_buf)
                 }
                 parser.pending_capped_ws.clear()
-                if best_special_mode == 2u8 {
+                if best_special_mode == 3u8 {
+                    let raw_arr_slice = parser.holdback.slice(best_pos, best_pos + best_len)
+                    shift_left_in_place(mut parser.holdback, best_pos + best_len)
+                    let arr_str = bytes_to_str_lossless(raw_arr_slice)
+                    let arr_res = parse_json_tool_array(arr_str)
+                    let calls_before_arr = calls.len()
+                    emit_parsed_batch(mut parser, arr_res.0, arr_res.1, mut calls)
+                    if calls.len() == calls_before_arr {
+                        emit_visible_respecting_cap_ws(mut parser, raw_arr_slice, mut vis_buf)
+                    }
+                } else if best_special_mode == 2u8 {
                     shift_left_in_place(mut parser.holdback, best_pos + best_len)
                     let closed_args = close_unbalanced_json_brackets(bare_fn_args)
                     if normalize_and_validate_tool_arguments(closed_args) is .Some(norm) {
@@ -5924,15 +6113,35 @@ pub fn StreamingToolParser.feed_bytes(
             if find_close_for_active(parser.active_kind, parser.block_buf, start_scan) is .Some((cpos, clen)) {
                 let kind = parser.active_kind
                 parser.active_kind = .None
+                let open_tag_snap = parser.active_raw_open_tag.slice(0u64, parser.active_raw_open_tag.len())
                 parser.active_raw_open_tag.clear()
                 let payload = parser.block_buf.slice(0u64, cpos)
+                let close_tag_snap = parser.block_buf.slice(cpos, cpos + clen)
                 let rem_start = cpos + clen
                 if rem_start < parser.block_buf.len() {
                     push_slice_bytes(mut parser.holdback, parser.block_buf[rem_start..parser.block_buf.len()])
                 }
                 parser.block_buf.clear()
                 parser.block_scan_cursor = 0u64
+                let calls_before_blk = calls.len()
+                let rej_before_blk = parser.rejected_calls
+                let und_before_blk = parser.undeclared_rejected_calls
+                let sup_before_blk = parser.suppressed_parallel_calls
                 dispatch_completed_block(mut parser, kind, payload, mut calls)
+                if parser.fallback_raw_on_malformed
+                    && !parser.strip_only
+                    && calls.len() == calls_before_blk
+                    && parser.rejected_calls > rej_before_blk
+                    && parser.undeclared_rejected_calls == und_before_blk
+                    && parser.suppressed_parallel_calls == sup_before_blk
+                {
+                    let raw_fb: Vec<u8> = Vec.with_capacity(open_tag_snap.len() + payload.len() + close_tag_snap.len())
+                    push_slice_bytes(mut raw_fb, open_tag_snap)
+                    push_slice_bytes(mut raw_fb, payload)
+                    push_slice_bytes(mut raw_fb, close_tag_snap)
+                    let safe_fb = valid_utf8_prefix_len(raw_fb)
+                    emit_visible_respecting_cap_ws(mut parser, raw_fb[0u64..safe_fb], mut vis_buf)
+                }
                 keep_looping = !parser.holdback.is_empty()
             } else {
                 parser.block_scan_cursor = if parser.block_buf.len() > 32u64 {
@@ -6006,14 +6215,32 @@ pub fn StreamingToolParser.finish_with_truncation_mode(
             parser.active_raw_open_tag.clear()
             parser.block_buf.clear()
         } else {
+            let open_tag_eof = parser.active_raw_open_tag.slice(0u64, parser.active_raw_open_tag.len())
             parser.active_raw_open_tag.clear()
             if kind == .Llama3PythonTag || kind == .HarmonyCommentary || kind == .MistralCalls || kind == .InklingJson {
                 let payload = parser.block_buf.slice(0u64, parser.block_buf.len())
                 parser.block_buf.clear()
+                let cb_eof = calls.len()
+                let rb_eof = parser.rejected_calls
+                let ub_eof = parser.undeclared_rejected_calls
+                let sb_eof = parser.suppressed_parallel_calls
                 dispatch_completed_block(mut parser, kind, payload, mut calls)
+                if parser.fallback_raw_on_malformed
+                    && !parser.strip_only
+                    && calls.len() == cb_eof
+                    && parser.rejected_calls > rb_eof
+                    && parser.undeclared_rejected_calls == ub_eof
+                    && parser.suppressed_parallel_calls == sb_eof
+                {
+                    push_slice_bytes(mut vis_buf, open_tag_eof)
+                    let safe_eof = valid_utf8_prefix_len(payload)
+                    push_slice_bytes(mut vis_buf, payload[0u64..safe_eof])
+                }
             } else if kind == .StandardXmlJson && parser.unbalanced_fallback == "outer" {
+                let raw_eof_buf = parser.block_buf.slice(0u64, parser.block_buf.len())
                 let body_s = bytes_to_str_lossless(parser.block_buf)
                 parser.block_buf.clear()
+                let cb_eof = calls.len()
                 if body_s.contains("</tool_call>") {
                     let raw_inner = body_s.trim()
                     let cleaned = strip_repeated_open_tags(raw_inner)
@@ -6029,9 +6256,20 @@ pub fn StreamingToolParser.finish_with_truncation_mode(
                 } else {
                     emit_parsed_batch(mut parser, [], 1u32, mut calls)
                 }
+                if parser.fallback_raw_on_malformed && !parser.strip_only && calls.len() == cb_eof {
+                    push_slice_bytes(mut vis_buf, open_tag_eof)
+                    let safe_eof = valid_utf8_prefix_len(raw_eof_buf)
+                    push_slice_bytes(mut vis_buf, raw_eof_buf[0u64..safe_eof])
+                }
             } else {
+                let raw_eof_buf = parser.block_buf.slice(0u64, parser.block_buf.len())
                 parser.block_buf.clear()
                 emit_parsed_batch(mut parser, [], 1u32, mut calls)
+                if parser.fallback_raw_on_malformed && !parser.strip_only {
+                    push_slice_bytes(mut vis_buf, open_tag_eof)
+                    let safe_eof = valid_utf8_prefix_len(raw_eof_buf)
+                    push_slice_bytes(mut vis_buf, raw_eof_buf[0u64..safe_eof])
+                }
             }
         }
     } else if !parser.holdback.is_empty() {
@@ -6097,6 +6335,13 @@ pub fn StreamingTurnPipeline.new(
         scratch_reasoning: Vec.with_capacity(256),
         scratch_visible: Vec.with_capacity(256),
     }
+}
+
+pub fn StreamingTurnPipeline.set_reasoning_token_budget(
+    mut pipe: StreamingTurnPipeline,
+    budget: u32,
+) {
+    pipe.reasoning.set_token_budget(budget)
 }
 
 pub fn StreamingTurnPipeline.feed_bytes(

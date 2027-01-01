@@ -375,11 +375,15 @@ pub struct MediaAttachment {
     pub kind: MediaKind,
     pub mime: str,
     pub fnv64_digest: u64,
+    pub digest_lo: u64 = 0u64,
+    pub digest_hi: u64 = 0u64,
     pub estimated_tokens: u32,
     pub byte_len: u64,
     pub position_idx: u32 = 0u32,
     pub modality_tag: u8 = 0u8,
     pub cumulative_prefix_digest: u64 = 0u64,
+    pub source_kind: LocalMediaUrlKind = .BareBase64,
+    pub local_path: str = "",
 }
 
 @derive(Eq, Show)
@@ -418,16 +422,73 @@ priv fn infer_mime_from_url_or_default(url: str, fallback: str) -> str {
     fallback.clone()
 }
 
-priv fn record_validated_media(
-    mut env: MultimodalEnvelope,
+priv fn decode_media_payload_bytes(url_or_b64: str, src_kind: LocalMediaUrlKind) -> Vec<u8> {
+    let t = url_or_b64.trim()
+    let b64_part: str = match src_kind {
+        .DataUriBase64 => {
+            let comma_opt: Option<u64> = try { .Some(t.find(",")?) } catch { NotFound { .. } => .None }
+            match comma_opt {
+                .Some(cp) => t[(cp + 1u64)..t.len()].trim(),
+                .None => t,
+            }
+        },
+        .BareBase64 => t,
+        .LocalPath => { return std.bytes.of_str(t) },
+    }
+    let clean: Vec<u8> = Vec.with_capacity(b64_part.len())
+    for b in std.bytes.of_str(b64_part) {
+        if b != 10u8 && b != 13u8 && b != 32u8 {
+            clean.push(b)
+        }
+    }
+    std.enc.base64_decode_vec(clean, .Standard) catch {
+        std.Malformed { .. } => std.enc.base64_decode_vec(clean, .Url) catch {
+            std.Malformed { .. } => std.bytes.of_str(t),
+        },
+    }
+}
+
+priv fn infer_mime_from_local_path_or_default(path: str, fallback: str) -> str {
+    let low = std.text.ascii_lower_str(path.trim())
+    if low.ends_with(".png") { return "image/png" }
+    if low.ends_with(".jpg") || low.ends_with(".jpeg") { return "image/jpeg" }
+    if low.ends_with(".webp") { return "image/webp" }
+    if low.ends_with(".gif") { return "image/gif" }
+    if low.ends_with(".wav") { return "audio/wav" }
+    if low.ends_with(".mp3") { return "audio/mp3" }
+    if low.ends_with(".flac") { return "audio/flac" }
+    if low.ends_with(".ogg") { return "audio/ogg" }
+    if low.ends_with(".mp4") { return "video/mp4" }
+    if low.ends_with(".webm") { return "video/webm" }
+    fallback.clone()
+}
+
+priv struct ValidatedMediaInput {
     kind: MediaKind,
     url_or_b64: str,
     mime_hint: str,
     detail: str,
+}
+
+priv fn record_validated_media(
+    mut env: MultimodalEnvelope,
+    inp: ValidatedMediaInput,
+    allowed_local_root: str,
 ) -> Result<(), TypedApiError> {
-    let _ = validate_local_media_url(url_or_b64)?
+    let kind = inp.kind
+    let url_or_b64 = inp.url_or_b64
+    let mime_hint = inp.mime_hint
+    let detail = inp.detail
+    let src_kind = validate_local_media_url_with_root(url_or_b64, allowed_local_root)?
     let raw = std.bytes.of_str(url_or_b64)
+    let payload_bytes = decode_media_payload_bytes(url_or_b64, src_kind)
     let digest = bloodengine.runtime.fnv1a_64(raw)
+    let norm_prof: bloodengine.runtime.MediaNormProfile = match kind {
+        .Image => .QwenVl,
+        .Audio => .Mel128,
+        .Video => .NaViT,
+    }
+    let (d_lo, d_hi) = bloodengine.runtime.compute_media_digest_128(payload_bytes, norm_prof)
     let est_toks: u32 = match kind {
         .Image => {
             if std.text.ascii_lower_str(detail) == "low" { 85u32 } else { 256u32 }
@@ -446,7 +507,11 @@ priv fn record_validated_media(
             .Audio => "audio/wav",
             .Video => "video/mp4",
         }
-        infer_mime_from_url_or_default(url_or_b64, def)
+        if src_kind == .LocalPath {
+            infer_mime_from_local_path_or_default(url_or_b64, def)
+        } else {
+            infer_mime_from_url_or_default(url_or_b64, def)
+        }
     }
     let pos_idx = env.attachments.len().to_u32()
     let mod_tag: u8 = match kind {
@@ -463,17 +528,28 @@ priv fn record_validated_media(
         pos_idx,
         digest,
     )
+    let local_p = if src_kind == .LocalPath {
+        let t = url_or_b64.trim()
+        let low = std.text.ascii_lower_str(t)
+        if low.starts_with("file://") { t[7u64..t.len()].clone() } else { t.clone() }
+    } else {
+        ""
+    }
     env.combined_media_hash = next_digest
     env.prefix_digests.push(next_digest)
     env.attachments.push(MediaAttachment {
         kind: kind,
         mime: mime,
         fnv64_digest: digest,
+        digest_lo: d_lo,
+        digest_hi: d_hi,
         estimated_tokens: est_toks,
-        byte_len: raw.len(),
+        byte_len: payload_bytes.len(),
         position_idx: pos_idx,
         modality_tag: mod_tag,
         cumulative_prefix_digest: next_digest,
+        source_kind: src_kind,
+        local_path: local_p,
     })
     env.total_media_tokens += est_toks
     match kind {
@@ -484,9 +560,77 @@ priv fn record_validated_media(
     .Ok(())
 }
 
+/// Export extracted attachments into `pkg/runtime/media_digest.blood` `ChronologicalMediaSpan` records
+/// in exact message/part chronological order (`1=image`, `2=audio`, `3=video`).
+pub fn MultimodalEnvelope.to_chronological_media_spans(
+    env: MultimodalEnvelope,
+) -> Vec<bloodengine.runtime.ChronologicalMediaSpan> {
+    let out: Vec<bloodengine.runtime.ChronologicalMediaSpan> = Vec.with_capacity(env.attachments.len())
+    for att in env.attachments {
+        let modality: bloodengine.runtime.MediaModality = match att.kind {
+            .Image => .Image2D,
+            .Audio => .Audio16k,
+            .Video => .Video3D,
+        }
+        out.push(bloodengine.runtime.ChronologicalMediaSpan {
+            modality: modality,
+            position_idx: att.position_idx,
+            payload_digest: att.fnv64_digest,
+        })
+    }
+    out
+}
+
+/// Export extracted attachments into `pkg/runtime/media_digest.blood` `MediaSpanRequest` records
+/// carrying 128-bit content digests (`content_hash_lo`, `content_hash_hi`) and chronological token
+/// offsets for `ItemEmbedCache` / `MediaPrepCacheTracker`!
+pub fn MultimodalEnvelope.to_media_span_requests(
+    env: MultimodalEnvelope,
+) -> Vec<bloodengine.runtime.MediaSpanRequest> {
+    let out: Vec<bloodengine.runtime.MediaSpanRequest> = Vec.with_capacity(env.attachments.len())
+    let cursor_tok: u32 = 0u32
+    for att in env.attachments {
+        let (modality, profile): (bloodengine.runtime.MediaModality, bloodengine.runtime.MediaNormProfile) = match att.kind {
+            .Image => (.Image2D, .QwenVl),
+            .Audio => (.Audio16k, .Mel128),
+            .Video => (.Video3D, .NaViT),
+        }
+        out.push(bloodengine.runtime.MediaSpanRequest {
+            content_hash_lo: att.digest_lo,
+            content_hash_hi: att.digest_hi,
+            span_start_tok: cursor_tok,
+            span_len_tok: att.estimated_tokens,
+            modality: modality,
+            norm_profile: profile,
+            embed_bytes: att.byte_len,
+        })
+        cursor_tok += att.estimated_tokens
+    }
+    out
+}
+
+priv fn wrap_bare_base64_data_uri(d: str, kind: MediaKind, mime_hint: str) -> str {
+    let t = d.trim()
+    let low = std.text.ascii_lower_str(t)
+    if low.starts_with("data:") || t.contains("://") {
+        return t.clone()
+    }
+    let m = if !mime_hint.is_empty() {
+        mime_hint
+    } else {
+        match kind {
+            .Image => "image/png",
+            .Audio => "audio/wav",
+            .Video => "video/mp4",
+        }
+    }
+    "data:${m};base64,${t}"
+}
+
 priv fn scan_multimodal_cursor(
     cur: std.json.Cursor,
     mut env: MultimodalEnvelope,
+    allowed_local_root: str,
 ) -> Result<(), TypedApiError> fails { std.json.Bad } {
     let k = cur.kind()?
     if k == .Object {
@@ -505,15 +649,16 @@ priv fn scan_multimodal_cursor(
                 if sk == .Object {
                     let mime = sc.str_or("media_type", "")?
                     if sc.opt_str("url")? is .Some(u) {
-                        if record_validated_media(mut env, kind, u, mime, "") is .Err(e) { return .Err(e) }
+                        if record_validated_media(mut env, ValidatedMediaInput { kind: kind, url_or_b64: u, mime_hint: mime, detail: "" }, allowed_local_root) is .Err(e) { return .Err(e) }
                     } else if sc.opt_str("data")? is .Some(d) {
-                        if record_validated_media(mut env, kind, d, mime, "") is .Err(e) { return .Err(e) }
+                        let wrapped = wrap_bare_base64_data_uri(d, kind, mime)
+                        if record_validated_media(mut env, ValidatedMediaInput { kind: kind, url_or_b64: wrapped, mime_hint: mime, detail: "" }, allowed_local_root) is .Err(e) { return .Err(e) }
                     }
                 }
             }
             if cur.opt_str("url")? is .Some(u) {
                 let det = cur.str_or("detail", "")?
-                if record_validated_media(mut env, kind, u, "", det) is .Err(e) { return .Err(e) }
+                if record_validated_media(mut env, ValidatedMediaInput { kind: kind, url_or_b64: u, mime_hint: "", detail: det }, allowed_local_root) is .Err(e) { return .Err(e) }
             }
         }
 
@@ -526,46 +671,48 @@ priv fn scan_multimodal_cursor(
                 if fk == .Str {
                     let u = f.value.as_str()?
                     if !u.is_empty() {
-                        if record_validated_media(mut env, .Image, u, "", "") is .Err(e) { return .Err(e) }
+                        if record_validated_media(mut env, ValidatedMediaInput { kind: .Image, url_or_b64: u, mime_hint: "", detail: "" }, allowed_local_root) is .Err(e) { return .Err(e) }
                     }
                 } else if fk == .Object {
                     let det = f.value.str_or("detail", "")?
                     if f.value.opt_str("url")? is .Some(u) {
-                        if record_validated_media(mut env, .Image, u, "", det) is .Err(e) { return .Err(e) }
+                        if record_validated_media(mut env, ValidatedMediaInput { kind: .Image, url_or_b64: u, mime_hint: "", detail: det }, allowed_local_root) is .Err(e) { return .Err(e) }
                     } else if f.value.opt_str("image_url")? is .Some(u) {
-                        if record_validated_media(mut env, .Image, u, "", det) is .Err(e) { return .Err(e) }
+                        if record_validated_media(mut env, ValidatedMediaInput { kind: .Image, url_or_b64: u, mime_hint: "", detail: det }, allowed_local_root) is .Err(e) { return .Err(e) }
                     } else if f.value.opt_str("data")? is .Some(d) {
-                        if record_validated_media(mut env, .Image, d, "", det) is .Err(e) { return .Err(e) }
+                        let wrapped = wrap_bare_base64_data_uri(d, .Image, "")
+                        if record_validated_media(mut env, ValidatedMediaInput { kind: .Image, url_or_b64: wrapped, mime_hint: "", detail: det }, allowed_local_root) is .Err(e) { return .Err(e) }
                     }
                 }
             } else if key == "audio_url" || key == "input_audio" {
                 if fk == .Str {
                     let u = f.value.as_str()?
                     if !u.is_empty() {
-                        if record_validated_media(mut env, .Audio, u, "", "") is .Err(e) { return .Err(e) }
+                        if record_validated_media(mut env, ValidatedMediaInput { kind: .Audio, url_or_b64: u, mime_hint: "", detail: "" }, allowed_local_root) is .Err(e) { return .Err(e) }
                     }
                 } else if fk == .Object {
                     let fmt = f.value.str_or("format", "wav")?
                     let mime = "audio/${fmt}"
                     if f.value.opt_str("url")? is .Some(u) {
-                        if record_validated_media(mut env, .Audio, u, mime, "") is .Err(e) { return .Err(e) }
+                        if record_validated_media(mut env, ValidatedMediaInput { kind: .Audio, url_or_b64: u, mime_hint: mime, detail: "" }, allowed_local_root) is .Err(e) { return .Err(e) }
                     } else if f.value.opt_str("data")? is .Some(d) {
-                        if record_validated_media(mut env, .Audio, d, mime, "") is .Err(e) { return .Err(e) }
+                        let wrapped = wrap_bare_base64_data_uri(d, .Audio, mime)
+                        if record_validated_media(mut env, ValidatedMediaInput { kind: .Audio, url_or_b64: wrapped, mime_hint: mime, detail: "" }, allowed_local_root) is .Err(e) { return .Err(e) }
                     }
                 }
             } else if key == "video_url" || key == "input_video" {
                 if fk == .Str {
                     let u = f.value.as_str()?
                     if !u.is_empty() {
-                        if record_validated_media(mut env, .Video, u, "", "") is .Err(e) { return .Err(e) }
+                        if record_validated_media(mut env, ValidatedMediaInput { kind: .Video, url_or_b64: u, mime_hint: "", detail: "" }, allowed_local_root) is .Err(e) { return .Err(e) }
                     }
                 } else if fk == .Object {
                     if f.value.opt_str("url")? is .Some(u) {
-                        if record_validated_media(mut env, .Video, u, "", "") is .Err(e) { return .Err(e) }
+                        if record_validated_media(mut env, ValidatedMediaInput { kind: .Video, url_or_b64: u, mime_hint: "", detail: "" }, allowed_local_root) is .Err(e) { return .Err(e) }
                     } else if f.value.opt_str("video_url")? is .Some(u) {
-                        if record_validated_media(mut env, .Video, u, "", "") is .Err(e) { return .Err(e) }
+                        if record_validated_media(mut env, ValidatedMediaInput { kind: .Video, url_or_b64: u, mime_hint: "", detail: "" }, allowed_local_root) is .Err(e) { return .Err(e) }
                     } else if f.value.opt_str("data")? is .Some(d) {
-                        if record_validated_media(mut env, .Video, d, "", "") is .Err(e) { return .Err(e) }
+                        if record_validated_media(mut env, ValidatedMediaInput { kind: .Video, url_or_b64: d, mime_hint: "", detail: "" }, allowed_local_root) is .Err(e) { return .Err(e) }
                     }
                 }
             } else if key == "images" && fk == .Array {
@@ -575,14 +722,14 @@ priv fn scan_multimodal_cursor(
                     let .Some(el) = ait.next_elem()? else { break }
                     if el.kind()? == .Str {
                         let u = el.as_str()?
-                        if record_validated_media(mut env, .Image, u, "image/png", "") is .Err(e) { return .Err(e) }
+                        if record_validated_media(mut env, ValidatedMediaInput { kind: .Image, url_or_b64: u, mime_hint: "image/png", detail: "" }, allowed_local_root) is .Err(e) { return .Err(e) }
                     } else {
-                        let sub = scan_multimodal_cursor(el, mut env)?
+                        let sub = scan_multimodal_cursor(el, mut env, allowed_local_root)?
                         if sub is .Err(e) { return .Err(e) }
                     }
                 }
             } else if key != "source" {
-                let sub = scan_multimodal_cursor(f.value, mut env)?
+                let sub = scan_multimodal_cursor(f.value, mut env, allowed_local_root)?
                 if sub is .Err(e) { return .Err(e) }
             }
         }
@@ -590,7 +737,7 @@ priv fn scan_multimodal_cursor(
         let it = cur
         while true {
             let .Some(elem) = it.next_elem()? else { break }
-            let sub = scan_multimodal_cursor(elem, mut env)?
+            let sub = scan_multimodal_cursor(elem, mut env, allowed_local_root)?
             if sub is .Err(e) { return .Err(e) }
         }
     }
@@ -598,15 +745,19 @@ priv fn scan_multimodal_cursor(
 }
 
 /// Extract & SSRF-validate all image, audio, and video attachments across OpenAI, Responses,
-/// Anthropic, Ollama, and Media JSON payloads, computing deterministic FNV-1a media digests
-/// for prefix-cache keying and multimodal token budgets.
-pub fn extract_multimodal_envelope(body: [u8]) -> Result<MultimodalEnvelope, TypedApiError> {
+/// Anthropic, Ollama, and Media JSON payloads, with optional sandboxed `allowed_local_root`
+/// directory for local media paths, computing deterministic 64-bit chronological + 128-bit
+/// content `MediaDigest` entries (`pkg/runtime/media_digest.blood`).
+pub fn extract_multimodal_envelope_with_local_root(
+    body: [u8],
+    allowed_local_root: str,
+) -> Result<MultimodalEnvelope, TypedApiError> {
     let env = MultimodalEnvelope.empty()
     if body.is_empty() {
         return .Ok(env)
     }
     let cur = std.json.Cursor.new(body)
-    let res = scan_multimodal_cursor(cur, mut env) catch {
+    let res = scan_multimodal_cursor(cur, mut env, allowed_local_root) catch {
         std.json.Bad { .. } => {
             return .Err(.InvalidRequest { message: "malformed JSON request body", param: "body" })
         }
@@ -615,6 +766,13 @@ pub fn extract_multimodal_envelope(body: [u8]) -> Result<MultimodalEnvelope, Typ
         return .Err(e)
     }
     .Ok(env)
+}
+
+/// Extract & SSRF-validate all image, audio, and video attachments across OpenAI, Responses,
+/// Anthropic, Ollama, and Media JSON payloads, computing deterministic FNV-1a media digests
+/// for prefix-cache keying and multimodal token budgets.
+pub fn extract_multimodal_envelope(body: [u8]) -> Result<MultimodalEnvelope, TypedApiError> {
+    extract_multimodal_envelope_with_local_root(body, "")
 }
 
 // ============================================================================

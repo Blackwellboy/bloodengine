@@ -76,6 +76,7 @@ pub struct HttpServerConfig {
     pub keepalive_idle_timeout_ms: u64 = 30_000u64,
     pub max_batch_slots: u32 = 16u32,
     pub allow_stub_placeholders: bool = false,
+    pub allowed_media_dir: str = "",
 }
 
 /// Maximum accepted tokens requested per live `LiveEngineCmd.Decode` speculative burst.
@@ -947,6 +948,12 @@ priv fn extract_gguf_embedded_hf_tokenizer_json(raw: [u8]) -> Result<(str, str),
     w.end_object()
     if !chat_template.is_empty() {
         w.field_str("chat_template", chat_template)
+    }
+    if add_bos is .Some(ab) {
+        w.field_bool("add_bos_token", ab)
+    }
+    if bos_id is .Some(bid) {
+        w.field_u64("bos_token_id", bid.to_u64())
     }
     w.end_object()
     .Ok((w.finish(), architecture))
@@ -2683,7 +2690,7 @@ priv fn extract_inference_request(
     if body.is_empty() {
         return .Err(.InvalidRequest { message: "request body is empty", param: "body" })
     }
-    let multimodal = extract_multimodal_envelope(body)?
+    let multimodal = extract_multimodal_envelope_with_local_root(body, state.config.allowed_media_dir)?
     let cur = std.json.Cursor.new(body)
     let k = cur.kind() catch {
         std.json.Bad { .. } => { return .Err(.InvalidRequest { message: "invalid JSON body", param: "body" }) }
@@ -3074,6 +3081,27 @@ priv fn extract_inference_request(
         if (eb.kind() catch { std.json.Bad { .. } => .Null }) == .Object {
             if (eb.opt_field("chat_template_kwargs") catch { std.json.Bad { .. } => .None }) is .Some(ctk_eb) {
                 if (ctk_eb.kind() catch { std.json.Bad { .. } => .Null }) == .Object {
+                    if (ctk_eb.opt_bool("thinking") catch { std.json.Bad { .. } => .None }) is .Some(et_eb) {
+                        enable_thinking = et_eb
+                        if !et_eb { effort = .None }
+                    }
+                    if (ctk_eb.opt_str("reasoning_effort") catch { std.json.Bad { .. } => .None }) is .Some(ef_eb) {
+                        effort = parse_effort_validated(ef_eb)?
+                        enable_thinking = effort != .None
+                    }
+                    if (ctk_eb.opt_str("reasoning_strength") catch { std.json.Bad { .. } => .None }) is .Some(rs_eb) {
+                        effort = parse_effort_validated(rs_eb)?
+                        enable_thinking = effort != .None
+                    }
+                    if (ctk_eb.opt_str("thinking_mode") catch { std.json.Bad { .. } => .None }) is .Some(tm_eb) {
+                        let tm_l = std.text.ascii_lower_str(tm_eb.trim())
+                        if tm_l == "chat" || tm_l == "disabled" || tm_l == "off" {
+                            enable_thinking = false
+                            effort = .None
+                        } else if tm_l == "thinking" || tm_l == "enabled" {
+                            enable_thinking = true
+                        }
+                    }
                     if (ctk_eb.opt_bool("preserve_thinking") catch { std.json.Bad { .. } => .None }) is .Some(pt_eb) {
                         preserve_thinking = pt_eb
                     }
@@ -3084,7 +3112,7 @@ priv fn extract_inference_request(
             }
         }
     }
-    // `chat_template_kwargs`: `{ enable_thinking, thinking, reasoning_effort, preserve_thinking, clear_thinking }`
+    // `chat_template_kwargs`: `{ enable_thinking, thinking, reasoning_effort, reasoning_strength, thinking_mode, preserve_thinking, clear_thinking }`
     if (cur.opt_field("chat_template_kwargs") catch { std.json.Bad { .. } => .None }) is .Some(ctk) {
         let ctk_k = ctk.kind() catch { std.json.Bad { .. } => .Null }
         if ctk_k == .Object {
@@ -3099,6 +3127,19 @@ priv fn extract_inference_request(
             if (ctk.opt_str("reasoning_effort") catch { std.json.Bad { .. } => .None }) is .Some(ef) {
                 effort = parse_effort_validated(ef)?
                 enable_thinking = effort != .None
+            }
+            if (ctk.opt_str("reasoning_strength") catch { std.json.Bad { .. } => .None }) is .Some(rs) {
+                effort = parse_effort_validated(rs)?
+                enable_thinking = effort != .None
+            }
+            if (ctk.opt_str("thinking_mode") catch { std.json.Bad { .. } => .None }) is .Some(tm) {
+                let tm_l = std.text.ascii_lower_str(tm.trim())
+                if tm_l == "chat" || tm_l == "disabled" || tm_l == "off" {
+                    enable_thinking = false
+                    effort = .None
+                } else if tm_l == "thinking" || tm_l == "enabled" {
+                    enable_thinking = true
+                }
             }
             if (ctk.opt_bool("preserve_thinking") catch { std.json.Bad { .. } => .None }) is .Some(pt) {
                 preserve_thinking = pt
@@ -4629,13 +4670,16 @@ priv fn resolve_live_turn_stops(
     }
 }
 
-priv fn configure_turn_pipeline_tools(
+priv fn configure_turn_pipeline_tools_for_family(
     mut pipe: StreamingTurnPipeline,
     parsed: ParsedInferenceRequest,
+    family: ChatTemplateFamily,
 ) {
     let tools_enabled = !parsed.declared_tools.is_empty() && parsed.tool_choice_mode != "none"
     pipe.tools.set_enabled(tools_enabled)
     pipe.tools.set_strip_only(false)
+    pipe.tools.set_fallback_raw_on_malformed(tools_enabled)
+    pipe.tools.set_bare_json_array_fallback(tools_enabled && (family == .MistralStrict || family == .Mistral5))
     if tools_enabled {
         pipe.tools.set_tool_schemas(parsed.tool_schemas.view_of().to_vec())
         pipe.tools.set_allowed_tool_names(parsed.allowed_tool_names)
@@ -4643,11 +4687,46 @@ priv fn configure_turn_pipeline_tools(
     }
 }
 
-priv fn resolve_server_reasoning_syntax(
-    declared_stamp: Option<str>,
-    arch: str,
+priv fn apply_anthropic_thinking_budget(
+    mut pipe: StreamingTurnPipeline,
+    parsed: ParsedInferenceRequest,
+    eff_max_tokens: u32,
+) {
+    if parsed.thinking_mode is .Enabled { budget_tokens } {
+        let cap = if budget_tokens > eff_max_tokens { eff_max_tokens } else { budget_tokens }
+        pipe.set_reasoning_token_budget(cap)
+    }
+}
+
+priv fn chat_template_mentions_reasoning(tpl: str) -> bool {
+    tpl.contains("<think>")
+        || tpl.contains("</think>")
+        || tpl.contains("enable_thinking")
+        || tpl.contains("reasoning_effort")
+        || tpl.contains("reasoning_strength")
+        || tpl.contains("<|channel>thought")
+        || tpl.contains("[THINK]")
+        || tpl.contains("◁think▷")
+        || tpl.contains("<|inner_prefix|>")
+        || tpl.contains("<seed:think>")
+        || tpl.contains("<ernie:think>")
+        || tpl.contains("<mm:think>")
+        || tpl.contains("<think:opensource>")
+}
+
+priv fn state_tokenizer_chat_template(state: HttpServerState) -> str {
+    if !state.tokenizers.is_empty() {
+        return state.tokenizers[0].chat_template.clone()
+    }
+    ""
+}
+
+priv fn resolve_server_reasoning_syntax_for_state(
+    state: HttpServerState,
     model_id: str,
 ) -> ReasoningSyntax {
+    let declared_stamp = state.config.reasoning_parser_stamp
+    let arch = state.config.model_arch
     if declared_stamp is .Some(raw) {
         if raw.trim().is_empty() {
             return .Disabled
@@ -4655,6 +4734,16 @@ priv fn resolve_server_reasoning_syntax(
         if parse_reasoning_parser_stamp(raw) is .Some(syn) {
             return syn
         }
+    }
+    if is_explicitly_non_reasoning_model(arch, model_id) {
+        return .Disabled
+    }
+    if auto_detect_reasoning_syntax_opt(arch, model_id) is .Some(syn) {
+        return syn
+    }
+    let chat_tpl = state_tokenizer_chat_template(state)
+    if !chat_tpl.is_empty() && !chat_template_mentions_reasoning(chat_tpl) {
+        return .Disabled
     }
     auto_detect_reasoning_syntax(arch, model_id)
 }
@@ -4856,13 +4945,45 @@ priv fn encode_prompt_ids_with_bos(state: HttpServerState, rendered_prompt: str)
     encode_bytes_fallback_ids(rendered_prompt)
 }
 
+priv fn effective_tool_defs_and_directive(
+    parsed: ParsedInferenceRequest,
+) -> (Vec<ToolDefSpec>, str) {
+    if parsed.tool_choice_mode == "none" || parsed.tool_defs.is_empty() {
+        return ([], "")
+    }
+    let filtered: Vec<ToolDefSpec> = if parsed.enforce_tool_allowlist && !parsed.allowed_tool_names.is_empty() {
+        let kept: Vec<ToolDefSpec> = []
+        for td in parsed.tool_defs {
+            let ok = for an in parsed.allowed_tool_names {
+                if std.text.eq_ignore_ascii_case(td.name, an) { break true }
+            } else { false }
+            if ok {
+                kept.push(td.clone())
+            }
+        }
+        kept
+    } else {
+        parsed.tool_defs.view_of().to_vec()
+    }
+    let directive = if parsed.tool_choice_mode == "required" {
+        "Tool choice is required: you must invoke one of the declared tools."
+    } else if !parsed.tool_choice_mode.is_empty() && parsed.tool_choice_mode != "auto" {
+        "Tool choice is required: you must invoke the tool '${parsed.tool_choice_mode}'."
+    } else {
+        ""
+    }
+    (filtered, directive)
+}
+
 priv fn prepare_rendered_prompt_plan(
     mut state: HttpServerState,
     parsed: ParsedInferenceRequest,
     model: str,
 ) -> PreparedPromptPlan {
-    let fam = detect_chat_template_family(state.config.model_arch, model)
+    let tok_tpl = state_tokenizer_chat_template(state)
+    let fam = detect_chat_template_family_with_template(state.config.model_arch, model, tok_tpl)
     let eff_think = parsed.enable_thinking && parsed.reasoning_effort != .None
+    let (eff_tools, tc_directive) = effective_tool_defs_and_directive(parsed)
     // Thinking-strip prefix immunity: strip historical assistant thinking consistently upon turn
     // completion (`drop_thinking_with_context_count: 0u32`) unless `preserve_thinking` is requested,
     // so Turn 2 and Turn 3 render 100% identical prefix bytes for Turn 1!
@@ -4874,6 +4995,7 @@ priv fn prepare_rendered_prompt_plan(
         drop_thinking_with_context_count: 0u32,
         adaptive_thinking: parsed.adaptive_thinking,
         preserve_thinking: parsed.preserve_thinking,
+        tool_choice_directive: tc_directive,
     }
 
     if !parsed.messages.is_empty() {
@@ -4882,7 +5004,7 @@ priv fn prepare_rendered_prompt_plan(
         } else {
             parsed.messages.view_of().to_vec()
         }
-        let r = state.render_memo.render_incremental(fam, render_msgs, parsed.tool_defs, r_opts)
+        let r = state.render_memo.render_incremental(fam, render_msgs, eff_tools, r_opts)
         let rendered_prompt = r.prompt
         if !eff_think {
             let nt_syn = resolve_server_no_think_prefill_syntax(
@@ -5035,10 +5157,11 @@ priv fn compute_post_reply_save_key(
     } else {
         completed_msgs
     }
+    let (eff_tools, _) = effective_tool_defs_and_directive(parsed)
     let post_rendered = render_completed_conversation_prefix(
         plan.render_family,
         render_completed,
-        parsed.tool_defs,
+        eff_tools,
         plan.render_opts,
     )
     let (post_hex, _) = partition_prefix_cache_key(
@@ -5190,7 +5313,9 @@ priv fn execute_live_turn_seeded_with(
     state.next_session_id += 1u64
     let cached_tokens: u32 = 0u32
     let pfx_enabled = state.config.prefix_cache_mode != "off"
-    if pfx_enabled && !parsed.bypass_cache_read {
+    // Guard `LoadPrefixSsd` on single-tenant execution (`active_requests <= 1`) so concurrent
+    // multi-tenant requests NEVER clobber slot 0's active KV cache!
+    if pfx_enabled && !parsed.bypass_cache_read && state.active_requests <= 1u64 {
         cached_tokens = probe_and_restore_verified_prefix(
             mut state,
             session_id,
@@ -5235,7 +5360,7 @@ priv fn execute_live_turn_seeded_with(
     }
 
     let kv_tokens: Vec<i32> = prompt_ids.view_of().to_vec()
-    let syntax = resolve_server_reasoning_syntax(state.config.reasoning_parser_stamp, state.config.model_arch, model)
+    let syntax = resolve_server_reasoning_syntax_for_state(state, model)
     let resolved_stops = resolve_live_turn_stops(state, syntax, parsed.stop_sequences, model)
     let eff_think = parsed.enable_thinking && parsed.reasoning_effort != .None
     let think_mode: ThinkingMode = if !eff_think {
@@ -5261,7 +5386,8 @@ priv fn execute_live_turn_seeded_with(
         resolved_stops.stop_strings,
         parsed.parallel_tool_calls,
     )
-    configure_turn_pipeline_tools(mut pipe, parsed)
+    apply_anthropic_thinking_budget(mut pipe, parsed, eff_max_tokens)
+    configure_turn_pipeline_tools_for_family(mut pipe, parsed, plan.render_family)
     let rep_det = RepetitionLoopDetector.new()
 
     let fsm_opt: Vec<CompiledJsonSchemaFsm> = []
@@ -5385,6 +5511,10 @@ priv fn execute_live_turn_seeded_with(
                         matched_stop = true
                         matched_stop_str = ev.matched_stop.clone()
                     }
+                }
+                // Early stop on non-parallel tool dispatch (eliminates dead post-tool decode to EOS!)
+                if !parsed.parallel_tool_calls && !ev.tool_calls.is_empty() && pipe.tools.capped_after_first {
+                    stopped_early = true
                 }
                 append_turn_event(ev, mut events, mut vis_chunks, mut reason_chunks, mut vis_text, mut reason_text, mut tool_calls)
             }
@@ -5612,6 +5742,10 @@ priv fn execute_live_turn_seeded_with(
                         matched_stop = true
                         matched_stop_str = ev.matched_stop.clone()
                     }
+                }
+                // Early stop on non-parallel tool dispatch (eliminates dead post-tool decode to EOS!)
+                if !parsed.parallel_tool_calls && !ev.tool_calls.is_empty() && pipe.tools.capped_after_first {
+                    stopped_early = true
                 }
                 append_turn_event(ev, mut events, mut vis_chunks, mut reason_chunks, mut vis_text, mut reason_text, mut tool_calls)
             }
@@ -6308,13 +6442,21 @@ priv fn handle_chat_completions(
                 ci += 1u32
             }
             if include_usage {
-                let usage_wire = format_openai_usage_sse_chunk(
+                let timings = OpenAiTimings.from_turn(
+                    turn0.prompt_tokens,
+                    turn0.cached_tokens,
+                    total_comp_toks,
+                    turn0.prefill_us,
+                    turn0.decode_us,
+                )
+                let usage_wire = format_openai_usage_sse_chunk_with_timings(
                     req_id,
                     model,
                     turn0.prompt_tokens,
                     total_comp_toks,
                     total_reason_toks,
                     turn0.cached_tokens,
+                    timings,
                 )
                 for b in std.bytes.of_str(usage_wire) { out.push(b) }
             }
@@ -6548,6 +6690,8 @@ priv fn handle_responses(
             prompt_tokens: turn.prompt_tokens,
             completion_tokens: turn.completion_tokens,
             total_tokens: turn.prompt_tokens + turn.completion_tokens,
+            prompt_tokens_details: if turn.cached_tokens > 0u32 { .Some(PromptTokensDetails { cached_tokens: turn.cached_tokens }) } else { .None },
+            completion_tokens_details: if turn.reasoning_tokens > 0u32 { .Some(CompletionTokensDetails { reasoning_tokens: turn.reasoning_tokens }) } else { .None },
         }
         let stored_tcs: Vec<ParsedToolCall> = Vec.with_capacity(turn.tool_calls.len())
         let sci: u64 = 0u64
@@ -7415,13 +7559,25 @@ priv fn handle_ollama_generate(
         }
         if stream {
             let wire = ""
-            for vc in turn.visible_chunks {
-                wire.push(format_ollama_generate_ndjson(OllamaGenerateLine {
-                    model: model.clone(),
-                    created_at: "2026-12-31T00:00:00Z",
-                    response: vc.clone(),
-                    done: false,
-                }))
+            for ev in turn.events {
+                if !ev.reasoning_delta.is_empty() {
+                    wire.push(format_ollama_generate_ndjson(OllamaGenerateLine {
+                        model: model.clone(),
+                        created_at: "2026-12-31T00:00:00Z",
+                        response: "",
+                        thinking: ev.reasoning_delta.clone(),
+                        done: false,
+                    }))
+                }
+                if !ev.visible_delta.is_empty() {
+                    wire.push(format_ollama_generate_ndjson(OllamaGenerateLine {
+                        model: model.clone(),
+                        created_at: "2026-12-31T00:00:00Z",
+                        response: ev.visible_delta.clone(),
+                        thinking: "",
+                        done: false,
+                    }))
+                }
             }
             wire.push(format_ollama_generate_ndjson(OllamaGenerateLine {
                 model: model,
@@ -7437,6 +7593,7 @@ priv fn handle_ollama_generate(
             model: model,
             created_at: "2026-12-31T00:00:00Z",
             response: turn.visible_text,
+            thinking: turn.reasoning_text,
             done: true,
             done_reason: turn.finish_reason,
             timing: timing,
@@ -7540,7 +7697,17 @@ priv fn handle_ollama_show(state: HttpServerState, req: HttpRequest) -> HttpResp
             if !n.is_empty() { model = n }
         }
     }
-    let body = "{\"modelfile\":\"FROM ${model}\",\"parameters\":\"num_ctx ${state.config.max_context}\",\"template\":\"{{ .Prompt }}\",\"model\":${std.json.encode(model)},\"details\":{\"format\":\"bloodengine\",\"family\":${std.json.encode(state.config.model_arch)},\"quantization_level\":${std.json.encode(state.config.kv_precision)}},\"capabilities\":[\"completion\",\"tools\",\"thinking\",\"vision\"]}"
+    let caps = "[\"completion\",\"tools\""
+    if resolve_server_reasoning_syntax_for_state(state, model) != .Disabled {
+        caps.push(",\"thinking\"")
+    }
+    if state.config.has_vision {
+        caps.push(",\"vision\"")
+    }
+    caps.push("]")
+    let tpl_str = state_tokenizer_chat_template(state)
+    let eff_tpl = if tpl_str.is_empty() { "{{ .Prompt }}" } else { tpl_str }
+    let body = "{\"modelfile\":\"FROM ${model}\",\"parameters\":\"num_ctx ${state.config.max_context}\",\"template\":${std.json.encode(eff_tpl)},\"model\":${std.json.encode(model)},\"details\":{\"format\":\"bloodengine\",\"family\":${std.json.encode(state.config.model_arch)},\"quantization_level\":${std.json.encode(state.config.kv_precision)}},\"capabilities\":${caps}}"
     json_response(200u16, body)
 }
 
@@ -8271,15 +8438,20 @@ priv fn handle_tokenize(state: HttpServerState, req: HttpRequest) -> HttpRespons
             .None => { return error_door_response(.OpenAi, .InvalidRequest { message: "content or prompt is required", param: "content" }) },
         },
     }
-    let add_special = cur.bool_or("add_special_tokens", false) catch { std.json.Bad { .. } => false }
+    let default_add_special = !state.tokenizers.is_empty() && state.tokenizers[0].add_bos_token
+    let add_special = cur.bool_or("add_special_tokens", default_add_special) catch { std.json.Bad { .. } => default_add_special }
     let with_pieces = cur.bool_or("with_pieces", false) catch { std.json.Bad { .. } => false }
     let ids: Vec<i32> = if !state.tokenizers.is_empty() {
         let base_ids = state.tokenizers[0].encode(text)
         if add_special {
             if state.tokenizers[0].bos_id is .Some(bid) {
-                let prefixed: Vec<i32> = [bid]
-                for id in base_ids { prefixed.push(id) }
-                prefixed
+                if base_ids.is_empty() || base_ids[0] != bid {
+                    let prefixed: Vec<i32> = [bid]
+                    for id in base_ids { prefixed.push(id) }
+                    prefixed
+                } else {
+                    base_ids
+                }
             } else {
                 base_ids
             }
@@ -8482,14 +8654,16 @@ priv fn handle_apply_chat_template_rich(mut state: HttpServerState, req: HttpReq
     }
     let add_gen = cur.bool_or("add_generation_prompt", true) catch { std.json.Bad { .. } => true }
     let model = if parsed.model.is_empty() { state.config.model_id.clone() } else { parsed.model.clone() }
-    let fam = detect_chat_template_family(state.config.model_arch, model)
+    let tok_tpl = state_tokenizer_chat_template(state)
+    let fam = detect_chat_template_family_with_template(state.config.model_arch, model, tok_tpl)
     let eff_think = parsed.enable_thinking && parsed.reasoning_effort != .None
+    let (eff_tools, tc_directive) = effective_tool_defs_and_directive(parsed)
     let render_msgs = if fam == .Gemma34 && !parsed.preserve_thinking {
         strip_gemma4_history_thoughts_in_messages(parsed.messages)
     } else {
         parsed.messages.view_of().to_vec()
     }
-    let r = state.render_memo.render_incremental(fam, render_msgs, parsed.tool_defs, ChatRenderOptions {
+    let r = state.render_memo.render_incremental(fam, render_msgs, eff_tools, ChatRenderOptions {
         add_generation_prompt: add_gen,
         enable_thinking: eff_think,
         reasoning_effort: if eff_think { parsed.reasoning_effort } else { .None },
@@ -8497,6 +8671,7 @@ priv fn handle_apply_chat_template_rich(mut state: HttpServerState, req: HttpReq
         drop_thinking_with_context_count: 0u32,
         adaptive_thinking: parsed.adaptive_thinking,
         preserve_thinking: parsed.preserve_thinking,
+        tool_choice_directive: tc_directive,
     })
     let rendered = r.prompt.clone()
     let prefix_hex = r.prefix_sha256_hex.clone()
@@ -9232,7 +9407,9 @@ priv fn try_stream_live_tcp_request(
     state.next_session_id += 1u64
     let cached_tokens: u32 = 0u32
     let pfx_enabled = state.config.prefix_cache_mode != "off"
-    if pfx_enabled && !parsed.bypass_cache_read {
+    // Guard `LoadPrefixSsd` on single-tenant execution (`active_requests <= 1`) so concurrent
+    // multi-tenant requests NEVER clobber slot 0's active KV cache!
+    if pfx_enabled && !parsed.bypass_cache_read && state.active_requests <= 1u64 {
         cached_tokens = probe_and_restore_verified_prefix(
             mut state,
             session_id,
@@ -9327,7 +9504,7 @@ priv fn try_stream_live_tcp_request(
         }
     }
 
-    let syntax = resolve_server_reasoning_syntax(state.config.reasoning_parser_stamp, state.config.model_arch, model)
+    let syntax = resolve_server_reasoning_syntax_for_state(state, model)
     let resolved_stops = resolve_live_turn_stops(state, syntax, parsed.stop_sequences, model)
     let eff_think = parsed.enable_thinking && parsed.reasoning_effort != .None
     let think_mode: ThinkingMode = if !eff_think {
@@ -9353,7 +9530,8 @@ priv fn try_stream_live_tcp_request(
         resolved_stops.stop_strings,
         parsed.parallel_tool_calls,
     )
-    configure_turn_pipeline_tools(mut pipe, parsed)
+    apply_anthropic_thinking_budget(mut pipe, parsed, eff_max_tokens)
+    configure_turn_pipeline_tools_for_family(mut pipe, parsed, plan.render_family)
     let rep_det = RepetitionLoopDetector.new()
 
     let vis_text = ""
@@ -9407,6 +9585,9 @@ priv fn try_stream_live_tcp_request(
                         matched_stop = true
                         matched_stop_str = ev.matched_stop.clone()
                     }
+                }
+                if !parsed.parallel_tool_calls && !ev.tool_calls.is_empty() && pipe.tools.capped_after_first {
+                    stopped_early = true
                 }
                 pending_events.push(ev)
             }
@@ -9522,6 +9703,15 @@ priv fn try_stream_live_tcp_request(
                     }
                 } else if req.path == "/api/chat" {
                     let ln = format_ollama_chat_ndjson(OllamaChatLine {
+                        model: model.clone(),
+                        created_at: "2026-12-31T00:00:00Z",
+                        thinking: ev.reasoning_delta.clone(),
+                        done: false,
+                    })
+                    sent_wire_this_iter = true
+                    if !try_send_bytes(peer, std.bytes.of_str(ln)) { disconnected = true }
+                } else if req.path == "/api/generate" {
+                    let ln = format_ollama_generate_ndjson(OllamaGenerateLine {
                         model: model.clone(),
                         created_at: "2026-12-31T00:00:00Z",
                         thinking: ev.reasoning_delta.clone(),
@@ -9777,6 +9967,9 @@ priv fn try_stream_live_tcp_request(
                         matched_stop_str = ev.matched_stop.clone()
                     }
                 }
+                if !parsed.parallel_tool_calls && !ev.tool_calls.is_empty() && pipe.tools.capped_after_first {
+                    stopped_early = true
+                }
                 pending_events.push(ev)
             }
             if !stopped_early && rep_r.action == .EmitThinkRecoveryCloser {
@@ -9938,6 +10131,9 @@ priv fn try_stream_live_tcp_request(
             } else if req.path == "/api/chat" {
                 let ln = format_ollama_chat_ndjson(OllamaChatLine { model: model.clone(), created_at: "2026-12-31T00:00:00Z", thinking: ev.reasoning_delta.clone(), done: false })
                 if !try_send_bytes(peer, std.bytes.of_str(ln)) { disconnected = true }
+            } else if req.path == "/api/generate" {
+                let ln = format_ollama_generate_ndjson(OllamaGenerateLine { model: model.clone(), created_at: "2026-12-31T00:00:00Z", thinking: ev.reasoning_delta.clone(), done: false })
+                if !try_send_bytes(peer, std.bytes.of_str(ln)) { disconnected = true }
             }
         }
         if !ev.visible_delta.is_empty() && !disconnected {
@@ -10059,7 +10255,8 @@ priv fn try_stream_live_tcp_request(
         if req.path == "/v1/chat/completions" {
             tail_wire.push_str(format_openai_sse_chunk(build_openai_finish_chunk(chat_id, model, finish_reason)))
             if parsed.include_usage {
-                tail_wire.push_str(format_openai_usage_sse_chunk(chat_id, model, prompt_tokens, emitted_tokens, pipe.reasoning.reasoning_tokens_emitted, cached_tokens))
+                let timings = OpenAiTimings.from_turn(prompt_tokens, cached_tokens, emitted_tokens, pf.stats.ttft_or_step_us, decode_us_total)
+                tail_wire.push_str(format_openai_usage_sse_chunk_with_timings(chat_id, model, prompt_tokens, emitted_tokens, pipe.reasoning.reasoning_tokens_emitted, cached_tokens, timings))
             }
             tail_wire.push_str(openai_sse_done())
         } else if req.path == "/v1/completions" {
@@ -10087,7 +10284,13 @@ priv fn try_stream_live_tcp_request(
                 tail_wire.push_str(rs.emit_content_part_done(resp_msg_idx, 0u32, resp_item_id, vis_text))
                 tail_wire.push_str(rs.emit_output_item_done(ResponsesItemSpec { output_index: resp_msg_idx, item_id: resp_item_id.clone(), item_type: "message", status: status_str.clone(), final_payload: vis_text.clone() }))
             }
-            let usage = OpenAiUsage { prompt_tokens: prompt_tokens, completion_tokens: emitted_tokens, total_tokens: prompt_tokens + emitted_tokens }
+            let usage = OpenAiUsage {
+                prompt_tokens: prompt_tokens,
+                completion_tokens: emitted_tokens,
+                total_tokens: prompt_tokens + emitted_tokens,
+                prompt_tokens_details: if cached_tokens > 0u32 { .Some(PromptTokensDetails { cached_tokens: cached_tokens }) } else { .None },
+                completion_tokens_details: if pipe.reasoning.reasoning_tokens_emitted > 0u32 { .Some(CompletionTokensDetails { reasoning_tokens: pipe.reasoning.reasoning_tokens_emitted }) } else { .None },
+            }
             if is_incomplete {
                 tail_wire.push_str(rs.emit_incomplete(
                     ResponsesIncompleteDetails {
@@ -10900,6 +11103,13 @@ priv fn append_stream_event_to_tx(
                 thinking: ev.reasoning_delta.clone(),
                 done: false,
             }))
+        } else if rt.path == "/api/generate" {
+            tx.push_str(format_ollama_generate_ndjson(OllamaGenerateLine {
+                model: rt.model.clone(),
+                created_at: "2026-12-31T00:00:00Z",
+                thinking: ev.reasoning_delta.clone(),
+                done: false,
+            }))
         }
     }
     if !ev.visible_delta.is_empty() {
@@ -11080,6 +11290,9 @@ priv fn feed_batch_slot_token(
                 rt.matched_stop_str = ev.matched_stop.clone()
             }
         }
+        if !rt.parsed.parallel_tool_calls && !ev.tool_calls.is_empty() && rt.pipe.tools.capped_after_first {
+            rt.stopped_early = true
+        }
         append_stream_event_to_tx(mut rt, mut state.framer, ev, mut tx)
     }
     true
@@ -11173,7 +11386,8 @@ priv fn finalize_batch_stream_slot(
     } else if rt.path == "/v1/chat/completions" {
         srv.peers[idx].tx_buf.push_str(format_openai_sse_chunk(build_openai_finish_chunk(rt.chat_id, rt.model, finish_reason)))
         if rt.parsed.include_usage {
-            srv.peers[idx].tx_buf.push_str(format_openai_usage_sse_chunk(rt.chat_id, rt.model, rt.prompt_tokens, rt.emitted_tokens, rt.pipe.reasoning.reasoning_tokens_emitted, rt.cached_tokens))
+            let timings = OpenAiTimings.from_turn(rt.prompt_tokens, rt.cached_tokens, rt.emitted_tokens, rt.prefill_us, rt.decode_us)
+            srv.peers[idx].tx_buf.push_str(format_openai_usage_sse_chunk_with_timings(rt.chat_id, rt.model, rt.prompt_tokens, rt.emitted_tokens, rt.pipe.reasoning.reasoning_tokens_emitted, rt.cached_tokens, timings))
         }
         srv.peers[idx].tx_buf.push_str(openai_sse_done())
     } else if rt.path == "/v1/completions" {
@@ -11207,7 +11421,13 @@ priv fn finalize_batch_stream_slot(
             srv.peers[idx].tx_buf.push_str(rt.rs.emit_content_part_done(rt.resp_msg_out_idx, 0u32, rt.resp_item_id, rt.resp_cur_msg_text))
             srv.peers[idx].tx_buf.push_str(rt.rs.emit_output_item_done(ResponsesItemSpec { output_index: rt.resp_msg_out_idx, item_id: rt.resp_item_id.clone(), item_type: "message", status: status_str.clone(), final_payload: rt.resp_cur_msg_text.clone() }))
         }
-        let usage = OpenAiUsage { prompt_tokens: rt.prompt_tokens, completion_tokens: rt.emitted_tokens, total_tokens: rt.prompt_tokens + rt.emitted_tokens }
+        let usage = OpenAiUsage {
+            prompt_tokens: rt.prompt_tokens,
+            completion_tokens: rt.emitted_tokens,
+            total_tokens: rt.prompt_tokens + rt.emitted_tokens,
+            prompt_tokens_details: if rt.cached_tokens > 0u32 { .Some(PromptTokensDetails { cached_tokens: rt.cached_tokens }) } else { .None },
+            completion_tokens_details: if rt.pipe.reasoning.reasoning_tokens_emitted > 0u32 { .Some(CompletionTokensDetails { reasoning_tokens: rt.pipe.reasoning.reasoning_tokens_emitted }) } else { .None },
+        }
         if is_incomplete {
             srv.peers[idx].tx_buf.push_str(rt.rs.emit_incomplete(
                 ResponsesIncompleteDetails {
@@ -11462,7 +11682,9 @@ priv fn try_admit_streaming_request_into_batch(
     state.next_session_id += 1u64
     let cached_tokens: u32 = 0u32
     let pfx_enabled = state.config.prefix_cache_mode != "off"
-    if use_live && pfx_enabled && !parsed.bypass_cache_read {
+    // Guard `LoadPrefixSsd` on empty active batch (`active_count() == 0`) and single-tenant execution
+    // (`active_requests <= 1`) so a newly admitted concurrent request NEVER clobbers slot 0's live KV cache!
+    if use_live && pfx_enabled && !parsed.bypass_cache_read && srv.scheduler.active_count() == 0u32 && state.active_requests <= 1u64 {
         cached_tokens = probe_and_restore_verified_prefix(
             mut state,
             session_id,
@@ -11478,7 +11700,7 @@ priv fn try_admit_streaming_request_into_batch(
         0u32
     }
 
-    let syntax = resolve_server_reasoning_syntax(state.config.reasoning_parser_stamp, state.config.model_arch, model)
+    let syntax = resolve_server_reasoning_syntax_for_state(state, model)
     let resolved_stops = resolve_live_turn_stops(state, syntax, parsed.stop_sequences, model)
     let eff_think = parsed.enable_thinking && parsed.reasoning_effort != .None
     let think_mode: ThinkingMode = if !eff_think { .Disabled } else if parsed.adaptive_thinking { .Adaptive } else { .Enabled }
@@ -11498,7 +11720,8 @@ priv fn try_admit_streaming_request_into_batch(
         resolved_stops.stop_strings,
         parsed.parallel_tool_calls,
     )
-    configure_turn_pipeline_tools(mut pipe, parsed)
+    apply_anthropic_thinking_budget(mut pipe, parsed, eff_max_tokens)
+    configure_turn_pipeline_tools_for_family(mut pipe, parsed, plan.render_family)
 
     let sdec_opt: Vec<TokenizerStreamDecoder> = []
     if has_tok {
@@ -11932,7 +12155,9 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
         let use_live = srv.peers[pidx].stream_opt[0].use_live_engine
         let sess_id = srv.peers[pidx].stream_opt[0].session_id
         let rid = srv.peers[pidx].stream_opt[0].request_id
-        let chunk_ids = srv.peers[pidx].stream_opt[0].prompt_ids.slice(cut.start_pos.to_u64(), cut.end_pos.to_u64())
+        // Pass cumulative prefix `[0..cut.end_pos]` into `.Prefill` so chunk 1+ matches `lcp == cut.start_pos`
+        // and appends ONLY `[cut.start_pos..cut.end_pos]` without wiping prior chunks' KV cache!
+        let chunk_ids = srv.peers[pidx].stream_opt[0].prompt_ids.slice(0u64, cut.end_pos.to_u64())
         let emitted_first = false
 
         if use_live {
