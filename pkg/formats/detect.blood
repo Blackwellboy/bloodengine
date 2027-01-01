@@ -83,6 +83,10 @@ pub enum FrontierModelFamily {
     EncoderDecision,
     /// Vision Transformer (`vit_vision` / SigLIP / Pixtral / Qwen-ViT).
     VitVision,
+    /// Mistral-5 Nano-95B & Flash-422B (`nemochonk` / `mistral5`: Rank-3 Householder GDP + 3-stream Wide Residual + FP8 DSA MQA-16 + Shortcut Latent MoE 512E top-10 + MTP-3).
+    NemoChonk,
+    /// Mistral-Large-4-1T-A52B (`mistral_large4`: MLA + FP8 DSA top-2048 + Cross-Layer KV Sharing + 128E top-4 MoE + DSpark MTP-3).
+    MistralLarge4,
     /// Standard dense or MoE GQA decoder transformer (Llama, Qwen2/3, Mistral/Mixtral, Phi-3/4, OLMoE, InternLM, SmolLM).
     StandardTransformer,
 }
@@ -94,8 +98,8 @@ pub fn FrontierModelFamily.to_core_arch(family: FrontierModelFamily) -> bloodeng
         .Ling33Kda | .KimiK31 => .HybridKda,
         .Glm54 | .Inkling2Loop => .LoopSparse,
         .Granite4Mamba2 | .StepJambaHybrid | .FalconH1Hybrid | .NemotronHMamba2 => .HybridMamba2,
-        .DeepSeekV4Mla | .ErgoRelu2Mla => .DeepSeekMla,
-        .QwenHybridGdn => .HybridGdn,
+        .DeepSeekV4Mla | .ErgoRelu2Mla | .MistralLarge4 => .DeepSeekMla,
+        .QwenHybridGdn | .NemoChonk => .HybridGdn,
         .Gemma4Hybrid => .GemmaHybrid,
         .MiniMaxM3Msa => .MiniMaxMoe,
         .LfmShortConv => .LfmHybrid,
@@ -179,8 +183,19 @@ pub fn detect_frontier_family_by_id(model_type: str, model_id: str) -> FrontierM
     {
         return .ErgoRelu2Mla
     }
-    if mt.contains("deepseek_v4") || mt.contains("deepseek_v3") || mt.contains("deepseek_v2")
-        || mid.contains("deepseek-v4") || mid.contains("deepseek-v3") || mid.contains("deepseek-v2")
+    if mt.contains("nemochonk") || mt == "mistral5" || mt == "mistral_5" || mt == "mistral_large5"
+        || mid.contains("nemochonk") || mid.contains("mistral-5") || mid.contains("mistral_5")
+        || mid.contains("mistral5") || mid.contains("mistral-large-5")
+    {
+        return .NemoChonk
+    }
+    if mt.contains("mistral_large4") || mt.contains("mistral_large_4") || mt.contains("mistrallarge4")
+        || mid.contains("mistral-large-4") || mid.contains("mistral_large_4") || mid.contains("mistrallarge4")
+    {
+        return .MistralLarge4
+    }
+    if mt.contains("deepseek_v4") || mt.contains("deepseekv4") || mt.contains("deepseek_v3") || mt.contains("deepseek_v2")
+        || mid.contains("deepseek-v4") || mid.contains("deepseekv4") || mid.contains("deepseek-v3") || mid.contains("deepseek-v2")
     {
         return .DeepSeekV4Mla
     }
@@ -295,8 +310,23 @@ pub fn detect_frontier_family(
     let has_cohere_qknorm_ln = false
     let has_minimax_lightning = false
     let has_bonsai_signs = false
+    let has_nemochonk = false
+    let has_mistral_large4_sig = false
 
     for e in entries {
+        if e.name.contains("attention_connection.reader.read_logit")
+            || e.name.contains("ffn_connection.writer.discount.retention_logit")
+            || e.name.contains("bg4_meta")
+            || e.name.contains("bg4_hi.w1.stream")
+            || e.name.contains("shortcut_moe_pre_norm")
+            || e.name.contains("gdp_wq")
+            || e.name.contains("wide_readout")
+        {
+            has_nemochonk = true
+        }
+        if e.name.contains("dspark") || e.name.contains("kv_source_layers") || e.name.contains("kv_sharing") {
+            has_mistral_large4_sig = true
+        }
         if e.name.contains("latent_moe") { has_latent_moe = true }
         if e.name.contains("super_ihc") { has_super_ihc = true }
         if e.name.contains("dual_bank_swa") { has_dual_bank_swa = true }
@@ -320,6 +350,9 @@ pub fn detect_frontier_family(
         if e.name.ends_with(".signs") { has_bonsai_signs = true }
     }
 
+    if has_nemochonk {
+        return .NemoChonk
+    }
     if has_latent_moe || has_super_ihc {
         return .Hy41
     }
@@ -349,6 +382,9 @@ pub fn detect_frontier_family(
     }
     if has_kda_proj {
         return .Ling33Kda
+    }
+    if has_mla_kv_a && has_mistral_large4_sig {
+        return .MistralLarge4
     }
     if has_mla_kv_a {
         return .DeepSeekV4Mla
@@ -391,6 +427,22 @@ pub fn module_prefix_of(tensor_name: str) -> str {
         ".weight_shape",
         ".weight_scale",
         ".input_scale",
+        ".bg4_hi.w1.stream",
+        ".bg4_hi.w1.scale",
+        ".bg4_hi.w2.stream",
+        ".bg4_hi.w2.scale",
+        ".bg4_lo.w1.stream",
+        ".bg4_lo.w1.scale",
+        ".bg4_lo.w2.stream",
+        ".bg4_lo.w2.scale",
+        ".bg4_sign_w1",
+        ".bg4_sign_w2",
+        ".bg4_meta",
+        ".bg4_map",
+        ".tq2_expert_widths",
+        ".tq_expert_widths",
+        ".expert_widths",
+        ".tq2_meta",
         ".tq2_packed",
         ".tq2_scales",
         ".tq_packed",
@@ -462,13 +514,27 @@ pub fn detect_module_schemes(entries: [SafetensorEntry]) -> Vec<ModuleScheme> {
     let has_nf4: Map<str, bool> = Map.new()
     let has_signs: Map<str, bool> = Map.new()
     let has_tq2: Map<str, bool> = Map.new()
+    let has_tq2_v2_widths: Map<str, bool> = Map.new()
     let has_mxtq: Map<str, bool> = Map.new()
+    let has_bg4: Map<str, bool> = Map.new()
     let main_weights: Vec<(str, str)> = []
 
     for e in entries {
         let p = module_prefix_of(e.name)
         if e.name.ends_with(".weight") {
             main_weights.push((p, e.dtype_tag.clone()))
+        } else if e.name.ends_with(".bg4_hi.w1.stream") || e.name.ends_with(".bg4_lo.w1.stream") {
+            has_bg4.insert(p.clone(), true)
+            main_weights.push((p, e.dtype_tag.clone()))
+        } else if e.name.ends_with(".bg4_hi.w2.stream") || e.name.ends_with(".bg4_lo.w2.stream")
+            || e.name.ends_with(".bg4_meta") || e.name.ends_with(".bg4_map")
+            || e.name.ends_with(".bg4_sign_w1") || e.name.ends_with(".bg4_sign_w2")
+        {
+            has_bg4.insert(p, true)
+        } else if e.name.ends_with(".tq2_expert_widths") || e.name.ends_with(".tq_expert_widths")
+            || e.name.ends_with(".expert_widths") || e.name.ends_with(".tq2_meta")
+        {
+            has_tq2_v2_widths.insert(p, true)
         } else if e.name.ends_with(".qweight") {
             has_qweight.insert(p.clone(), true)
             main_weights.push((p, e.dtype_tag.clone()))
@@ -526,7 +592,9 @@ pub fn detect_module_schemes(entries: [SafetensorEntry]) -> Vec<ModuleScheme> {
         }
         let _ = seen.insert(prefix.clone())
 
-        let scheme: bloodengine.core.QuantScheme = if has_jt.contains(prefix) {
+        let scheme: bloodengine.core.QuantScheme = if has_bg4.contains(prefix) {
+            .JangHT { avg_bits_x10: 30 }
+        } else if has_jt.contains(prefix) {
             .JangT { bits_x10: 25 }
         } else if has_mxtq.contains(prefix) {
             .JangTQ { bits: 3 }
@@ -537,7 +605,11 @@ pub fn detect_module_schemes(entries: [SafetensorEntry]) -> Vec<ModuleScheme> {
                 .JangT { bits_x10: 25 }
             }
         } else if has_tq2.contains(prefix) {
-            .JangH { bits: 2, group_size: 32 }
+            if has_tq2_v2_widths.contains(prefix) {
+                .JangTQ { bits: 2 }
+            } else {
+                .JangH { bits: 2, group_size: 32 }
+            }
         } else if has_qbits.contains(prefix) {
             .JangH { bits: 3, group_size: 32 }
         } else if has_nf4.contains(prefix) {
@@ -598,6 +670,94 @@ pub fn detect_module_schemes(entries: [SafetensorEntry]) -> Vec<ModuleScheme> {
     }
 
     out
+}
+
+/// Summary of `nemochonk_bg4_v3` dual-tier Hadamard-256 rotated MoE tensors inside a checkpoint.
+@derive(Copy, Eq, Show)
+pub struct NemoChonkBg4Summary {
+    pub detected: bool,
+    pub has_hi_tier: bool,
+    pub has_lo_tier: bool,
+    pub has_hadamard_signs: bool,
+    pub module_count: u32,
+}
+
+/// Detect `nemochonk_bg4_v3` dual-tier (`bg4_hi` + `bg4_lo` + `bg4_meta` + `bg4_sign_w1/w2`)
+/// layouts directly from parsed safetensors entries.
+pub fn detect_nemochonk_bg4_v3(entries: [SafetensorEntry]) -> NemoChonkBg4Summary {
+    let has_hi = false
+    let has_lo = false
+    let has_meta = false
+    let has_signs = false
+    let mods: Set<str> = Set.new()
+
+    for e in entries {
+        if e.name.ends_with(".bg4_hi.w1.stream") || e.name.ends_with(".bg4_hi.w2.stream") {
+            has_hi = true
+            let _ = mods.insert(module_prefix_of(e.name))
+        } else if e.name.ends_with(".bg4_lo.w1.stream") || e.name.ends_with(".bg4_lo.w2.stream") {
+            has_lo = true
+            let _ = mods.insert(module_prefix_of(e.name))
+        } else if e.name.ends_with(".bg4_meta") || e.name.ends_with(".bg4_map") {
+            has_meta = true
+            let _ = mods.insert(module_prefix_of(e.name))
+        } else if e.name.ends_with(".bg4_sign_w1") || e.name.ends_with(".bg4_sign_w2") {
+            has_signs = true
+        }
+    }
+
+    NemoChonkBg4Summary {
+        detected: has_meta || has_hi || has_lo,
+        has_hi_tier: has_hi,
+        has_lo_tier: has_lo,
+        has_hadamard_signs: has_signs,
+        module_count: mods.len().to_u32(),
+    }
+}
+
+/// Summary of `jangtq2` v2 variable per-expert width (`expert_widths`) metadata & tensors.
+@derive(Copy, Eq, Show)
+pub struct JangTq2V2Summary {
+    pub detected: bool,
+    pub has_tensor_expert_widths: bool,
+    pub has_config_expert_widths: bool,
+    pub tq2_module_count: u32,
+    pub expert_width_tensor_count: u32,
+}
+
+/// Detect `jangtq2` v2 `expert_widths` from safetensors entries and optional `config.json` /
+/// `jang_config.json` payload (accepting both tensor-embedded `.expert_widths`/`.tq2_expert_widths`
+/// and config JSON `"expert_widths"` + `"jangtq2"` declarations).
+pub fn detect_jangtq2_v2_expert_widths(
+    entries: [SafetensorEntry],
+    config_json: str,
+) -> JangTq2V2Summary {
+    let tq2_mods: Set<str> = Set.new()
+    let width_tensors: u32 = 0u32
+    for e in entries {
+        if e.name.ends_with(".tq2_packed") || e.name.ends_with(".tq_packed") {
+            let _ = tq2_mods.insert(module_prefix_of(e.name))
+        }
+        if e.name.ends_with(".tq2_expert_widths")
+            || e.name.ends_with(".tq_expert_widths")
+            || e.name.ends_with(".expert_widths")
+        {
+            width_tensors += 1u32
+        }
+    }
+
+    let cfg_low = std.text.ascii_lower_str(config_json)
+    let has_cfg_widths = cfg_low.contains("\"expert_widths\"")
+        && (cfg_low.contains("jangtq2") || cfg_low.contains("jang_tq2") || cfg_low.contains("tq2") || tq2_mods.len() > 0u64)
+
+    let has_tensor_widths = width_tensors > 0u32
+    JangTq2V2Summary {
+        detected: (has_tensor_widths && tq2_mods.len() > 0u64) || has_cfg_widths,
+        has_tensor_expert_widths: has_tensor_widths,
+        has_config_expert_widths: has_cfg_widths,
+        tq2_module_count: tq2_mods.len().to_u32(),
+        expert_width_tensor_count: width_tensors,
+    }
 }
 
 /// Check whether a module prefix matches an explicit `Compressed-Tensors` `ignore` rule

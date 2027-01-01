@@ -8112,3 +8112,149 @@ test "wave19b_mac_issue65_audit: real EvalLogits HTTP 200 (chat/completions stre
         assert resp_txt.contains("no inference engine loaded") && !resp_txt.contains("\"content\":\"ok\"")
     }
 }
+
+test "wave20c: mistral5 nemochonk mistral_large4 tekken v15 and deepseek_v41 chat reasoning tool edge cases" {
+    // 1. Chat template family detection (Mistral-5 / NemoChonk / Mistral-Large-4 -> Mistral5; Mistral-4 -> MistralStrict; DeepSeek-V4.1 -> DeepSeekV4)
+    assert detect_chat_template_family("nemochonk", "mistralai/NemoChonk-Nano-95B-A7B-Preview") == .Mistral5
+    assert detect_chat_template_family("mistral5", "Mistral-5-Flash-422B") == .Mistral5
+    assert detect_chat_template_family("mistral_large4", "mistralai/Mistral-Large-4-1T-A52B") == .Mistral5
+    assert detect_chat_template_family("mistral4", "mistralai/Mistral-4") == .MistralStrict
+    assert detect_chat_template_family("deepseek_v41", "deepseek-ai/DeepSeek-V4.1-1214") == .DeepSeekV4
+
+    // 2. Reasoning syntax detection & capability stamps
+    assert auto_detect_reasoning_syntax_opt("nemochonk", "Mistral-5-Nano-95B") == .Some(.Mistral4)
+    assert auto_detect_reasoning_syntax_opt("mistral_large4", "mistralai/Mistral-Large-4-1T-A52B") == .Some(.Mistral4)
+    assert auto_detect_reasoning_syntax_opt("deepseek_v41", "deepseek-ai/DeepSeek-V4.1-1214") == .Some(.DeepSeekThink)
+    assert parse_reasoning_parser_stamp("nemochonk") == .Some(.Mistral4)
+    assert parse_reasoning_parser_stamp("mistral_large4") == .Some(.Mistral4)
+    assert parse_reasoning_parser_stamp("deepseek_v41") == .Some(.DeepSeekThink)
+
+    // 3. Tekken v15 full multi-turn rendering + RenderMemoCache O(new_turn) hit
+    let tools: Vec<ToolDefSpec> = [ToolDefSpec {
+        name: "get_weather",
+        description: "Get weather",
+        properties: [
+            ToolPropertySpec { name: "city", prop_type: "string", description: "City name" },
+            ToolPropertySpec { name: "unit", prop_type: "string", description: "Unit" },
+        ],
+        property_order: ["city", "unit"],
+        required: ["city"],
+    }]
+    let msgs1: Vec<ChatMessage> = [
+        ChatMessage { role: "developer", content: "Be concise." },
+        ChatMessage {
+            role: "user",
+            content: "Check Paris",
+            parts: [
+                .Image { url: "https://example.com/a.png", detail: "auto" },
+                .Text { text: "Check Paris" },
+            ],
+        },
+    ]
+    let cache = RenderMemoCache.new(16u32)
+    let r1 = cache.render_incremental(.Mistral5, msgs1, tools, ChatRenderOptions {
+        add_generation_prompt: true,
+        enable_thinking: true,
+        reasoning_effort: .High,
+    })
+    assert r1.prompt.starts_with("<s>[AVAILABLE_TOOLS]")
+    assert r1.prompt.contains("[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS]")
+    assert r1.prompt.contains("[SYSTEM_PROMPT]Be concise.[/SYSTEM_PROMPT]")
+    assert r1.prompt.contains("[INST][IMG]\nCheck Paris[/INST]")
+    assert r1.cache_hit_turns == 0u32 && r1.newly_rendered_turns == 2u32
+
+    let msgs2: Vec<ChatMessage> = [
+        ChatMessage { role: "developer", content: "Be concise." },
+        ChatMessage {
+            role: "user",
+            content: "Check Paris",
+            parts: [
+                .Image { url: "https://example.com/a.png", detail: "auto" },
+                .Text { text: "Check Paris" },
+            ],
+        },
+        ChatMessage {
+            role: "assistant",
+            content: "",
+            reasoning_content: "Need weather API.",
+            tool_calls: [
+                ParsedToolCall { id: "c1", name: "get_weather", arguments_json: "{\"city\":\"Paris\",\"unit\":\"C\"}" },
+                ParsedToolCall { id: "c2", name: "get_time", arguments_json: "{\"tz\":\"UTC\"}" },
+            ],
+        },
+        ChatMessage { role: "tool", content: "18C sunny", tool_call_id: "c1" },
+    ]
+    let r2 = cache.render_incremental(.Mistral5, msgs2, tools, ChatRenderOptions {
+        add_generation_prompt: true,
+        enable_thinking: true,
+        reasoning_effort: .High,
+    })
+    assert r2.cache_hit_turns == 2u32 && r2.newly_rendered_turns == 2u32
+    assert r2.prompt.contains("[THINK]Need weather API.[/THINK][TOOL_CALLS]get_weather[ARGS]{\"city\":\"Paris\",\"unit\":\"C\"}[TOOL_CALLS]get_time[ARGS]{\"tz\":\"UTC\"}</s>")
+    assert r2.prompt.contains("[TOOL_RESULTS]18C sunny[/TOOL_RESULTS]")
+
+    // Utility thinking-off drops effort to "low" and emits empty closed [THINK] block
+    let r_util = cache.render_incremental(.Mistral5, msgs1, [], ChatRenderOptions {
+        add_generation_prompt: true,
+        enable_thinking: true,
+        reasoning_effort: .High,
+        utility_task: true,
+    })
+    assert r_util.prompt.contains("[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS]")
+    assert r_util.prompt.ends_with("[THINK]\n\n[/THINK]\n")
+
+    // 4. Streaming 1-byte AND single-chunk Tekken v15 `[THINK]` + repeated `[TOOL_CALLS]fn[ARGS]{...}` parsing!
+    let nc_stream_eos = "[THINK]check city and time[/THINK][TOOL_CALLS]get_weather[ARGS]{\"city\":\"Paris\"}[TOOL_CALLS]get_time[ARGS]{\"tz\":\"UTC\"}</s>"
+    let rp_1b = run_reasoning_1byte(.Mistral4, .High, .Enabled, "", [], nc_stream_eos)
+    assert rp_1b.0 == "check city and time"
+    assert rp_1b.1 == "[TOOL_CALLS]get_weather[ARGS]{\"city\":\"Paris\"}[TOOL_CALLS]get_time[ARGS]{\"tz\":\"UTC\"}</s>"
+
+    // Test single-chunk batch WITH trailing `</s>` (earliest-terminator split consumes `</s>` cleanly!)
+    let tp_batch = StreamingToolParser.new(true)
+    let d_batch = tp_batch.feed(rp_1b.1)
+    let d_fin = tp_batch.finish()
+    let all_batch: Vec<(str, str)> = []
+    for c in d_batch.tool_calls { all_batch.push((c.name.clone(), c.arguments_json.clone())) }
+    for c in d_fin.tool_calls { all_batch.push((c.name.clone(), c.arguments_json.clone())) }
+    assert all_batch.len() == 2u64
+    assert all_batch[0].0 == "get_weather" && all_batch[0].1 == "{\"city\":\"Paris\"}"
+    assert all_batch[1].0 == "get_time" && all_batch[1].1 == "{\"tz\":\"UTC\"}"
+    assert d_batch.visible_delta.is_empty() && d_fin.visible_delta.is_empty()
+
+    // Test 1-byte streaming (balanced JSON closes each call immediately with 0 leaked visible bytes!)
+    let tp_1b = StreamingToolParser.new(true)
+    let raw_tb: [u8] = "[TOOL_CALLS]get_weather[ARGS]{\"city\":\"Paris\"}[TOOL_CALLS]get_time[ARGS]{\"tz\":\"UTC\"}"
+    let all_1b: Vec<(str, str)> = []
+    let vis_1b = ""
+    let bi: u64 = 0u64
+    while bi < raw_tb.len() {
+        let ch = std.text.from_utf8_lossy(raw_tb[bi..(bi + 1u64)])
+        let td = tp_1b.feed(ch)
+        vis_1b.push(td.visible_delta)
+        for c in td.tool_calls { all_1b.push((c.name.clone(), c.arguments_json.clone())) }
+        bi += 1u64
+    }
+    let td_end = tp_1b.finish()
+    vis_1b.push(td_end.visible_delta)
+    for c in td_end.tool_calls { all_1b.push((c.name.clone(), c.arguments_json.clone())) }
+    assert all_1b.len() == 2u64
+    assert all_1b[0].0 == "get_weather" && all_1b[1].0 == "get_time"
+    assert vis_1b.is_empty()
+
+    // 5. DeepSeek-V4.1 edge cases: empty `<think></think>` + `<｜DSML｜ calls>` tool call + 1-byte streaming
+    let ds41_out = "<think>plan</think><｜DSML｜ calls><｜DSML｜invoke name=\"search\"><｜DSML｜parameter name=\"q\">mistral5</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜ calls>"
+    let ds_r = run_reasoning_1byte(.DeepSeekThink, .Medium, .Enabled, "", [], ds41_out)
+    assert ds_r.0 == "plan"
+    let ds_tp = StreamingToolParser.new(true)
+    let ds_d1 = ds_tp.feed(ds_r.1)
+    let ds_d2 = ds_tp.finish()
+    let ds_calls: Vec<(str, str)> = []
+    for c in ds_d1.tool_calls { ds_calls.push((c.name.clone(), c.arguments_json.clone())) }
+    for c in ds_d2.tool_calls { ds_calls.push((c.name.clone(), c.arguments_json.clone())) }
+    assert ds_calls.len() == 1u64
+    assert ds_calls[0].0 == "search" && ds_calls[0].1.contains("mistral5")
+
+    // DeepSeek-V4.1 empty `<think></think>` immediately followed by visible text suppresses empty reasoning stamp
+    let ds_empty = run_reasoning_1byte(.DeepSeekThink, .Medium, .Enabled, "", [], "<think></think>Direct answer.")
+    assert ds_empty.0.is_empty() && ds_empty.1 == "Direct answer."
+}

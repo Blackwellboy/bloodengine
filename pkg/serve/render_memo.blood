@@ -9,6 +9,7 @@ pub enum ChatTemplateFamily {
     Gemma34,
     Gemma3,
     MistralStrict,
+    Mistral5,
     Harmony,
     MiniMaxM3,
     MuseGlimmer,
@@ -37,6 +38,15 @@ pub fn detect_chat_template_family(arch: str, model_id: str) -> ChatTemplateFami
         return .Gemma3
     }
     if a.contains("gemma") || m.contains("gemma") { return .Gemma34 }
+    if a.contains("nemochonk") || a.contains("mistral5") || a.contains("mistral_5")
+        || a.contains("mistral_large4") || a.contains("mistral_large_4") || a.contains("mistrallarge4")
+        || a.contains("mistral_large5")
+        || m.contains("nemochonk") || m.contains("mistral-5") || m.contains("mistral_5") || m.contains("mistral5")
+        || m.contains("mistral-large-4") || m.contains("mistral_large_4") || m.contains("mistrallarge4")
+        || m.contains("mistral-large-5")
+    {
+        return .Mistral5
+    }
     if a.contains("mistral") || m.contains("mistral") || m.contains("devstral") || m.contains("magistral") { return .MistralStrict }
     if a.contains("gpt_oss") || m.contains("gpt-oss") || m.contains("harmony") { return .Harmony }
     if a.contains("minimax") || m.contains("minimax") { return .MiniMaxM3 }
@@ -381,6 +391,7 @@ priv fn render_message_body(msg: ChatMessage, family: ChatTemplateFamily) -> str
                 match family {
                     .Gemma34 | .Gemma3 => { out.push("<start_of_image>") },
                     .ChatMlQwen => { out.push("<|vision_start|><|image_pad|><|vision_end|>") },
+                    .Mistral5 => { out.push("[IMG]") },
                     _ => { out.push("<image>") },
                 }
             },
@@ -448,6 +459,17 @@ priv fn count_parts_media(parts: [ChatContentPart]) -> u32 {
     cnt
 }
 
+priv fn mistral5_reasoning_effort_str(opts: ChatRenderOptions) -> str {
+    if !opts.enable_thinking || opts.utility_task {
+        return "low"
+    }
+    match opts.reasoning_effort {
+        .None | .Low => "low",
+        .Medium => "medium",
+        .High | .XHigh => "high",
+    }
+}
+
 priv fn render_preamble(
     family: ChatTemplateFamily,
     tools_json: str,
@@ -496,6 +518,17 @@ priv fn render_preamble(
                 out.push(tools_json)
                 out.push("[/AVAILABLE_TOOLS]")
             }
+        },
+        .Mistral5 => {
+            out.push("<s>")
+            if !tools_json.is_empty() {
+                out.push("[AVAILABLE_TOOLS]")
+                out.push(tools_json)
+                out.push("[/AVAILABLE_TOOLS]")
+            }
+            out.push("[MODEL_SETTINGS]{\"reasoning_effort\": \"")
+            out.push(mistral5_reasoning_effort_str(opts))
+            out.push("\"}[/MODEL_SETTINGS]")
         },
         .Harmony => {
             if !tools_json.is_empty() {
@@ -992,6 +1025,37 @@ priv fn render_single_turn(
                 out.push(" [/INST]")
             }
         },
+        .Mistral5 => {
+            if msg.role == "system" {
+                out.push("[SYSTEM_PROMPT]")
+                out.push(body)
+                out.push("[/SYSTEM_PROMPT]")
+            } else if msg.role == "tool" {
+                out.push("[TOOL_RESULTS]")
+                out.push(body)
+                out.push("[/TOOL_RESULTS]")
+            } else if msg.role == "assistant" {
+                if !think_text.is_empty() {
+                    out.push("[THINK]")
+                    out.push(think_text)
+                    out.push("[/THINK]")
+                }
+                out.push(body)
+                if !msg.tool_calls.is_empty() {
+                    for tc in msg.tool_calls {
+                        out.push("[TOOL_CALLS]")
+                        out.push(tc.name)
+                        out.push("[ARGS]")
+                        out.push(safe_tool_args_json(tc.arguments_json))
+                    }
+                }
+                out.push("</s>")
+            } else {
+                out.push("[INST]")
+                out.push(body)
+                out.push("[/INST]")
+            }
+        },
         .Harmony => {
             if msg.role == "tool" {
                 out.push("<|start|>functions.")
@@ -1357,6 +1421,11 @@ priv fn render_generation_suffix(family: ChatTemplateFamily, opts: ChatRenderOpt
         .Gemma3 => ("<start_of_turn>model\n", 21u32),
         .MistralStrict => {
             if eff_think { ("[THINK]", 0u32) } else { ("", 0u32) }
+        },
+        .Mistral5 => {
+            // Tekken v15 models emit `[THINK]...[/THINK]` directly after `[/INST]`;
+            // utility calls (`applying_utility_thinking_off`) close empty thinking immediately.
+            if opts.utility_task { ("[THINK]\n\n[/THINK]\n", 0u32) } else { ("", 0u32) }
         },
         .Harmony => {
             let base = "<|start|>assistant"

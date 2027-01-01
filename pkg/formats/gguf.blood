@@ -47,6 +47,8 @@ pub enum GgufTensorType {
     NVFP4,
     Q1_0,
     Q2_0,
+    TQ2,
+    TQ2_5,
     PQ2_0,
     PTQ1_0,
     Unknown { raw_id: u32 },
@@ -90,6 +92,8 @@ pub fn gguf_type_from_id(type_id: u32) -> GgufTensorType {
         40 => .NVFP4,
         41 => .Q1_0,
         42 => .Q2_0,
+        128 => .TQ2,
+        129 => .TQ2_5,
         142 => .PQ2_0,
         143 => .PTQ1_0,
         _ => .Unknown { raw_id: type_id },
@@ -131,9 +135,56 @@ pub fn gguf_block_geometry(type_id: u32) -> (u32, u32) {
         40 => (64, 36),
         41 => (128, 18),
         42 => (64, 18),
+        128 => (256, 66),
+        129 => (256, 54),
         142 => (128, 34),
         143 => (128, 28),
         _ => (32, 18),
+    }
+}
+
+/// Resolve a GGUF `general.architecture` string onto `FrontierModelFamily`.
+pub fn gguf_arch_to_frontier_family(arch: str) -> FrontierModelFamily {
+    let a = std.text.ascii_lower_str(arch.trim())
+    match a {
+        "nemochonk" | "mistral5" | "mistral_5" | "mistral_large5" => .NemoChonk,
+        "mistral_large4" | "mistral_large_4" | "mistrallarge4" => .MistralLarge4,
+        "deepseek_v41" | "deepseek_v4_1" | "deepseekv41" | "deepseek_v4" | "deepseek2" | "deepseek3" => .DeepSeekV4Mla,
+        "qwen35" | "qwen3_5" | "qwen3next" | "qwen3_next" | "qwen4" => .QwenHybridGdn,
+        "glm5" | "glm_5" | "glm5_next" => .Glm54,
+        "gemma4" | "gemma_4" => .Gemma4Hybrid,
+        "hy41" | "hy4_1" | "hy_4_1" => .Hy41,
+        "kimi_k2" | "kimi_k3" | "kimi_k3_1" => .KimiK31,
+        "ling33" | "ling_3_3" | "bailingmoe2" | "bailing_moe" => .Ling33Kda,
+        "minimax_m3" | "minimax_m2" => .MiniMaxM3Msa,
+        "lfm2" | "lfm2moe" | "lfm3" => .LfmShortConv,
+        "gpt-oss" | "gpt_oss" => .GptOssSinks,
+        "mimo2" | "mimo_v2" | "mimo_v2_flash" => .MimoV2Sinks,
+        "granitehybrid" | "granite_moe_hybrid" | "granite4" => .Granite4Mamba2,
+        "falcon_h1" | "falconh1" => .FalconH1Hybrid,
+        "nemotron_h" | "nemotron_h_moe" => .NemotronHMamba2,
+        "jamba" | "step3" | "step35" | "step3_5" => .StepJambaHybrid,
+        "command-r" | "cohere2" | "cohere" => .CohereCommandR,
+        "bitnet" | "bonsai" => .BonsaiTernary,
+        _ => detect_frontier_family_by_id(a, a),
+    }
+}
+
+/// Resolve a GGUF `general.architecture` string onto core `bloodengine.core.ArchFamily`.
+pub fn gguf_arch_to_core_family(arch: str) -> bloodengine.core.ArchFamily {
+    let a = std.text.ascii_lower_str(arch.trim())
+    if a.is_empty() {
+        return .Unknown
+    }
+    let ff = gguf_arch_to_frontier_family(a)
+    if ff != .StandardTransformer {
+        return ff.to_core_arch()
+    }
+    match a {
+        "llama" | "llama4" | "mistral" | "mistral3" | "mixtral" | "qwen2" | "qwen2moe" | "qwen3"
+        | "qwen3moe" | "phi3" | "phi4" | "gemma" | "gemma2" | "gemma3" | "internlm2" | "olmo2"
+        | "olmoe" | "smollm3" | "starcoder2" | "chatglm" | "glm4" | "glm4moe" => .DecoderGqa,
+        _ => resolve_arch_family(a, a),
     }
 }
 
@@ -164,7 +215,19 @@ pub fn summarize_dynamic_gguf_mix(tensors: [(u32, u64)]) -> DynamicGgufMixSummar
         }
         // Ignore 1D norm/bias F32 vectors when counting distinct quantized weight codecs
         if tid != 0 {
-            let slot_bit = if tid < 60 { tid.to_u64() } else if tid == 142 { 61u64 } else if tid == 143 { 62u64 } else { 63u64 }
+            let slot_bit = if tid < 58 {
+                tid.to_u64()
+            } else if tid == 128 {
+                58u64
+            } else if tid == 129 {
+                59u64
+            } else if tid == 142 {
+                61u64
+            } else if tid == 143 {
+                62u64
+            } else {
+                63u64
+            }
             let bit = 1u64 << slot_bit
             if (seen_mask & bit) == 0 {
                 seen_mask = seen_mask | bit
@@ -174,7 +237,7 @@ pub fn summarize_dynamic_gguf_mix(tensors: [(u32, u64)]) -> DynamicGgufMixSummar
         if (tid >= 16 && tid <= 23) || tid == 29 {
             has_iq = true
         }
-        if tid == 34 || tid == 35 || tid == 143 {
+        if tid == 34 || tid == 35 || tid == 128 || tid == 129 || tid == 143 {
             has_tq = true
         }
         let geom = gguf_block_geometry(tid)

@@ -54,6 +54,14 @@ pub struct DetailedModelConfig {
     pub use_qk_norm: bool,
     pub use_layer_norm: bool,
     pub parallel_residual: bool,
+    pub hybrid_layer_pattern: str = "",
+    pub expert_latent_dim: u32 = 0u32,
+    pub dsa_topk: u32 = 0u32,
+    pub squared_relu_clamp_scale: f64 = 0.0,
+    pub unemb_logits_in_fp32: bool = false,
+    pub is_nemochonk_bg4_v3: bool = false,
+    pub has_jangtq2_expert_widths: bool = false,
+    pub mtp_depth: u32 = 0u32,
 }
 
 priv fn j_checked_u32(c: std.json.Cursor, key: str, fallback: u32) -> u32 fails { FormatError } {
@@ -192,13 +200,14 @@ pub fn resolve_arch_family(model_type: str, arch_class: str) -> bloodengine.core
         | "falcon_h1" | "falconh1"
         | "nemotron_h" | "nemotron_3" => { return .HybridMamba2 },
 
-        "ergo" | "deepseek_v4_1" | "deepseek_v41" => { return .DeepSeekMla },
+        "ergo" | "deepseek_v4_1" | "deepseek_v41" | "deepseekv41"
+        | "mistral_large4" | "mistral_large_4" | "mistrallarge4" => { return .DeepSeekMla },
         "inkling2" | "inkling_2" | "inkling2_loop" | "glm5" | "glm5_3" | "glm5_4" | "glm5_next" => { return .LoopSparse },
         "kimi_k3_1" | "kimi_k2" | "ling_3_3" => { return .HybridKda },
         "hy41" | "hy4_1" | "hy_4_1" => { return .HybridLatentMoe },
         "minimax_m3" | "minimax_m2_5" => { return .MiniMaxMoe },
         "gemma4" | "gemma_4" => { return .GemmaHybrid },
-        "qwen4" | "qwen3_5" => { return .HybridGdn },
+        "qwen4" | "qwen3_5" | "nemochonk" | "mistral5" | "mistral_5" | "mistral_large5" => { return .HybridGdn },
         "lfm2_5" => { return .LfmHybrid },
         "aiguard" => { return .EncoderBidirectional },
         _ => {},
@@ -209,6 +218,12 @@ pub fn resolve_arch_family(model_type: str, arch_class: str) -> bloodengine.core
         return ff.to_core_arch()
     }
     let ac = std.text.ascii_lower_str(arch_class.trim())
+    if ac.contains("nemochonk") || ac.contains("mistral5") {
+        return .HybridGdn
+    }
+    if ac.contains("mistrallarge4") || ac.contains("mistral_large4") {
+        return .DeepSeekMla
+    }
     if ac.contains("llamaforcausallm") || ac.contains("qwen2forcausallm") || ac.contains("qwen3forcausallm")
         || ac.contains("mistralforcausallm") || ac.contains("mixtralforcausallm") || ac.contains("phi3forcausallm")
     {
@@ -335,6 +350,12 @@ priv fn detect_native_kv_hint(root: std.json.Cursor, family: bloodengine.core.Ar
     if family == .DeepSeekMla && comp_ratio >= 2u32 {
         return .CompressedMlaFp4
     }
+    let dsa_opt = root.get_field("dsa") ?? .None
+    if dsa_opt is .Some(dsa) {
+        if dsa.bool_or("fp8_kv_cache", false) ?? false {
+            return .DynamicFp8
+        }
+    }
     let qc_opt = root.get_field("quantization_config") ?? .None
     if qc_opt is .Some(qc) {
         let algo = qc.str_or("kv_cache_quant_algo", "none") ?? "none"
@@ -402,18 +423,58 @@ pub fn read_model_config_bytes(bytes: [u8]) -> DetailedModelConfig fails { Forma
     }
 
     let sub_model_type = j_checked_str(cfg, "model_type", "")?
-    let model_type = if !top_model_type.is_empty() { top_model_type } else { sub_model_type }
+    let hybrid_layer_pattern = j_checked_str(cfg, "hybrid_layer_pattern", j_checked_str(root, "hybrid_layer_pattern", "")?)?
+    let has_gdp_obj = (cfg.opt_field("gdp") catch { std.json.Bad { .. } => .None }).is_some()
+        || (root.opt_field("gdp") catch { std.json.Bad { .. } => .None }).is_some()
+    let has_wide_res_obj = (cfg.opt_field("wide_residual") catch { std.json.Bad { .. } => .None }).is_some()
+        || (root.opt_field("wide_residual") catch { std.json.Bad { .. } => .None }).is_some()
+    let has_kv_sharing_obj = (cfg.opt_field("kv_sharing") catch { std.json.Bad { .. } => .None }).is_some()
+        || (root.opt_field("kv_sharing") catch { std.json.Bad { .. } => .None }).is_some()
+    let has_final_softcap = (cfg.opt_field("final_logit_softcapping") catch { std.json.Bad { .. } => .None }).is_some()
+        || (root.opt_field("final_logit_softcapping") catch { std.json.Bad { .. } => .None }).is_some()
+
+    let raw_model_type = if !top_model_type.is_empty() { top_model_type } else { sub_model_type }
+    // Raw Mistral `params.json` files omit `model_type`; infer `nemochonk` / `mistral_large4` from structural keys!
+    let model_type = if !raw_model_type.is_empty() {
+        raw_model_type
+    } else if has_gdp_obj || has_wide_res_obj || (hybrid_layer_pattern.contains("M") && hybrid_layer_pattern.contains("E")) {
+        "nemochonk"
+    } else if has_kv_sharing_obj && has_final_softcap {
+        "mistral_large4"
+    } else {
+        ""
+    }
     let id_hint = if !name_or_path.is_empty() { name_or_path } else { first_arch }
     let frontier_family = detect_frontier_family_by_id(model_type, id_hint)
     let family = resolve_arch_family(model_type, id_hint)
 
     let vocab_top = j_checked_u32(root, "vocab_size", 0u32)?
     let vocab_size = j_checked_u32(cfg, "vocab_size", vocab_top)?
-    let hidden_size = j_checked_u32(cfg, "hidden_size", j_checked_u32(cfg, "d_model", 0u32)?)?
-    let intermediate_size = j_checked_u32(cfg, "intermediate_size", j_checked_u32(cfg, "ffn_dim", 0u32)?)?
-    let num_hidden_layers = j_checked_u32(cfg, "num_hidden_layers", j_checked_u32(cfg, "num_layers", 0u32)?)?
-    let num_attention_heads = j_checked_u32(cfg, "num_attention_heads", j_checked_u32(cfg, "num_heads", 0u32)?)?
-    let num_kv_heads = j_checked_u32(cfg, "num_key_value_heads", num_attention_heads)?
+    let hidden_size = j_checked_u32(
+        cfg,
+        "hidden_size",
+        j_checked_u32(cfg, "d_model", j_checked_u32(cfg, "dim", 0u32)?)?,
+    )?
+    let intermediate_size = j_checked_u32(
+        cfg,
+        "intermediate_size",
+        j_checked_u32(cfg, "ffn_dim", j_checked_u32(cfg, "hidden_dim", 0u32)?)?,
+    )?
+    let num_hidden_layers = j_checked_u32(
+        cfg,
+        "num_hidden_layers",
+        j_checked_u32(cfg, "num_layers", j_checked_u32(cfg, "n_layers", 0u32)?)?,
+    )?
+    let num_attention_heads = j_checked_u32(
+        cfg,
+        "num_attention_heads",
+        j_checked_u32(cfg, "num_heads", j_checked_u32(cfg, "n_heads", 0u32)?)?,
+    )?
+    let num_kv_heads = j_checked_u32(
+        cfg,
+        "num_key_value_heads",
+        j_checked_u32(cfg, "n_kv_heads", num_attention_heads)?,
+    )?
     let default_hd: u32 = if num_attention_heads > 0u32 && hidden_size > 0u32 {
         hidden_size / num_attention_heads
     } else {
@@ -421,7 +482,7 @@ pub fn read_model_config_bytes(bytes: [u8]) -> DetailedModelConfig fails { Forma
     }
     let head_dim = j_checked_u32(cfg, "head_dim", default_hd)?
 
-    // MoE expert counts vary across model families (`n_routed_experts`, `num_local_experts`, `num_experts`)
+    // MoE expert counts vary across model families (flat HF keys OR nested Mistral `moe: { ... }`)
     let routed_a = j_checked_u32(cfg, "n_routed_experts", 0u32)?
     let routed_b = j_checked_u32(cfg, "num_local_experts", 0u32)?
     let routed_c = j_checked_u32(cfg, "num_experts", 0u32)?
@@ -433,7 +494,119 @@ pub fn read_model_config_bytes(bytes: [u8]) -> DetailedModelConfig fails { Forma
     let topk = if topk_a > 0u32 { topk_a } else if topk_b > 0u32 { topk_b } else { topk_c }
 
     let moe_inter = j_checked_u32(cfg, "moe_intermediate_size", intermediate_size)?
-    let base_max_pos = j_checked_u32(cfg, "max_position_embeddings", 32768u32)?
+    let expert_latent_dim = j_checked_u32(cfg, "expert_latent_dim", 0u32)?
+    let squared_relu_clamp_scale = j_checked_f64(cfg, "squared_relu_tanh_clamp_scale", 0.0)?
+
+    let moe_opt = cfg.opt_field("moe") catch {
+        e => { fail .InvalidJson { msg: e.format() } }
+    }
+    if moe_opt is .Some(mc) {
+        let mk = mc.kind() catch {
+            e => { fail .InvalidJson { msg: e.format() } }
+        }
+        if mk == .Object {
+            if num_routed == 0u32 {
+                num_routed = j_checked_u32(mc, "num_experts", j_checked_u32(mc, "n_routed_experts", 0u32)?)?
+            }
+            if topk == 0u32 {
+                topk = j_checked_u32(mc, "num_experts_per_tok", j_checked_u32(mc, "topk", 0u32)?)?
+            }
+            let eh = j_checked_u32(mc, "expert_hidden_dim", j_checked_u32(mc, "moe_intermediate_size", 0u32)?)?
+            if eh > 0u32 {
+                moe_inter = eh
+            }
+            if expert_latent_dim == 0u32 {
+                expert_latent_dim = j_checked_u32(mc, "expert_latent_dim", 0u32)?
+            }
+            if squared_relu_clamp_scale == 0.0 {
+                squared_relu_clamp_scale = j_checked_f64(mc, "squared_relu_tanh_clamp_scale", 0.0)?
+            }
+        }
+    }
+
+    let dsa_topk: u32 = 0u32
+    let dsa_opt = cfg.opt_field("dsa") catch {
+        e => { fail .InvalidJson { msg: e.format() } }
+    }
+    if dsa_opt is .Some(dc) {
+        let dk = dc.kind() catch {
+            e => { fail .InvalidJson { msg: e.format() } }
+        }
+        if dk == .Object {
+            dsa_topk = j_checked_u32(dc, "topk", j_checked_u32(dc, "index_topk", 0u32)?)?
+        }
+    }
+    if dsa_topk == 0u32 {
+        dsa_topk = j_checked_u32(cfg, "index_topk", 0u32)?
+    }
+
+    let mtp_depth: u32 = j_checked_u32(cfg, "num_nextn_predict_layers", 0u32)?
+    let mtp_opt = cfg.opt_field("mtp") catch {
+        e => { fail .InvalidJson { msg: e.format() } }
+    }
+    if mtp_opt is .Some(mtc) {
+        let mtk = mtc.kind() catch {
+            e => { fail .InvalidJson { msg: e.format() } }
+        }
+        if mtk == .Object {
+            let md = j_checked_u32(mtc, "depth", j_checked_u32(mtc, "n_layers", 0u32)?)?
+            if md > 0u32 {
+                mtp_depth = md
+            }
+        }
+    }
+
+    let unemb_logits_in_fp32 = j_checked_bool(
+        cfg,
+        "unemb_logits_in_fp32",
+        j_checked_bool(root, "unemb_logits_in_fp32", false)?,
+    )?
+
+    let is_nemochonk_bg4_v3 = false
+    let has_jangtq2_expert_widths = false
+    let qc_opt = root.opt_field("quantization_config") catch {
+        e => { fail .InvalidJson { msg: e.format() } }
+    }
+    if qc_opt is .Some(qc) {
+        let qk = qc.kind() catch {
+            e => { fail .InvalidJson { msg: e.format() } }
+        }
+        if qk == .Object {
+            let qm = std.text.ascii_lower_str(j_checked_str(qc, "quant_method", "")?)
+            let qf = std.text.ascii_lower_str(j_checked_str(qc, "format", "")?)
+            if qm.contains("nemochonk_bg4") || qf.contains("nemochonk_bg4") || qm == "bg4_v3" {
+                is_nemochonk_bg4_v3 = true
+            }
+            let has_ew = (qc.opt_field("expert_widths") catch { std.json.Bad { .. } => .None }).is_some()
+            if has_ew && (qm.contains("jangtq2") || qf.contains("jangtq2") || qm.contains("tq2") || qf.contains("tq2")) {
+                has_jangtq2_expert_widths = true
+            }
+        }
+    }
+    let q_root_opt = root.opt_field("quantization") catch {
+        e => { fail .InvalidJson { msg: e.format() } }
+    }
+    if q_root_opt is .Some(qr) {
+        let qrk = qr.kind() catch {
+            e => { fail .InvalidJson { msg: e.format() } }
+        }
+        if qrk == .Object {
+            let qm = std.text.ascii_lower_str(j_checked_str(qr, "quant_method", j_checked_str(qr, "format", "")?)?)
+            if qm.contains("nemochonk_bg4") || qm == "bg4_v3" {
+                is_nemochonk_bg4_v3 = true
+            }
+            let has_ew = (qr.opt_field("expert_widths") catch { std.json.Bad { .. } => .None }).is_some()
+            if has_ew && (qm.contains("jangtq2") || qm.contains("tq2")) {
+                has_jangtq2_expert_widths = true
+            }
+        }
+    }
+
+    let base_max_pos = j_checked_u32(
+        cfg,
+        "max_position_embeddings",
+        j_checked_u32(cfg, "max_seq_len", 32768u32)?,
+    )?
     let rope_scaling = parse_rope_scaling_cursor(cfg, root, base_max_pos)?
     let scaled_pos = if rope_scaling.factor > 1.0 && rope_scaling.original_max_position_embeddings > 0u32 {
         let cand = (rope_scaling.original_max_position_embeddings.to_f64() * rope_scaling.factor).to_u64()
@@ -482,7 +655,8 @@ pub fn read_model_config_bytes(bytes: [u8]) -> DetailedModelConfig fails { Forma
         j_checked_bool(cfg, "use_parallel_residual", is_cohere)?,
     )?
 
-    let kv_hint = detect_native_kv_hint(root, family)
+    let kv_hint = detect_native_kv_hint(cfg, family)
+    let kv_hint_final = if kv_hint != .None { kv_hint } else { detect_native_kv_hint(root, family) }
 
     let core_cfg = bloodengine.core.ModelConfig {
         model_type: model_type,
@@ -502,7 +676,7 @@ pub fn read_model_config_bytes(bytes: [u8]) -> DetailedModelConfig fails { Forma
         qk_rope_head_dim: qk_rope_head_dim,
         sliding_window: sliding_window,
         tie_word_embeddings: tie,
-        native_kv_hint: kv_hint,
+        native_kv_hint: kv_hint_final,
     }
 
     DetailedModelConfig {
@@ -516,6 +690,14 @@ pub fn read_model_config_bytes(bytes: [u8]) -> DetailedModelConfig fails { Forma
         use_qk_norm: use_qk_norm,
         use_layer_norm: use_layer_norm,
         parallel_residual: parallel_residual,
+        hybrid_layer_pattern: hybrid_layer_pattern,
+        expert_latent_dim: expert_latent_dim,
+        dsa_topk: dsa_topk,
+        squared_relu_clamp_scale: squared_relu_clamp_scale,
+        unemb_logits_in_fp32: unemb_logits_in_fp32,
+        is_nemochonk_bg4_v3: is_nemochonk_bg4_v3,
+        has_jangtq2_expert_widths: has_jangtq2_expert_widths,
+        mtp_depth: mtp_depth,
     }
 }
 

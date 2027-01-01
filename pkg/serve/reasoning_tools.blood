@@ -182,7 +182,14 @@ pub fn auto_detect_reasoning_syntax_opt(arch: str, model_id: str) -> Option<Reas
     {
         return .Some(.K2Horizon)
     }
-    if a.contains("mistral4") || a.contains("mistral_4") || m.contains("mistral-4") || m.contains("mistral4") || m.contains("magistral") {
+    if a.contains("mistral4") || a.contains("mistral_4") || m.contains("mistral-4") || m.contains("mistral4") || m.contains("magistral")
+        || a.contains("nemochonk") || a.contains("mistral5") || a.contains("mistral_5")
+        || a.contains("mistral_large4") || a.contains("mistral_large_4") || a.contains("mistrallarge4")
+        || a.contains("mistral_large5")
+        || m.contains("nemochonk") || m.contains("mistral-5") || m.contains("mistral_5") || m.contains("mistral5")
+        || m.contains("mistral-large-4") || m.contains("mistral_large_4") || m.contains("mistrallarge4")
+        || m.contains("mistral-large-5")
+    {
         return .Some(.Mistral4)
     }
     if a.contains("ergo") || m.contains("ergo") {
@@ -310,7 +317,7 @@ pub fn parse_reasoning_parser_stamp(stamp: str) -> Option<ReasoningSyntax> {
         "none" | "off" | "disabled" | "false" | "plain" | "mistral" | "gemma" => .Some(.Disabled),
         "glm_think_block" | "glm4_moe" | "glm5" | "glm_5" | "glm" | "glm_think" => .Some(.GlmThink),
         "qwen3" | "qwen3_think" | "qwen35" | "qwen3_5" | "qwen4" | "qwq" | "ling" | "ling3" | "ling_3" | "ling33" | "bailing" => .Some(.Qwen3Think),
-        "deepseek" | "deepseek_r1" | "deepseek_think" | "think_xml" | "xml_think" => .Some(.DeepSeekThink),
+        "deepseek" | "deepseek_r1" | "deepseek_think" | "deepseek_v4" | "deepseek_v4_1" | "deepseek_v41" | "think_xml" | "xml_think" => .Some(.DeepSeekThink),
         "minicpm5" | "minicpm_5" | "minicpm_o_5" | "minicpmo" | "minicpm_o" | "minicpm-o" => .Some(.MiniCPM5),
         "kimi" | "kimi_think" | "kimi_k2" | "kimi_k3" => .Some(.KimiThink),
         "gemma4" | "gemma4_thought" | "gemma_4" => .Some(.Gemma4Thought),
@@ -323,7 +330,7 @@ pub fn parse_reasoning_parser_stamp(stamp: str) -> Option<ReasoningSyntax> {
         "minimax" | "minimax_think" => .Some(.MinimaxThink),
         "inkling" | "inkling_channels" => .Some(.InklingChannels),
         "k2_horizon" | "k2horizon" => .Some(.K2Horizon),
-        "mistral4" | "magistral" => .Some(.Mistral4),
+        "mistral4" | "magistral" | "nemochonk" | "mistral5" | "mistral_5" | "mistral_large4" | "mistral_large_4" | "mistral_large5" => .Some(.Mistral4),
         "apertus1p5" | "apertus_1_5" => .Some(.Apertus1p5),
         "ergo" => .Some(.Ergo),
         "ripple" => .Some(.Ripple),
@@ -1937,6 +1944,8 @@ priv fn is_blank_think_into_permissive_xml_tool(prov: [u8], hb: [u8]) -> bool {
         "<atem:function_calls>",
         "<｜DSML｜tool_calls>",
         "<｜DSML｜function_calls>",
+        "<｜DSML｜ calls>",
+        "[TOOL_CALLS]",
         "<ernie:tool_call>",
         "<zyphra_tool_call>",
     ]
@@ -4110,7 +4119,38 @@ priv fn parse_pythonic_tool_calls(raw_body: str, schemas: [ToolSchemaDef]) -> (V
     (out, rejected)
 }
 
-/// Parse Mistral `[TOOL_CALLS]` V7 JSON array `[...]` OR V11/V13 `fn_name[ARGS]{...}` payloads!
+/// Parse a single Mistral V11/V13/V15 `fn_name[ARGS]{...}` or `fn_name[CALL_ID]id[ARGS]{...}` call.
+priv fn parse_mistral_single_args_call(seg: str) -> Option<ParsedToolCall> {
+    let t = seg.trim()
+    let .Some(ap) = opt_find(t, "[ARGS]") else {
+        return .None
+    }
+    let head = t[0u64..ap].trim()
+    let call_id = ""
+    let fn_name = if opt_find(head, "[CALL_ID]") is .Some(cid) {
+        call_id = head[(cid + 9u64)..head.len()].trim()
+        head[0u64..cid].trim()
+    } else {
+        head
+    }
+    if fn_name.is_empty() {
+        return .None
+    }
+    let args_raw = t[(ap + 6u64)..t.len()].trim()
+    let eff_args = if args_raw.is_empty() { "{}" } else { args_raw }
+    let .Some(norm) = normalize_and_validate_tool_arguments(eff_args) else {
+        return .None
+    }
+    .Some(ParsedToolCall {
+        id: call_id,
+        name: fn_name,
+        arguments_json: norm.clone(),
+        argument_order: extract_json_object_key_order(norm),
+    })
+}
+
+/// Parse Mistral `[TOOL_CALLS]` V7 JSON array `[...]` OR V11/V13/V15 `fn_name[ARGS]{...}` payloads
+/// (including concatenated Tekken v15 `[TOOL_CALLS]fn1[ARGS]{...}[TOOL_CALLS]fn2[ARGS]{...}` chains!).
 priv fn parse_mistral_tool_body(raw_body: str) -> (Vec<ParsedToolCall>, u32) {
     let t = raw_body.trim()
     if t.starts_with("[") {
@@ -4122,24 +4162,25 @@ priv fn parse_mistral_tool_body(raw_body: str) -> (Vec<ParsedToolCall>, u32) {
         }
         return ([], 1u32)
     }
-    // Mistral V11/V13: `fn_name[ARGS]{...}` or `fn_name[CALL_ID]id[ARGS]{...}`
-    if opt_find(t, "[ARGS]") is .Some(ap) {
-        let head = t[0u64..ap].trim()
-        let fn_name = if opt_find(head, "[CALL_ID]") is .Some(cid) {
-            head[0u64..cid].trim()
-        } else {
-            head
-        }
-        let args_raw = t[(ap + 6u64)..t.len()].trim()
-        if !fn_name.is_empty() {
-            if normalize_and_validate_tool_arguments(args_raw) is .Some(norm) {
-                return ([ParsedToolCall {
-                    name: fn_name,
-                    arguments_json: norm.clone(),
-                    argument_order: extract_json_object_key_order(norm),
-                }], 0u32)
+    if t.contains("[TOOL_CALLS]") {
+        let parts = t.split("[TOOL_CALLS]")
+        let out: Vec<ParsedToolCall> = []
+        let rej: u32 = 0u32
+        for p in parts {
+            let trimmed = p.trim()
+            if trimmed.is_empty() {
+                continue
+            }
+            if parse_mistral_single_args_call(trimmed) is .Some(c) {
+                out.push(c)
+            } else {
+                rej += 1u32
             }
         }
+        return (out, rej)
+    }
+    if parse_mistral_single_args_call(t) is .Some(c) {
+        return ([c], 0u32)
     }
     ([], 1u32)
 }
@@ -5004,22 +5045,46 @@ priv fn find_close_for_active(kind: ActiveToolBlockKind, hay: [u8], start_at: u6
             .None
         }
         .MistralCalls => {
-            // Check explicit terminators (`</s>`, next `[TOOL_CALLS]`), or balanced JSON end for `[...]` / `name[ARGS]{...}`!
+            // Pick the EARLIEST terminator among `</s>`, next `[TOOL_CALLS]`, and balanced JSON end
+            // so Tekken v15 repeated `[TOOL_CALLS]fn1[ARGS]{...}[TOOL_CALLS]fn2[ARGS]{...}</s>`
+            // splits every call cleanly in both 1-byte streaming and batched chunks!
+            let best_pos = std.u64.MAX
+            let best_consume: u64 = 0u64
+            let found = false
+
             if find_subslice_from(hay, std.bytes.of_str("</s>"), start_at) is .Some(p) {
-                return .Some((p, 4u64))
+                best_pos = p
+                best_consume = 4u64
+                found = true
             }
             if find_subslice_from(hay, std.bytes.of_str("[TOOL_CALLS]"), 1u64) is .Some(p) {
-                return .Some((p, 0u64))
+                if !found || p < best_pos {
+                    best_pos = p
+                    best_consume = 0u64
+                    found = true
+                }
             }
             if starts_like_json(hay) {
                 if find_balanced_json_end(hay) is .Some(end_pos) {
-                    return .Some((end_pos, 0u64))
+                    if !found || end_pos < best_pos {
+                        best_pos = end_pos
+                        best_consume = 0u64
+                        found = true
+                    }
                 }
             } else if find_subslice_from(hay, std.bytes.of_str("[ARGS]"), 0u64) is .Some(ap) {
                 let sub = hay[(ap + 6u64)..hay.len()]
                 if find_balanced_json_end(sub) is .Some(sub_end) {
-                    return .Some((ap + 6u64 + sub_end, 0u64))
+                    let cand = ap + 6u64 + sub_end
+                    if !found || cand < best_pos {
+                        best_pos = cand
+                        best_consume = 0u64
+                        found = true
+                    }
                 }
+            }
+            if found {
+                return .Some((best_pos, best_consume))
             }
             .None
         }
