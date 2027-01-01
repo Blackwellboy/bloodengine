@@ -29,8 +29,8 @@ def build_cli(tmp):
     host = host.replace("bool has_native_spec() const { return false; }", "bool has_native_spec() const { return true; }")
     host = host.replace("struct Qwen4Runtime {", "static void predict(be_engine_t* e, unsigned start, unsigned count = 1);\nstruct Qwen4Runtime {")
     host = host.replace("template <class... A> bool forward_rows(A&&...) { return false; }",
-                        "bool forward_rows(be_engine_t* e, const int32_t*, const int32_t*, unsigned n, unsigned pos, const int32_t*, bool last) "
-                        "{ if (last) predict(e, pos + n - 3); return true; }")
+                        "bool forward_rows(be_engine_t* e, const int32_t*, const int32_t*, unsigned n, unsigned pos, const int32_t*, bool last, bool all = false) "
+                        "{ if (last) predict(e, pos + n - 3); if (all) predict(e, pos - 2, n); return true; }")
     host = re.sub(r"template <class... A> bool (dfly|dspark)_propose\(A&&...\) { return false; }",
                   r"bool \1_propose(be_engine_t*, int32_t, unsigned, unsigned k, std::vector<int32_t>& draft) { draft.assign(k, 7); return true; }", host)
     host += r'''
