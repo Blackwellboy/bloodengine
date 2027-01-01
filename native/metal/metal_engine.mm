@@ -2514,7 +2514,7 @@ kernel void be_m_gdn_step(
     uint hv [[threadgroup_position_in_grid]], uint col [[thread_position_in_threadgroup]])
 {
     if (hv >= p.hv || col >= p.dv) return;
-    threadgroup float sq[128], sk[128], sy[128];
+    threadgroup float sq[128], sk[128], sy[128], s_rrms[2];
     uint hk = (p.v_tiled != 0u) ? (hv % p.hk) : (hv / (p.hv / p.hk));
     uint qd = p.hk * p.dk, conv_dim = 2u * qd + p.hv * p.dv;
     float neg_exp_a = -metal::precise::exp(a_log[hv]);
@@ -2561,11 +2561,11 @@ kernel void be_m_gdn_step(
         if (col == 0) {
             float ss = 0.0f;
             for (uint j = 0; j < p.dv; ++j) ss += sy[j] * sy[j];
-            sq[0] = rsqrt(ss / float(p.dv) + p.eps);
+            s_rrms[m & 1u] = rsqrt(ss / float(p.dv) + p.eps);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float z_val = z[(ulong(m) * p.hv + hv) * p.dv + col];
-        out[(ulong(m) * p.hv + hv) * p.dv + col] = (sy[col] * sq[0] * norm_w[col]) * (p.z_sig ? sigmoid_f(z_val) : silu_f(z_val));
+        out[(ulong(m) * p.hv + hv) * p.dv + col] = (sy[col] * s_rrms[m & 1u] * norm_w[col]) * (p.z_sig ? sigmoid_f(z_val) : silu_f(z_val));
     }
 }
 
@@ -3963,7 +3963,7 @@ kernel void be_m_kda_step(
     uint h [[threadgroup_position_in_grid]], uint col [[thread_position_in_threadgroup]])
 {
     if (h >= p.nh || col >= p.hd) return;
-    threadgroup float sq[128], sk[128], sd[128], sy[128];
+    threadgroup float sq[128], sk[128], sd[128], sy[128], s_rrms[2];
     uint tot_d = p.nh * p.hd;
     float exp_a = metal::precise::exp(a_log[h]);
     float scale_q = rsqrt(float(p.hd));
@@ -4010,10 +4010,10 @@ kernel void be_m_kda_step(
         if (col == 0u) {
             float ss = 0.0f;
             for (uint j = 0; j < p.hd; ++j) ss += sy[j] * sy[j];
-            sq[0] = rsqrt(ss / float(p.hd) + p.eps);
+            s_rrms[m & 1u] = rsqrt(ss / float(p.hd) + p.eps);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        out[hbase + col] = (sy[col] * sq[0] * o_norm[col]) * sigmoid_f(g_out[hbase + col]);
+        out[hbase + col] = (sy[col] * s_rrms[m & 1u] * o_norm[col]) * sigmoid_f(g_out[hbase + col]);
     }
 }
 
@@ -4250,17 +4250,18 @@ kernel void be_m_gdn_chunked_wy32(
         #undef WY_SUPD
 
         /* Per-token RMSNorm + SiLU(z) across the threads in threadgroup (select-tree read from b0..b7 -> 0 B alloca!) */
+        threadgroup float s_wy_red[4];
         for (uint t = 0; t < clen; ++t) {
             float yt = wy32_get(t, b0, b1, b2, b3, b4, b5, b6, b7);
             float v2 = yt * yt;
             uint lane = col & 31u, sg = col >> 5u;
             float ssum = simd_sum(v2);
-            if (lane == 0u) wy_T[0][sg] = ssum;
+            if (lane == 0u) s_wy_red[sg] = ssum;
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (col == 0u) {
                 uint nsg = (p.dv + 31u) >> 5u;
                 float tot = 0.0f;
-                for (uint g = 0; g < nsg; ++g) tot += wy_T[0][g];
+                for (uint g = 0; g < nsg; ++g) tot += s_wy_red[g];
                 c_rrms[t] = rsqrt(tot / float(p.dv) + p.eps);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
