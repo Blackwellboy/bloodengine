@@ -37,3 +37,10 @@ CMakeFiles/
 *.gguf
 *.bin
 *.ds41j
+
+# Private internal X-Ray, profiling, and benchmark/audit scripts (NEVER commit publicly!)
+.bloodengine-private/
+private/
+scripts/*xray*
+scripts/*audit*
+*_xray*.py

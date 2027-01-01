@@ -2,6 +2,8 @@
 
 Comprehensive hardware-grounded engineering plan unifying all NVIDIA DGX Spark (`GB10`, 48 SMs, 24 MiB L2, 128 GiB unified LPDDR5X-8533 @ 273.1 GB/s, dual-200GbE ConnectX-7 RoCEv2 = 400 Gbps `2×` / 800 Gbps `4×` switchless 2-hop ring) optimizations across dense, MoE, hybrid SSM/GDN/KDA, MLA/DSA/CSA/QSA/HCA, Engram/PLE, and omnimodal model families.
 
+> **Exhaustive Multi-Week Forensic Master Backlog:** See [`06-SPARK-CUDA-FORENSIC-MASTER-BACKLOG.md`](./06-SPARK-CUDA-FORENSIC-MASTER-BACKLOG.md) for the complete line-by-line gap audit covering all 1,030 `janght-cuda` commits & 527 PRs (`#1..#529`, 7 engines), all 5,015 `trex` CUDA/Strata commits (W-TinyLFU/GDSF + `LookaheadRouter` + `gpu_resolve` + Manifest v5 4K-delta SSD prefix cache + `260.5×` GB10 DtoH prefault), clean-room `dsv41-serve` / `ALDRISE` architectural speedups, and Blood `v0.0.28` zero-alloc / C ABI v2 ownership.
+
 ---
 
 ## 1. GB10 (`sm_121a` / `sm_121f`) Hardware Roofline & Physics Contract
@@ -97,5 +99,11 @@ Comprehensive hardware-grounded engineering plan unifying all NVIDIA DGX Spark (
   - Wire Strata 3-tier SSD expert offloading (`W-TinyLFU + GDSF` + `LookaheadRouter` + `PrefillSsdAhead` + device-side `gpu_resolve` `SLOT_DOORBELL_MAX=128`, `14.5 GB/s` coalesced `io_uring`) so `400+ GB` MoE models run on a single 128 GB Spark.
 - [ ] **True `B=1..64` Continuous Batching + Solo-to-Batch Handoff + Batched SpecDec:**
   - 2-bank CUDA-Graphed `B=1..32` ragged-KV (`const __grid_constant__`) + batched KDA/GDN + batched LM head + **exact distributed 4-pass IEEE-754 GPU radix `top_k/top_p/min_p` + penalties + GPU token-mask FSM + zero-sync `T > 0` Gumbel-Max stochastic verification** (so `T > 0`/FSM NEVER disables Graphs/SpecDec or poisons `T = 0` slots in `B = 16`!) + `should_yield` `< 110 ms` solo-to-batch handoff (preserving exact per-slot RNG & scanning past queued VL requests with zero HoL blocking!).
-- [ ] **Universal Blackwell Fatbin (`sm_86;sm_120f;sm_121f;compute_120`) + CI SASS Gate:**
-  - Upgrade `CMakeLists.txt` from `121a`-only to universal fatbin (`120a;121a` minimum) and enforce `scripts/audit_blackwell_sass.py` (`0` warnings, `0` spills, `0` stack, `0` `odd_ur_ldgsts`, `0` `STL`/`LDL`) on every build.
+- [ ] **Universal Blackwell Fatbin (`sm_86;sm_120f;sm_121f;compute_120`) + Private SASS Gate:**
+  - Upgrade `CMakeLists.txt` from `121a`-only to universal fatbin (`120a;121a` minimum) and enforce zero-spill Blackwell SASS audits (`0` warnings, `0` spills, `0` stack, `0` `odd_ur_ldgsts`, `0` `STL`/`LDL`) on every build.
+
+### Wave 13B–13C — Clean-Room `ds41-fast` `v0.22.1` Cross-Family & Cross-Quant Acceleration (See `06-SPARK-CUDA-FORENSIC-MASTER-BACKLOG.md` §5!)
+- [ ] **GB10 Dual-Rank LPDDR5X Page Sorting (`BePageKinds`, `+3.0–4.8%` universal decode across ALL models/quants)** + `+1,968 MiB` `GB10DisplayCarveout` + parallel host weight pre-touch (`-51%` boot).
+- [ ] **4-Layer `>2×` Whole-File Rewrite Stack (`T=0`, `0-ULP`):** UTF-8 `ByteEditCopy` + online rule learner (superseding `SkeletonSam`!) + Front-of-Step Neural Bypass (`k_neural=0`) + Per-Pass Staged-SWA / Double-Buffered Recurrent Carry + Wide Linear Verify (`M <= 2,048` over prefill TC).
+- [ ] **Certified 2-Stage 4-Bit Group-16 LM Head (`LMHEAD_G16`, `3.56×` less DRAM, `0-ULP`, `M <= 64`)** + **Shared-Gumbel Fast Path** (JSON Schema `26% -> 1–2%`, `top_p`/`top_k` `+10–28%`).
+- [ ] **`B=1..128` Concurrent Chats + 4-Tier Warm Prefix Cache 2.0:** Elastic CUDA VMM KV (`LowestFreeBitmap` + `GrowPace`), partitioned `Active128` Graph cache + `LctxQueryGroups`, atomic-free `__popcll` `WIDE_CSR` MoE (`0-ULP` `M <= 512`), `IDX_SPLIT`, survival-prior `PLAN_BEFORE_DRAFT`, single-owner `kept_end` terminal state strip (`70–90 ms` flat `2K–128K` TTFT), `PRE_THINK_CKPT`, `tool_recall` canonical JSON (`100%` agent cache hit), and 2-pass radix `W2_GROUP` sorting (`-4–5%` MoE prefill TTFT).

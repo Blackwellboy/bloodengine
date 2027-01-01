@@ -247,6 +247,16 @@ pub extern service SparkSys {
         mut out_tokens: [i32],
         mut stats: SparkInferStats,
     ) -> i32 = "be_spark_run_infer_cluster"
+    fn abi_v2_layout(mut layout: SparkAbiV2Layout) -> i32 = "be_spark_abi_v2_layout"
+    fn validate_opts_v2(opts: RawSparkEngineOptsV2) -> i32 = "be_spark_validate_opts_v2"
+    fn run_infer_v2(
+        model_path: [u8],
+        prompt_ids: [i32],
+        max_new_tokens: u32,
+        opts: RawSparkEngineOptsV2,
+        mut out_tokens: [i32],
+        mut stats: SparkInferStats,
+    ) -> i32 = "be_spark_run_infer_v2"
 }
 
 priv fn decode_utf8(buf: [u8], len: u32) -> str {
@@ -485,5 +495,1190 @@ pub fn run_generate_cluster(
     )
     if rc == -1 { fail SparkError.Unavailable }
     if rc != 0 { fail SparkError.DispatchFailed { code: rc } }
+    st
+}
+
+// ============================================================================
+// Wave 12D: C ABI v2, Unified 29-Flag Runtime Contract, Zero-Alloc Planners,
+// @align(128) Telemetry, @derive(std.SoA) Batch Slots & Linear GPU/DMA Handles
+// ============================================================================
+
+pub const SPARK_ABI_VERSION_V2: u32 = 2u32
+pub const SPARK_OPTS_V2_STRUCT_SIZE: u32 = 1072u32
+pub const SPARK_PATH_CAP: u64 = 256u64
+pub const SPARK_PEER_CAP: u64 = 128u64
+pub const SPARK_MAX_BATCH_SLOTS: u32 = 64u32
+pub const SPARK_PREFIX_REBASE_DEPTH: u32 = 64u32
+pub const SPARK_PREFIX_DELTA_BLOCK_BYTES: u64 = 4096u64
+pub const SPARK_GB10_UMA_DEFAULT_BYTES: u64 = 137438953472u64
+
+pub const ADVISORY_WARN_TIGHT_UMA: u32 = 1u32
+pub const ADVISORY_WARN_EXCEEDS_UMA: u32 = 2u32
+pub const ADVISORY_WARN_UMA_EXPERT_RAM_GUARD: u32 = 4u32
+pub const ADVISORY_WARN_ODD_EXPERT_SHARD: u32 = 8u32
+pub const ADVISORY_WARN_TINY_EXPERT_VRAM: u32 = 16u32
+
+@inline
+priv fn keep<T>(_v: T) {}
+
+/// Unified v2 KV cache precision enum matching `be_kv_cache_mode_v2_t`.
+@derive(Copy, Eq, Show)
+pub enum SparkKvMode {
+    Fp8E4M3,
+    Bf16,
+    Int8,
+    Q4,
+}
+
+@inline
+pub fn SparkKvMode.to_u32(m: SparkKvMode) -> u32 {
+    match m {
+        .Fp8E4M3 => 0u32,
+        .Bf16 => 1u32,
+        .Int8 => 2u32,
+        .Q4 => 3u32,
+    }
+}
+
+/// Strata 3-tier MoE expert offload mode matching `be_expert_offload_mode_t`.
+@derive(Copy, Eq, Show)
+pub enum SparkExpertOffloadMode {
+    Auto,
+    Vram,
+    StrataSsd,
+}
+
+@inline
+pub fn SparkExpertOffloadMode.to_u32(m: SparkExpertOffloadMode) -> u32 {
+    match m {
+        .Auto => 0u32,
+        .Vram => 1u32,
+        .StrataSsd => 2u32,
+    }
+}
+
+/// Rule-0 Adaptive speculative decoding lane matching `be_spec_mode_t`.
+@derive(Copy, Eq, Show)
+pub enum SparkSpecMode {
+    Off,
+    Auto,
+    DFlash2,
+    DFly2,
+    DSpark,
+    Mtp,
+    Ngram,
+}
+
+@inline
+pub fn SparkSpecMode.to_u32(m: SparkSpecMode) -> u32 {
+    match m {
+        .Off => 0u32,
+        .Auto => 1u32,
+        .DFlash2 => 2u32,
+        .DFly2 => 3u32,
+        .DSpark => 4u32,
+        .Mtp => 5u32,
+        .Ngram => 6u32,
+    }
+}
+
+/// Agentic JSON schema constraint mode matching `be_json_schema_mode_t`.
+@derive(Copy, Eq, Show)
+pub enum SparkJsonSchemaMode {
+    Off,
+    Strict,
+    Tools,
+}
+
+@inline
+pub fn SparkJsonSchemaMode.to_u32(m: SparkJsonSchemaMode) -> u32 {
+    match m {
+        .Off => 0u32,
+        .Strict => 1u32,
+        .Tools => 2u32,
+    }
+}
+
+/// Exact C ABI v2 layout matching `be_spark_engine_opts_v2` (1072 bytes, zero implicit padding).
+/// Affine (non-Copy) by design so 1 KiB descriptors borrow (`const *`) or move with zero copies.
+@repr(C)
+pub struct RawSparkEngineOptsV2 {
+    pub struct_size: u32,
+    pub abi_version: u32,
+    pub seed: u64,
+    pub ssd_cache_mb: u32,
+    pub ram_cache_mb: u32,
+    pub use_direct_io: u32,
+    pub prefix_delta_4k: u32,
+    pub engram_in_ram: u32,
+    pub engram_ram_mb: u32,
+    pub engram_dio_align: u32,
+    pub expert_offload_mode: u32,
+    pub expert_vram_mb: u32,
+    pub expert_ram_mb: u32,
+    pub expert_lookahead: u32,
+    pub spec_mode: u32,
+    pub draft_k_seed: u32,
+    pub verify_tree_width: u32,
+    pub kv_mode: u32,
+    pub weight_mode: u32,
+    pub tp_world_size: u32,
+    pub tp_rank: u32,
+    pub port: u32,
+    pub max_context: u32,
+    pub max_batch_size: u32,
+    pub use_cuda_graph: u32,
+    pub prefill_chunk: u32,
+    pub dcp_size: u32,
+    pub temperature: f32,
+    pub top_p: f32,
+    pub top_k: u32,
+    pub min_p: f32,
+    pub repeat_penalty: f32,
+    pub reasoning_budget: u32,
+    pub enable_thinking: u32,
+    pub json_schema_mode: u32,
+    pub logprobs_top_k: u32,
+    pub load_vision: u32,
+    pub profile_ms: u32,
+    pub ssd_cache_dir_len: u32,
+    pub peer_addr_len: u32,
+    pub draft_dir_len: u32,
+    pub engram_dir_len: u32,
+    pub reserved0: u32,
+    pub ssd_cache_dir: [u8; 256],
+    pub peer_addr: [u8; 128],
+    pub draft_dir: [u8; 256],
+    pub engram_dir: [u8; 256],
+}
+
+/// C11 reflection snapshot matching `be_spark_abi_v2_layout_t`.
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct SparkAbiV2Layout {
+    pub v2_struct_size: u32,
+    pub v2_abi_version: u32,
+    pub v1_engine_opts_size: u32,
+    pub v1_engine_opts_abi_version: u32,
+    pub seed_offset: u32,
+    pub ssd_cache_dir_offset: u32,
+    pub peer_addr_offset: u32,
+    pub reserved: u32,
+}
+
+/// Zero-alloc canonical GB10 Spark defaults (FP8 E4M3 KV, Rule-0 Auto SpecDec, expert_ram_mb=0 on UMA).
+pub fn RawSparkEngineOptsV2.defaults() -> RawSparkEngineOptsV2 {
+    RawSparkEngineOptsV2 {
+        struct_size: SPARK_OPTS_V2_STRUCT_SIZE,
+        abi_version: SPARK_ABI_VERSION_V2,
+        seed: 0u64,
+        ssd_cache_mb: 512u32,
+        ram_cache_mb: 0u32,
+        use_direct_io: 1u32,
+        prefix_delta_4k: 1u32,
+        engram_in_ram: 0u32,
+        engram_ram_mb: 0u32,
+        engram_dio_align: 512u32,
+        expert_offload_mode: 0u32,
+        expert_vram_mb: 0u32,
+        expert_ram_mb: 0u32,
+        expert_lookahead: 1u32,
+        spec_mode: 1u32,
+        draft_k_seed: 0u32,
+        verify_tree_width: 1u32,
+        kv_mode: 0u32,
+        weight_mode: 0u32,
+        tp_world_size: 1u32,
+        tp_rank: 0u32,
+        port: 29520u32,
+        max_context: 0u32,
+        max_batch_size: 1u32,
+        use_cuda_graph: 1u32,
+        prefill_chunk: 0u32,
+        dcp_size: 1u32,
+        temperature: 0.0f32,
+        top_p: 1.0f32,
+        top_k: 0u32,
+        min_p: 0.0f32,
+        repeat_penalty: 1.0f32,
+        reasoning_budget: 0u32,
+        enable_thinking: 1u32,
+        json_schema_mode: 0u32,
+        logprobs_top_k: 0u32,
+        load_vision: 0u32,
+        profile_ms: 0u32,
+        ssd_cache_dir_len: 0u32,
+        peer_addr_len: 0u32,
+        draft_dir_len: 0u32,
+        engram_dir_len: 0u32,
+        reserved0: 0u32,
+        ssd_cache_dir: [0u8; 256],
+        peer_addr: [0u8; 128],
+        draft_dir: [0u8; 256],
+        engram_dir: [0u8; 256],
+    }
+}
+
+/// Zero-alloc UTF-8 path setter for `ssd_cache_dir` (clamped to 255 bytes).
+pub fn RawSparkEngineOptsV2.set_ssd_cache_dir(mut opts: RawSparkEngineOptsV2, path: str) -> u32 {
+    let raw: [u8] = path
+    let n = if raw.len() >= SPARK_PATH_CAP { SPARK_PATH_CAP - 1u64 } else { raw.len() }
+    let i: u64 = 0u64
+    while i < n {
+        opts.ssd_cache_dir[i] = raw[i]
+        i += 1u64
+    }
+    opts.ssd_cache_dir[n] = 0u8
+    opts.ssd_cache_dir_len = n.to_u32()
+    opts.ssd_cache_dir_len
+}
+
+/// Zero-alloc UTF-8 peer address setter for `peer_addr` (clamped to 127 bytes).
+pub fn RawSparkEngineOptsV2.set_peer_addr(mut opts: RawSparkEngineOptsV2, peer: str) -> u32 {
+    let raw: [u8] = peer
+    let n = if raw.len() >= SPARK_PEER_CAP { SPARK_PEER_CAP - 1u64 } else { raw.len() }
+    let i: u64 = 0u64
+    while i < n {
+        opts.peer_addr[i] = raw[i]
+        i += 1u64
+    }
+    opts.peer_addr[n] = 0u8
+    opts.peer_addr_len = n.to_u32()
+    opts.peer_addr_len
+}
+
+/// Zero-alloc UTF-8 path setter for `draft_dir` (clamped to 255 bytes).
+pub fn RawSparkEngineOptsV2.set_draft_dir(mut opts: RawSparkEngineOptsV2, path: str) -> u32 {
+    let raw: [u8] = path
+    let n = if raw.len() >= SPARK_PATH_CAP { SPARK_PATH_CAP - 1u64 } else { raw.len() }
+    let i: u64 = 0u64
+    while i < n {
+        opts.draft_dir[i] = raw[i]
+        i += 1u64
+    }
+    opts.draft_dir[n] = 0u8
+    opts.draft_dir_len = n.to_u32()
+    opts.draft_dir_len
+}
+
+/// Zero-alloc UTF-8 path setter for `engram_dir` (clamped to 255 bytes).
+pub fn RawSparkEngineOptsV2.set_engram_dir(mut opts: RawSparkEngineOptsV2, path: str) -> u32 {
+    let raw: [u8] = path
+    let n = if raw.len() >= SPARK_PATH_CAP { SPARK_PATH_CAP - 1u64 } else { raw.len() }
+    let i: u64 = 0u64
+    while i < n {
+        opts.engram_dir[i] = raw[i]
+        i += 1u64
+    }
+    opts.engram_dir[n] = 0u8
+    opts.engram_dir_len = n.to_u32()
+    opts.engram_dir_len
+}
+
+/// Validation failures for `validate_spark_opts_v2` (advisory memory budgets NEVER fail validation).
+@derive(Copy, Eq, Show)
+pub enum SparkOptsError {
+    AbiSizeMismatch { got: u32, expected: u32 },
+    AbiVersionMismatch { got: u32, expected: u32 },
+    InvalidTpTopology { rank: u32, world_size: u32 },
+    InvalidBatchSize { batch: u32 },
+    InvalidKvMode { mode: u32 },
+    InvalidWeightMode { mode: u32 },
+    InvalidExpertOffloadMode { mode: u32 },
+    InvalidSpecMode { mode: u32 },
+    InvalidJsonSchemaMode { mode: u32 },
+    InvalidEngramDioAlign { align: u32 },
+    InvalidVerifyTreeWidth { width: u32 },
+    InvalidSamplingParam,
+    InvalidPathLength,
+    NonZeroReservedField,
+}
+
+/// Normalized, ABI-verified v2 options with Rule-0 adaptive status and advisory-only warnings.
+pub struct SparkValidatedOptsV2 {
+    pub opts: RawSparkEngineOptsV2,
+    pub rule0_adaptive_uncapped: bool,
+    pub advisory_warning_bits: u32,
+    pub blocks_load: bool,
+}
+
+/// Validate and normalize all unified v2 inference flags with ZERO heap allocations.
+/// Enforces C ABI v2 header invariants, Rule-0 uncapped SpecDec seeding, and advisory-only memory.
+pub fn validate_spark_opts_v2(move raw: RawSparkEngineOptsV2) -> SparkValidatedOptsV2 fails { SparkOptsError } {
+    if raw.struct_size != SPARK_OPTS_V2_STRUCT_SIZE {
+        fail SparkOptsError.AbiSizeMismatch { got: raw.struct_size, expected: SPARK_OPTS_V2_STRUCT_SIZE }
+    }
+    if raw.abi_version != SPARK_ABI_VERSION_V2 {
+        fail SparkOptsError.AbiVersionMismatch { got: raw.abi_version, expected: SPARK_ABI_VERSION_V2 }
+    }
+    if raw.reserved0 != 0u32 {
+        fail SparkOptsError.NonZeroReservedField
+    }
+    if raw.ssd_cache_dir_len.to_u64() >= SPARK_PATH_CAP
+        || raw.peer_addr_len.to_u64() >= SPARK_PEER_CAP
+        || raw.draft_dir_len.to_u64() >= SPARK_PATH_CAP
+        || raw.engram_dir_len.to_u64() >= SPARK_PATH_CAP
+    {
+        fail SparkOptsError.InvalidPathLength
+    }
+    if raw.kv_mode > 3u32 {
+        fail SparkOptsError.InvalidKvMode { mode: raw.kv_mode }
+    }
+    if raw.weight_mode > 1u32 {
+        fail SparkOptsError.InvalidWeightMode { mode: raw.weight_mode }
+    }
+    if raw.expert_offload_mode > 2u32 {
+        fail SparkOptsError.InvalidExpertOffloadMode { mode: raw.expert_offload_mode }
+    }
+    if raw.spec_mode > 6u32 {
+        fail SparkOptsError.InvalidSpecMode { mode: raw.spec_mode }
+    }
+    if raw.json_schema_mode > 2u32 {
+        fail SparkOptsError.InvalidJsonSchemaMode { mode: raw.json_schema_mode }
+    }
+
+    let tp_w = if raw.tp_world_size == 0u32 { 1u32 } else { raw.tp_world_size }
+    if tp_w > 4u32 || raw.tp_rank >= tp_w {
+        fail SparkOptsError.InvalidTpTopology { rank: raw.tp_rank, world_size: tp_w }
+    }
+
+    let batch = if raw.max_batch_size == 0u32 { 1u32 } else { raw.max_batch_size }
+    if batch > SPARK_MAX_BATCH_SLOTS {
+        fail SparkOptsError.InvalidBatchSize { batch: batch }
+    }
+
+    let dio_align = if raw.engram_dio_align == 0u32 { 512u32 } else { raw.engram_dio_align }
+    if dio_align != 512u32 && dio_align != 4096u32 {
+        fail SparkOptsError.InvalidEngramDioAlign { align: dio_align }
+    }
+
+    let tree_w = if raw.verify_tree_width == 0u32 { 1u32 } else { raw.verify_tree_width }
+    if tree_w > 64u32 {
+        fail SparkOptsError.InvalidVerifyTreeWidth { width: tree_w }
+    }
+
+    if !std.f32.is_finite(raw.temperature) || raw.temperature < 0.0f32 {
+        fail SparkOptsError.InvalidSamplingParam
+    }
+    if !std.f32.is_finite(raw.top_p) || raw.top_p <= 0.0f32 || raw.top_p > 1.0f32 {
+        fail SparkOptsError.InvalidSamplingParam
+    }
+    if !std.f32.is_finite(raw.min_p) || raw.min_p < 0.0f32 || raw.min_p > 1.0f32 {
+        fail SparkOptsError.InvalidSamplingParam
+    }
+    if !std.f32.is_finite(raw.repeat_penalty) || raw.repeat_penalty < 1.0f32 {
+        fail SparkOptsError.InvalidSamplingParam
+    }
+    if raw.logprobs_top_k > 20u32 {
+        fail SparkOptsError.InvalidSamplingParam
+    }
+
+    let norm = move raw
+    norm.tp_world_size = tp_w
+    norm.max_batch_size = batch
+    norm.port = if norm.port == 0u32 { 29520u32 } else { norm.port }
+    norm.dcp_size = if norm.dcp_size == 0u32 { 1u32 } else if norm.dcp_size > tp_w { tp_w } else { norm.dcp_size }
+    norm.engram_dio_align = dio_align
+    norm.verify_tree_width = tree_w
+    norm.use_direct_io = if norm.use_direct_io != 0u32 { 1u32 } else { 0u32 }
+    norm.prefix_delta_4k = if norm.prefix_delta_4k != 0u32 { 1u32 } else { 0u32 }
+    norm.engram_in_ram = if norm.engram_in_ram != 0u32 { 1u32 } else { 0u32 }
+    norm.expert_lookahead = if norm.expert_lookahead != 0u32 { 1u32 } else { 0u32 }
+    norm.use_cuda_graph = if norm.use_cuda_graph != 0u32 { 1u32 } else { 0u32 }
+    norm.enable_thinking = if norm.enable_thinking != 0u32 { 1u32 } else { 0u32 }
+    norm.load_vision = if norm.load_vision != 0u32 { 1u32 } else { 0u32 }
+    norm.profile_ms = if norm.profile_ms != 0u32 { 1u32 } else { 0u32 }
+
+    // Normalize tiny subnormal non-zero temperature down to exact greedy 0.0
+    if norm.temperature > 0.0f32 && norm.temperature < 1.0e-7f32 {
+        norm.temperature = 0.0f32
+    }
+
+    // Rule-0 Adaptive SpecDec: draft_k_seed seeds initial depth only; NEVER hard-cap!
+    let rule0_uncapped = norm.spec_mode != 0u32
+
+    // Advisory memory warnings only (NEVER refuse load!)
+    let warn: u32 = 0u32
+    if norm.expert_ram_mb > 0u32 {
+        warn = warn | ADVISORY_WARN_UMA_EXPERT_RAM_GUARD
+    }
+    if norm.expert_vram_mb > 0u32 && norm.expert_vram_mb < 1024u32 {
+        warn = warn | ADVISORY_WARN_TINY_EXPERT_VRAM
+    }
+
+    SparkValidatedOptsV2 {
+        opts: move norm,
+        rule0_adaptive_uncapped: rule0_uncapped,
+        advisory_warning_bits: warn,
+        blocks_load: false,
+    }
+}
+
+/// Advisory 1x/2x/3x/4x Spark placement + Strata offload + zero-RAM-explosion UMA budget guard.
+@derive(Eq, Show)
+pub struct SparkClusterPlacement {
+    pub cluster: SparkClusterPlan,
+    pub per_node_weight_bytes: u64,
+    pub per_node_kv_bytes: u64,
+    pub per_node_total_bytes: u64,
+    pub per_node_uma_bytes: u64,
+    pub recommended_offload: SparkExpertOffloadMode,
+    pub recommended_vram_hot_mb: u32,
+    pub recommended_expert_ram_mb: u32,
+    pub uma_ram_guard_triggered: bool,
+    pub experts_per_node: u32,
+    pub pressure: bloodengine.core.MemoryPressure,
+    pub advisory_warning_bits: u32,
+    pub blocks_load: bool,
+}
+
+@inline
+priv fn ceil_div_u64(num: u64, den: u64) -> u64 {
+    if den == 0u64 {
+        return num
+    }
+    let q = num / den
+    if (num % den) != 0u64 { q + 1u64 } else { q }
+}
+
+@inline
+priv fn ceil_div_u32(num: u32, den: u32) -> u32 {
+    if den == 0u32 {
+        return num
+    }
+    let q = num / den
+    if (num % den) != 0u32 { q + 1u32 } else { q }
+}
+
+/// Compute advisory 1x/2x/3x/4x Spark cluster placement and Strata offload plan with ZERO heap allocs.
+/// INVARIANT: `blocks_load` is ALWAYS `false`; UMA budget guard keeps `expert_ram_mb = 0` to avoid
+/// duplicating GPU+host memory inside GB10's unified LPDDR5X pool.
+pub fn plan_spark_cluster_placement(
+    nodes: u32,
+    per_node_uma_bytes: u64,
+    model_weight_bytes: u64,
+    kv_budget_bytes: u64,
+    num_experts: u32,
+    requested_offload_mode: SparkExpertOffloadMode,
+    requested_expert_ram_mb: u32,
+    enable_dcp: bool,
+) -> SparkClusterPlacement {
+    let cluster = plan_spark_cluster(nodes, enable_dcp)
+    let tp64 = cluster.tp_size.to_u64()
+    let dcp64 = cluster.dcp_size.to_u64()
+    let per_node_wt = ceil_div_u64(model_weight_bytes, tp64)
+    let per_node_kv = ceil_div_u64(kv_budget_bytes, dcp64)
+    let scratch_bytes: u64 = 536870912u64
+    let adv = bloodengine.core.evaluate_memory_advisory(per_node_wt, per_node_kv, scratch_bytes, per_node_uma_bytes)
+
+    let experts_per_node = if num_experts == 0u32 { 0u32 } else { ceil_div_u32(num_experts, cluster.tp_size) }
+    let warn: u32 = 0u32
+    if num_experts > 0u32 && (num_experts % cluster.tp_size) != 0u32 {
+        warn = warn | ADVISORY_WARN_ODD_EXPERT_SHARD
+    }
+    match adv.pressure {
+        .TightAdvisory => { warn = warn | ADVISORY_WARN_TIGHT_UMA },
+        .ExceedsEstimateAdvisory => { warn = warn | ADVISORY_WARN_EXCEEDS_UMA },
+        .Comfortable => {},
+    }
+
+    let rec_offload: SparkExpertOffloadMode = match requested_offload_mode {
+        .StrataSsd => .StrataSsd,
+        .Vram => .Vram,
+        .Auto => {
+            if num_experts > 0u32 && adv.pressure == .ExceedsEstimateAdvisory {
+                .StrataSsd
+            } else {
+                .Vram
+            }
+        },
+    }
+
+    // Zero-RAM-explosion UMA budget guard: on GB10 UMA, host RAM IS the same physical pool as VRAM.
+    let uma_safe_bytes = (per_node_uma_bytes * 85u64) / 100u64
+    let req_ram_bytes = requested_expert_ram_mb.to_u64() * 1048576u64
+    let guard_triggered = requested_expert_ram_mb > 0u32
+        && (per_node_uma_bytes == 0u64 || (adv.estimated_total_bytes + req_ram_bytes) > uma_safe_bytes)
+    let rec_expert_ram_mb: u32 = if requested_expert_ram_mb == 0u32 || guard_triggered {
+        0u32
+    } else {
+        requested_expert_ram_mb
+    }
+    if guard_triggered {
+        warn = warn | ADVISORY_WARN_UMA_EXPERT_RAM_GUARD
+    }
+
+    // Advisory GPU hot-set MiB budget for Strata SSD streaming
+    let fixed_bytes = per_node_kv + scratch_bytes
+    let hot_bytes: u64 = if per_node_uma_bytes == 0u64 {
+        0u64
+    } else if uma_safe_bytes > fixed_bytes {
+        let avail = uma_safe_bytes - fixed_bytes
+        if avail < per_node_wt { avail } else { per_node_wt }
+    } else {
+        0u64
+    }
+    let rec_vram_hot_mb = (hot_bytes / 1048576u64).to_u32()
+    if per_node_uma_bytes > 0u64 && rec_vram_hot_mb < 1024u32 && rec_offload == .StrataSsd {
+        warn = warn | ADVISORY_WARN_TINY_EXPERT_VRAM
+    }
+
+    SparkClusterPlacement {
+        cluster: cluster,
+        per_node_weight_bytes: per_node_wt,
+        per_node_kv_bytes: per_node_kv,
+        per_node_total_bytes: adv.estimated_total_bytes,
+        per_node_uma_bytes: per_node_uma_bytes,
+        recommended_offload: rec_offload,
+        recommended_vram_hot_mb: rec_vram_hot_mb,
+        recommended_expert_ram_mb: rec_expert_ram_mb,
+        uma_ram_guard_triggered: guard_triggered,
+        experts_per_node: experts_per_node,
+        pressure: adv.pressure,
+        advisory_warning_bits: warn,
+        blocks_load: false,
+    }
+}
+
+/// Terminal-wait 4K-delta prefix cache action selected for a prompt match.
+@derive(Copy, Eq, Show)
+pub enum SparkPrefixActionKind {
+    MissColdPrefill,
+    ExactFullReplay,
+    PartialDelta4kAppend,
+    RebaseFullCheckpoint,
+}
+
+/// Prefix cache storage tier chosen for replay or persistence.
+@derive(Copy, Eq, Show)
+pub enum SparkPrefixTier {
+    None,
+    RamHot,
+    SsdDirect4k,
+}
+
+/// Zero-alloc prefix cache action plan (preserves exact unaligned token boundaries).
+@derive(Copy, Eq, Show)
+pub struct SparkPrefixAction {
+    pub kind: SparkPrefixActionKind,
+    pub tier: SparkPrefixTier,
+    pub matched_tokens: u32,
+    pub delta_tokens: u32,
+    pub aligned_delta_bytes: u64,
+    pub next_chain_depth: u32,
+    pub should_rebase: bool,
+    pub use_direct_io: bool,
+    pub use_delta_4k: bool,
+}
+
+@inline
+priv fn align_up_4k(bytes: u64) -> u64 {
+    if bytes == 0u64 {
+        return 0u64
+    }
+    ((bytes + (SPARK_PREFIX_DELTA_BLOCK_BYTES - 1u64)) / SPARK_PREFIX_DELTA_BLOCK_BYTES) * SPARK_PREFIX_DELTA_BLOCK_BYTES
+}
+
+/// Named policy flags for prefix cache routing (`has_ssd_dir`, `use_direct_io`, `prefix_delta_4k`).
+@derive(Copy, Eq, Show)
+pub struct SparkPrefixPolicy {
+    pub has_ssd_dir: bool,
+    pub use_direct_io: bool,
+    pub prefix_delta_4k: bool,
+}
+
+/// Plan exact hit / 4K-delta partial append / depth-64 rebase / RAM vs SSD routing with ZERO heap allocs.
+pub fn plan_spark_prefix_action(
+    prompt_tokens: u32,
+    matched_tokens: u32,
+    bytes_per_token: u32,
+    current_chain_depth: u32,
+    ram_cache_free_mb: u32,
+    ssd_cache_mb: u32,
+    policy: SparkPrefixPolicy,
+) -> SparkPrefixAction {
+    let clamped_match = if matched_tokens > prompt_tokens { prompt_tokens } else { matched_tokens }
+    let delta_tokens = prompt_tokens - clamped_match
+    let bpt = bytes_per_token.to_u64()
+
+    let kind: SparkPrefixActionKind = if prompt_tokens > 0u32 && clamped_match == prompt_tokens {
+        .ExactFullReplay
+    } else if clamped_match == 0u32 {
+        .MissColdPrefill
+    } else if !policy.prefix_delta_4k || (current_chain_depth + 1u32) >= SPARK_PREFIX_REBASE_DEPTH {
+        .RebaseFullCheckpoint
+    } else {
+        .PartialDelta4kAppend
+    }
+
+    let should_rebase = kind == .RebaseFullCheckpoint
+    let next_depth: u32 = match kind {
+        .ExactFullReplay => current_chain_depth,
+        .PartialDelta4kAppend => current_chain_depth + 1u32,
+        .MissColdPrefill | .RebaseFullCheckpoint => 0u32,
+    }
+
+    let raw_bytes: u64 = match kind {
+        .ExactFullReplay => 0u64,
+        .PartialDelta4kAppend => delta_tokens.to_u64() * bpt,
+        .MissColdPrefill | .RebaseFullCheckpoint => prompt_tokens.to_u64() * bpt,
+    }
+    let aligned_bytes = if policy.use_direct_io || policy.prefix_delta_4k { align_up_4k(raw_bytes) } else { raw_bytes }
+    let req_mb = ceil_div_u64(aligned_bytes, 1048576u64)
+
+    let tier: SparkPrefixTier = match kind {
+        .ExactFullReplay => {
+            if ram_cache_free_mb > 0u32 {
+                .RamHot
+            } else if policy.has_ssd_dir && ssd_cache_mb > 0u32 {
+                .SsdDirect4k
+            } else {
+                .None
+            }
+        },
+        _ => {
+            if ram_cache_free_mb > 0u32 && req_mb <= ram_cache_free_mb.to_u64() {
+                .RamHot
+            } else if policy.has_ssd_dir && ssd_cache_mb > 0u32 {
+                .SsdDirect4k
+            } else if ram_cache_free_mb > 0u32 {
+                .RamHot
+            } else {
+                .None
+            }
+        },
+    }
+
+    SparkPrefixAction {
+        kind: kind,
+        tier: tier,
+        matched_tokens: clamped_match,
+        delta_tokens: delta_tokens,
+        aligned_delta_bytes: aligned_bytes,
+        next_chain_depth: next_depth,
+        should_rebase: should_rebase,
+        use_direct_io: policy.use_direct_io,
+        use_delta_4k: policy.prefix_delta_4k && kind == .PartialDelta4kAppend,
+    }
+}
+
+/// Match class for the zero-alloc byte-level stop-sequence / tool-tag scanner.
+@derive(Copy, Eq, Show)
+pub enum SparkScanMatchKind {
+    None,
+    StopSequence,
+    ToolCallOpen,
+    ToolCallClose,
+    ThinkOpen,
+    ThinkClose,
+}
+
+/// Earliest byte-level match found in a decoded chunk.
+@derive(Copy, Eq, Show)
+pub struct SparkScanHit {
+    pub kind: SparkScanMatchKind,
+    pub byte_offset: u64,
+    pub match_len: u64,
+}
+
+@inline
+priv fn slice_matches_at(raw: [u8], pos: u64, pat: [u8]) -> bool {
+    let plen = pat.len()
+    if plen == 0u64 || pos + plen > raw.len() {
+        return false
+    }
+    let j: u64 = 0u64
+    while j < plen {
+        if raw[pos + j] != pat[j] {
+            return false
+        }
+        j += 1u64
+    }
+    true
+}
+
+/// Single-pass zero-alloc byte scanner over `[u8]` for stop sequences, `<tool_call>`, and reasoning tags.
+pub fn scan_spark_bytes(raw: [u8], stop_raw: [u8]) -> SparkScanHit {
+    let tag_im_end: [u8] = "<|im_end|>"
+    let tag_tool_open: [u8] = "<tool_call>"
+    let tag_tool_close: [u8] = "</tool_call>"
+    let tag_think_open: [u8] = "<think>"
+    let tag_think_close: [u8] = "</think>"
+    let tag_kimi_open: [u8] = "◁think▷"
+    let tag_kimi_close: [u8] = "◁/think▷"
+
+    let has_stop = !stop_raw.is_empty()
+    let stop_b0: u8 = if has_stop { stop_raw[0] } else { 0u8 }
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = raw[i]
+        if has_stop && b == stop_b0 && slice_matches_at(raw, i, stop_raw) {
+            return SparkScanHit { kind: .StopSequence, byte_offset: i, match_len: stop_raw.len() }
+        }
+        if b == 60u8 {
+            // '<' fast dispatch for XML/chat tags
+            if slice_matches_at(raw, i, tag_tool_open) {
+                return SparkScanHit { kind: .ToolCallOpen, byte_offset: i, match_len: tag_tool_open.len() }
+            }
+            if slice_matches_at(raw, i, tag_tool_close) {
+                return SparkScanHit { kind: .ToolCallClose, byte_offset: i, match_len: tag_tool_close.len() }
+            }
+            if slice_matches_at(raw, i, tag_think_open) {
+                return SparkScanHit { kind: .ThinkOpen, byte_offset: i, match_len: tag_think_open.len() }
+            }
+            if slice_matches_at(raw, i, tag_think_close) {
+                return SparkScanHit { kind: .ThinkClose, byte_offset: i, match_len: tag_think_close.len() }
+            }
+            if slice_matches_at(raw, i, tag_im_end) {
+                return SparkScanHit { kind: .StopSequence, byte_offset: i, match_len: tag_im_end.len() }
+            }
+        } else if b == 0xe2u8 {
+            // UTF-8 lead byte for Kimi ◁think▷ / ◁/think▷
+            if slice_matches_at(raw, i, tag_kimi_open) {
+                return SparkScanHit { kind: .ThinkOpen, byte_offset: i, match_len: tag_kimi_open.len() }
+            }
+            if slice_matches_at(raw, i, tag_kimi_close) {
+                return SparkScanHit { kind: .ThinkClose, byte_offset: i, match_len: tag_kimi_close.len() }
+            }
+        }
+        i += 1u64
+    }
+    SparkScanHit { kind: .None, byte_offset: n, match_len: 0u64 }
+}
+
+/// Zero-alloc byte-level stop-sequence / tool-tag scanner binding `let raw: [u8] = text` once.
+pub fn scan_spark_stop_or_tool_tag(text: str, stop_seq: str) -> SparkScanHit {
+    let raw: [u8] = text
+    let stop_raw: [u8] = stop_seq
+    scan_spark_bytes(raw, stop_raw)
+}
+
+/// 128-byte cacheline-aligned counter block preventing cross-thread false sharing.
+@align(128)
+@derive(Eq, Show)
+pub struct SparkCounterLine {
+    pub total: u64,
+    pub delta: u64,
+    pub peak: u64,
+    pub errors: u64,
+}
+
+@inline
+pub fn SparkCounterLine.zero() -> SparkCounterLine {
+    SparkCounterLine { total: 0u64, delta: 0u64, peak: 0u64, errors: 0u64 }
+}
+
+@inline
+pub fn SparkCounterLine.add(mut line: SparkCounterLine, n: u64) {
+    line.delta = n
+    line.total += n
+    if n > line.peak {
+        line.peak = n
+    }
+}
+
+/// Cacheline-isolated (`@align(128)`) telemetry counters for Spark decode, SpecDec, prefix, and SSD I/O.
+@align(128)
+@derive(Eq, Show)
+pub struct SparkTelemetryStats {
+    pub decode_steps: SparkCounterLine,
+    pub spec_accepted: SparkCounterLine,
+    pub prefix_hits: SparkCounterLine,
+    pub strata_ssd_bytes: SparkCounterLine,
+}
+
+pub fn SparkTelemetryStats.new() -> SparkTelemetryStats {
+    SparkTelemetryStats {
+        decode_steps: SparkCounterLine.zero(),
+        spec_accepted: SparkCounterLine.zero(),
+        prefix_hits: SparkCounterLine.zero(),
+        strata_ssd_bytes: SparkCounterLine.zero(),
+    }
+}
+
+/// Lifecycle state for a `B = 1..64` continuous batching slot.
+@derive(Copy, Eq, Show)
+pub enum SparkSlotState {
+    Free,
+    Prefill,
+    Decode,
+    VerifyTree,
+    PausedToolWait,
+    Finished,
+}
+
+/// Columnar Structure-of-Arrays (`@derive(std.SoA)`) metadata row for `B = 1..64` batching slots.
+@derive(Copy, Eq, Show, std.SoA)
+pub struct SparkBatchSlot {
+    pub slot_id: u32,
+    pub request_id: u64,
+    pub state: SparkSlotState,
+    pub prompt_len: u32,
+    pub kv_pos: u32,
+    pub max_new_tokens: u32,
+    pub generated_tokens: u32,
+    pub draft_k_active: u32,
+    pub prefix_chain_depth: u32,
+}
+
+/// Pre-allocated `B = 1..64` continuous batching slot table backed by `@derive(std.SoA)`.
+/// All hot slot acquire/advance/pause/release/count calls run with ZERO heap allocations.
+pub struct SparkBatchSlotTable {
+    pub slots: SparkBatchSlot.SoA,
+    pub capacity: u32,
+    pub active_count: u32,
+}
+
+pub fn SparkBatchSlotTable.new(max_batch: u32) -> SparkBatchSlotTable {
+    let cap = if max_batch == 0u32 {
+        1u32
+    } else if max_batch > SPARK_MAX_BATCH_SLOTS {
+        SPARK_MAX_BATCH_SLOTS
+    } else {
+        max_batch
+    }
+    let soa = SparkBatchSlot.SoA.with_capacity(cap.to_u64())
+    let i: u32 = 0u32
+    while i < cap {
+        soa.push(SparkBatchSlot {
+            slot_id: i,
+            request_id: 0u64,
+            state: .Free,
+            prompt_len: 0u32,
+            kv_pos: 0u32,
+            max_new_tokens: 0u32,
+            generated_tokens: 0u32,
+            draft_k_active: 0u32,
+            prefix_chain_depth: 0u32,
+        })
+        i += 1u32
+    }
+    SparkBatchSlotTable {
+        slots: soa,
+        capacity: cap,
+        active_count: 0u32,
+    }
+}
+
+pub fn SparkBatchSlotTable.acquire_slot(
+    mut tbl: SparkBatchSlotTable,
+    request_id: u64,
+    prompt_len: u32,
+    max_new_tokens: u32,
+    draft_k_seed: u32,
+) -> Option<u32> {
+    let i: u64 = 0u64
+    let cap = tbl.capacity.to_u64()
+    while i < cap {
+        if tbl.slots.state[i] == .Free {
+            tbl.slots.request_id[i] = request_id
+            tbl.slots.state[i] = .Prefill
+            tbl.slots.prompt_len[i] = prompt_len
+            tbl.slots.kv_pos[i] = 0u32
+            tbl.slots.max_new_tokens[i] = max_new_tokens
+            tbl.slots.generated_tokens[i] = 0u32
+            tbl.slots.draft_k_active[i] = draft_k_seed
+            tbl.slots.prefix_chain_depth[i] = 0u32
+            tbl.active_count += 1u32
+            return .Some(i.to_u32())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn SparkBatchSlotTable.advance_slot(
+    mut tbl: SparkBatchSlotTable,
+    slot_idx: u32,
+    delta_tokens: u32,
+    next_draft_k: u32,
+) -> bool {
+    let s = slot_idx.to_u64()
+    if s >= tbl.capacity.to_u64() {
+        return false
+    }
+    let st = tbl.slots.state[s]
+    if st == .Free || st == .Finished {
+        return false
+    }
+    if st == .Prefill {
+        tbl.slots.kv_pos[s] = tbl.slots.prompt_len[s]
+        tbl.slots.state[s] = if next_draft_k > 0u32 { .VerifyTree } else { .Decode }
+    }
+    tbl.slots.kv_pos[s] += delta_tokens
+    tbl.slots.generated_tokens[s] += delta_tokens
+    tbl.slots.draft_k_active[s] = next_draft_k
+    if tbl.slots.generated_tokens[s] >= tbl.slots.max_new_tokens[s] {
+        tbl.slots.state[s] = .Finished
+    }
+    true
+}
+
+pub fn SparkBatchSlotTable.pause_slot_tool_wait(mut tbl: SparkBatchSlotTable, slot_idx: u32) -> bool {
+    let s = slot_idx.to_u64()
+    if s >= tbl.capacity.to_u64() {
+        return false
+    }
+    let st = tbl.slots.state[s]
+    if st == .Free || st == .Finished {
+        return false
+    }
+    tbl.slots.state[s] = .PausedToolWait
+    tbl.slots.prefix_chain_depth[s] += 1u32
+    true
+}
+
+pub fn SparkBatchSlotTable.release_slot(mut tbl: SparkBatchSlotTable, slot_idx: u32) -> bool {
+    let s = slot_idx.to_u64()
+    if s >= tbl.capacity.to_u64() || tbl.slots.state[s] == .Free {
+        return false
+    }
+    tbl.slots.state[s] = .Free
+    tbl.slots.request_id[s] = 0u64
+    tbl.slots.kv_pos[s] = 0u32
+    tbl.slots.generated_tokens[s] = 0u32
+    if tbl.active_count > 0u32 {
+        tbl.active_count -= 1u32
+    }
+    true
+}
+
+pub fn SparkBatchSlotTable.count_runnable(tbl: SparkBatchSlotTable) -> u32 {
+    let count: u32 = 0u32
+    let i: u64 = 0u64
+    let cap = tbl.capacity.to_u64()
+    while i < cap {
+        match tbl.slots.state[i] {
+            .Prefill | .Decode | .VerifyTree => { count += 1u32 },
+            _ => {},
+        }
+        i += 1u64
+    }
+    count
+}
+
+/// Compile-time linear session plan that must either be promoted into a `SparkEngineHandle`
+/// or explicitly retired via `retire_session_plan(move plan)`.
+pub linear struct SparkSessionPlan {
+    pub session_id: u64,
+    pub opts: RawSparkEngineOptsV2,
+    pub placement: SparkClusterPlacement,
+    pub kv_budget_bytes: u64,
+    pub rule0_adaptive_uncapped: bool,
+    pub advisory_warning_bits: u32,
+}
+
+/// Receipt returned when a linear `SparkEngineHandle` is cleanly released.
+@derive(Copy, Eq, Show)
+pub struct SparkHandleReceipt {
+    pub handle_id: u64,
+    pub session_id: u64,
+    pub completed_steps: u64,
+    pub released_dma_rings: u32,
+}
+
+/// Compile-time non-leakable linear handle owning GB10 GPU stream, CUDA graph, RoCEv2 MR,
+/// and `io_uring` O_DIRECT DMA ring resources. Must be consumed via `release_engine_handle(move h)`.
+pub linear struct SparkEngineHandle {
+    pub handle_id: u64,
+    pub session_id: u64,
+    pub tp_world_size: u32,
+    pub tp_rank: u32,
+    pub dma_ring_fds: u32,
+    pub kv_pool_slots: u32,
+    pub active_steps: u64,
+    pub opts: RawSparkEngineOptsV2,
+    pub placement: SparkClusterPlacement,
+}
+
+/// Validate v2 options and plan advisory cluster placement into a linear `SparkSessionPlan`.
+pub fn begin_spark_session(
+    session_id: u64,
+    move raw_opts: RawSparkEngineOptsV2,
+    model_weight_bytes: u64,
+    kv_budget_bytes: u64,
+    num_experts: u32,
+    available_uma_bytes: u64,
+) -> SparkSessionPlan fails { SparkOptsError } {
+    let validated = validate_spark_opts_v2(move raw_opts)?
+    let offload_mode: SparkExpertOffloadMode = match validated.opts.expert_offload_mode {
+        1u32 => .Vram,
+        2u32 => .StrataSsd,
+        _ => .Auto,
+    }
+    let placement = plan_spark_cluster_placement(
+        validated.opts.tp_world_size,
+        available_uma_bytes,
+        model_weight_bytes,
+        kv_budget_bytes,
+        num_experts,
+        offload_mode,
+        validated.opts.expert_ram_mb,
+        validated.opts.dcp_size > 1u32,
+    )
+    let warn_bits = validated.advisory_warning_bits | placement.advisory_warning_bits
+    SparkSessionPlan {
+        session_id: session_id,
+        opts: move validated.opts,
+        placement: move placement,
+        kv_budget_bytes: kv_budget_bytes,
+        rule0_adaptive_uncapped: validated.rule0_adaptive_uncapped,
+        advisory_warning_bits: warn_bits,
+    }
+}
+
+/// Promote a linear `SparkSessionPlan` into an active linear `SparkEngineHandle`.
+pub fn acquire_engine_handle(
+    move plan: SparkSessionPlan,
+    handle_id: u64,
+    dma_ring_fds: u32,
+    kv_pool_slots: u32,
+) -> SparkEngineHandle {
+    let SparkSessionPlan {
+        session_id,
+        opts,
+        placement,
+        kv_budget_bytes: _,
+        rule0_adaptive_uncapped: _,
+        advisory_warning_bits: _,
+    } = move plan
+    let tp_w = opts.tp_world_size
+    let tp_r = opts.tp_rank
+    SparkEngineHandle {
+        handle_id: handle_id,
+        session_id: session_id,
+        tp_world_size: tp_w,
+        tp_rank: tp_r,
+        dma_ring_fds: dma_ring_fds,
+        kv_pool_slots: kv_pool_slots,
+        active_steps: 0u64,
+        opts: move opts,
+        placement: move placement,
+    }
+}
+
+/// Explicitly retire an unlaunched linear `SparkSessionPlan`.
+pub fn retire_session_plan(move plan: SparkSessionPlan) -> u64 {
+    let SparkSessionPlan {
+        session_id,
+        opts: _,
+        placement: _,
+        kv_budget_bytes: _,
+        rule0_adaptive_uncapped: _,
+        advisory_warning_bits: _,
+    } = move plan
+    session_id
+}
+
+/// Record a zero-alloc decode/verify/SSD step on an active linear handle and cacheline-padded telemetry.
+pub fn SparkEngineHandle.record_step(
+    mut handle: SparkEngineHandle,
+    mut telemetry: SparkTelemetryStats,
+    accepted_tokens: u32,
+    prefix_hit_tokens: u32,
+    strata_ssd_bytes: u64,
+) {
+    handle.active_steps += 1u64
+    telemetry.decode_steps.add(1u64)
+    if accepted_tokens > 0u32 {
+        telemetry.spec_accepted.add(accepted_tokens.to_u64())
+    }
+    if prefix_hit_tokens > 0u32 {
+        telemetry.prefix_hits.add(prefix_hit_tokens.to_u64())
+    }
+    if strata_ssd_bytes > 0u64 {
+        telemetry.strata_ssd_bytes.add(strata_ssd_bytes)
+    }
+}
+
+/// Consume and release a linear `SparkEngineHandle`, guaranteeing zero GPU/DMA resource leaks.
+pub fn release_engine_handle(move handle: SparkEngineHandle) -> SparkHandleReceipt {
+    let SparkEngineHandle {
+        handle_id,
+        session_id,
+        tp_world_size: _,
+        tp_rank: _,
+        dma_ring_fds,
+        kv_pool_slots: _,
+        active_steps,
+        opts: _,
+        placement: _,
+    } = move handle
+    SparkHandleReceipt {
+        handle_id: handle_id,
+        session_id: session_id,
+        completed_steps: active_steps,
+        released_dma_rings: dma_ring_fds,
+    }
+}
+
+/// Query exact C11 ABI v2 struct sizes and field offsets from `spark_bridge.c`.
+pub fn query_abi_v2_layout() -> SparkAbiV2Layout needs { SparkSys } fails { SparkError } {
+    let layout = SparkAbiV2Layout {
+        v2_struct_size: 0u32,
+        v2_abi_version: 0u32,
+        v1_engine_opts_size: 0u32,
+        v1_engine_opts_abi_version: 0u32,
+        seed_offset: 0u32,
+        ssd_cache_dir_offset: 0u32,
+        peer_addr_offset: 0u32,
+        reserved: 0u32,
+    }
+    let rc = SparkSys.abi_v2_layout(mut layout)
+    if rc != 0 { fail SparkError.DispatchFailed { code: rc } }
+    layout
+}
+
+/// Run the C11 zero-stack-overread ABI v2 validator on a `RawSparkEngineOptsV2` snapshot.
+pub fn verify_c_opts_v2(opts: RawSparkEngineOptsV2) -> i32 needs { SparkSys } {
+    SparkSys.validate_opts_v2(opts)
+}
+
+/// Run end-to-end native GB10 Spark inference via the unified C ABI v2 options contract.
+pub fn run_generate_v2(
+    model_path: str,
+    prompt_ids: [i32],
+    max_new_tokens: u32,
+    opts: RawSparkEngineOptsV2,
+    mut out_tokens: [i32],
+) -> SparkInferStats needs { SparkSys } fails { SparkError } {
+    let st = SparkInferStats {
+        status: 0,
+        num_layers: 0,
+        hidden_size: 0,
+        generated_tokens: 0,
+        weight_bytes: 0,
+        kv_bytes: 0,
+        load_ms: 0.0,
+        ttft_ms: 0.0,
+        decode_tok_s: 0.0,
+        page_cache_delta_mb: 0.0,
+    }
+    let path_bytes = std.bytes.of_str(model_path)
+    defer keep(path_bytes)
+    let rc = SparkSys.run_infer_v2(
+        path_bytes,
+        prompt_ids,
+        max_new_tokens,
+        opts,
+        mut out_tokens,
+        mut st,
+    )
+    if rc == -1 { fail SparkError.Unavailable }
+    if rc != 0 { fail SparkError.DispatchFailed { code: rc } }
+    st
+}
+
+/// Run v2 native inference through an active linear `SparkEngineHandle` (keeping handle linear & live).
+pub fn run_generate_v2_with_handle(
+    mut handle: SparkEngineHandle,
+    model_path: str,
+    prompt_ids: [i32],
+    max_new_tokens: u32,
+    mut out_tokens: [i32],
+) -> SparkInferStats needs { SparkSys } fails { SparkError } {
+    let st = run_generate_v2(model_path, prompt_ids, max_new_tokens, handle.opts, mut out_tokens)?
+    handle.active_steps += 1u64
     st
 }

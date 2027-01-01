@@ -1,0 +1,797 @@
+namespace bloodengine.runtime
+
+// Wave 13C-1 Deterministic Verification Suite + Zero-Allocation `@budget(0, 0)` Proofs
+
+// ============================================================================
+// `@budget(max_heap_allocs: 0, max_buffer_copies: 0)` Hot-Path Proof Wrappers
+// ============================================================================
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_bitmap_and_vmm_step(
+    mut bm: LowestFreeBitmap,
+    mut ctrl: ElasticVmmController,
+) -> (u32, u32, bool) {
+    let p0 = bm.alloc_lowest_free_page() ?? VMM_PAGE_NONE
+    let p1 = bm.alloc_lowest_free_page() ?? VMM_PAGE_NONE
+    let freed = bm.free_page(p0)
+    let p2 = bm.alloc_lowest_free_page() ?? VMM_PAGE_NONE
+    let _ = bm.free_page(p1)
+    let _ = bm.free_page(p2)
+    let adm = ctrl.check_admission(bm, 4097u32, 16u32, 8192u64)
+    let _ = ctrl.evaluate_step(mut bm, 8192u64, 0u32)
+    let ok_adm = match adm {
+        .Admit { .. } => true,
+        _ => false,
+    }
+    (p2, bm.drainable_top_slabs(), freed && ok_adm)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_graph_cache_step(mut cache: Active128GraphCache) -> (u64, u64, bool) {
+    let _ = cache.insert(64u32, 0u32, 1064u64)
+    let _ = cache.insert(256u32, 0u32, 2256u64)
+    let _ = cache.insert(317u32, 0u32, 2317u64)
+    let h_hot = cache.lookup(64u32, 0u32) ?? 0u64
+    let h_pin = cache.lookup(256u32, 0u32) ?? 0u64
+    (h_hot, h_pin, cache.contains(317u32, 0u32))
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_lctx_cta_step(mut groups: LctxQueryGroups) -> (u64, u32, bool) {
+    groups.reset()
+    let _ = groups.add_group(7u32, 0u32, 3u32, 4097u32)
+    let _ = groups.add_group(2u32, 3u32, 1u32, 1025u32)
+    let _ = groups.add_group(11u32, 4u32, 5u32, 317u32)
+    let _ = groups.add_group(0u32, 9u32, 2u32, 137u32)
+    let peak = groups.allocate_ctas(96u32)
+    let owner_ok = groups.resolve_cta_owner(95u32).is_some()
+    (peak, groups.assigned_total_ctas, owner_ok)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_plan_before_draft_step(mut planner: PlanBeforeDraft) -> (u32, u32, u32) {
+    let _ = planner.upsert_slot(1u32, 4097u32, 256u32)
+    let _ = planner.upsert_slot(2u32, 1025u32, 12u32)
+    let _ = planner.observe_slot_run(1u32, 4u32, 4u32)
+    let _ = planner.observe_slot_run(2u32, 4u32, 4u32)
+    let dec = planner.plan_step()
+    let first_sel = planner.selected_slot_at(0u32) ?? 999u32
+    (dec.n_drafted_slots, dec.depth_b, first_sel)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_warm_ultra_waitlist_step(
+    mut kept: KeptEndPool,
+    mut iso: UltraLongIsolation,
+    mut wl: Waitlist64,
+) -> (bool, bool, bool) {
+    let cap = kept.capture(0xABCDu64, 4097u32, 1_048_576u64, .Tier0KeptEnd, KEPT_END_FAMILY_GDN)
+    let l20_h: [u64; 6] = [0u64; 6]
+    let res = kept.resolve_warm_tiers(0xABCDu64, 0u64, l20_h, 0u32)
+
+    let _ = iso.notify_arrival(32_768u32)
+    let dec_pre = iso.plan_next_step(true)
+    iso.complete_short_arrival()
+    let dec_run = iso.plan_next_step(true)
+
+    let _ = wl.enqueue(901u64, 137u32, 265u32, .TempKvPressure)
+    let _ = wl.enqueue(902u64, 317u32, 276u32, .SlotFull)
+    let c_ok = wl.cancel(901u64)
+    let p_ok = wl.pop_next_admissible(1u32, 512u32, true).is_some()
+
+    let cap_ok = match cap {
+        .Captured { network_bytes_sent, .. } => network_bytes_sent == 0u64,
+        _ => false,
+    }
+    let iso_ok = match dec_pre {
+        .PreemptedByShortArrival { .. } => {
+            match dec_run {
+                .RunUltraChunk { .. } => true,
+                _ => false,
+            }
+        },
+        _ => false,
+    }
+    (cap_ok && res.hit && res.tier == .Tier0KeptEnd, iso_ok, c_ok && p_ok)
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+test "wave13c1: SoA layouts, @align(128) telemetry, and 4-level LowestFreeBitmap odd & full 262144 capacities" {
+    // Cache-line alignment & compact SoA row bounds
+    assert std.mem.size_of<Active128TelemetryLine>() == 128u64
+    assert std.mem.align_of<Active128TelemetryLine>() == 128u64
+    assert std.mem.size_of<QueryGroupRow>() == 32u64
+    assert std.mem.size_of<GraphEntryRow>() <= 64u64
+    assert std.mem.size_of<SlotSurvivalRow>() <= 64u64
+    assert std.mem.size_of<KeptEndEntryRow>() <= 64u64
+    assert std.mem.size_of<WaitlistEntryRow>() <= 64u64
+    let tele = Active128TelemetryLine.new()
+    assert tele.vmm_page_allocs == 0u64
+
+    // Odd/unaligned page capacities: 137, 317, 1025, 4097
+    let odd_caps: [u32; 4] = [137u32, 317u32, 1025u32, 4097u32]
+    let ci: u64 = 0u64
+    while ci < 4u64 {
+        let cap = odd_caps[ci]
+        let bm = LowestFreeBitmap.with_page_capacity(cap)
+        assert bm.capacity_pages == cap
+        assert bm.free_pages() == cap
+        assert bm.highest_live_slab() is .None
+
+        // Allocate every page and verify strictly monotonic lowest-first order 0..cap-1
+        let p: u32 = 0u32
+        while p < cap {
+            assert bm.alloc_lowest_free_page() == .Some(p)
+            p += 1u32
+        }
+        assert bm.alloc_lowest_free_page() is .None
+        assert bm.live_pages == cap
+        assert bm.free_pages() == 0u32
+
+        // Free scattered pages in non-sorted order and verify lowest-free packing!
+        let last = cap - 1u32
+        let mid = cap / 2u32
+        assert bm.free_page(last)
+        assert !bm.free_page(last) // double-free safely rejected
+        assert !bm.free_page(cap)  // OOB safely rejected
+        assert bm.free_page(mid)
+        assert bm.free_page(63u32)
+        assert bm.free_page(0u32)
+
+        assert bm.alloc_lowest_free_page() == .Some(0u32)
+        assert bm.alloc_lowest_free_page() == .Some(63u32)
+        assert bm.alloc_lowest_free_page() == .Some(mid)
+        assert bm.alloc_lowest_free_page() == .Some(last)
+        assert bm.alloc_lowest_free_page() is .None
+        ci += 1u64
+    }
+
+    // Full 128-slab (262,144-page) L3 -> L2[0..1] -> L1 -> L0 boundary check
+    let full = LowestFreeBitmap.new(128u32)
+    assert full.mapped_slabs == 128u32
+    assert full.capacity_pages == 262_144u32
+    assert full.drainable_top_slabs() == 128u32
+
+    // Allocate across slab 0 (page 0), then check highest_live_slab & drainable count
+    assert full.alloc_lowest_free_page() == .Some(0u32)
+    assert full.highest_live_slab() == .Some(0u32)
+    assert full.drainable_top_slabs() == 127u32
+    assert full.free_page(0u32)
+    assert full.highest_live_slab() is .None
+    assert full.drainable_top_slabs() == 128u32
+
+    // Fill slabs 0..64 (crossing the L2[0] -> L2[1] boundary at slab 64 = page 131,072!)
+    let target_cross = 64u32 * VMM_SLAB_PAGES + 3u32
+    let k: u32 = 0u32
+    while k < target_cross {
+        let got = full.alloc_lowest_free_page()
+        assert got == .Some(k)
+        k += 1u32
+    }
+    assert full.highest_live_slab() == .Some(64u32)
+    assert full.drainable_top_slabs() == 63u32
+
+    // Free the 3 pages in slab 64 -> highest_live_slab drops cleanly back to slab 63 (L2[0] bit 63)
+    assert full.free_page(64u32 * VMM_SLAB_PAGES)
+    assert full.free_page(64u32 * VMM_SLAB_PAGES + 1u32)
+    assert full.free_page(64u32 * VMM_SLAB_PAGES + 2u32)
+    assert full.highest_live_slab() == .Some(63u32)
+    assert full.drainable_top_slabs() == 64u32
+}
+
+test "wave13c1: 128-chat lowest-free packing drains upper slabs completely for cuMemUnmap" {
+    // 6 slabs = 12,288 pages (enough for 128 chats × 80 pages = 10,240 pages -> slabs 0..4 live)
+    let bm = LowestFreeBitmap.new(6u32)
+    assert bm.mapped_slabs == 6u32
+
+    // Allocate 128 chats × 80 pages = 10,240 pages across slabs 0..4
+    let pages_per_chat: u32 = 80u32
+    let total_alloc = 128u32 * pages_per_chat
+    let i: u32 = 0u32
+    while i < total_alloc {
+        let got = bm.alloc_lowest_free_page()
+        assert got == .Some(i)
+        i += 1u32
+    }
+    assert bm.highest_live_slab() == .Some(4u32)
+    assert bm.drainable_top_slabs() == 1u32 // slab 5 is completely empty
+
+    // Finish upper 64 chats (pages 5120..10240) AND free a 512-page hole inside slab 0 (pages 200..712)
+    let p: u32 = 5120u32
+    while p < total_alloc {
+        assert bm.free_page(p)
+        p += 1u32
+    }
+    let h: u32 = 200u32
+    while h < 712u32 {
+        assert bm.free_page(h)
+        h += 1u32
+    }
+
+    // New decode growth (512 pages) MUST pack into slab 0's hole [200..712), NOT into slabs 3..5!
+    let r: u32 = 0u32
+    while r < 512u32 {
+        assert bm.alloc_lowest_free_page() == .Some(200u32 + r)
+        r += 1u32
+    }
+    assert bm.highest_live_slab() == .Some(2u32) // 5120 pages -> slab 0 (2048), slab 1 (2048), slab 2 (1024)
+    assert bm.drainable_top_slabs() == 3u32 // slabs 3, 4, 5 are 100% empty!
+
+    // Unmap empty trailing slabs 5, 4, 3 cleanly; slab 2 is live so unmap MUST refuse!
+    assert bm.unmap_top_slab() == .Some(5u32)
+    assert bm.unmap_top_slab() == .Some(4u32)
+    assert bm.unmap_top_slab() == .Some(3u32)
+    assert bm.unmap_top_slab() is .None
+    assert bm.mapped_slabs == 3u32
+    assert bm.capacity_pages == 3u32 * VMM_SLAB_PAGES
+    assert bm.drainable_top_slabs() == 0u32
+}
+
+test "wave13c1: ElasticVmmController right-sized admission, 2-grow/4-shrink consensus, and GrowPace anti-compaction" {
+    // 1. Right-sized upfront reservation: prompt_len + 4096 cushion (never worst-case 128K max_tokens!)
+    assert upfront_reserve_pages(0u32, 16u32) == 256u32
+    assert upfront_reserve_pages(137u32, 16u32) == 265u32
+    assert upfront_reserve_pages(317u32, 16u32) == 276u32
+    assert upfront_reserve_pages(1025u32, 64u32) == 81u32
+    assert upfront_reserve_pages(4097u32, 64u32) == 129u32
+
+    let cfg = ElasticVmmConfig.default_gb10() // slab=256MiB, hold=1024MiB (4 slabs), min_free=2048, safety=512
+    let ctrl = ElasticVmmController.new(cfg)
+    assert ctrl.hold_slab_floor() == 4u32
+
+    let bm = LowestFreeBitmap.new(4u32)
+    // Exact 512 MiB safety buffer check above min_free_mib (2048 + 512 = 2560 MiB)
+    assert ctrl.check_admission(bm, 4097u32, 16u32, 2559u64) is .DeferKvPressure { .. }
+    assert ctrl.check_admission(bm, 4097u32, 16u32, 2560u64) == .Admit { reserve_pages: 513u32 }
+
+    // 2. Grow consensus: requires 2 consecutive grow votes!
+    // Consume pages so free_pages < low_free_pages_watermark (1024)
+    let k: u32 = 0u32
+    while k < (4u32 * VMM_SLAB_PAGES - 500u32) {
+        let _ = bm.alloc_lowest_free_page()
+        k += 1u32
+    }
+    // Vote 1 -> Hold
+    assert ctrl.evaluate_step(mut bm, 16_384u64, 0u32) == .Hold
+    assert ctrl.grow_streak == 1u32
+    // Interrupt with enough headroom (or insufficient free mem) -> resets streak
+    assert ctrl.evaluate_step(mut bm, 2000u64, 0u32) == .Hold
+    assert ctrl.grow_streak == 0u32
+    // Two consecutive grow votes -> maps slab 4!
+    assert ctrl.evaluate_step(mut bm, 16_384u64, 0u32) == .Hold
+    assert ctrl.evaluate_step(mut bm, 16_384u64, 0u32) == .MapSlab { slab_idx: 4u32 }
+    assert bm.mapped_slabs == 5u32 && ctrl.total_maps == 1u64
+
+    // 3. GrowPace anti-compaction guard: compaction stall backs off speculative growth
+    //    while keeping `hold_mib` (4 slabs) pre-warmed!
+    ctrl.record_map_latency_ms(85u32) // ARM64 2 MiB compaction stall spike (>= 25 ms)
+    assert ctrl.compaction_stalls == 1u64 && ctrl.grow_pace_remaining == 4u32
+    // Drain down below watermark again (5 slabs mapped >= hold_floor=4)
+    let j: u32 = 0u32
+    while j < 1800u32 {
+        let _ = bm.alloc_lowest_free_page()
+        j += 1u32
+    }
+    assert ctrl.evaluate_step(mut bm, 16_384u64, 0u32) == .BackoffCompaction { remaining_steps: 3u32 }
+    assert bm.mapped_slabs == 5u32 // speculative growth paused!
+
+    // Fast map latency decays backoff
+    ctrl.record_map_latency_ms(3u32)
+    assert ctrl.grow_pace_backoff_steps == 2u32
+    ctrl.grow_pace_remaining = 0u32
+
+    // 4. Shrink consensus: requires 4 consecutive shrink votes + cooldown + all_ranks_top_drainable!
+    // Free all pages in slabs 3 and 4 so slab 4 is empty and free_pages >= 2048 + 1024
+    let f: u32 = 2u32 * VMM_SLAB_PAGES
+    while f < bm.capacity_pages {
+        let _ = bm.free_page(f)
+        f += 1u32
+    }
+    assert bm.drainable_top_slabs() >= 2u32
+
+    // Clear cooldown (set to 2 for deterministic check)
+    ctrl.cooldown_remaining = 2u32
+    // If another TP rank says top slab is NOT drainable, shrink streak stays 0!
+    assert ctrl.evaluate_consensus_step(mut bm, 16_384u64, 0u32, false) == .Hold
+    assert ctrl.shrink_streak == 0u32
+    // Now all ranks agree: cooldown=1 remains on step 1 -> Hold
+    assert ctrl.evaluate_consensus_step(mut bm, 16_384u64, 0u32, true) == .Hold
+    assert ctrl.shrink_streak == 1u32 && ctrl.cooldown_remaining == 0u32
+    // Steps 2, 3 -> Hold (streak 2, 3 < 4)
+    assert ctrl.evaluate_consensus_step(mut bm, 16_384u64, 0u32, true) == .Hold
+    assert ctrl.evaluate_consensus_step(mut bm, 16_384u64, 0u32, true) == .Hold
+    assert ctrl.shrink_streak == 3u32
+    // Step 4 -> streak hits 4 and cooldown == 0 -> unmaps slab 4!
+    assert ctrl.evaluate_consensus_step(mut bm, 16_384u64, 0u32, true) == .UnmapTopSlab { slab_idx: 4u32 }
+    assert bm.mapped_slabs == 4u32 && ctrl.total_unmaps == 1u64
+
+    // NEVER shrinks below `hold_mib` (4 slabs = 1024 MiB) even if all pages are freed!
+    let z: u32 = 0u32
+    while z < bm.capacity_pages {
+        let _ = bm.free_page(z)
+        z += 1u32
+    }
+    ctrl.cooldown_remaining = 0u32
+    let step_i: u32 = 0u32
+    while step_i < 10u32 {
+        assert ctrl.evaluate_step(mut bm, 16_384u64, 0u32) == .Hold
+        step_i += 1u32
+    }
+    assert bm.mapped_slabs == 4u32
+}
+
+test "wave13c1: Active128GraphCache isolates M<=192 hot partition and pins {256, 384, 512} against 128-chat bursts" {
+    let cache = Active128GraphCache.new(8u32)
+    assert classify_graph_partition(0u32) == .Uncached
+    assert classify_graph_partition(1u32) == .HotSmall
+    assert classify_graph_partition(192u32) == .HotSmall
+    assert classify_graph_partition(193u32) == .LargeActive128
+    assert classify_graph_partition(512u32) == .LargeActive128
+    assert classify_graph_partition(513u32) == .Uncached
+
+    // Fill all 8 hot partition slots (`M <= 192`)
+    let hot_ms: [u32; 8] = [1u32, 2u32, 4u32, 8u32, 16u32, 64u32, 137u32, 192u32]
+    let hi: u64 = 0u64
+    while hi < 8u64 {
+        let m = hot_ms[hi]
+        assert cache.insert(m, 0u32, 10_000u64 + m.to_u64()) is .None
+        hi += 1u64
+    }
+    assert cache.hot_used == 8u32
+
+    // Insert priority pinned buckets `{256, 384, 512}` into the dedicated 24-entry large partition
+    assert cache.insert(256u32, 0u32, 90_256u64) is .None
+    assert cache.insert(384u32, 0u32, 90_384u64) is .None
+    assert cache.insert(512u32, 0u32, 90_512u64) is .None
+    assert cache.large_pinned == 3u32
+
+    // Sustained 128-chat burst: flood 120 distinct large buckets `193..340` (skipping 256)
+    let m: u32 = 193u32
+    while m < 340u32 {
+        if m != 256u32 {
+            let _ = cache.insert(m, 0u32, 50_000u64 + m.to_u64())
+        }
+        m += 1u32
+    }
+
+    // 1. Hot partition (`M <= 192`) suffered ZERO evictions and every hot graph hits!
+    let st = cache.stats()
+    assert st.hot_evictions == 0u64
+    assert st.hot_used == 8u32
+    let chk: u64 = 0u64
+    while chk < 8u64 {
+        let hm = hot_ms[chk]
+        assert cache.lookup(hm, 0u32) == .Some(10_000u64 + hm.to_u64())
+        chk += 1u64
+    }
+
+    // 2. Priority buckets `{256, 384, 512}` are 100% IMMUNE from eviction under burst!
+    assert st.large_capacity == 24u32
+    assert st.large_used == 24u32
+    assert st.large_pinned == 3u32
+    assert st.large_evictions > 100u64
+    assert cache.lookup(256u32, 0u32) == .Some(90_256u64)
+    assert cache.lookup(384u32, 0u32) == .Some(90_384u64)
+    assert cache.lookup(512u32, 0u32) == .Some(90_512u64)
+
+    // 3. Uncached buckets (`M = 0`, `M = 513`) never pollute cache
+    assert cache.insert(0u32, 0u32, 1u64) is .None
+    assert cache.insert(513u32, 0u32, 2u64) is .None
+    assert cache.lookup(513u32, 0u32) is .None
+}
+
+test "wave13c1: LctxQueryGroups exact 128-bit minimax CTA equality across permutations and odd workloads" {
+    // 1. Exact 128-bit cross-multiplication beyond both u64 overflow and f64 53-bit mantissa!
+    let big_a: u64 = (1u64 << 54u64) + 1u64
+    let big_b: u64 = 1u64 << 54u64
+    let big_m: u64 = (1u64 << 40u64) + 7u64
+    assert cmp_mul_u128(big_a, big_m, big_b, big_m) == 1i32
+    assert cmp_mul_u128(big_b, big_m, big_a, big_m) == -1i32
+    assert cmp_mul_u128(big_a, big_m, big_m, big_a) == 0i32
+
+    // 2. Heterogeneous odd-length groups including an exact rational tie (`3 * 137 == 1 * 411`)
+    let slot_ids: [u32; 8] = [10u32, 2u32, 55u32, 0u32, 19u32, 7u32, 103u32, 4u32]
+    let row_cnts: [u32; 8] = [3u32, 1u32, 4u32, 2u32, 1u32, 5u32, 3u32, 2u32]
+    let kv_lens: [u32; 8] = [137u32, 411u32, 4097u32, 32_768u32, 131_072u32, 317u32, 1025u32, 16_384u32]
+
+    // Base order allocation on GB10 96 CTAs (`2 × 48` SMs)
+    let g_base = LctxQueryGroups.new()
+    let row_off: u32 = 0u32
+    let i: u64 = 0u64
+    while i < 8u64 {
+        assert g_base.add_group(slot_ids[i], row_off, row_cnts[i], kv_lens[i])
+        row_off += row_cnts[i]
+        i += 1u64
+    }
+    let peak_base = g_base.allocate_ctas(96u32)
+    assert g_base.assigned_total_ctas == 96u32
+
+    // Verify mathematical global minimax optimality: `peak_base - 1` MUST require > 96 CTAs!
+    let lower_target = peak_base - 1u64
+    let min_ctas_for_lower: u64 = 0u64
+    let j: u64 = 0u64
+    while j < 8u64 {
+        let w = row_cnts[j].to_u64() * kv_lens[j].to_u64()
+        let need = (w + lower_target - 1u64) / lower_target
+        min_ctas_for_lower += if need == 0u64 { 1u64 } else { need }
+        j += 1u64
+    }
+    assert min_ctas_for_lower > 96u64
+
+    // Verify flat CTA owner bijection across all 96 CTAs
+    let cta_idx: u32 = 0u32
+    while cta_idx < 96u32 {
+        assert g_base.resolve_cta_owner(cta_idx).is_some()
+        cta_idx += 1u32
+    }
+    assert g_base.resolve_cta_owner(96u32) is .None
+
+    // Verify bit-identical CTA assignments across 3 distinct permutations (TP rank consistency!)
+    let perm_rev: [u64; 8] = [7u64, 6u64, 5u64, 4u64, 3u64, 2u64, 1u64, 0u64]
+    let perm_mix: [u64; 8] = [4u64, 1u64, 7u64, 0u64, 6u64, 3u64, 5u64, 2u64]
+    let perm_rot: [u64; 8] = [3u64, 4u64, 5u64, 6u64, 7u64, 0u64, 1u64, 2u64]
+
+    let g_rev = LctxQueryGroups.new()
+    let g_mix = LctxQueryGroups.new()
+    let g_rot = LctxQueryGroups.new()
+    let p: u64 = 0u64
+    while p < 8u64 {
+        let ir = perm_rev[p]
+        let im = perm_mix[p]
+        let it = perm_rot[p]
+        let _ = g_rev.add_group(slot_ids[ir], p.to_u32(), row_cnts[ir], kv_lens[ir])
+        let _ = g_mix.add_group(slot_ids[im], p.to_u32(), row_cnts[im], kv_lens[im])
+        let _ = g_rot.add_group(slot_ids[it], p.to_u32(), row_cnts[it], kv_lens[it])
+        p += 1u64
+    }
+    assert g_rev.allocate_ctas(96u32) == peak_base
+    assert g_mix.allocate_ctas(96u32) == peak_base
+    assert g_rot.allocate_ctas(96u32) == peak_base
+
+    let s: u64 = 0u64
+    while s < 8u64 {
+        let sid = slot_ids[s]
+        let c_base = g_base.find_cta_count_for_slot(sid)
+        assert c_base.is_some()
+        assert g_rev.find_cta_count_for_slot(sid) == c_base
+        assert g_mix.find_cta_count_for_slot(sid) == c_base
+        assert g_rot.find_cta_count_for_slot(sid) == c_base
+        s += 1u64
+    }
+
+    // 3. 128 active groups with total_ctas = 96 -> every active group still gets >= 1 CTA (`128` total)
+    let g128 = LctxQueryGroups.new()
+    let k: u32 = 0u32
+    while k < 128u32 {
+        assert g128.add_group(k, k * 2u32, 2u32, 1025u32 + k * 13u32)
+        k += 1u32
+    }
+    assert !g128.add_group(128u32, 256u32, 1u32, 100u32) // capped at 128 groups
+    let _ = g128.allocate_ctas(96u32)
+    assert g128.assigned_total_ctas == 128u32
+    assert g128.find_cta_count_for_slot(0u32) == .Some(1u32)
+    assert g128.find_cta_count_for_slot(127u32) == .Some(1u32)
+
+    // 4. Large CTA budget (`total_ctas = 2048`) binary-search warm-start + exact residual optimality
+    let peak_2048 = g_base.allocate_ctas(2048u32)
+    assert g_base.assigned_total_ctas == 2048u32
+    let lower_2048 = peak_2048 - 1u64
+    let need_2048: u64 = 0u64
+    let q: u64 = 0u64
+    while q < 8u64 {
+        let w = row_cnts[q].to_u64() * kv_lens[q].to_u64()
+        need_2048 += (w + lower_2048 - 1u64) / lower_2048
+        q += 1u64
+    }
+    assert need_2048 > 2048u64
+}
+
+test "wave13c1: PlanBeforeDraft right-censored survival, M=8->9 cliff, 2% hysteresis, rotating 16-slot probe, and straggler boost" {
+    let prof = LatencyCurveProfile.default_gb10()
+    // Verify attention-tile cliff at M=8 -> 9 for >=16K context
+    let t_m8 = prof.t_step_ms(8u32, 32_768u32)
+    let t_m9 = prof.t_step_ms(9u32, 32_768u32)
+    assert (t_m9 - t_m8) > 10.0
+
+    // 1. Right-censored survival estimation: acc == K adds 0 failures -> p > 0.92!
+    let p_rc = PlanBeforeDraft.new(PlanBeforeDraftConfig.default_active128(), prof)
+    assert p_rc.upsert_slot(1u32, 512u32, 512u32)
+    let r: u32 = 0u32
+    while r < 6u32 {
+        assert p_rc.observe_slot_run(1u32, 4u32, 4u32)
+        r += 1u32
+    }
+    assert p_rc.slots.censored_runs[0] == 6u32
+    assert p_rc.slots.uncensored_runs[0] == 0u32
+    assert p_rc.slots.eff_failures_scaled[0] == 0u64
+    let prob_rc = p_rc.slot_survival_prob(1u32) ?? 0.0
+    assert prob_rc > 0.92
+
+    // Short context with high acceptance scales depth b past 8 naturally (Rule-0 uncapped!)
+    let d_short = p_rc.plan_step()
+    assert d_short.n_drafted_slots == 1u32 && d_short.depth_b > 8u32
+
+    // 2. Long context (32K) cliff awareness + finish-weight straggler boost
+    let p_lctx = PlanBeforeDraft.new(PlanBeforeDraftConfig.default_active128(), prof)
+    // Two long-remaining slots (remaining = 2000) and two stragglers nearing completion (remaining = 12)
+    assert p_lctx.upsert_slot(10u32, 32_768u32, 2000u32)
+    assert p_lctx.upsert_slot(11u32, 32_768u32, 2000u32)
+    assert p_lctx.upsert_slot(20u32, 32_768u32, 12u32)
+    assert p_lctx.upsert_slot(21u32, 32_768u32, 12u32)
+    // Slot with remaining == 1 must NEVER be drafted
+    assert p_lctx.upsert_slot(99u32, 32_768u32, 1u32)
+    let d_lctx = p_lctx.plan_step()
+    // Under M=8->9 cliff at 32K with B=5 active slots, staying at M<=8 restricts N*b <= 3!
+    assert d_lctx.total_verify_tokens <= 8u32
+    assert d_lctx.n_drafted_slots >= 1u32 && d_lctx.n_drafted_slots <= 3u32
+    // Straggler slots 20 and 21 (finish_weight 1.5) MUST be selected FIRST!
+    let sel0 = p_lctx.selected_slot_at(0u32) ?? 0u32
+    assert sel0 == 20u32 || sel0 == 21u32
+    if d_lctx.n_drafted_slots >= 2u32 {
+        let sel1 = p_lctx.selected_slot_at(1u32) ?? 0u32
+        assert (sel0 == 20u32 && sel1 == 21u32) || (sel0 == 21u32 && sel1 == 20u32)
+    }
+
+    // 3. 2% switch margin + 2-step hysteresis verification
+    let p_hys = PlanBeforeDraft.new(PlanBeforeDraftConfig.default_active128(), prof)
+    assert p_hys.upsert_slot(1u32, 512u32, 256u32)
+    let _ = p_hys.observe_slot_run(1u32, 4u32, 4u32)
+    let _ = p_hys.observe_slot_run(1u32, 4u32, 4u32)
+    let init_dec = p_hys.plan_step()
+    assert init_dec.n_drafted_slots == 1u32 && init_dec.depth_b >= 4u32
+    let orig_n = init_dec.n_drafted_slots
+    let orig_b = init_dec.depth_b
+
+    // Collapse acceptance to 0 so AR `(0, 0)` beats drafting by >> 2%
+    let f: u32 = 0u32
+    while f < 16u32 {
+        let _ = p_hys.observe_slot_run(1u32, 4u32, 0u32)
+        f += 1u32
+    }
+    // Step 1 after collapse: hysteresis holds `(orig_n, orig_b)` (`pending_streak == 1 < 2`)!
+    let step1 = p_hys.plan_step()
+    assert step1.n_drafted_slots == orig_n && step1.depth_b == orig_b
+    assert p_hys.pending_streak == 1u32 && p_hys.total_switches == 0u64
+    // Step 2 after collapse: commits switch to `(0, 0)`!
+    let step2 = p_hys.plan_step()
+    assert step2.n_drafted_slots == 0u32 && step2.depth_b == 0u32
+    assert p_hys.total_switches == 1u64
+
+    // Also verify `< 2%` margin / transient 1-step perturbation never thrashes
+    let p_margin = PlanBeforeDraft.new(PlanBeforeDraftConfig.default_active128(), prof)
+    assert p_margin.upsert_slot(1u32, 512u32, 256u32)
+    let _ = p_margin.observe_slot_run(1u32, 4u32, 4u32)
+    let _ = p_margin.observe_slot_run(1u32, 4u32, 4u32)
+    let m0 = p_margin.plan_step()
+    // 1-step transient drop followed by recovery resets pending_streak without switching
+    let k_drop: u32 = 0u32
+    while k_drop < 16u32 {
+        let _ = p_margin.observe_slot_run(1u32, 4u32, 0u32)
+        k_drop += 1u32
+    }
+    let m1 = p_margin.plan_step()
+    assert m1.n_drafted_slots == m0.n_drafted_slots && m1.depth_b == m0.depth_b
+    assert p_margin.pending_streak == 1u32 && p_margin.total_switches == 0u64
+    let k_rec: u32 = 0u32
+    while k_rec < 6u32 {
+        let _ = p_margin.observe_slot_run(1u32, 4u32, 4u32)
+        k_rec += 1u32
+    }
+    let _ = p_margin.plan_step()
+    assert p_margin.total_switches == 0u64 && p_margin.pending_streak == 0u32
+
+    // 4. Rotating 16-slot probe when parked at `N == 0` across 48 hostile slots
+    let cfg_probe = PlanBeforeDraftConfig.default_active128()
+    let p_rot = PlanBeforeDraft.new(cfg_probe, prof)
+    let sid: u32 = 0u32
+    while sid < 48u32 {
+        assert p_rot.upsert_slot(100u32 + sid, 16_384u32, 256u32)
+        let fail_k: u32 = 0u32
+        while fail_k < 8u32 {
+            let _ = p_rot.observe_slot_run(100u32 + sid, 4u32, 0u32)
+            fail_k += 1u32
+        }
+        sid += 1u32
+    }
+    // First 3 steps parked at N == 0 (`zero_n_streak = 1, 2, 3`), 4th step fires probe window [100..115]!
+    let _ = p_rot.plan_step()
+    let _ = p_rot.plan_step()
+    let _ = p_rot.plan_step()
+    let pr1 = p_rot.plan_step()
+    assert pr1.is_probe && pr1.n_drafted_slots == 16u32
+    assert p_rot.selected_slot_at(0u32) == .Some(100u32)
+    assert p_rot.selected_slot_at(15u32) == .Some(115u32)
+
+    // Next 3 steps parked -> 8th step fires disjoint rotating window [116..131]!
+    let _ = p_rot.plan_step()
+    let _ = p_rot.plan_step()
+    let _ = p_rot.plan_step()
+    let pr2 = p_rot.plan_step()
+    assert pr2.is_probe && pr2.n_drafted_slots == 16u32
+    assert p_rot.selected_slot_at(0u32) == .Some(116u32)
+    assert p_rot.selected_slot_at(15u32) == .Some(131u32)
+
+    // Next 3 steps parked -> 12th step fires window [132..147] and wraps cursor back to 0!
+    let _ = p_rot.plan_step()
+    let _ = p_rot.plan_step()
+    let _ = p_rot.plan_step()
+    let pr3 = p_rot.plan_step()
+    assert pr3.is_probe && pr3.n_drafted_slots == 16u32
+    assert p_rot.selected_slot_at(0u32) == .Some(132u32)
+    assert p_rot.selected_slot_at(15u32) == .Some(147u32)
+    assert p_rot.probe_cursor == 0u32
+    assert p_rot.total_probes == 3u64
+}
+
+test "wave13c1: 4-tier warm prefix cache (kept_end, PRE_THINK_CKPT, L20_CKPT), UltraLongIsolation, and Waitlist64" {
+    // 1. Single-owner `kept_end` pool (`tp_world_size = 4`, `local_rank = 1`, `max_pool_bytes = 6 MiB`)
+    let pool = KeptEndPool.new(8u32, 4u32, 1u32, 6u64 * 1_048_576u64)
+    assert kept_end_owner_rank(4001u64, 4u32) == 1u32
+    assert kept_end_owner_rank(4002u64, 4u32) == 2u32
+
+    // Oversize (> 5 MiB) rejected cleanly
+    let over = pool.capture(100u64, 1025u32, KEPT_END_MAX_BROADCAST_BYTES + 1u64, .Tier0KeptEnd, KEPT_END_FAMILY_MLA)
+    assert over is .RejectedOversize { .. }
+    assert pool.rejected_oversize == 1u64
+
+    // Capture Tier0 (`kept_end`, hash=4001 -> local owner rank 1), Tier1 (`PRE_THINK_CKPT` at D-1),
+    // and Tier2 (`L20_CKPT` geometric tail-edit boundary)
+    let fam_all = KEPT_END_FAMILY_SWA | KEPT_END_FAMILY_KDA | KEPT_END_FAMILY_GDN | KEPT_END_FAMILY_MLA
+    let c0 = pool.capture(4001u64, 4097u32, 4u64 * 1_048_576u64, .Tier0KeptEnd, fam_all)
+    assert c0 is .Captured { owner_rank: 1u32, is_local_owner: true, network_bytes_sent: 0u64, .. }
+
+    let pt_pos = pre_think_ckpt_pos(4097u32)
+    assert pt_pos == 4096u32 && pre_think_ckpt_pos(0u32) == 0u32
+    let c1 = pool.capture(5002u64, pt_pos, 2u64 * 1_048_576u64, .Tier1PreThinkCkpt, KEPT_END_FAMILY_GDN)
+    assert c1 is .Captured { owner_rank: 2u32, is_local_owner: false, network_bytes_sent: 0u64, .. }
+
+    // L20_CKPT geometric boundaries `{0, 128, 256, 512, 1024, 2048}` on odd lengths
+    let l20_4097 = compute_l20_ckpt_positions(4097u32)
+    assert l20_4097.1 == 6u32
+    assert l20_4097.0[0] == 4097u32 && l20_4097.0[1] == 3969u32 && l20_4097.0[2] == 3841u32
+    assert l20_4097.0[3] == 3585u32 && l20_4097.0[4] == 3073u32 && l20_4097.0[5] == 2049u32
+    // Tail edit of 137 tokens on 4097 -> snaps to offset 256 (`pos = 3841`)!
+    assert select_l20_boundary_for_tail_edit(4097u32, 3960u32) == .Some((3841u32, 256u32))
+    // Short odd prompt 317 with tail edit of 137 -> snaps to offset 256 (`pos = 61`)!
+    assert select_l20_boundary_for_tail_edit(317u32, 180u32) == .Some((61u32, 256u32))
+
+    let c2 = pool.capture(6003u64, 3841u32, 1_048_576u64, .Tier2L20GeometricCkpt, KEPT_END_FAMILY_SWA)
+    assert c2 is .Captured { owner_rank: 3u32, is_local_owner: false, network_bytes_sent: 0u64, .. }
+    assert pool.capture_network_bytes == 0u64 // ZERO capture traffic!
+
+    // Strict 4-tier priority resolution: Tier0 > Tier1 > Tier2 > Tier3
+    let l20_hashes: [u64; 6] = [999u64, 998u64, 6003u64, 0u64, 0u64, 0u64]
+    let r0 = pool.resolve_warm_tiers(4001u64, 5002u64, l20_hashes, 3u32)
+    assert r0.hit && r0.tier == .Tier0KeptEnd && r0.matched_pos == 4097u32 && r0.owner_rank == 1u32
+    let r1 = pool.resolve_warm_tiers(8888u64, 5002u64, l20_hashes, 3u32)
+    assert r1.hit && r1.tier == .Tier1PreThinkCkpt && r1.matched_pos == 4096u32 && r1.owner_rank == 2u32
+    let r2 = pool.resolve_warm_tiers(8888u64, 8889u64, l20_hashes, 3u32)
+    assert r2.hit && r2.tier == .Tier2L20GeometricCkpt && r2.matched_pos == 3841u32 && r2.owner_rank == 3u32
+    let r3 = pool.resolve_warm_tiers(8888u64, 8889u64, [1u64, 2u64, 3u64, 0u64, 0u64, 0u64], 3u32)
+    assert !r3.hit && r3.tier == .Tier3ColdPrefill
+
+    // Local byte-budget LRU eviction: second 4 MiB locally owned strip evicts older 4 MiB local strip (4001)
+    let c_ev = pool.capture(4005u64, 1025u32, 4u64 * 1_048_576u64, .Tier0KeptEnd, KEPT_END_FAMILY_KDA)
+    assert c_ev is .Captured { is_local_owner: true, .. }
+    assert pool.local_owned_bytes == 4u64 * 1_048_576u64 && pool.evictions >= 1u64
+
+    // 2. `UltraLongIsolation`: >256K cap=1, <=64K preemption, 2-step decode yield
+    assert !is_ultra_long_prompt(262_144u32)
+    assert is_ultra_long_prompt(262_145u32)
+    assert can_preempt_ultra_long(65_536u32)
+    assert !can_preempt_ultra_long(65_537u32)
+
+    let iso = UltraLongIsolation.new()
+    assert !iso.try_admit_ultra(1u64, 262_144u32, 0u32, 4096u32) // not >256K
+    assert iso.try_admit_ultra(10u64, 300_000u32, 290_000u32, 4096u32)
+    // Concurrent 2nd ultra-long prompt rejected by strict cap=1!
+    assert !iso.try_admit_ultra(11u64, 400_000u32, 0u32, 4096u32)
+    assert iso.total_ultra_rejected_cap == 1u64
+
+    // >64K arrival does NOT preempt
+    assert !iso.notify_arrival(65_537u32)
+    // Chunk 1 runs unsliced 4096 tokens [290000..294096)
+    assert iso.plan_next_step(true) == .RunUltraChunk {
+        request_id: 10u64,
+        chunk_start: 290_000u32,
+        chunk_tokens: 4096u32,
+        completes_prefill: false,
+    }
+    // Yields EXACTLY 2 full decode steps before next ultra chunk!
+    assert iso.plan_next_step(true) == .YieldForDecode { remaining_yield_steps: 1u32 }
+    assert iso.plan_next_step(true) == .YieldForDecode { remaining_yield_steps: 0u32 }
+
+    // <=64K arrival immediately preempts before chunk 2!
+    assert iso.notify_arrival(65_536u32)
+    assert iso.plan_next_step(true) == .PreemptedByShortArrival {
+        active_ultra_req_id: 10u64,
+        pending_short_count: 1u32,
+    }
+    iso.complete_short_arrival()
+    // Resumes chunk 2 [294096..298192) -> yields 2 decode steps -> finishes chunk 3 [298192..300000)
+    assert iso.plan_next_step(true) == .RunUltraChunk {
+        request_id: 10u64,
+        chunk_start: 294_096u32,
+        chunk_tokens: 4096u32,
+        completes_prefill: false,
+    }
+    assert iso.plan_next_step(true) == .YieldForDecode { remaining_yield_steps: 1u32 }
+    assert iso.plan_next_step(true) == .YieldForDecode { remaining_yield_steps: 0u32 }
+    assert iso.plan_next_step(true) == .RunUltraChunk {
+        request_id: 10u64,
+        chunk_start: 298_192u32,
+        chunk_tokens: 1808u32,
+        completes_prefill: true,
+    }
+    assert !iso.has_active_ultra && iso.plan_next_step(true) == .Idle
+
+    // 3. `Waitlist64`: bounded 64-entry FIFO handling SlotFull + TempKvPressure + instant cancel
+    let wl = Waitlist64.new()
+    let wi: u32 = 0u32
+    while wi < 64u32 {
+        let reason: WaitReason = if (wi & 1u32) == 0u32 { .SlotFull } else { .TempKvPressure }
+        let pages = if reason == .TempKvPressure { 800u32 } else { 100u32 }
+        assert wl.enqueue(1000u64 + wi.to_u64(), 137u32 + wi, pages, reason) == .Enqueued { position: wi }
+        wi += 1u32
+    }
+    assert wl.len == 64u32 && wl.slot_full_count == 32u32 && wl.kv_pressure_count == 32u32
+    assert wl.enqueue(9999u64, 137u32, 64u32, .SlotFull) == .WaitlistFull
+    assert wl.enqueue(1000u64, 137u32, 64u32, .SlotFull) == .DuplicateRequest
+
+    // Instant cancel at head (1000), middle (1031), and tail (1063) preserves exact FIFO order
+    assert wl.cancel(1000u64)
+    assert wl.cancel(1031u64)
+    assert wl.cancel(1063u64)
+    assert !wl.cancel(1031u64) // already cancelled
+    assert wl.len == 61u32 && wl.total_cancelled == 3u64
+    assert !wl.contains(1000u64) && !wl.contains(1031u64) && !wl.contains(1063u64)
+
+    // Front is now 1001 (`TempKvPressure`, needs 800 KV pages)
+    let front = wl.peek_front()
+    assert front is .Some(f) && f.request_id == 1001u64 && f.reason == .TempKvPressure
+    // With only 200 free KV pages, strict FIFO head cannot admit yet...
+    assert wl.pop_front_if_admissible(1u32, 200u32, true) is .None
+    // ...while non-HOL `pop_next_admissible` pops oldest fitting entry 1002 (needs 100 pages)!
+    let next_fit = wl.pop_next_admissible(1u32, 200u32, true)
+    assert next_fit is .Some(e) && e.request_id == 1002u64
+    // Once KV pressure clears (1000 free pages), strict FIFO admits 1001 immediately!
+    let head_admit = wl.pop_front_if_admissible(1u32, 1000u32, true)
+    assert head_admit is .Some(e2) && e2.request_id == 1001u64
+    // Freed slots can be immediately reused up to capacity 64
+    assert wl.enqueue(7777u64, 300_000u32, 2000u32, .BothSlotAndKvPressure) is .Enqueued { .. }
+}
+
+test "wave13c1: @budget(max_heap_allocs: 0, max_buffer_copies: 0) proofs across all 6 hot control-plane paths" {
+    // Pre-allocate all structures once outside the hot zero-alloc loop
+    let bm = LowestFreeBitmap.new(4u32)
+    let ctrl = ElasticVmmController.new(ElasticVmmConfig.default_gb10())
+    let gcache = Active128GraphCache.new(16u32)
+    let groups = LctxQueryGroups.new()
+    let planner = PlanBeforeDraft.new(
+        PlanBeforeDraftConfig.default_active128(),
+        LatencyCurveProfile.default_gb10(),
+    )
+    let kept = KeptEndPool.new(16u32, 4u32, 0u32, 16u64 * 1_048_576u64)
+    let iso = UltraLongIsolation.new()
+    assert iso.try_admit_ultra(500u64, 300_000u32, 0u32, 4096u32)
+    let wl = Waitlist64.new()
+
+    // Execute every hot control-plane path under strict `@budget(0, 0)`!
+    let r_bm = zero_alloc_bitmap_and_vmm_step(mut bm, mut ctrl)
+    assert r_bm.0 == 0u32 && r_bm.1 == 4u32 && r_bm.2
+
+    let r_gc = zero_alloc_graph_cache_step(mut gcache)
+    assert r_gc.0 == 1064u64 && r_gc.1 == 2256u64 && r_gc.2
+
+    let r_cta = zero_alloc_lctx_cta_step(mut groups)
+    assert r_cta.0 > 0u64 && r_cta.1 == 96u32 && r_cta.2
+
+    let r_pbd = zero_alloc_plan_before_draft_step(mut planner)
+    assert r_pbd.0 >= 1u32 && r_pbd.1 >= 1u32 && (r_pbd.2 == 1u32 || r_pbd.2 == 2u32)
+
+    let r_wuw = zero_alloc_warm_ultra_waitlist_step(mut kept, mut iso, mut wl)
+    assert r_wuw.0 && r_wuw.1 && r_wuw.2
+}

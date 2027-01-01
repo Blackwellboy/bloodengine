@@ -1,0 +1,2925 @@
+namespace bloodengine.runtime
+
+// Wave 13C-1: Zero-Allocation `B=1..128` Elastic VMM KV Control Plane,
+// Partitioned `Active128` CUDA Graph Cache, Exact 128-Bit Minimax CTA Allocator
+// (`LctxQueryGroups`), Right-Censored Survival-Prior `PlanBeforeDraft`,
+// 4-Tier Warm Prefix Cache (`kept_end` / `PRE_THINK_CKPT` / `L20_CKPT`),
+// `UltraLongIsolation`, and `Waitlist64`.
+
+// ============================================================================
+// Constants & Cross-Core `@align(128)` Telemetry
+// ============================================================================
+
+pub const VMM_SLAB_PAGES: u32 = 2048u32
+pub const VMM_MAX_SLABS: u32 = 128u32
+pub const VMM_MAX_PAGES: u32 = 262_144u32
+pub const VMM_L0_WORDS: u32 = 4096u32
+pub const VMM_L0_WORDS_PER_SLAB: u32 = 32u32
+pub const VMM_L1_WORDS: u32 = 128u32
+pub const VMM_L2_WORDS: u32 = 2u32
+pub const VMM_L1_FULL_MASK: u64 = 0xFFFF_FFFFu64
+pub const VMM_PAGE_NONE: u32 = 4294967295u32
+
+pub const VMM_DECODE_CUSHION_TOKENS: u32 = 4096u32
+pub const VMM_SAFETY_BUFFER_MIB: u64 = 512u64
+pub const VMM_DEFAULT_HOLD_MIB: u64 = 1024u64
+pub const VMM_GROW_VOTE_THRESHOLD: u32 = 2u32
+pub const VMM_SHRINK_VOTE_THRESHOLD: u32 = 4u32
+pub const VMM_DEFAULT_SHRINK_COOLDOWN_STEPS: u32 = 8u32
+pub const VMM_COMPACTION_SPIKE_MS: u32 = 25u32
+
+pub const GRAPH_HOT_MAX_M: u32 = 192u32
+pub const GRAPH_LARGE_MIN_M: u32 = 193u32
+pub const GRAPH_LARGE_MAX_M: u32 = 512u32
+pub const GRAPH_LARGE_CAPACITY: u32 = 24u32
+pub const GRAPH_DEFAULT_HOT_CAPACITY: u32 = 32u32
+pub const GRAPH_PIN_BUCKET_256: u32 = 256u32
+pub const GRAPH_PIN_BUCKET_384: u32 = 384u32
+pub const GRAPH_PIN_BUCKET_512: u32 = 512u32
+pub const GRAPH_SLOT_NONE: u32 = 4294967295u32
+
+pub const LCTX_MAX_GROUPS: u32 = 128u32
+
+pub const SURVIVAL_MAX_SLOTS: u32 = 128u32
+pub const SURVIVAL_SCALE: u64 = 10_000u64
+pub const SURVIVAL_PROBE_WINDOW: u32 = 16u32
+pub const SURVIVAL_DEFAULT_HYSTERESIS: u32 = 2u32
+
+pub const KEPT_END_MAX_BROADCAST_BYTES: u64 = 5u64 * 1_048_576u64
+pub const KEPT_END_SLOT_NONE: u32 = 4294967295u32
+pub const KEPT_END_FAMILY_SWA: u8 = 1u8
+pub const KEPT_END_FAMILY_KDA: u8 = 2u8
+pub const KEPT_END_FAMILY_GDN: u8 = 4u8
+pub const KEPT_END_FAMILY_MLA: u8 = 8u8
+pub const L20_CKPT_COUNT: u32 = 6u32
+
+pub const ULTRA_LONG_PROMPT_THRESHOLD: u32 = 262_144u32
+pub const SHORT_PREEMPT_THRESHOLD: u32 = 65_536u32
+pub const ULTRA_LONG_YIELD_DECODE_STEPS: u32 = 2u32
+pub const ULTRA_LONG_MAX_CONCURRENT: u32 = 1u32
+
+pub const WAITLIST_CAPACITY: u32 = 64u32
+pub const WAITLIST_IDX_NONE: u32 = 4294967295u32
+
+/// Cache-line-isolated (`@align(128)`) control-plane telemetry counters preventing false sharing
+/// across Apple Silicon 128 B cache lines and server ARM64/x86-64 spatial prefetchers.
+@derive(Eq, Show)
+@align(128)
+pub struct Active128TelemetryLine {
+    pub vmm_page_allocs: u64,
+    pub vmm_page_frees: u64,
+    pub vmm_slab_maps: u64,
+    pub vmm_slab_unmaps: u64,
+    pub graph_hot_hits: u64,
+    pub graph_large_hits: u64,
+    pub cta_plans_computed: u64,
+    pub spec_plans_computed: u64,
+    pub kept_end_hits: u64,
+    pub pre_think_hits: u64,
+    pub l20_ckpt_hits: u64,
+    pub waitlist_cancels: u64,
+    pub ultra_preemptions: u64,
+    pub pad0: u64,
+    pub pad1: u64,
+    pub pad2: u64,
+}
+
+pub fn Active128TelemetryLine.new() -> Active128TelemetryLine {
+    Active128TelemetryLine {
+        vmm_page_allocs: 0u64,
+        vmm_page_frees: 0u64,
+        vmm_slab_maps: 0u64,
+        vmm_slab_unmaps: 0u64,
+        graph_hot_hits: 0u64,
+        graph_large_hits: 0u64,
+        cta_plans_computed: 0u64,
+        spec_plans_computed: 0u64,
+        kept_end_hits: 0u64,
+        pre_think_hits: 0u64,
+        l20_ckpt_hits: 0u64,
+        waitlist_cancels: 0u64,
+        ultra_preemptions: 0u64,
+        pad0: 0u64,
+        pad1: 0u64,
+        pad2: 0u64,
+    }
+}
+
+// ============================================================================
+// 1. 4-Level Hierarchical `LowestFreeBitmap` (`O(1)` Lowest-Free-Page Packing)
+// ============================================================================
+
+/// 4-level hierarchical bitmap managing up to `262,144` KV pages (`128` slabs × `2,048` pages/slab):
+/// - **L0 (`l0_alloc`, 4,096 × `u64`):** `1` = allocated or unmapped, `0` = free and mapped
+///   (`32` L0 words per slab × `64` bits/word = `2,048` pages/slab).
+/// - **L1 (`l1_has_free`, 128 × `u64`):** 1 word per slab; low `32` bits indicate which L0 words
+///   in that slab contain at least one free page (`!= u64.MAX`).
+/// - **L2 (`l2_has_free`, 2 × `u64`):** `l2[0]` summarizes slabs `0..63`, `l2[1]` summarizes
+///   slabs `64..127`.
+/// - **L3 (`l3_has_free`, 1 × `u64` root):** bit `g` (`0..1`) set iff `l2[g] != 0`.
+///
+/// `alloc_lowest_free_page()` executes exactly 4 hardware `trailing_zeros` bit-scans in `O(1)`
+/// to pack live allocations tightly into the lowest physical slabs so upper slabs drain cleanly
+/// for `cuMemUnmap`.
+pub struct LowestFreeBitmap {
+    pub l0_alloc: Vec<u64>,
+    pub l1_has_free: Vec<u64>,
+    pub l2_has_free: [u64; 2],
+    pub l3_has_free: u64,
+    pub slab_live_pages: Vec<u16>,
+    pub live_slab_mask: [u64; 2],
+    pub mapped_slabs: u32,
+    pub capacity_pages: u32,
+    pub live_pages: u32,
+    pub total_allocs: u64,
+    pub total_frees: u64,
+}
+
+/// Construct a 4-level `LowestFreeBitmap` with `initial_slabs` (`0..=128`) mapped full slabs
+/// (`2,048` pages per slab). All fixed-capacity backing arrays are pre-allocated once here.
+pub fn LowestFreeBitmap.new(initial_slabs: u32) -> LowestFreeBitmap {
+    let clamped_slabs = if initial_slabs > VMM_MAX_SLABS { VMM_MAX_SLABS } else { initial_slabs }
+    LowestFreeBitmap.with_page_capacity(clamped_slabs * VMM_SLAB_PAGES)
+}
+
+/// Construct a 4-level `LowestFreeBitmap` with an exact page capacity (`0..=262_144`),
+/// supporting odd/unaligned capacities (e.g. `137`, `317`, `1025`, `4097`) alongside slab multiples.
+pub fn LowestFreeBitmap.with_page_capacity(total_pages: u32) -> LowestFreeBitmap {
+    let cap = if total_pages > VMM_MAX_PAGES { VMM_MAX_PAGES } else { total_pages }
+    let l0: Vec<u64> = Vec.filled(VMM_L0_WORDS.to_u64(), std.u64.MAX)
+    let l1: Vec<u64> = Vec.filled(VMM_L1_WORDS.to_u64(), 0u64)
+    let l2: [u64; 2] = [0u64; 2]
+    let l3: u64 = 0u64
+    let slab_live: Vec<u16> = Vec.filled(VMM_MAX_SLABS.to_u64(), 0u16)
+    let live_mask: [u64; 2] = [0u64; 2]
+
+    let full_words = (cap >> 6u32).to_u64()
+    let rem_bits = (cap & 63u32).to_u64()
+
+    let w: u64 = 0u64
+    while w < full_words {
+        l0[w] = 0u64
+        let slab = w >> 5u64
+        let local_w = w & 31u64
+        let g = slab >> 6u64
+        let s_lo = slab & 63u64
+        l1[slab] = l1[slab] | (1u64 << local_w)
+        l2[g] = l2[g] | (1u64 << s_lo)
+        l3 = l3 | (1u64 << g)
+        w += 1u64
+    }
+
+    if rem_bits > 0u64 {
+        let valid_mask = (1u64 << rem_bits) - 1u64
+        // Bits [0..rem_bits) are free (0); bits [rem_bits..64) are unavailable (1).
+        l0[full_words] = valid_mask ^ std.u64.MAX
+        let slab = full_words >> 5u64
+        let local_w = full_words & 31u64
+        let g = slab >> 6u64
+        let s_lo = slab & 63u64
+        l1[slab] = l1[slab] | (1u64 << local_w)
+        l2[g] = l2[g] | (1u64 << s_lo)
+        l3 = l3 | (1u64 << g)
+    }
+
+    let slabs = if cap == 0u32 { 0u32 } else { (cap + VMM_SLAB_PAGES - 1u32) / VMM_SLAB_PAGES }
+    LowestFreeBitmap {
+        l0_alloc: l0,
+        l1_has_free: l1,
+        l2_has_free: l2,
+        l3_has_free: l3,
+        slab_live_pages: slab_live,
+        live_slab_mask: live_mask,
+        mapped_slabs: slabs,
+        capacity_pages: cap,
+        live_pages: 0u32,
+        total_allocs: 0u64,
+        total_frees: 0u64,
+    }
+}
+
+/// Allocate the globally lowest free page index in `O(1)` via 4 hardware `trailing_zeros` steps
+/// (`0` heap allocations, `0` buffer copies).
+@inline
+pub fn LowestFreeBitmap.alloc_lowest_free_page(mut bm: LowestFreeBitmap) -> Option<u32> {
+    if bm.l3_has_free == 0u64 {
+        return .None
+    }
+    // Step 1 (L3 root -> L2 group `0..1`)
+    let g = std.u64.trailing_zeros(bm.l3_has_free)
+    // Step 2 (L2 -> slab `0..127`)
+    let s_lo = std.u64.trailing_zeros(bm.l2_has_free[g])
+    let slab = (g << 6u64) | s_lo
+    // Step 3 (L1 -> local L0 word `0..31`)
+    let local_w = std.u64.trailing_zeros(bm.l1_has_free[slab])
+    let l0_idx = (slab << 5u64) | local_w
+    // Step 4 (L0 leaf -> bit `0..63`)
+    let free_bits = bm.l0_alloc[l0_idx] ^ std.u64.MAX
+    let bit_idx = std.u64.trailing_zeros(free_bits)
+
+    let updated_l0 = bm.l0_alloc[l0_idx] | (1u64 << bit_idx)
+    bm.l0_alloc[l0_idx] = updated_l0
+
+    if updated_l0 == std.u64.MAX {
+        let updated_l1 = bm.l1_has_free[slab] & ((1u64 << local_w) ^ std.u64.MAX)
+        bm.l1_has_free[slab] = updated_l1
+        if updated_l1 == 0u64 {
+            let updated_l2 = bm.l2_has_free[g] & ((1u64 << s_lo) ^ std.u64.MAX)
+            bm.l2_has_free[g] = updated_l2
+            if updated_l2 == 0u64 {
+                bm.l3_has_free = bm.l3_has_free & ((1u64 << g) ^ std.u64.MAX)
+            }
+        }
+    }
+
+    let prev_live = bm.slab_live_pages[slab]
+    bm.slab_live_pages[slab] = prev_live + 1u16
+    if prev_live == 0u16 {
+        bm.live_slab_mask[g] = bm.live_slab_mask[g] | (1u64 << s_lo)
+    }
+    bm.live_pages += 1u32
+    bm.total_allocs += 1u64
+
+    .Some(((l0_idx << 6u64) | bit_idx).to_u32())
+}
+
+/// Free physical page `idx`, clearing its allocated bit and updating L1/L2/L3 summaries in `O(1)`.
+/// Returns `false` if `idx` is out of bounds or already free (`0` heap allocations).
+@inline
+pub fn LowestFreeBitmap.free_page(mut bm: LowestFreeBitmap, idx: u32) -> bool {
+    if idx >= bm.capacity_pages {
+        return false
+    }
+    let iu = idx.to_u64()
+    let l0_idx = iu >> 6u64
+    let bit_idx = iu & 63u64
+    let bit_mask = 1u64 << bit_idx
+    let old_l0 = bm.l0_alloc[l0_idx]
+    if (old_l0 & bit_mask) == 0u64 {
+        return false
+    }
+
+    bm.l0_alloc[l0_idx] = old_l0 & (bit_mask ^ std.u64.MAX)
+
+    let slab = l0_idx >> 5u64
+    let local_w = l0_idx & 31u64
+    let g = slab >> 6u64
+    let s_lo = slab & 63u64
+
+    bm.l1_has_free[slab] = bm.l1_has_free[slab] | (1u64 << local_w)
+    bm.l2_has_free[g] = bm.l2_has_free[g] | (1u64 << s_lo)
+    bm.l3_has_free = bm.l3_has_free | (1u64 << g)
+
+    let cur_live = bm.slab_live_pages[slab]
+    if cur_live > 0u16 {
+        let next_live = cur_live - 1u16
+        bm.slab_live_pages[slab] = next_live
+        if next_live == 0u16 {
+            bm.live_slab_mask[g] = bm.live_slab_mask[g] & ((1u64 << s_lo) ^ std.u64.MAX)
+        }
+    }
+    if bm.live_pages > 0u32 {
+        bm.live_pages -= 1u32
+    }
+    bm.total_frees += 1u64
+    true
+}
+
+/// Check whether physical page `idx` is currently allocated (`O(1)`).
+@inline
+pub fn LowestFreeBitmap.is_allocated(bm: LowestFreeBitmap, idx: u32) -> bool {
+    if idx >= bm.capacity_pages {
+        return false
+    }
+    let iu = idx.to_u64()
+    (bm.l0_alloc[iu >> 6u64] & (1u64 << (iu & 63u64))) != 0u64
+}
+
+/// Number of free mapped pages currently available (`O(1)`).
+@inline
+pub fn LowestFreeBitmap.free_pages(bm: LowestFreeBitmap) -> u32 {
+    if bm.capacity_pages > bm.live_pages { bm.capacity_pages - bm.live_pages } else { 0u32 }
+}
+
+/// Highest slab index (`0..127`) containing at least one live allocated page, in `O(1)` via
+/// hardware `leading_zeros`. Returns `.None` when zero pages are live.
+@inline
+pub fn LowestFreeBitmap.highest_live_slab(bm: LowestFreeBitmap) -> Option<u32> {
+    if bm.live_slab_mask[1] != 0u64 {
+        return .Some((64u64 + (63u64 - std.u64.leading_zeros(bm.live_slab_mask[1]))).to_u32())
+    }
+    if bm.live_slab_mask[0] != 0u64 {
+        return .Some((63u64 - std.u64.leading_zeros(bm.live_slab_mask[0])).to_u32())
+    }
+    .None
+}
+
+/// Exact count of completely empty trailing mapped slabs eligible for `cuMemUnmap` (`O(1)`).
+@inline
+pub fn LowestFreeBitmap.drainable_top_slabs(bm: LowestFreeBitmap) -> u32 {
+    if bm.mapped_slabs == 0u32 {
+        return 0u32
+    }
+    match bm.highest_live_slab() {
+        .None => bm.mapped_slabs,
+        .Some(hi) => {
+            if bm.mapped_slabs > hi + 1u32 {
+                bm.mapped_slabs - (hi + 1u32)
+            } else {
+                0u32
+            }
+        },
+    }
+}
+
+/// Map the next physical 2,048-page slab into the top of the VMM address range (`0` heap allocs).
+@inline
+pub fn LowestFreeBitmap.map_next_slab(mut bm: LowestFreeBitmap) -> Option<u32> {
+    if bm.mapped_slabs >= VMM_MAX_SLABS || bm.capacity_pages != bm.mapped_slabs * VMM_SLAB_PAGES {
+        return .None
+    }
+    let s = bm.mapped_slabs
+    let su = s.to_u64()
+    let base_w = su << 5u64
+    let i: u64 = 0u64
+    while i < VMM_L0_WORDS_PER_SLAB.to_u64() {
+        bm.l0_alloc[base_w + i] = 0u64
+        i += 1u64
+    }
+    bm.l1_has_free[su] = VMM_L1_FULL_MASK
+    let g = su >> 6u64
+    let s_lo = su & 63u64
+    bm.l2_has_free[g] = bm.l2_has_free[g] | (1u64 << s_lo)
+    bm.l3_has_free = bm.l3_has_free | (1u64 << g)
+    bm.slab_live_pages[su] = 0u16
+    bm.mapped_slabs = s + 1u32
+    bm.capacity_pages = bm.mapped_slabs * VMM_SLAB_PAGES
+    .Some(s)
+}
+
+/// Unmap the highest mapped slab if and only if it is completely empty (`slab_live_pages == 0`).
+/// Returns `.Some(unmapped_slab_idx)` on success or `.None` if non-empty/no slabs mapped (`0` allocs).
+@inline
+pub fn LowestFreeBitmap.unmap_top_slab(mut bm: LowestFreeBitmap) -> Option<u32> {
+    if bm.mapped_slabs == 0u32 {
+        return .None
+    }
+    let s = bm.mapped_slabs - 1u32
+    let su = s.to_u64()
+    if bm.slab_live_pages[su] != 0u16 {
+        return .None
+    }
+    let base_w = su << 5u64
+    let i: u64 = 0u64
+    while i < VMM_L0_WORDS_PER_SLAB.to_u64() {
+        bm.l0_alloc[base_w + i] = std.u64.MAX
+        i += 1u64
+    }
+    bm.l1_has_free[su] = 0u64
+    let g = su >> 6u64
+    let s_lo = su & 63u64
+    let updated_l2 = bm.l2_has_free[g] & ((1u64 << s_lo) ^ std.u64.MAX)
+    bm.l2_has_free[g] = updated_l2
+    if updated_l2 == 0u64 {
+        bm.l3_has_free = bm.l3_has_free & ((1u64 << g) ^ std.u64.MAX)
+    }
+    bm.mapped_slabs = s
+    bm.capacity_pages = s * VMM_SLAB_PAGES
+    .Some(s)
+}
+
+// ============================================================================
+// 2. Elastic VMM Slab Consensus + `GrowPace` Anti-Compaction + Right-Sized Admission
+// ============================================================================
+
+/// Right-sized upfront KV reservation: reserves `ceil((prompt_len + 4096) / page_tokens)` pages
+/// (prompt plus a fixed `4,096`-token decode cushion — NEVER worst-case `max_tokens` like 128K!).
+@inline
+pub fn upfront_reserve_pages(prompt_len: u32, page_tokens: u32) -> u32 {
+    let pt: u64 = if page_tokens == 0u32 { 16u64 } else { page_tokens.to_u64() }
+    let total_tokens: u64 = prompt_len.to_u64() + VMM_DECODE_CUSHION_TOKENS.to_u64()
+    ((total_tokens + pt - 1u64) / pt).to_u32()
+}
+
+/// Configuration for elastic VMM slab growth/shrink consensus and `GrowPace` compaction guard.
+@derive(Copy, Eq, Show)
+pub struct ElasticVmmConfig {
+    pub slab_mib: u64,
+    pub min_slabs: u32,
+    pub max_slabs: u32,
+    pub min_free_mib: u64,
+    pub safety_buffer_mib: u64,
+    pub hold_mib: u64,
+    pub grow_votes_required: u32,
+    pub shrink_votes_required: u32,
+    pub shrink_cooldown_steps: u32,
+    pub low_free_pages_watermark: u32,
+    pub compaction_spike_ms: u32,
+    pub max_backoff_steps: u32,
+}
+
+pub fn ElasticVmmConfig.default_gb10() -> ElasticVmmConfig {
+    ElasticVmmConfig {
+        slab_mib: 256u64,
+        min_slabs: 1u32,
+        max_slabs: VMM_MAX_SLABS,
+        min_free_mib: 2048u64,
+        safety_buffer_mib: VMM_SAFETY_BUFFER_MIB,
+        hold_mib: VMM_DEFAULT_HOLD_MIB,
+        grow_votes_required: VMM_GROW_VOTE_THRESHOLD,
+        shrink_votes_required: VMM_SHRINK_VOTE_THRESHOLD,
+        shrink_cooldown_steps: VMM_DEFAULT_SHRINK_COOLDOWN_STEPS,
+        low_free_pages_watermark: 1024u32,
+        compaction_spike_ms: VMM_COMPACTION_SPIKE_MS,
+        max_backoff_steps: 32u32,
+    }
+}
+
+/// Right-sized request admission decision accounting for `prompt_len + 4096` pages and
+/// `min_free_mib + 512 MiB` memory safety buffer.
+@derive(Copy, Eq, Show)
+pub enum AdmissionDecision {
+    Admit { reserve_pages: u32 },
+    GrowRequired { needed_slabs: u32, reserve_pages: u32 },
+    DeferKvPressure { reserve_pages: u32, shortfall_pages: u32 },
+}
+
+/// Output action produced by one step of `ElasticVmmController`.
+@derive(Copy, Eq, Show)
+pub enum VmmAction {
+    Hold,
+    MapSlab { slab_idx: u32 },
+    UnmapTopSlab { slab_idx: u32 },
+    BackoffCompaction { remaining_steps: u32 },
+}
+
+/// Distributed VMM slab lifecycle controller enforcing:
+/// - `2` consecutive grow votes to map a new 2,048-page slab,
+/// - `4` consecutive shrink votes + cooldown steps to unmap an empty trailing slab,
+/// - `GrowPace` anti-compaction backoff when physical slab mapping latency (`last_map_ms`) spikes,
+///   while always keeping `hold_mib` (default `1024 MiB`) pre-warmed.
+@derive(Eq, Show)
+pub struct ElasticVmmController {
+    pub cfg: ElasticVmmConfig,
+    pub grow_streak: u32,
+    pub shrink_streak: u32,
+    pub cooldown_remaining: u32,
+    pub last_map_ms: u32,
+    pub grow_pace_backoff_steps: u32,
+    pub grow_pace_remaining: u32,
+    pub total_maps: u64,
+    pub total_unmaps: u64,
+    pub compaction_stalls: u64,
+    pub steps_evaluated: u64,
+}
+
+pub fn ElasticVmmController.new(cfg: ElasticVmmConfig) -> ElasticVmmController {
+    ElasticVmmController {
+        cfg: cfg,
+        grow_streak: 0u32,
+        shrink_streak: 0u32,
+        cooldown_remaining: 0u32,
+        last_map_ms: 0u32,
+        grow_pace_backoff_steps: 0u32,
+        grow_pace_remaining: 0u32,
+        total_maps: 0u64,
+        total_unmaps: 0u64,
+        compaction_stalls: 0u64,
+        steps_evaluated: 0u64,
+    }
+}
+
+/// Minimum number of slabs kept pre-warmed to satisfy `hold_mib` (default `1024 MiB`).
+@inline
+pub fn ElasticVmmController.hold_slab_floor(ctrl: ElasticVmmController) -> u32 {
+    let smib = if ctrl.cfg.slab_mib == 0u64 { 256u64 } else { ctrl.cfg.slab_mib }
+    let by_hold = if ctrl.cfg.hold_mib == 0u64 {
+        0u32
+    } else {
+        ((ctrl.cfg.hold_mib + smib - 1u64) / smib).to_u32()
+    }
+    let lo = if by_hold > ctrl.cfg.min_slabs { by_hold } else { ctrl.cfg.min_slabs }
+    if lo > ctrl.cfg.max_slabs { ctrl.cfg.max_slabs } else { lo }
+}
+
+/// Check right-sized admission for `prompt_len` tokens (reserves `prompt_len + 4096` tokens
+/// plus `512 MiB` safety buffer above `min_free_mib`). Never inspects worst-case `max_tokens`.
+@inline
+pub fn ElasticVmmController.check_admission(
+    ctrl: ElasticVmmController,
+    bm: LowestFreeBitmap,
+    prompt_len: u32,
+    page_tokens: u32,
+    avail_free_mib: u64,
+) -> AdmissionDecision {
+    let reserve = upfront_reserve_pages(prompt_len, page_tokens)
+    let floor_mib = ctrl.cfg.min_free_mib + ctrl.cfg.safety_buffer_mib
+    let free_p = bm.free_pages()
+
+    if free_p >= reserve {
+        if avail_free_mib >= floor_mib {
+            return .Admit { reserve_pages: reserve }
+        }
+        return .DeferKvPressure { reserve_pages: reserve, shortfall_pages: 0u32 }
+    }
+
+    let deficit = reserve - free_p
+    let needed_slabs = (deficit + VMM_SLAB_PAGES - 1u32) / VMM_SLAB_PAGES
+    let extra_mib = needed_slabs.to_u64() * ctrl.cfg.slab_mib
+    if bm.mapped_slabs + needed_slabs <= ctrl.cfg.max_slabs
+        && avail_free_mib >= floor_mib + extra_mib
+    {
+        return .GrowRequired { needed_slabs: needed_slabs, reserve_pages: reserve }
+    }
+    .DeferKvPressure { reserve_pages: reserve, shortfall_pages: deficit }
+}
+
+/// Record observed physical slab mapping latency (`last_map_ms`) for `GrowPace`.
+/// Latency spikes (Linux ARM64 2 MiB compaction stalls) trigger exponential speculative backoff.
+@inline
+pub fn ElasticVmmController.record_map_latency_ms(mut ctrl: ElasticVmmController, map_ms: u32) {
+    ctrl.last_map_ms = map_ms
+    if map_ms >= ctrl.cfg.compaction_spike_ms {
+        ctrl.compaction_stalls += 1u64
+        let doubled = if ctrl.grow_pace_backoff_steps == 0u32 {
+            4u32
+        } else {
+            ctrl.grow_pace_backoff_steps * 2u32
+        }
+        let capped = if doubled > ctrl.cfg.max_backoff_steps {
+            ctrl.cfg.max_backoff_steps
+        } else {
+            doubled
+        }
+        ctrl.grow_pace_backoff_steps = capped
+        ctrl.grow_pace_remaining = capped
+    } else {
+        ctrl.grow_pace_backoff_steps = ctrl.grow_pace_backoff_steps / 2u32
+    }
+}
+
+/// Run one distributed consensus step across TP ranks:
+/// - `any_rank_urgent_demand`: pages immediately required by active/admitting slots across ranks.
+/// - `all_ranks_top_drainable`: `true` iff every TP rank's top slab is empty (`allreduce(min)`).
+@inline
+pub fn ElasticVmmController.evaluate_consensus_step(
+    mut ctrl: ElasticVmmController,
+    mut bm: LowestFreeBitmap,
+    avail_free_mib: u64,
+    any_rank_urgent_demand: u32,
+    all_ranks_top_drainable: bool,
+) -> VmmAction {
+    ctrl.steps_evaluated += 1u64
+    let hold_slabs = ctrl.hold_slab_floor()
+    let floor_mib = ctrl.cfg.min_free_mib + ctrl.cfg.safety_buffer_mib
+    let free_p = bm.free_pages()
+
+    let below_hold_floor = bm.mapped_slabs < hold_slabs
+    let urgent_grow = any_rank_urgent_demand > free_p
+    let speculative_grow = free_p < ctrl.cfg.low_free_pages_watermark
+    let can_grow_mem = bm.mapped_slabs < ctrl.cfg.max_slabs
+        && avail_free_mib >= floor_mib + ctrl.cfg.slab_mib
+
+    // GrowPace anti-compaction guard: pauses *speculative* growth while keeping `hold_mib`
+    // pre-warmed and never starving urgent active demand.
+    if ctrl.grow_pace_remaining > 0u32 {
+        ctrl.grow_pace_remaining -= 1u32
+        if speculative_grow && !urgent_grow && !below_hold_floor {
+            ctrl.grow_streak = 0u32
+            ctrl.shrink_streak = 0u32
+            return .BackoffCompaction { remaining_steps: ctrl.grow_pace_remaining }
+        }
+    }
+
+    if (urgent_grow || below_hold_floor || speculative_grow) && can_grow_mem {
+        ctrl.shrink_streak = 0u32
+        ctrl.grow_streak += 1u32
+        if ctrl.grow_streak >= ctrl.cfg.grow_votes_required {
+            ctrl.grow_streak = 0u32
+            ctrl.cooldown_remaining = ctrl.cfg.shrink_cooldown_steps
+            let .Some(s) = bm.map_next_slab() else {
+                return .Hold
+            }
+            ctrl.total_maps += 1u64
+            return .MapSlab { slab_idx: s }
+        }
+        return .Hold
+    }
+
+    ctrl.grow_streak = 0u32
+
+    let drainable = bm.drainable_top_slabs()
+    let can_shrink = all_ranks_top_drainable
+        && drainable > 0u32
+        && bm.mapped_slabs > hold_slabs
+        && free_p >= VMM_SLAB_PAGES + ctrl.cfg.low_free_pages_watermark
+
+    if can_shrink {
+        ctrl.shrink_streak += 1u32
+        if ctrl.cooldown_remaining > 0u32 {
+            ctrl.cooldown_remaining -= 1u32
+            return .Hold
+        }
+        if ctrl.shrink_streak >= ctrl.cfg.shrink_votes_required {
+            ctrl.shrink_streak = 0u32
+            ctrl.cooldown_remaining = ctrl.cfg.shrink_cooldown_steps
+            let .Some(s) = bm.unmap_top_slab() else {
+                return .Hold
+            }
+            ctrl.total_unmaps += 1u64
+            return .UnmapTopSlab { slab_idx: s }
+        }
+        return .Hold
+    }
+
+    ctrl.shrink_streak = 0u32
+    if ctrl.cooldown_remaining > 0u32 {
+        ctrl.cooldown_remaining -= 1u32
+    }
+    .Hold
+}
+
+/// Single-node convenience wrapper over `evaluate_consensus_step`.
+@inline
+pub fn ElasticVmmController.evaluate_step(
+    mut ctrl: ElasticVmmController,
+    mut bm: LowestFreeBitmap,
+    avail_free_mib: u64,
+    urgent_demand_pages: u32,
+) -> VmmAction {
+    let top_drainable = bm.drainable_top_slabs() > 0u32
+    ctrl.evaluate_consensus_step(mut bm, avail_free_mib, urgent_demand_pages, top_drainable)
+}
+
+// ============================================================================
+// 3. Partitioned `Active128` CUDA Graph Cache (`Active128GraphCache`)
+// ============================================================================
+
+/// Partition routing for batch token count `M`.
+@derive(Copy, Eq, Show)
+pub enum GraphPartition {
+    HotSmall,
+    LargeActive128,
+    Uncached,
+}
+
+/// Classify batch token count `M` into its isolated CUDA Graph cache partition.
+@inline
+pub fn classify_graph_partition(bucket_m: u32) -> GraphPartition {
+    if bucket_m == 0u32 || bucket_m > GRAPH_LARGE_MAX_M {
+        return .Uncached
+    }
+    if bucket_m <= GRAPH_HOT_MAX_M {
+        return .HotSmall
+    }
+    .LargeActive128
+}
+
+/// Priority buckets `{256, 384, 512}` (`128 slots × (K=1,2,3)`) automatically pinned inside
+/// the dedicated 24-entry large-exec partition.
+@inline
+pub fn is_priority_pinned_graph_bucket(bucket_m: u32) -> bool {
+    bucket_m == GRAPH_PIN_BUCKET_256
+        || bucket_m == GRAPH_PIN_BUCKET_384
+        || bucket_m == GRAPH_PIN_BUCKET_512
+}
+
+/// Columnar `@derive(std.SoA)` CUDA Graph cache metadata row (`<= 64 B`).
+@derive(Copy, Eq, Show, std.SoA)
+pub struct GraphEntryRow {
+    pub key_hash: u64,
+    pub graph_handle: u64,
+    pub last_used_tick: u64,
+    pub hit_count: u64,
+    pub bucket_m: u32,
+    pub shape_tag: u32,
+    pub prev_lru: u32,
+    pub next_lru: u32,
+    pub partition_code: u8,
+    pub pinned: bool,
+    pub occupied: bool,
+    pub reserved: u8,
+}
+
+@derive(Eq, Show)
+pub struct GraphCacheStats {
+    pub hot_capacity: u32,
+    pub hot_used: u32,
+    pub large_capacity: u32,
+    pub large_used: u32,
+    pub large_pinned: u32,
+    pub hot_hits: u64,
+    pub hot_misses: u64,
+    pub hot_evictions: u64,
+    pub large_hits: u64,
+    pub large_misses: u64,
+    pub large_evictions: u64,
+}
+
+/// Two-partition `Active128` CUDA Graph cache:
+/// - **Hot partition (`M <= 192`):** isolated LRU for C1–C64 decode/verify graphs (immune from
+///   128-chat spikes).
+/// - **Dedicated 24-entry large-exec partition (`M in 193..512`):** pins priority buckets
+///   `{256, 384, 512}` (`128 × (K=1,2,3)`) so sustained 128-chat bursts never evict them.
+pub struct Active128GraphCache {
+    pub entries: GraphEntryRow.SoA,
+    pub hot_cap: u32,
+    pub large_cap: u32,
+    pub hot_used: u32,
+    pub large_used: u32,
+    pub large_pinned: u32,
+    pub hot_lru_head: u32,
+    pub hot_lru_tail: u32,
+    pub large_lru_head: u32,
+    pub large_lru_tail: u32,
+    pub tick: u64,
+    pub hot_hits: u64,
+    pub hot_misses: u64,
+    pub hot_evictions: u64,
+    pub large_hits: u64,
+    pub large_misses: u64,
+    pub large_evictions: u64,
+}
+
+pub fn Active128GraphCache.new(hot_capacity: u32) -> Active128GraphCache {
+    let hc = if hot_capacity == 0u32 { GRAPH_DEFAULT_HOT_CAPACITY } else { hot_capacity }
+    let lc = GRAPH_LARGE_CAPACITY
+    let total = hc + lc
+    let soa = GraphEntryRow.SoA.new()
+    let i: u32 = 0u32
+    while i < total {
+        let pcode: u8 = if i < hc { 0u8 } else { 1u8 }
+        soa.push(GraphEntryRow {
+            key_hash: 0u64,
+            graph_handle: 0u64,
+            last_used_tick: 0u64,
+            hit_count: 0u64,
+            bucket_m: 0u32,
+            shape_tag: 0u32,
+            prev_lru: GRAPH_SLOT_NONE,
+            next_lru: GRAPH_SLOT_NONE,
+            partition_code: pcode,
+            pinned: false,
+            occupied: false,
+            reserved: 0u8,
+        })
+        i += 1u32
+    }
+    Active128GraphCache {
+        entries: soa,
+        hot_cap: hc,
+        large_cap: lc,
+        hot_used: 0u32,
+        large_used: 0u32,
+        large_pinned: 0u32,
+        hot_lru_head: GRAPH_SLOT_NONE,
+        hot_lru_tail: GRAPH_SLOT_NONE,
+        large_lru_head: GRAPH_SLOT_NONE,
+        large_lru_tail: GRAPH_SLOT_NONE,
+        tick: 0u64,
+        hot_hits: 0u64,
+        hot_misses: 0u64,
+        hot_evictions: 0u64,
+        large_hits: 0u64,
+        large_misses: 0u64,
+        large_evictions: 0u64,
+    }
+}
+
+@inline
+priv fn graph_key_hash(bucket_m: u32, shape_tag: u32) -> u64 {
+    (bucket_m.to_u64() << 32u64) | shape_tag.to_u64()
+}
+
+@inline
+priv fn graph_unlink_lru(mut cache: Active128GraphCache, idx: u32, is_large: bool) {
+    let u = idx.to_u64()
+    let prev = cache.entries.prev_lru[u]
+    let next = cache.entries.next_lru[u]
+    if prev != GRAPH_SLOT_NONE {
+        cache.entries.next_lru[prev.to_u64()] = next
+    } else if !is_large && cache.hot_lru_head == idx {
+        cache.hot_lru_head = next
+    } else if is_large && cache.large_lru_head == idx {
+        cache.large_lru_head = next
+    }
+    if next != GRAPH_SLOT_NONE {
+        cache.entries.prev_lru[next.to_u64()] = prev
+    } else if !is_large && cache.hot_lru_tail == idx {
+        cache.hot_lru_tail = prev
+    } else if is_large && cache.large_lru_tail == idx {
+        cache.large_lru_tail = prev
+    }
+    cache.entries.prev_lru[u] = GRAPH_SLOT_NONE
+    cache.entries.next_lru[u] = GRAPH_SLOT_NONE
+}
+
+@inline
+priv fn graph_push_mru(mut cache: Active128GraphCache, idx: u32, is_large: bool) {
+    let u = idx.to_u64()
+    let old_head = if is_large { cache.large_lru_head } else { cache.hot_lru_head }
+    cache.entries.prev_lru[u] = GRAPH_SLOT_NONE
+    cache.entries.next_lru[u] = old_head
+    if old_head != GRAPH_SLOT_NONE {
+        cache.entries.prev_lru[old_head.to_u64()] = idx
+    } else if is_large {
+        cache.large_lru_tail = idx
+    } else {
+        cache.hot_lru_tail = idx
+    }
+    if is_large {
+        cache.large_lru_head = idx
+    } else {
+        cache.hot_lru_head = idx
+    }
+}
+
+@inline
+priv fn graph_find_slot(
+    cache: Active128GraphCache,
+    start: u32,
+    end: u32,
+    key_hash: u64,
+) -> Option<u32> {
+    let i = start
+    while i < end {
+        let iu = i.to_u64()
+        if cache.entries.occupied[iu] && cache.entries.key_hash[iu] == key_hash {
+            return .Some(i)
+        }
+        i += 1u32
+    }
+    .None
+}
+
+/// Look up cached CUDA Graph handle for `(bucket_m, shape_tag)` inside its isolated partition
+/// and promote to MRU on hit (`0` heap allocations).
+@inline
+pub fn Active128GraphCache.lookup(
+    mut cache: Active128GraphCache,
+    bucket_m: u32,
+    shape_tag: u32,
+) -> Option<u64> {
+    let part = classify_graph_partition(bucket_m)
+    let is_large = match part {
+        .HotSmall => false,
+        .LargeActive128 => true,
+        .Uncached => return .None,
+    }
+    let start = if is_large { cache.hot_cap } else { 0u32 }
+    let end = if is_large { cache.hot_cap + cache.large_cap } else { cache.hot_cap }
+    let kh = graph_key_hash(bucket_m, shape_tag)
+
+    match graph_find_slot(cache, start, end, kh) {
+        .Some(slot) => {
+            cache.tick += 1u64
+            let su = slot.to_u64()
+            cache.entries.last_used_tick[su] = cache.tick
+            cache.entries.hit_count[su] = cache.entries.hit_count[su] + 1u64
+            graph_unlink_lru(mut cache, slot, is_large)
+            graph_push_mru(mut cache, slot, is_large)
+            if is_large {
+                cache.large_hits += 1u64
+            } else {
+                cache.hot_hits += 1u64
+            }
+            .Some(cache.entries.graph_handle[su])
+        },
+        .None => {
+            if is_large {
+                cache.large_misses += 1u64
+            } else {
+                cache.hot_misses += 1u64
+            }
+            .None
+        },
+    }
+}
+
+/// Insert or update a captured CUDA Graph handle in its isolated partition.
+/// - `M <= 192` inserts ONLY into the hot partition (`HotSmall`).
+/// - `M in 193..512` inserts ONLY into the 24-entry large partition (`LargeActive128`) and
+///   automatically pins priority buckets `{256, 384, 512}` so they are immune from eviction.
+/// Returns the evicted graph handle (if an eviction occurred), or `.None` (`0` heap allocs).
+@inline
+pub fn Active128GraphCache.insert(
+    mut cache: Active128GraphCache,
+    bucket_m: u32,
+    shape_tag: u32,
+    graph_handle: u64,
+) -> Option<u64> {
+    let part = classify_graph_partition(bucket_m)
+    let is_large = match part {
+        .HotSmall => false,
+        .LargeActive128 => true,
+        .Uncached => return .None,
+    }
+    let start = if is_large { cache.hot_cap } else { 0u32 }
+    let end = if is_large { cache.hot_cap + cache.large_cap } else { cache.hot_cap }
+    let kh = graph_key_hash(bucket_m, shape_tag)
+
+    // Update existing entry in place
+    if graph_find_slot(cache, start, end, kh) is .Some(existing) {
+        cache.tick += 1u64
+        let eu = existing.to_u64()
+        cache.entries.graph_handle[eu] = graph_handle
+        cache.entries.last_used_tick[eu] = cache.tick
+        graph_unlink_lru(mut cache, existing, is_large)
+        graph_push_mru(mut cache, existing, is_large)
+        return .None
+    }
+
+    // Find a free slot in the target partition
+    let chosen = GRAPH_SLOT_NONE
+    let evicted_handle: Option<u64> = .None
+    let i = start
+    while i < end {
+        if !cache.entries.occupied[i.to_u64()] {
+            chosen = i
+            break
+        }
+        i += 1u32
+    }
+
+    if chosen == GRAPH_SLOT_NONE {
+        // Evict oldest unpinned entry from this partition ONLY!
+        let cur = if is_large { cache.large_lru_tail } else { cache.hot_lru_tail }
+        while cur != GRAPH_SLOT_NONE {
+            let cu = cur.to_u64()
+            if !cache.entries.pinned[cu] {
+                chosen = cur
+                break
+            }
+            cur = cache.entries.prev_lru[cu]
+        }
+        if chosen == GRAPH_SLOT_NONE {
+            return .None
+        }
+        let ch = chosen.to_u64()
+        evicted_handle = .Some(cache.entries.graph_handle[ch])
+        graph_unlink_lru(mut cache, chosen, is_large)
+        if is_large {
+            cache.large_evictions += 1u64
+        } else {
+            cache.hot_evictions += 1u64
+        }
+    } else if is_large {
+        cache.large_used += 1u32
+    } else {
+        cache.hot_used += 1u32
+    }
+
+    let should_pin = is_large
+        && is_priority_pinned_graph_bucket(bucket_m)
+        && cache.large_pinned + 1u32 < cache.large_cap
+    if should_pin {
+        cache.large_pinned += 1u32
+    }
+
+    cache.tick += 1u64
+    let ch = chosen.to_u64()
+    cache.entries.key_hash[ch] = kh
+    cache.entries.graph_handle[ch] = graph_handle
+    cache.entries.last_used_tick[ch] = cache.tick
+    cache.entries.hit_count[ch] = 0u64
+    cache.entries.bucket_m[ch] = bucket_m
+    cache.entries.shape_tag[ch] = shape_tag
+    cache.entries.prev_lru[ch] = GRAPH_SLOT_NONE
+    cache.entries.next_lru[ch] = GRAPH_SLOT_NONE
+    cache.entries.partition_code[ch] = if is_large { 1u8 } else { 0u8 }
+    cache.entries.pinned[ch] = should_pin
+    cache.entries.occupied[ch] = true
+    graph_push_mru(mut cache, chosen, is_large)
+    evicted_handle
+}
+
+/// Inspect whether `(bucket_m, shape_tag)` is currently resident without mutating LRU order.
+@inline
+pub fn Active128GraphCache.contains(
+    cache: Active128GraphCache,
+    bucket_m: u32,
+    shape_tag: u32,
+) -> bool {
+    let part = classify_graph_partition(bucket_m)
+    let is_large = match part {
+        .HotSmall => false,
+        .LargeActive128 => true,
+        .Uncached => return false,
+    }
+    let start = if is_large { cache.hot_cap } else { 0u32 }
+    let end = if is_large { cache.hot_cap + cache.large_cap } else { cache.hot_cap }
+    graph_find_slot(cache, start, end, graph_key_hash(bucket_m, shape_tag)).is_some()
+}
+
+pub fn Active128GraphCache.stats(cache: Active128GraphCache) -> GraphCacheStats {
+    GraphCacheStats {
+        hot_capacity: cache.hot_cap,
+        hot_used: cache.hot_used,
+        large_capacity: cache.large_cap,
+        large_used: cache.large_used,
+        large_pinned: cache.large_pinned,
+        hot_hits: cache.hot_hits,
+        hot_misses: cache.hot_misses,
+        hot_evictions: cache.hot_evictions,
+        large_hits: cache.large_hits,
+        large_misses: cache.large_misses,
+        large_evictions: cache.large_evictions,
+    }
+}
+
+// ============================================================================
+// 4. `LctxQueryGroups` Exact 128-Bit Integer Minimax CTA Allocator
+// ============================================================================
+
+/// Exact 128-bit unsigned product comparison `a0 * a1` vs `b0 * b1` using hardware
+/// `mul_hi` + `wrapping_mul` (`ZERO` floating-point drift across all TP ranks!).
+/// Returns `-1` if `a0*a1 < b0*b1`, `0` if equal, `+1` if `a0*a1 > b0*b1`.
+@inline
+pub fn cmp_mul_u128(a0: u64, a1: u64, b0: u64, b1: u64) -> i32 {
+    let a_hi = a0.mul_hi(a1)
+    let a_lo = a0.wrapping_mul(a1)
+    let b_hi = b0.mul_hi(b1)
+    let b_lo = b0.wrapping_mul(b1)
+    if a_hi > b_hi {
+        return 1i32
+    }
+    if a_hi < b_hi {
+        return -1i32
+    }
+    if a_lo > b_lo {
+        return 1i32
+    }
+    if a_lo < b_lo {
+        return -1i32
+    }
+    0i32
+}
+
+/// Columnar `@derive(std.SoA)` query group row (`32 B`, 4 rows per 128 B cache line).
+@derive(Copy, Eq, Show, std.SoA)
+pub struct QueryGroupRow {
+    pub work_units: u64,
+    pub slot_id: u32,
+    pub row_start: u32,
+    pub row_count: u32,
+    pub kv_len: u32,
+    pub cta_count: u32,
+    pub cta_start: u32,
+}
+
+/// Heterogeneous long-context query group table (`B = 1..128`) and exact 128-bit integer
+/// minimax CTA allocator. Every TP rank produces bit-identical CTA splits regardless of
+/// input slot permutation so a single CUDA Graph per `M` handles arbitrary slot splits.
+pub struct LctxQueryGroups {
+    pub rows: QueryGroupRow.SoA,
+    pub active_groups: u32,
+    pub total_rows: u32,
+    pub assigned_total_ctas: u32,
+    pub max_per_cta_work: u64,
+}
+
+pub fn LctxQueryGroups.new() -> LctxQueryGroups {
+    let soa = QueryGroupRow.SoA.new()
+    let i: u32 = 0u32
+    while i < LCTX_MAX_GROUPS {
+        soa.push(QueryGroupRow {
+            work_units: 0u64,
+            slot_id: 0u32,
+            row_start: 0u32,
+            row_count: 0u32,
+            kv_len: 0u32,
+            cta_count: 0u32,
+            cta_start: 0u32,
+        })
+        i += 1u32
+    }
+    LctxQueryGroups {
+        rows: soa,
+        active_groups: 0u32,
+        total_rows: 0u32,
+        assigned_total_ctas: 0u32,
+        max_per_cta_work: 0u64,
+    }
+}
+
+/// Reset query groups in `O(1)` (`0` heap allocations).
+@inline
+pub fn LctxQueryGroups.reset(mut g: LctxQueryGroups) {
+    g.active_groups = 0u32
+    g.total_rows = 0u32
+    g.assigned_total_ctas = 0u32
+    g.max_per_cta_work = 0u64
+}
+
+/// Register one active `(slot_id, row_start, row_count, kv_len)` query group (`0` allocs).
+@inline
+pub fn LctxQueryGroups.add_group(
+    mut g: LctxQueryGroups,
+    slot_id: u32,
+    row_start: u32,
+    row_count: u32,
+    kv_len: u32,
+) -> bool {
+    if row_count == 0u32 || g.active_groups >= LCTX_MAX_GROUPS {
+        return false
+    }
+    let idx = g.active_groups.to_u64()
+    g.rows.work_units[idx] = row_count.to_u64() * kv_len.to_u64()
+    g.rows.slot_id[idx] = slot_id
+    g.rows.row_start[idx] = row_start
+    g.rows.row_count[idx] = row_count
+    g.rows.kv_len[idx] = kv_len
+    g.rows.cta_count[idx] = 1u32
+    g.rows.cta_start[idx] = 0u32
+    g.active_groups += 1u32
+    g.total_rows += row_count
+    true
+}
+
+@inline
+priv fn group_has_higher_load(
+    g: LctxQueryGroups,
+    cand_idx: u64,
+    best_idx: u64,
+) -> bool {
+    let wa = g.rows.work_units[cand_idx]
+    let ca = g.rows.cta_count[cand_idx].to_u64()
+    let wb = g.rows.work_units[best_idx]
+    let cb = g.rows.cta_count[best_idx].to_u64()
+
+    // Exact 128-bit cross-multiplication: `wa / ca > wb / cb  <=>  wa * cb > wb * ca`
+    let ord = cmp_mul_u128(wa, cb, wb, ca)
+    if ord != 0i32 {
+        return ord > 0i32
+    }
+    // Permutation-invariant deterministic tie-breakers (independent of row index!):
+    if wa != wb {
+        return wa > wb
+    }
+    if ca != cb {
+        return ca < cb
+    }
+    g.rows.slot_id[cand_idx] < g.rows.slot_id[best_idx]
+}
+
+/// Apportion `>= 1` CTA to every active group minimizing maximum per-CTA workload
+/// `ceil(row_count * kv_len / ctas)` via exact 128-bit integer cross-multiplication.
+/// Returns the exact achieved minimax `max_per_cta_work` (`0` heap allocations, `0` copies).
+@inline
+pub fn LctxQueryGroups.allocate_ctas(mut g: LctxQueryGroups, total_ctas: u32) -> u64 {
+    let n = g.active_groups
+    if n == 0u32 {
+        g.assigned_total_ctas = 0u32
+        g.max_per_cta_work = 0u64
+        return 0u64
+    }
+
+    let nu = n.to_u64()
+    let i: u64 = 0u64
+    while i < nu {
+        g.rows.cta_count[i] = 1u32
+        i += 1u64
+    }
+
+    let target_ctas = if total_ctas < n { n } else { total_ctas }
+    let remaining = target_ctas - n
+
+    // For very large CTA budgets (`remaining > 1024`), warm-start with exact integer binary
+    // search on minimax ceiling `L*` (mathematically guaranteed `<=` greedy's final counts),
+    // leaving only a tiny exact-cross-multiply residual!
+    if remaining > 1024u32 {
+        let max_w: u64 = 0u64
+        let k: u64 = 0u64
+        while k < nu {
+            if g.rows.work_units[k] > max_w {
+                max_w = g.rows.work_units[k]
+            }
+            k += 1u64
+        }
+        if max_w > 0u64 {
+            let lo: u64 = 1u64
+            let hi: u64 = max_w
+            while lo < hi {
+                let mid = lo + ((hi - lo) >> 1u64)
+                let needed: u64 = 0u64
+                let j: u64 = 0u64
+                while j < nu {
+                    let w = g.rows.work_units[j]
+                    let c = if w == 0u64 { 1u64 } else { (w + mid - 1u64) / mid }
+                    needed += c
+                    if needed > target_ctas.to_u64() {
+                        break
+                    }
+                    j += 1u64
+                }
+                if needed <= target_ctas.to_u64() {
+                    hi = mid
+                } else {
+                    lo = mid + 1u64
+                }
+            }
+            let sum_assigned: u32 = 0u32
+            let j: u64 = 0u64
+            while j < nu {
+                let w = g.rows.work_units[j]
+                let c = if w == 0u64 { 1u32 } else { ((w + lo - 1u64) / lo).to_u32() }
+                g.rows.cta_count[j] = c
+                sum_assigned += c
+                j += 1u64
+            }
+            remaining = if target_ctas > sum_assigned { target_ctas - sum_assigned } else { 0u32 }
+        }
+    }
+
+    // Exact 128-bit cross-multiplication minimax greedy assignment
+    let rem = remaining
+    while rem > 0u32 {
+        let best_idx: u64 = 0u64
+        let j: u64 = 1u64
+        while j < nu {
+            if group_has_higher_load(g, j, best_idx) {
+                best_idx = j
+            }
+            j += 1u64
+        }
+        g.rows.cta_count[best_idx] = g.rows.cta_count[best_idx] + 1u32
+        rem -= 1u32
+    }
+
+    // Compute flat CTA grid offsets (`cta_start`) and exact minimax ceiling workload
+    let cursor: u32 = 0u32
+    let peak_work: u64 = 0u64
+    let idx: u64 = 0u64
+    while idx < nu {
+        let c = g.rows.cta_count[idx]
+        g.rows.cta_start[idx] = cursor
+        cursor += c
+        let w = g.rows.work_units[idx]
+        let ceil_w = if w == 0u64 { 0u64 } else { (w + c.to_u64() - 1u64) / c.to_u64() }
+        if ceil_w > peak_work {
+            peak_work = ceil_w
+        }
+        idx += 1u64
+    }
+
+    g.assigned_total_ctas = cursor
+    g.max_per_cta_work = peak_work
+    peak_work
+}
+
+/// Lookup the assigned CTA count for `slot_id` (`O(n)`, `0` allocs).
+@inline
+pub fn LctxQueryGroups.find_cta_count_for_slot(g: LctxQueryGroups, slot_id: u32) -> Option<u32> {
+    let i: u64 = 0u64
+    let nu = g.active_groups.to_u64()
+    while i < nu {
+        if g.rows.slot_id[i] == slot_id {
+            return .Some(g.rows.cta_count[i])
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Resolve flat CUDA Graph `cta_id` (`0..assigned_total_ctas`) to
+/// `(group_idx, local_split_idx, group_cta_count)` (`0` allocs).
+@inline
+pub fn LctxQueryGroups.resolve_cta_owner(
+    g: LctxQueryGroups,
+    cta_id: u32,
+) -> Option<(u32, u32, u32)> {
+    if cta_id >= g.assigned_total_ctas {
+        return .None
+    }
+    let i: u64 = 0u64
+    let nu = g.active_groups.to_u64()
+    while i < nu {
+        let start = g.rows.cta_start[i]
+        let count = g.rows.cta_count[i]
+        if cta_id >= start && cta_id < start + count {
+            return .Some((i.to_u32(), cta_id - start, count))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+// ============================================================================
+// 5. Pre-Draft Right-Censored Survival-Prior `(N, b)` Planner (`PlanBeforeDraft`)
+// ============================================================================
+
+/// Columnar `@derive(std.SoA)` right-censored per-slot acceptance survival table (`44 B`).
+@derive(Copy, Eq, Show, std.SoA)
+pub struct SlotSurvivalRow {
+    pub eff_successes_scaled: u64,
+    pub eff_failures_scaled: u64,
+    pub slot_id: u32,
+    pub kv_len: u32,
+    pub remaining_tokens: u32,
+    pub censored_runs: u32,
+    pub uncensored_runs: u32,
+    pub last_accepted: u16,
+    pub last_drafted: u16,
+    pub active: bool,
+    pub reserved0: u8,
+    pub reserved1: u8,
+    pub reserved2: u8,
+}
+
+/// Profiled step latency model `T_step(M, kv_len)` capturing attention-tile cliffs
+/// (e.g. `M = 8 -> 9` at `kv_len >= 16K`) smoothly without any Rule-0 hard depth caps.
+@derive(Copy, Show)
+pub struct LatencyCurveProfile {
+    pub base_step_ms: f64,
+    pub per_token_compute_ms: f64,
+    pub attn_tile_m: u32,
+    pub kv_tile_ms_per_16k: f64,
+    pub long_ctx_cliff_tokens: u32,
+    pub draft_base_ms: f64,
+    pub draft_per_depth_ms: f64,
+    pub draft_per_slot_ms: f64,
+}
+
+pub fn LatencyCurveProfile.default_gb10() -> LatencyCurveProfile {
+    LatencyCurveProfile {
+        base_step_ms: 12.0,
+        per_token_compute_ms: 0.06,
+        attn_tile_m: 8u32,
+        kv_tile_ms_per_16k: 6.0,
+        long_ctx_cliff_tokens: 16_384u32,
+        draft_base_ms: 0.8,
+        draft_per_depth_ms: 0.55,
+        draft_per_slot_ms: 0.04,
+    }
+}
+
+/// Evaluate target verify step latency `T_step(M, kv_len)` in milliseconds.
+/// Models query-tile quantization (`ceil(M / attn_tile_m)`) at `kv_len >= long_ctx_cliff_tokens`.
+@inline
+pub fn LatencyCurveProfile.t_step_ms(prof: LatencyCurveProfile, m_tokens: u32, kv_len: u32) -> f64 {
+    let tile_h = if prof.attn_tile_m == 0u32 { 8u32 } else { prof.attn_tile_m }
+    let tiles = if m_tokens == 0u32 { 1u32 } else { (m_tokens + tile_h - 1u32) / tile_h }
+    let compute = prof.base_step_ms + prof.per_token_compute_ms * m_tokens.to_f64()
+    let ctx_units = kv_len.to_f64() / 16384.0
+    let kv_cost = if kv_len >= prof.long_ctx_cliff_tokens {
+        tiles.to_f64() * ctx_units * prof.kv_tile_ms_per_16k
+    } else {
+        tiles.to_f64() * ctx_units * (prof.kv_tile_ms_per_16k * 0.25)
+    }
+    compute + kv_cost
+}
+
+/// Total step latency (verify `T_step(M, kv_len)` + neural drafter overhead) in milliseconds.
+@inline
+pub fn LatencyCurveProfile.total_step_ms(
+    prof: LatencyCurveProfile,
+    m_tokens: u32,
+    kv_len: u32,
+    n_drafted: u32,
+    depth_b: u32,
+) -> f64 {
+    let verify_ms = prof.t_step_ms(m_tokens, kv_len)
+    if n_drafted == 0u32 || depth_b == 0u32 {
+        return verify_ms
+    }
+    let draft_ms = prof.draft_base_ms
+        + prof.draft_per_depth_ms * depth_b.to_f64()
+        + prof.draft_per_slot_ms * (n_drafted * depth_b).to_f64()
+    verify_ms + draft_ms
+}
+
+/// Configuration for `PlanBeforeDraft` survival-prior planner.
+@derive(Copy, Show)
+pub struct PlanBeforeDraftConfig {
+    pub prior_alpha: f64,
+    pub prior_beta: f64,
+    pub ewma_decay_pct: u64,
+    pub switch_margin: f64,
+    pub hysteresis_steps: u32,
+    pub probe_interval_steps: u32,
+    pub probe_depth: u32,
+    pub initial_search_depth: u32,
+    pub max_verify_depth_limit: u32,
+}
+
+pub fn PlanBeforeDraftConfig.default_active128() -> PlanBeforeDraftConfig {
+    PlanBeforeDraftConfig {
+        prior_alpha: 0.2,
+        prior_beta: 0.1,
+        ewma_decay_pct: 80u64,
+        switch_margin: 0.02,
+        hysteresis_steps: SURVIVAL_DEFAULT_HYSTERESIS,
+        probe_interval_steps: 4u32,
+        probe_depth: 2u32,
+        initial_search_depth: 12u32,
+        max_verify_depth_limit: 32u32,
+    }
+}
+
+/// Output decision emitted before launching the neural drafter.
+@derive(Copy, Show)
+pub struct DraftPlanDecision {
+    pub n_drafted_slots: u32,
+    pub depth_b: u32,
+    pub total_verify_tokens: u32,
+    pub is_probe: bool,
+    pub expected_toks_per_ms: f64,
+    pub best_candidate_n: u32,
+    pub best_candidate_b: u32,
+}
+
+/// Pre-draft right-censored survival-prior `(N, b)` planner with:
+/// - Exact right-censored Beta-Geometric survival posterior (`acc == K` adds `0` failure!),
+/// - Profiled `T_step(M, kv_len)` latency curve (models `M=8 -> 9` cliffs naturally, no Rule-0 cap),
+/// - `2%` switch margin + `2`-step hysteresis,
+/// - Rotating `16`-slot probe window when parked at `N == 0`,
+/// - Finish-weight straggler boost prioritizing slots nearing completion.
+pub struct PlanBeforeDraft {
+    pub cfg: PlanBeforeDraftConfig,
+    pub profile: LatencyCurveProfile,
+    pub slots: SlotSurvivalRow.SoA,
+    pub scratch_indices: Vec<u32>,
+    pub scratch_keys: Vec<f64>,
+    pub scratch_probs: Vec<f64>,
+    pub scratch_weights: Vec<f64>,
+    pub selected_slots: Vec<u32>,
+    pub selected_count: u32,
+    pub active_count: u32,
+    pub has_active_plan: bool,
+    pub cur_n: u32,
+    pub cur_b: u32,
+    pub pending_n: u32,
+    pub pending_b: u32,
+    pub pending_streak: u32,
+    pub zero_n_streak: u32,
+    pub probe_cursor: u32,
+    pub search_max_depth: u32,
+    pub total_plans: u64,
+    pub total_switches: u64,
+    pub total_probes: u64,
+}
+
+pub fn PlanBeforeDraft.new(
+    cfg: PlanBeforeDraftConfig,
+    profile: LatencyCurveProfile,
+) -> PlanBeforeDraft {
+    let soa = SlotSurvivalRow.SoA.new()
+    let i: u32 = 0u32
+    while i < SURVIVAL_MAX_SLOTS {
+        soa.push(SlotSurvivalRow {
+            eff_successes_scaled: 0u64,
+            eff_failures_scaled: 0u64,
+            slot_id: 0u32,
+            kv_len: 0u32,
+            remaining_tokens: 0u32,
+            censored_runs: 0u32,
+            uncensored_runs: 0u32,
+            last_accepted: 0u16,
+            last_drafted: 0u16,
+            active: false,
+            reserved0: 0u8,
+            reserved1: 0u8,
+            reserved2: 0u8,
+        })
+        i += 1u32
+    }
+    let init_depth = if cfg.initial_search_depth == 0u32 { 8u32 } else { cfg.initial_search_depth }
+    PlanBeforeDraft {
+        cfg: cfg,
+        profile: profile,
+        slots: soa,
+        scratch_indices: Vec.filled(SURVIVAL_MAX_SLOTS.to_u64(), 0u32),
+        scratch_keys: Vec.filled(SURVIVAL_MAX_SLOTS.to_u64(), 0.0),
+        scratch_probs: Vec.filled(SURVIVAL_MAX_SLOTS.to_u64(), 0.0),
+        scratch_weights: Vec.filled(SURVIVAL_MAX_SLOTS.to_u64(), 1.0),
+        selected_slots: Vec.filled(SURVIVAL_MAX_SLOTS.to_u64(), 0u32),
+        selected_count: 0u32,
+        active_count: 0u32,
+        has_active_plan: false,
+        cur_n: 0u32,
+        cur_b: 0u32,
+        pending_n: 0u32,
+        pending_b: 0u32,
+        pending_streak: 0u32,
+        zero_n_streak: 0u32,
+        probe_cursor: 0u32,
+        search_max_depth: init_depth,
+        total_plans: 0u64,
+        total_switches: 0u64,
+        total_probes: 0u64,
+    }
+}
+
+@inline
+priv fn straggler_finish_weight(remaining_tokens: u32) -> f64 {
+    if remaining_tokens <= 16u32 {
+        return 1.5
+    }
+    if remaining_tokens <= 64u32 {
+        return 1.25
+    }
+    if remaining_tokens <= 128u32 {
+        return 1.1
+    }
+    1.0
+}
+
+@inline
+priv fn expected_accepted_geometric(p: f64, depth: u32) -> f64 {
+    if depth == 0u32 || p <= 0.0 {
+        return 0.0
+    }
+    let acc: f64 = 0.0
+    let pow_p: f64 = p
+    let i: u32 = 0u32
+    while i < depth {
+        acc += pow_p
+        pow_p *= p
+        i += 1u32
+    }
+    acc
+}
+
+@inline
+priv fn survival_prob_for_row(planner: PlanBeforeDraft, row_idx: u64) -> f64 {
+    let succ = planner.slots.eff_successes_scaled[row_idx].to_f64() / SURVIVAL_SCALE.to_f64()
+    let fail = planner.slots.eff_failures_scaled[row_idx].to_f64() / SURVIVAL_SCALE.to_f64()
+    let num = planner.cfg.prior_alpha + succ
+    let den = planner.cfg.prior_alpha + planner.cfg.prior_beta + succ + fail
+    if den <= 0.0 { 0.5 } else { num / den }
+}
+
+/// Register or update an active slot's context length and remaining decode budget (`0` allocs).
+@inline
+pub fn PlanBeforeDraft.upsert_slot(
+    mut planner: PlanBeforeDraft,
+    slot_id: u32,
+    kv_len: u32,
+    remaining_tokens: u32,
+) -> bool {
+    let free_slot: u64 = SURVIVAL_MAX_SLOTS.to_u64()
+    let i: u64 = 0u64
+    let cap = SURVIVAL_MAX_SLOTS.to_u64()
+    while i < cap {
+        if planner.slots.active[i] {
+            if planner.slots.slot_id[i] == slot_id {
+                planner.slots.kv_len[i] = kv_len
+                planner.slots.remaining_tokens[i] = remaining_tokens
+                return true
+            }
+        } else if free_slot == cap {
+            free_slot = i
+        }
+        i += 1u64
+    }
+    if free_slot == cap {
+        return false
+    }
+    planner.slots.eff_successes_scaled[free_slot] = 0u64
+    planner.slots.eff_failures_scaled[free_slot] = 0u64
+    planner.slots.slot_id[free_slot] = slot_id
+    planner.slots.kv_len[free_slot] = kv_len
+    planner.slots.remaining_tokens[free_slot] = remaining_tokens
+    planner.slots.censored_runs[free_slot] = 0u32
+    planner.slots.uncensored_runs[free_slot] = 0u32
+    planner.slots.last_accepted[free_slot] = 0u16
+    planner.slots.last_drafted[free_slot] = 0u16
+    planner.slots.active[free_slot] = true
+    planner.active_count += 1u32
+    true
+}
+
+/// Deactivate a completed or cancelled slot (`0` allocs).
+@inline
+pub fn PlanBeforeDraft.remove_slot(mut planner: PlanBeforeDraft, slot_id: u32) -> bool {
+    let i: u64 = 0u64
+    let cap = SURVIVAL_MAX_SLOTS.to_u64()
+    while i < cap {
+        if planner.slots.active[i] && planner.slots.slot_id[i] == slot_id {
+            planner.slots.active[i] = false
+            planner.slots.slot_id[i] = 0u32
+            if planner.active_count > 0u32 {
+                planner.active_count -= 1u32
+            }
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Observe a verification run for `slot_id`:
+/// - When `accepted >= drafted` (`acc == K`), the run is **right-censored** (true run length
+///   is `>= K`), adding `K` successes and **`0` failures**!
+/// - When `accepted < drafted`, the run is uncensored, adding `accepted` successes and `1` failure.
+@inline
+pub fn PlanBeforeDraft.observe_slot_run(
+    mut planner: PlanBeforeDraft,
+    slot_id: u32,
+    drafted_k: u32,
+    accepted_acc: u32,
+) -> bool {
+    if drafted_k == 0u32 {
+        return false
+    }
+    let i: u64 = 0u64
+    let cap = SURVIVAL_MAX_SLOTS.to_u64()
+    while i < cap {
+        if planner.slots.active[i] && planner.slots.slot_id[i] == slot_id {
+            let acc = if accepted_acc > drafted_k { drafted_k } else { accepted_acc }
+            let is_censored = acc == drafted_k
+            let decay = planner.cfg.ewma_decay_pct
+            let prev_s = planner.slots.eff_successes_scaled[i]
+            let prev_f = planner.slots.eff_failures_scaled[i]
+            let new_s = (prev_s * decay) / 100u64 + acc.to_u64() * SURVIVAL_SCALE
+            let fail_add: u64 = if is_censored { 0u64 } else { SURVIVAL_SCALE }
+            let new_f = (prev_f * decay) / 100u64 + fail_add
+            planner.slots.eff_successes_scaled[i] = new_s
+            planner.slots.eff_failures_scaled[i] = new_f
+            if is_censored {
+                planner.slots.censored_runs[i] = planner.slots.censored_runs[i] + 1u32
+            } else {
+                planner.slots.uncensored_runs[i] = planner.slots.uncensored_runs[i] + 1u32
+            }
+            planner.slots.last_drafted[i] = drafted_k.to_u16()
+            planner.slots.last_accepted[i] = acc.to_u16()
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Read the current posterior survival probability for `slot_id`.
+@inline
+pub fn PlanBeforeDraft.slot_survival_prob(planner: PlanBeforeDraft, slot_id: u32) -> Option<f64> {
+    let i: u64 = 0u64
+    let cap = SURVIVAL_MAX_SLOTS.to_u64()
+    while i < cap {
+        if planner.slots.active[i] && planner.slots.slot_id[i] == slot_id {
+            return .Some(survival_prob_for_row(planner, i))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Read the `idx`-th selected drafted slot ID from the latest `plan_step` (`0` allocs).
+@inline
+pub fn PlanBeforeDraft.selected_slot_at(planner: PlanBeforeDraft, idx: u32) -> Option<u32> {
+    if idx >= planner.selected_count {
+        return .None
+    }
+    .Some(planner.selected_slots[idx.to_u64()])
+}
+
+@inline
+priv fn eval_fixed_plan_score(
+    planner: PlanBeforeDraft,
+    active_n: u32,
+    eligible_n: u32,
+    max_kv_len: u32,
+    ar_weighted_total: f64,
+    cand_n: u32,
+    cand_b: u32,
+) -> f64 {
+    if cand_n == 0u32 || cand_b == 0u32 {
+        return ar_weighted_total / planner.profile.t_step_ms(active_n, max_kv_len)
+    }
+    let use_n = if cand_n > eligible_n { eligible_n } else { cand_n }
+    let cum_gain: f64 = 0.0
+    let k: u64 = 0u64
+    while k < use_n.to_u64() {
+        let row_idx = planner.scratch_indices[k].to_u64()
+        let rem = planner.slots.remaining_tokens[row_idx]
+        let eff_b = if rem > 1u32 {
+            let max_add = rem - 1u32
+            if cand_b < max_add { cand_b } else { max_add }
+        } else {
+            0u32
+        }
+        cum_gain += planner.scratch_weights[row_idx]
+            * expected_accepted_geometric(planner.scratch_probs[row_idx], eff_b)
+        k += 1u64
+    }
+    let m_toks = active_n + use_n * cand_b
+    let step_ms = planner.profile.total_step_ms(m_toks, max_kv_len, use_n, cand_b)
+    (ar_weighted_total + cum_gain) / step_ms
+}
+
+/// Select optimal `(N_drafted_slots, depth_b)` BEFORE launching the neural drafter, applying
+/// right-censored survival priors, profiled `T_step(M, kv_len)`, finish-weight straggler boost,
+/// `2%` switch margin, `2`-step hysteresis, and rotating `16`-slot probing when `N == 0`.
+/// Runs with `0` heap allocations and `0` buffer copies!
+@inline
+pub fn PlanBeforeDraft.plan_step(mut planner: PlanBeforeDraft) -> DraftPlanDecision {
+    planner.total_plans += 1u64
+    let active_n: u32 = 0u32
+    let eligible_n: u32 = 0u32
+    let max_kv_len: u32 = 0u32
+    let ar_weighted_total: f64 = 0.0
+
+    let i: u64 = 0u64
+    let cap = SURVIVAL_MAX_SLOTS.to_u64()
+    while i < cap {
+        if planner.slots.active[i] && planner.slots.remaining_tokens[i] > 0u32 {
+            let kv = planner.slots.kv_len[i]
+            if kv > max_kv_len {
+                max_kv_len = kv
+            }
+            let rem = planner.slots.remaining_tokens[i]
+            let w = straggler_finish_weight(rem)
+            let p = survival_prob_for_row(planner, i)
+            let key = if rem <= 1u32 { 0.0 } else { w * p }
+            planner.scratch_probs[i] = p
+            planner.scratch_weights[i] = w
+            planner.scratch_keys[i] = key
+            planner.scratch_indices[active_n.to_u64()] = i.to_u32()
+            ar_weighted_total += w
+            if rem > 1u32 {
+                eligible_n += 1u32
+            }
+            active_n += 1u32
+        }
+        i += 1u64
+    }
+
+    if active_n == 0u32 {
+        planner.selected_count = 0u32
+        planner.cur_n = 0u32
+        planner.cur_b = 0u32
+        planner.has_active_plan = false
+        planner.pending_streak = 0u32
+        return DraftPlanDecision {
+            n_drafted_slots: 0u32,
+            depth_b: 0u32,
+            total_verify_tokens: 0u32,
+            is_probe: false,
+            expected_toks_per_ms: 0.0,
+            best_candidate_n: 0u32,
+            best_candidate_b: 0u32,
+        }
+    }
+
+    // In-place insertion sort of `scratch_indices[0..active_n]` by descending `finish_weight * p`,
+    // breaking ties by smaller `slot_id` (deterministic, `0` allocs).
+    let s: u64 = 1u64
+    let active_u = active_n.to_u64()
+    while s < active_u {
+        let cur_row = planner.scratch_indices[s]
+        let cur_key = planner.scratch_keys[cur_row.to_u64()]
+        let cur_sid = planner.slots.slot_id[cur_row.to_u64()]
+        let j = s
+        while j > 0u64 {
+            let prev_row = planner.scratch_indices[j - 1u64]
+            let prev_key = planner.scratch_keys[prev_row.to_u64()]
+            let prev_sid = planner.slots.slot_id[prev_row.to_u64()]
+            let move_left = cur_key > prev_key || (cur_key == prev_key && cur_sid < prev_sid)
+            if move_left {
+                planner.scratch_indices[j] = prev_row
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        planner.scratch_indices[j] = cur_row
+        s += 1u64
+    }
+
+    // Baseline AR `(0, 0)` score
+    let ar_score = ar_weighted_total / planner.profile.t_step_ms(active_n, max_kv_len)
+    let best_n: u32 = 0u32
+    let best_b: u32 = 0u32
+    let best_score: f64 = ar_score
+
+    // Exhaustive O(eligible_n * max_depth) exact sweep over `(N, b)` via prefix sums (`0` allocs)
+    let b: u32 = 1u32
+    while b <= planner.search_max_depth {
+        let cum_gain: f64 = 0.0
+        let k: u64 = 0u64
+        while k < eligible_n.to_u64() {
+            let row_idx = planner.scratch_indices[k].to_u64()
+            let rem = planner.slots.remaining_tokens[row_idx]
+            let max_add = if rem > 1u32 { rem - 1u32 } else { 0u32 }
+            let eff_b = if b < max_add { b } else { max_add }
+            cum_gain += planner.scratch_weights[row_idx]
+                * expected_accepted_geometric(planner.scratch_probs[row_idx], eff_b)
+            let cand_n = (k + 1u64).to_u32()
+            let m_toks = active_n + cand_n * b
+            let step_ms = planner.profile.total_step_ms(m_toks, max_kv_len, cand_n, b)
+            let cand_score = (ar_weighted_total + cum_gain) / step_ms
+            if cand_score > best_score {
+                best_score = cand_score
+                best_n = cand_n
+                best_b = b
+            }
+            k += 1u64
+        }
+        b += 1u32
+    }
+
+    // Rule-0 uncapped search expansion: if optimal depth hits current search horizon,
+    // widen search horizon automatically up to hardware verify safety bound.
+    if best_b == planner.search_max_depth
+        && planner.search_max_depth < planner.cfg.max_verify_depth_limit
+    {
+        let next_horizon = planner.search_max_depth + 4u32
+        planner.search_max_depth = if next_horizon > planner.cfg.max_verify_depth_limit {
+            planner.cfg.max_verify_depth_limit
+        } else {
+            next_horizon
+        }
+    }
+
+    // Apply `2%` switch margin + `2`-step hysteresis before changing `(cur_n, cur_b)`
+    let final_score = best_score
+    if !planner.has_active_plan || planner.cur_n > eligible_n {
+        planner.cur_n = best_n
+        planner.cur_b = best_b
+        planner.has_active_plan = true
+        planner.pending_streak = 0u32
+    } else if best_n == planner.cur_n && best_b == planner.cur_b {
+        planner.pending_streak = 0u32
+        final_score = eval_fixed_plan_score(
+            planner,
+            active_n,
+            eligible_n,
+            max_kv_len,
+            ar_weighted_total,
+            planner.cur_n,
+            planner.cur_b,
+        )
+    } else {
+        let cur_score = eval_fixed_plan_score(
+            planner,
+            active_n,
+            eligible_n,
+            max_kv_len,
+            ar_weighted_total,
+            planner.cur_n,
+            planner.cur_b,
+        )
+        let threshold = cur_score * (1.0 + planner.cfg.switch_margin)
+        if best_score >= threshold {
+            if planner.pending_n == best_n && planner.pending_b == best_b {
+                planner.pending_streak += 1u32
+            } else {
+                planner.pending_n = best_n
+                planner.pending_b = best_b
+                planner.pending_streak = 1u32
+            }
+            if planner.pending_streak >= planner.cfg.hysteresis_steps {
+                planner.cur_n = best_n
+                planner.cur_b = best_b
+                planner.pending_streak = 0u32
+                planner.total_switches += 1u64
+                final_score = best_score
+            } else {
+                final_score = cur_score
+            }
+        } else {
+            planner.pending_streak = 0u32
+            final_score = cur_score
+        }
+    }
+
+    // Rotating 16-slot probe when parked at `N == 0`
+    if planner.cur_n == 0u32 && eligible_n > 0u32 {
+        planner.zero_n_streak += 1u32
+        if planner.zero_n_streak >= planner.cfg.probe_interval_steps {
+            planner.zero_n_streak = 0u32
+            let probe_n = if eligible_n < SURVIVAL_PROBE_WINDOW {
+                eligible_n
+            } else {
+                SURVIVAL_PROBE_WINDOW
+            }
+            // Collect eligible slots in stable table order so rotating windows cover all slots
+            // disjointly (`[0..16)`, `[16..32)`, ...) across probe rounds.
+            let stable_cnt: u32 = 0u32
+            let r: u64 = 0u64
+            while r < cap {
+                if planner.slots.active[r] && planner.slots.remaining_tokens[r] > 1u32 {
+                    planner.scratch_indices[stable_cnt.to_u64()] = planner.slots.slot_id[r]
+                    stable_cnt += 1u32
+                }
+                r += 1u64
+            }
+            let start_pos = planner.probe_cursor % stable_cnt
+            let p_idx: u32 = 0u32
+            while p_idx < probe_n {
+                let pick = (start_pos + p_idx) % stable_cnt
+                planner.selected_slots[p_idx.to_u64()] = planner.scratch_indices[pick.to_u64()]
+                p_idx += 1u32
+            }
+            planner.probe_cursor = (start_pos + probe_n) % stable_cnt
+            planner.selected_count = probe_n
+            planner.total_probes += 1u64
+            let pb = if planner.cfg.probe_depth == 0u32 { 1u32 } else { planner.cfg.probe_depth }
+            return DraftPlanDecision {
+                n_drafted_slots: probe_n,
+                depth_b: pb,
+                total_verify_tokens: active_n + probe_n * pb,
+                is_probe: true,
+                expected_toks_per_ms: final_score,
+                best_candidate_n: best_n,
+                best_candidate_b: best_b,
+            }
+        }
+    } else {
+        planner.zero_n_streak = 0u32
+    }
+
+    // Populate selected drafted slot IDs for normal (non-probe) step
+    let chosen_n = planner.cur_n
+    let sel_i: u64 = 0u64
+    while sel_i < chosen_n.to_u64() {
+        let row_idx = planner.scratch_indices[sel_i].to_u64()
+        planner.selected_slots[sel_i] = planner.slots.slot_id[row_idx]
+        sel_i += 1u64
+    }
+    planner.selected_count = chosen_n
+
+    DraftPlanDecision {
+        n_drafted_slots: chosen_n,
+        depth_b: planner.cur_b,
+        total_verify_tokens: active_n + chosen_n * planner.cur_b,
+        is_probe: false,
+        expected_toks_per_ms: final_score,
+        best_candidate_n: best_n,
+        best_candidate_b: best_b,
+    }
+}
+
+// ============================================================================
+// 6A. 4-Tier Warm Prefix Cache Controller (`kept_end` + `PRE_THINK_CKPT` + `L20_CKPT`)
+// ============================================================================
+
+/// 4-tier warm prefix cache hierarchy.
+@derive(Copy, Eq, Show)
+pub enum WarmPrefixTier {
+    /// Tier 0: Exact terminal prompt-end recurrent/attention state strip (`kept_end`, single owner).
+    Tier0KeptEnd,
+    /// Tier 1: `PRE_THINK_CKPT` saved at `D - 1` immediately before `<think>` for strip immunity.
+    Tier1PreThinkCkpt,
+    /// Tier 2: `L20_CKPT` geometric tail-edit boundaries `{0, 128, 256, 512, 1024, 2048}` from end.
+    Tier2L20GeometricCkpt,
+    /// Tier 3: Cold prefill fallback when no warm checkpoint matches.
+    Tier3ColdPrefill,
+}
+
+@inline
+priv fn warm_tier_to_u8(tier: WarmPrefixTier) -> u8 {
+    match tier {
+        .Tier0KeptEnd => 0u8,
+        .Tier1PreThinkCkpt => 1u8,
+        .Tier2L20GeometricCkpt => 2u8,
+        .Tier3ColdPrefill => 3u8,
+    }
+}
+
+@inline
+priv fn u8_to_warm_tier(code: u8) -> WarmPrefixTier {
+    if code == 0u8 {
+        return .Tier0KeptEnd
+    }
+    if code == 1u8 {
+        return .Tier1PreThinkCkpt
+    }
+    if code == 2u8 {
+        return .Tier2L20GeometricCkpt
+    }
+    .Tier3ColdPrefill
+}
+
+/// Deterministic single-owner TP rank assignment (`hash % tp_world_size`, `0 B` capture traffic).
+@inline
+pub fn kept_end_owner_rank(prefix_hash: u64, tp_world_size: u32) -> u32 {
+    let ws = if tp_world_size == 0u32 { 1u64 } else { tp_world_size.to_u64() }
+    (prefix_hash % ws).to_u32()
+}
+
+/// `PRE_THINK_CKPT` token position (`D - 1`) immediately preceding a `<think>` token at `D`.
+@inline
+pub fn pre_think_ckpt_pos(think_start_pos: u32) -> u32 {
+    if think_start_pos > 0u32 { think_start_pos - 1u32 } else { 0u32 }
+}
+
+/// Compute `L20_CKPT` geometric tail-edit checkpoint positions `{0, 128, 256, 512, 1024, 2048}`
+/// tokens back from `prompt_len` (deduplicated, descending order, returns `(positions, count)`).
+@inline
+pub fn compute_l20_ckpt_positions(prompt_len: u32) -> ([u32; 6], u32) {
+    let offsets: [u32; 6] = [0u32, 128u32, 256u32, 512u32, 1024u32, 2048u32]
+    let out: [u32; 6] = [0u32; 6]
+    let count: u32 = 0u32
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let off = offsets[i]
+        let pos = if prompt_len > off { prompt_len - off } else { 0u32 }
+        if count == 0u32 || out[(count - 1u32).to_u64()] != pos {
+            out[count.to_u64()] = pos
+            count += 1u32
+        }
+        i += 1u64
+    }
+    (out, count)
+}
+
+/// Select the highest `L20_CKPT` geometric boundary `<= matched_len` for a tail edit on a
+/// cached prompt of length `prompt_len`. Returns `.None` if `matched_len == 0` and no positive
+/// boundary fits, or `.Some((ckpt_pos, geometric_offset))`.
+@inline
+pub fn select_l20_boundary_for_tail_edit(
+    prompt_len: u32,
+    matched_len: u32,
+) -> Option<(u32, u32)> {
+    if matched_len == 0u32 || prompt_len == 0u32 {
+        return .None
+    }
+    let offsets: [u32; 6] = [0u32, 128u32, 256u32, 512u32, 1024u32, 2048u32]
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let off = offsets[i]
+        if prompt_len > off {
+            let pos = prompt_len - off
+            if pos <= matched_len {
+                return .Some((pos, off))
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Columnar `@derive(std.SoA)` single-owner `kept_end` / `PRE_THINK_CKPT` / `L20_CKPT` entry (`44 B`).
+@derive(Copy, Eq, Show, std.SoA)
+pub struct KeptEndEntryRow {
+    pub prefix_hash: u64,
+    pub state_bytes: u64,
+    pub last_touch_tick: u64,
+    pub token_pos: u32,
+    pub owner_rank: u32,
+    pub prev_lru: u32,
+    pub next_lru: u32,
+    pub tier_code: u8,
+    pub state_family_mask: u8,
+    pub occupied: bool,
+    pub reserved: u8,
+}
+
+/// Result of capturing a terminal state strip into `KeptEndPool`.
+@derive(Copy, Eq, Show)
+pub enum KeptEndCaptureResult {
+    Captured {
+        slot_idx: u32,
+        owner_rank: u32,
+        is_local_owner: bool,
+        network_bytes_sent: u64,
+    },
+    RejectedOversize {
+        requested_bytes: u64,
+        max_bytes: u64,
+    },
+    RejectedPoolBudget {
+        requested_bytes: u64,
+        max_pool_bytes: u64,
+    },
+}
+
+/// Result of resolving a request across the 4 warm prefix tiers (`Tier0`..`Tier3`).
+@derive(Copy, Eq, Show)
+pub struct WarmPrefixResolution {
+    pub tier: WarmPrefixTier,
+    pub hit: bool,
+    pub matched_pos: u32,
+    pub owner_rank: u32,
+    pub broadcast_bytes: u64,
+    pub state_family_mask: u8,
+}
+
+/// Single-owner `kept_end` terminal-state pool (SWA / KDA / GDN / MLA) + 4-tier warm resolver:
+/// - Assigns every captured state strip to ONE owner rank (`prefix_hash % tp_world_size`),
+///   incurring `0 B` capture network traffic!
+/// - Enforces `<= 5 MiB` broadcast strip size and LRU eviction under fixed pool capacity and
+///   per-rank byte budget (`0` heap allocations on hot capture/lookup/evict).
+pub struct KeptEndPool {
+    pub entries: KeptEndEntryRow.SoA,
+    pub capacity: u32,
+    pub used: u32,
+    pub tp_world_size: u32,
+    pub local_rank: u32,
+    pub max_pool_bytes: u64,
+    pub local_owned_bytes: u64,
+    pub lru_head: u32,
+    pub lru_tail: u32,
+    pub tick: u64,
+    pub capture_network_bytes: u64,
+    pub broadcast_restore_bytes: u64,
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+    pub rejected_oversize: u64,
+}
+
+pub fn KeptEndPool.new(
+    capacity: u32,
+    tp_world_size: u32,
+    local_rank: u32,
+    max_pool_bytes: u64,
+) -> KeptEndPool {
+    let cap = if capacity == 0u32 { 64u32 } else { capacity }
+    let ws = if tp_world_size == 0u32 { 1u32 } else { tp_world_size }
+    let rank = if local_rank >= ws { 0u32 } else { local_rank }
+    let soa = KeptEndEntryRow.SoA.new()
+    let i: u32 = 0u32
+    while i < cap {
+        soa.push(KeptEndEntryRow {
+            prefix_hash: 0u64,
+            state_bytes: 0u64,
+            last_touch_tick: 0u64,
+            token_pos: 0u32,
+            owner_rank: 0u32,
+            prev_lru: KEPT_END_SLOT_NONE,
+            next_lru: KEPT_END_SLOT_NONE,
+            tier_code: 0u8,
+            state_family_mask: 0u8,
+            occupied: false,
+            reserved: 0u8,
+        })
+        i += 1u32
+    }
+    KeptEndPool {
+        entries: soa,
+        capacity: cap,
+        used: 0u32,
+        tp_world_size: ws,
+        local_rank: rank,
+        max_pool_bytes: max_pool_bytes,
+        local_owned_bytes: 0u64,
+        lru_head: KEPT_END_SLOT_NONE,
+        lru_tail: KEPT_END_SLOT_NONE,
+        tick: 0u64,
+        capture_network_bytes: 0u64,
+        broadcast_restore_bytes: 0u64,
+        hits: 0u64,
+        misses: 0u64,
+        evictions: 0u64,
+        rejected_oversize: 0u64,
+    }
+}
+
+@inline
+priv fn kept_end_unlink_lru(mut pool: KeptEndPool, idx: u32) {
+    let u = idx.to_u64()
+    let prev = pool.entries.prev_lru[u]
+    let next = pool.entries.next_lru[u]
+    if prev != KEPT_END_SLOT_NONE {
+        pool.entries.next_lru[prev.to_u64()] = next
+    } else if pool.lru_head == idx {
+        pool.lru_head = next
+    }
+    if next != KEPT_END_SLOT_NONE {
+        pool.entries.prev_lru[next.to_u64()] = prev
+    } else if pool.lru_tail == idx {
+        pool.lru_tail = prev
+    }
+    pool.entries.prev_lru[u] = KEPT_END_SLOT_NONE
+    pool.entries.next_lru[u] = KEPT_END_SLOT_NONE
+}
+
+@inline
+priv fn kept_end_push_mru(mut pool: KeptEndPool, idx: u32) {
+    let u = idx.to_u64()
+    pool.entries.prev_lru[u] = KEPT_END_SLOT_NONE
+    pool.entries.next_lru[u] = pool.lru_head
+    if pool.lru_head != KEPT_END_SLOT_NONE {
+        pool.entries.prev_lru[pool.lru_head.to_u64()] = idx
+    } else {
+        pool.lru_tail = idx
+    }
+    pool.lru_head = idx
+}
+
+@inline
+priv fn kept_end_evict_slot(mut pool: KeptEndPool, idx: u32) {
+    let u = idx.to_u64()
+    if !pool.entries.occupied[u] {
+        return
+    }
+    if pool.entries.owner_rank[u] == pool.local_rank {
+        let sb = pool.entries.state_bytes[u]
+        pool.local_owned_bytes = if pool.local_owned_bytes > sb {
+            pool.local_owned_bytes - sb
+        } else {
+            0u64
+        }
+    }
+    kept_end_unlink_lru(mut pool, idx)
+    pool.entries.occupied[u] = false
+    pool.entries.prefix_hash[u] = 0u64
+    pool.entries.state_bytes[u] = 0u64
+    if pool.used > 0u32 {
+        pool.used -= 1u32
+    }
+    pool.evictions += 1u64
+}
+
+@inline
+priv fn kept_end_find_hash(pool: KeptEndPool, prefix_hash: u64) -> Option<u32> {
+    if prefix_hash == 0u64 {
+        return .None
+    }
+    let i: u32 = 0u32
+    while i < pool.capacity {
+        let iu = i.to_u64()
+        if pool.entries.occupied[iu] && pool.entries.prefix_hash[iu] == prefix_hash {
+            return .Some(i)
+        }
+        i += 1u32
+    }
+    .None
+}
+
+/// Capture a prompt-end / `PRE_THINK_CKPT` / `L20_CKPT` terminal state strip into the single-owner
+/// pool (`0 B` capture network traffic, `<= 5 MiB` broadcast bound, `0` heap allocs).
+@inline
+pub fn KeptEndPool.capture(
+    mut pool: KeptEndPool,
+    prefix_hash: u64,
+    token_pos: u32,
+    state_bytes: u64,
+    tier: WarmPrefixTier,
+    state_family_mask: u8,
+) -> KeptEndCaptureResult {
+    if state_bytes > KEPT_END_MAX_BROADCAST_BYTES {
+        pool.rejected_oversize += 1u64
+        return .RejectedOversize {
+            requested_bytes: state_bytes,
+            max_bytes: KEPT_END_MAX_BROADCAST_BYTES,
+        }
+    }
+    let owner = kept_end_owner_rank(prefix_hash, pool.tp_world_size)
+    let is_local = owner == pool.local_rank
+    if is_local && pool.max_pool_bytes > 0u64 && state_bytes > pool.max_pool_bytes {
+        return .RejectedPoolBudget {
+            requested_bytes: state_bytes,
+            max_pool_bytes: pool.max_pool_bytes,
+        }
+    }
+
+    // If hash already exists, evict old copy first so byte budget and slot reuse stay exact
+    if kept_end_find_hash(pool, prefix_hash) is .Some(existing) {
+        kept_end_evict_slot(mut pool, existing)
+    }
+
+    // Enforce per-rank local byte budget by evicting oldest locally owned LRU entries
+    if is_local && pool.max_pool_bytes > 0u64 {
+        while pool.local_owned_bytes + state_bytes > pool.max_pool_bytes {
+            let victim = KEPT_END_SLOT_NONE
+            let cur = pool.lru_tail
+            while cur != KEPT_END_SLOT_NONE {
+                let cu = cur.to_u64()
+                if pool.entries.owner_rank[cu] == pool.local_rank {
+                    victim = cur
+                    break
+                }
+                cur = pool.entries.prev_lru[cu]
+            }
+            if victim == KEPT_END_SLOT_NONE {
+                break
+            }
+            kept_end_evict_slot(mut pool, victim)
+        }
+    }
+
+    // Find a free slot or evict oldest global LRU entry
+    let chosen = KEPT_END_SLOT_NONE
+    let i: u32 = 0u32
+    while i < pool.capacity {
+        if !pool.entries.occupied[i.to_u64()] {
+            chosen = i
+            break
+        }
+        i += 1u32
+    }
+    if chosen == KEPT_END_SLOT_NONE {
+        if pool.lru_tail == KEPT_END_SLOT_NONE {
+            return .RejectedPoolBudget {
+                requested_bytes: state_bytes,
+                max_pool_bytes: pool.max_pool_bytes,
+            }
+        }
+        chosen = pool.lru_tail
+        kept_end_evict_slot(mut pool, chosen)
+    }
+
+    pool.tick += 1u64
+    let ch = chosen.to_u64()
+    pool.entries.prefix_hash[ch] = prefix_hash
+    pool.entries.state_bytes[ch] = state_bytes
+    pool.entries.last_touch_tick[ch] = pool.tick
+    pool.entries.token_pos[ch] = token_pos
+    pool.entries.owner_rank[ch] = owner
+    pool.entries.prev_lru[ch] = KEPT_END_SLOT_NONE
+    pool.entries.next_lru[ch] = KEPT_END_SLOT_NONE
+    pool.entries.tier_code[ch] = warm_tier_to_u8(tier)
+    pool.entries.state_family_mask[ch] = state_family_mask
+    pool.entries.occupied[ch] = true
+    pool.used += 1u32
+    if is_local {
+        pool.local_owned_bytes += state_bytes
+    }
+    kept_end_push_mru(mut pool, chosen)
+
+    // Single-owner capture NEVER transmits bytes across TP ranks!
+    .Captured {
+        slot_idx: chosen,
+        owner_rank: owner,
+        is_local_owner: is_local,
+        network_bytes_sent: 0u64,
+    }
+}
+
+@inline
+priv fn kept_end_touch_hit(
+    mut pool: KeptEndPool,
+    slot: u32,
+    resolved_tier: WarmPrefixTier,
+) -> WarmPrefixResolution {
+    pool.tick += 1u64
+    let su = slot.to_u64()
+    pool.entries.last_touch_tick[su] = pool.tick
+    kept_end_unlink_lru(mut pool, slot)
+    kept_end_push_mru(mut pool, slot)
+    pool.hits += 1u64
+    let sb = pool.entries.state_bytes[su]
+    let bcast = if pool.tp_world_size > 1u32 { sb } else { 0u64 }
+    pool.broadcast_restore_bytes += bcast
+    WarmPrefixResolution {
+        tier: resolved_tier,
+        hit: true,
+        matched_pos: pool.entries.token_pos[su],
+        owner_rank: pool.entries.owner_rank[su],
+        broadcast_bytes: bcast,
+        state_family_mask: pool.entries.state_family_mask[su],
+    }
+}
+
+/// Resolve across all 4 warm prefix tiers in strict priority order:
+/// 1. `Tier0KeptEnd` (`exact_hash`)
+/// 2. `Tier1PreThinkCkpt` (`pre_think_hash` at `D - 1`)
+/// 3. `Tier2L20GeometricCkpt` (`l20_hashes[0..l20_count]` in descending position order)
+/// 4. `Tier3ColdPrefill` (cold prefill fallback)
+/// Runs with `0` heap allocations and `0` buffer copies!
+@inline
+pub fn KeptEndPool.resolve_warm_tiers(
+    mut pool: KeptEndPool,
+    exact_hash: u64,
+    pre_think_hash: u64,
+    l20_hashes: [u64; 6],
+    l20_count: u32,
+) -> WarmPrefixResolution {
+    if kept_end_find_hash(pool, exact_hash) is .Some(slot) {
+        let tier = u8_to_warm_tier(pool.entries.tier_code[slot.to_u64()])
+        return kept_end_touch_hit(mut pool, slot, tier)
+    }
+    if kept_end_find_hash(pool, pre_think_hash) is .Some(slot) {
+        return kept_end_touch_hit(mut pool, slot, .Tier1PreThinkCkpt)
+    }
+    let cnt = if l20_count > L20_CKPT_COUNT { L20_CKPT_COUNT } else { l20_count }
+    let i: u64 = 0u64
+    while i < cnt.to_u64() {
+        let h = l20_hashes[i]
+        if kept_end_find_hash(pool, h) is .Some(slot) {
+            return kept_end_touch_hit(mut pool, slot, .Tier2L20GeometricCkpt)
+        }
+        i += 1u64
+    }
+    pool.misses += 1u64
+    WarmPrefixResolution {
+        tier: .Tier3ColdPrefill,
+        hit: false,
+        matched_pos: 0u32,
+        owner_rank: 0u32,
+        broadcast_bytes: 0u64,
+        state_family_mask: 0u8,
+    }
+}
+
+// ============================================================================
+// 6B. `UltraLongIsolation` (`>256K` Cap = 1, `<=64K` Preemption, 2-Step Decode Yield)
+// ============================================================================
+
+/// Returns `true` iff `prompt_tokens > 262,144` (`> 256K`).
+@inline
+pub fn is_ultra_long_prompt(prompt_tokens: u32) -> bool {
+    prompt_tokens > ULTRA_LONG_PROMPT_THRESHOLD
+}
+
+/// Returns `true` iff `prompt_tokens <= 65,536` (`<= 64K`), eligible to preempt ultra-long prefill.
+@inline
+pub fn can_preempt_ultra_long(prompt_tokens: u32) -> bool {
+    prompt_tokens <= SHORT_PREEMPT_THRESHOLD
+}
+
+/// Step-level scheduling decision produced by `UltraLongIsolation`.
+@derive(Copy, Eq, Show)
+pub enum UltraLongStepDecision {
+    RunUltraChunk {
+        request_id: u64,
+        chunk_start: u32,
+        chunk_tokens: u32,
+        completes_prefill: bool,
+    },
+    YieldForDecode {
+        remaining_yield_steps: u32,
+    },
+    PreemptedByShortArrival {
+        active_ultra_req_id: u64,
+        pending_short_count: u32,
+    },
+    Idle,
+}
+
+/// Isolation controller for ultra-long (`> 256K`) prefills:
+/// - Strict cap of `1` concurrent ultra-long prefill,
+/// - Preemptible immediately by `<= 64K` prompt arrivals,
+/// - Yields `2` full decode steps between unsliced ultra-long prefill chunks.
+@derive(Eq, Show)
+pub struct UltraLongIsolation {
+    pub active_ultra_req_id: u64,
+    pub active_ultra_total_tokens: u32,
+    pub active_ultra_computed_tokens: u32,
+    pub active_ultra_chunk_tokens: u32,
+    pub has_active_ultra: bool,
+    pub preempted_by_short: bool,
+    pub yield_decode_steps_remaining: u32,
+    pub pending_short_arrivals: u32,
+    pub total_ultra_admitted: u64,
+    pub total_ultra_rejected_cap: u64,
+    pub total_preemptions: u64,
+    pub total_yield_decode_steps: u64,
+    pub total_ultra_chunks_run: u64,
+}
+
+pub fn UltraLongIsolation.new() -> UltraLongIsolation {
+    UltraLongIsolation {
+        active_ultra_req_id: 0u64,
+        active_ultra_total_tokens: 0u32,
+        active_ultra_computed_tokens: 0u32,
+        active_ultra_chunk_tokens: 4096u32,
+        has_active_ultra: false,
+        preempted_by_short: false,
+        yield_decode_steps_remaining: 0u32,
+        pending_short_arrivals: 0u32,
+        total_ultra_admitted: 0u64,
+        total_ultra_rejected_cap: 0u64,
+        total_preemptions: 0u64,
+        total_yield_decode_steps: 0u64,
+        total_ultra_chunks_run: 0u64,
+    }
+}
+
+/// Attempt to admit an ultra-long (`> 256K`) prompt into the isolated single-slot ultra lane.
+/// Rejects (`false`) if `prompt_tokens <= 256K` or if another ultra-long prefill is already active.
+@inline
+pub fn UltraLongIsolation.try_admit_ultra(
+    mut iso: UltraLongIsolation,
+    request_id: u64,
+    prompt_tokens: u32,
+    cached_tokens: u32,
+    chunk_tokens: u32,
+) -> bool {
+    if !is_ultra_long_prompt(prompt_tokens) {
+        return false
+    }
+    if iso.has_active_ultra {
+        iso.total_ultra_rejected_cap += 1u64
+        return false
+    }
+    let comp = if cached_tokens > prompt_tokens { prompt_tokens } else { cached_tokens }
+    let ch = if chunk_tokens == 0u32 { 4096u32 } else { chunk_tokens }
+    iso.active_ultra_req_id = request_id
+    iso.active_ultra_total_tokens = prompt_tokens
+    iso.active_ultra_computed_tokens = comp
+    iso.active_ultra_chunk_tokens = ch
+    iso.has_active_ultra = comp < prompt_tokens
+    iso.yield_decode_steps_remaining = 0u32
+    iso.preempted_by_short = iso.has_active_ultra && iso.pending_short_arrivals > 0u32
+    iso.total_ultra_admitted += 1u64
+    true
+}
+
+/// Notify that a new prompt arrived; if `prompt_tokens <= 64K`, immediately preempts any active
+/// ultra-long prefill until short arrivals complete.
+@inline
+pub fn UltraLongIsolation.notify_arrival(mut iso: UltraLongIsolation, prompt_tokens: u32) -> bool {
+    if !can_preempt_ultra_long(prompt_tokens) {
+        return false
+    }
+    iso.pending_short_arrivals += 1u32
+    if iso.has_active_ultra && !iso.preempted_by_short {
+        iso.preempted_by_short = true
+        iso.total_preemptions += 1u64
+    }
+    true
+}
+
+/// Mark one preempting `<= 64K` arrival as completed, resuming the ultra-long lane once drained.
+@inline
+pub fn UltraLongIsolation.complete_short_arrival(mut iso: UltraLongIsolation) {
+    if iso.pending_short_arrivals > 0u32 {
+        iso.pending_short_arrivals -= 1u32
+    }
+    if iso.pending_short_arrivals == 0u32 {
+        iso.preempted_by_short = false
+    }
+}
+
+/// Cancel an active ultra-long prefill immediately (e.g. client disconnect).
+@inline
+pub fn UltraLongIsolation.cancel_ultra(mut iso: UltraLongIsolation, request_id: u64) -> bool {
+    if !iso.has_active_ultra || iso.active_ultra_req_id != request_id {
+        return false
+    }
+    iso.has_active_ultra = false
+    iso.active_ultra_req_id = 0u64
+    iso.preempted_by_short = false
+    iso.yield_decode_steps_remaining = 0u32
+    true
+}
+
+/// Plan the next scheduling step for the ultra-long lane (`0` heap allocations).
+/// Yields `2` full decode steps between unsliced ultra-long chunks whenever decode slots are active.
+@inline
+pub fn UltraLongIsolation.plan_next_step(
+    mut iso: UltraLongIsolation,
+    has_active_decode_slots: bool,
+) -> UltraLongStepDecision {
+    if !iso.has_active_ultra {
+        return .Idle
+    }
+    if iso.pending_short_arrivals > 0u32 || iso.preempted_by_short {
+        return .PreemptedByShortArrival {
+            active_ultra_req_id: iso.active_ultra_req_id,
+            pending_short_count: iso.pending_short_arrivals,
+        }
+    }
+    if iso.yield_decode_steps_remaining > 0u32 {
+        if has_active_decode_slots {
+            iso.yield_decode_steps_remaining -= 1u32
+            iso.total_yield_decode_steps += 1u64
+            return .YieldForDecode { remaining_yield_steps: iso.yield_decode_steps_remaining }
+        }
+        iso.yield_decode_steps_remaining = 0u32
+    }
+
+    let req_id = iso.active_ultra_req_id
+    let start = iso.active_ultra_computed_tokens
+    let rem = iso.active_ultra_total_tokens - start
+    let take = if rem < iso.active_ultra_chunk_tokens {
+        rem
+    } else {
+        iso.active_ultra_chunk_tokens
+    }
+    iso.active_ultra_computed_tokens = start + take
+    iso.total_ultra_chunks_run += 1u64
+    let done = iso.active_ultra_computed_tokens >= iso.active_ultra_total_tokens
+    if done {
+        iso.has_active_ultra = false
+        iso.active_ultra_req_id = 0u64
+        iso.yield_decode_steps_remaining = 0u32
+    } else {
+        iso.yield_decode_steps_remaining = ULTRA_LONG_YIELD_DECODE_STEPS
+    }
+    .RunUltraChunk {
+        request_id: req_id,
+        chunk_start: start,
+        chunk_tokens: take,
+        completes_prefill: done,
+    }
+}
+
+// ============================================================================
+// 6C. `Waitlist64` Bounded 64-Entry FIFO Waitlist with Instant Cancel Removal
+// ============================================================================
+
+/// Reason a request was placed into `Waitlist64`.
+@derive(Copy, Eq, Show)
+pub enum WaitReason {
+    SlotFull,
+    TempKvPressure,
+    BothSlotAndKvPressure,
+}
+
+@inline
+priv fn wait_reason_to_u8(r: WaitReason) -> u8 {
+    match r {
+        .SlotFull => 0u8,
+        .TempKvPressure => 1u8,
+        .BothSlotAndKvPressure => 2u8,
+    }
+}
+
+@inline
+priv fn u8_to_wait_reason(code: u8) -> WaitReason {
+    if code == 0u8 {
+        return .SlotFull
+    }
+    if code == 1u8 {
+        return .TempKvPressure
+    }
+    .BothSlotAndKvPressure
+}
+
+/// Enqueue outcome for `Waitlist64.enqueue`.
+@derive(Copy, Eq, Show)
+pub enum WaitlistEnqueueStatus {
+    Enqueued { position: u32 },
+    DuplicateRequest,
+    WaitlistFull,
+}
+
+/// Columnar `@derive(std.SoA)` intrusive FIFO waitlist entry (`40 B`, `<= 64 B`).
+@derive(Copy, Eq, Show, std.SoA)
+pub struct WaitlistEntryRow {
+    pub request_id: u64,
+    pub enqueued_tick: u64,
+    pub prompt_tokens: u32,
+    pub needed_kv_pages: u32,
+    pub prev_fifo: u32,
+    pub next_fifo: u32,
+    pub next_free: u32,
+    pub reason_code: u8,
+    pub is_ultra_long: bool,
+    pub occupied: bool,
+    pub reserved: u8,
+}
+
+/// Snapshot of an entry popped or peeked from `Waitlist64`.
+@derive(Copy, Eq, Show)
+pub struct WaitlistPoppedEntry {
+    pub request_id: u64,
+    pub enqueued_tick: u64,
+    pub prompt_tokens: u32,
+    pub needed_kv_pages: u32,
+    pub reason: WaitReason,
+    pub is_ultra_long: bool,
+}
+
+/// Bounded 64-entry intrusive doubly-linked FIFO waitlist handling both slot-full and
+/// temporary-KV-pressure conditions with instant O(1)-unlink cancel/disconnect removal
+/// and zero heap allocations on all hot operations.
+pub struct Waitlist64 {
+    pub rows: WaitlistEntryRow.SoA,
+    pub fifo_head: u32,
+    pub fifo_tail: u32,
+    pub free_head: u32,
+    pub len: u32,
+    pub tick: u64,
+    pub total_enqueued: u64,
+    pub total_dequeued: u64,
+    pub total_cancelled: u64,
+    pub total_rejected_full: u64,
+    pub slot_full_count: u32,
+    pub kv_pressure_count: u32,
+}
+
+pub fn Waitlist64.new() -> Waitlist64 {
+    let soa = WaitlistEntryRow.SoA.new()
+    let i: u32 = 0u32
+    while i < WAITLIST_CAPACITY {
+        let nxt = if i + 1u32 < WAITLIST_CAPACITY { i + 1u32 } else { WAITLIST_IDX_NONE }
+        soa.push(WaitlistEntryRow {
+            request_id: 0u64,
+            enqueued_tick: 0u64,
+            prompt_tokens: 0u32,
+            needed_kv_pages: 0u32,
+            prev_fifo: WAITLIST_IDX_NONE,
+            next_fifo: WAITLIST_IDX_NONE,
+            next_free: nxt,
+            reason_code: 0u8,
+            is_ultra_long: false,
+            occupied: false,
+            reserved: 0u8,
+        })
+        i += 1u32
+    }
+    Waitlist64 {
+        rows: soa,
+        fifo_head: WAITLIST_IDX_NONE,
+        fifo_tail: WAITLIST_IDX_NONE,
+        free_head: 0u32,
+        len: 0u32,
+        tick: 0u64,
+        total_enqueued: 0u64,
+        total_dequeued: 0u64,
+        total_cancelled: 0u64,
+        total_rejected_full: 0u64,
+        slot_full_count: 0u32,
+        kv_pressure_count: 0u32,
+    }
+}
+
+@inline
+priv fn waitlist_dec_reason_counts(mut wl: Waitlist64, rcode: u8) {
+    if (rcode == 0u8 || rcode == 2u8) && wl.slot_full_count > 0u32 {
+        wl.slot_full_count -= 1u32
+    }
+    if (rcode == 1u8 || rcode == 2u8) && wl.kv_pressure_count > 0u32 {
+        wl.kv_pressure_count -= 1u32
+    }
+}
+
+@inline
+priv fn waitlist_unlink_and_free(mut wl: Waitlist64, idx: u32) -> WaitlistPoppedEntry {
+    let u = idx.to_u64()
+    let prev = wl.rows.prev_fifo[u]
+    let next = wl.rows.next_fifo[u]
+    if prev != WAITLIST_IDX_NONE {
+        wl.rows.next_fifo[prev.to_u64()] = next
+    } else if wl.fifo_head == idx {
+        wl.fifo_head = next
+    }
+    if next != WAITLIST_IDX_NONE {
+        wl.rows.prev_fifo[next.to_u64()] = prev
+    } else if wl.fifo_tail == idx {
+        wl.fifo_tail = prev
+    }
+
+    let rcode = wl.rows.reason_code[u]
+    let popped = WaitlistPoppedEntry {
+        request_id: wl.rows.request_id[u],
+        enqueued_tick: wl.rows.enqueued_tick[u],
+        prompt_tokens: wl.rows.prompt_tokens[u],
+        needed_kv_pages: wl.rows.needed_kv_pages[u],
+        reason: u8_to_wait_reason(rcode),
+        is_ultra_long: wl.rows.is_ultra_long[u],
+    }
+
+    waitlist_dec_reason_counts(mut wl, rcode)
+    wl.rows.occupied[u] = false
+    wl.rows.request_id[u] = 0u64
+    wl.rows.prev_fifo[u] = WAITLIST_IDX_NONE
+    wl.rows.next_fifo[u] = WAITLIST_IDX_NONE
+    wl.rows.next_free[u] = wl.free_head
+    wl.free_head = idx
+    if wl.len > 0u32 {
+        wl.len -= 1u32
+    }
+    popped
+}
+
+/// Enqueue a waiting request into the bounded 64-entry FIFO waitlist (`0` heap allocations).
+@inline
+pub fn Waitlist64.enqueue(
+    mut wl: Waitlist64,
+    request_id: u64,
+    prompt_tokens: u32,
+    needed_kv_pages: u32,
+    reason: WaitReason,
+) -> WaitlistEnqueueStatus {
+    let i: u64 = 0u64
+    while i < WAITLIST_CAPACITY.to_u64() {
+        if wl.rows.occupied[i] && wl.rows.request_id[i] == request_id {
+            return .DuplicateRequest
+        }
+        i += 1u64
+    }
+    if wl.free_head == WAITLIST_IDX_NONE {
+        wl.total_rejected_full += 1u64
+        return .WaitlistFull
+    }
+
+    let idx = wl.free_head
+    let u = idx.to_u64()
+    wl.free_head = wl.rows.next_free[u]
+    wl.tick += 1u64
+    let rcode = wait_reason_to_u8(reason)
+
+    wl.rows.request_id[u] = request_id
+    wl.rows.enqueued_tick[u] = wl.tick
+    wl.rows.prompt_tokens[u] = prompt_tokens
+    wl.rows.needed_kv_pages[u] = needed_kv_pages
+    wl.rows.prev_fifo[u] = wl.fifo_tail
+    wl.rows.next_fifo[u] = WAITLIST_IDX_NONE
+    wl.rows.next_free[u] = WAITLIST_IDX_NONE
+    wl.rows.reason_code[u] = rcode
+    wl.rows.is_ultra_long[u] = is_ultra_long_prompt(prompt_tokens)
+    wl.rows.occupied[u] = true
+
+    if wl.fifo_tail != WAITLIST_IDX_NONE {
+        wl.rows.next_fifo[wl.fifo_tail.to_u64()] = idx
+    } else {
+        wl.fifo_head = idx
+    }
+    wl.fifo_tail = idx
+
+    let pos = wl.len
+    wl.len += 1u32
+    wl.total_enqueued += 1u64
+    if rcode == 0u8 || rcode == 2u8 {
+        wl.slot_full_count += 1u32
+    }
+    if rcode == 1u8 || rcode == 2u8 {
+        wl.kv_pressure_count += 1u32
+    }
+    .Enqueued { position: pos }
+}
+
+/// Instantly remove a cancelled or disconnected request anywhere in the waitlist, preserving
+/// exact FIFO order of all remaining entries (`0` heap allocations).
+@inline
+pub fn Waitlist64.cancel(mut wl: Waitlist64, request_id: u64) -> bool {
+    let i: u32 = 0u32
+    while i < WAITLIST_CAPACITY {
+        let u = i.to_u64()
+        if wl.rows.occupied[u] && wl.rows.request_id[u] == request_id {
+            let _ = waitlist_unlink_and_free(mut wl, i)
+            wl.total_cancelled += 1u64
+            return true
+        }
+        i += 1u32
+    }
+    false
+}
+
+/// Check whether `request_id` is currently waiting (`0` heap allocations).
+@inline
+pub fn Waitlist64.contains(wl: Waitlist64, request_id: u64) -> bool {
+    let i: u64 = 0u64
+    while i < WAITLIST_CAPACITY.to_u64() {
+        if wl.rows.occupied[i] && wl.rows.request_id[i] == request_id {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Peek the oldest entry at the front of the FIFO without removing it (`0` allocs).
+@inline
+pub fn Waitlist64.peek_front(wl: Waitlist64) -> Option<WaitlistPoppedEntry> {
+    if wl.fifo_head == WAITLIST_IDX_NONE {
+        return .None
+    }
+    let u = wl.fifo_head.to_u64()
+    .Some(WaitlistPoppedEntry {
+        request_id: wl.rows.request_id[u],
+        enqueued_tick: wl.rows.enqueued_tick[u],
+        prompt_tokens: wl.rows.prompt_tokens[u],
+        needed_kv_pages: wl.rows.needed_kv_pages[u],
+        reason: u8_to_wait_reason(wl.rows.reason_code[u]),
+        is_ultra_long: wl.rows.is_ultra_long[u],
+    })
+}
+
+/// Strict FIFO pop: admits the oldest front entry iff slots, KV pages, and ultra-long lane allow.
+@inline
+pub fn Waitlist64.pop_front_if_admissible(
+    mut wl: Waitlist64,
+    free_slots: u32,
+    free_kv_pages: u32,
+    ultra_slot_available: bool,
+) -> Option<WaitlistPoppedEntry> {
+    if free_slots == 0u32 || wl.fifo_head == WAITLIST_IDX_NONE {
+        return .None
+    }
+    let head = wl.fifo_head
+    let hu = head.to_u64()
+    if wl.rows.needed_kv_pages[hu] > free_kv_pages {
+        return .None
+    }
+    if wl.rows.is_ultra_long[hu] && !ultra_slot_available {
+        return .None
+    }
+    let entry = waitlist_unlink_and_free(mut wl, head)
+    wl.total_dequeued += 1u64
+    .Some(entry)
+}
+
+/// FIFO-priority pop skipping entries still blocked by KV pressure or the ultra-long cap,
+/// returning the oldest entry that fits `(free_slots, free_kv_pages, ultra_slot_available)` (`0` allocs).
+@inline
+pub fn Waitlist64.pop_next_admissible(
+    mut wl: Waitlist64,
+    free_slots: u32,
+    free_kv_pages: u32,
+    ultra_slot_available: bool,
+) -> Option<WaitlistPoppedEntry> {
+    if free_slots == 0u32 {
+        return .None
+    }
+    let cur = wl.fifo_head
+    while cur != WAITLIST_IDX_NONE {
+        let cu = cur.to_u64()
+        let kv_ok = wl.rows.needed_kv_pages[cu] <= free_kv_pages
+        let ultra_ok = !wl.rows.is_ultra_long[cu] || ultra_slot_available
+        if kv_ok && ultra_ok {
+            let entry = waitlist_unlink_and_free(mut wl, cur)
+            wl.total_dequeued += 1u64
+            return .Some(entry)
+        }
+        cur = wl.rows.next_fifo[cu]
+    }
+    .None
+}

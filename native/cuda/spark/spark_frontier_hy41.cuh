@@ -2416,16 +2416,29 @@ struct Hy41Runtime {
                 if (tp_rank == 0u) {
                     fprintf(stderr, "[Hy41] Wave 10E End-to-End BF16 Activation Megakernel Suite ENABLED (fused RoCE AR+RMSNorm, 384t 1-CTA Super-iHC, BM=256 NVFP4).\n");
                 }
+            } else {
+                fprintf(stderr, "[Hy41] rank=%u Wave 10E BF16Act disabled (dense_kind=%u moe_kind=%u emb_kind=%u).\n",
+                        tp_rank, static_cast<unsigned>(dense_kind), static_cast<unsigned>(detected_moe_kind),
+                        static_cast<unsigned>(e->embed_tokens.kind));
             }
         }
 
-        /* Wave 10E-V2: Gather full-head/full-inter MXFP8 weights for Sequence-Parallel DP-Prefill on TP >= 2! */
-        {
+        /* Wave 10E-V2: Gather full-head/full-inter MXFP8 weights for Sequence-Parallel DP-Prefill on TP >= 2!
+         * ALWAYS agree on DP eligibility across all TP ranks via 64B control sync so asymmetric load times
+         * or any rank-local fallback NEVER desynchronizes BE_LOAD_READY_V1! */
+        if (e->roce != nullptr && (tp_ws == 2u || tp_ws == 4u)) {
             const char* dp_env = std::getenv("BE_HY41_DP_PREFILL");
-            const bool want_dp = (dp_env == nullptr || dp_env[0] != '0') &&
-                                 use_bf16_act && (e->roce != nullptr) && (tp_ws == 2u || tp_ws == 4u);
-            if (want_dp) {
+            const bool want_dp = (dp_env == nullptr || dp_env[0] != '0') && use_bf16_act;
+            uint8_t dp_sync[64]{};
+            memcpy(dp_sync, want_dp ? "BE_HY41_DP_YES_" : "BE_HY41_DP_NO__", 15);
+            int agree = 0;
+            const int32_t rc = be_roce_agree_ctrl_64b(e->roce, dp_sync, &agree);
+            if (rc == BE_OK && agree && want_dp) {
                 build_dp_prefill_weights(e, tot_bytes);
+            } else if (rc != BE_OK) {
+                fprintf(stderr, "[Hy41] rank=%u BE_HY41_DP_SYNC failed rc=%d\n", tp_rank, rc);
+            } else if (!agree && tp_rank == 0u) {
+                fprintf(stderr, "[Hy41] DP-Prefill rank mismatch (want_dp=%d); skipping DP-Prefill cleanly.\n", want_dp ? 1 : 0);
             }
         }
 
@@ -3601,9 +3614,16 @@ struct Hy41Runtime {
         all_avail_mib[tp_rank < 4u ? tp_rank : 0u] = static_cast<uint32_t>(std::max(0.0, avail_gib_pre * 1024.0));
 
         if (e->roce && tp_ws > 1u && tp_ws <= 4u) {
+            /* Host barrier before GPU-native allgather_u64_ring so asymmetric NVMe vs ringfs load times
+             * NEVER trip kRoceMaxSpinIters GPU spin timeout and poison h_ctx->fault! */
+            uint8_t eng_sync[64]{};
+            memcpy(eng_sync, "BE_HY41_ENG_SYNC", 16);
+            int eng_agree = 0;
+            const bool eng_synced = (be_roce_agree_ctrl_64b(e->roce, eng_sync, &eng_agree) == BE_OK && eng_agree);
             uint64_t* d_loc = nullptr;
             uint64_t* d_all = nullptr;
-            if (cudaMalloc(&d_loc, sizeof(uint64_t)) == cudaSuccess &&
+            if (eng_synced &&
+                cudaMalloc(&d_loc, sizeof(uint64_t)) == cudaSuccess &&
                 cudaMalloc(&d_all, 4ULL * sizeof(uint64_t)) == cudaSuccess) {
                 const uint64_t my_word = static_cast<uint64_t>(local_disk_mask) |
                                          (static_cast<uint64_t>(all_avail_mib[tp_rank]) << 16u);
@@ -4464,10 +4484,10 @@ struct Hy41Runtime {
             const uint32_t max_tiles = (n_mk / 96u) + ((E_loc < n_mk) ? E_loc : n_mk) + 1u;
             m3::moe3d_ensure_prefill_scratch(moe_sc, mc, E_loc, top_k, K_in, I_loc,
                                              xg_per_slot, !same_rot, xu_per_slot, need_act_rot, need_gu_f32);
-            __half* d_xg_f16      = reinterpret_cast<__half*>(moe_sc.d_pf_x_bf16_g);
-            __half* d_xu_f16_buf  = reinterpret_cast<__half*>(moe_sc.d_pf_x_bf16_u);
-            __half* d_act_f16     = reinterpret_cast<__half*>(moe_sc.d_pf_act_bf16);
-            __half* d_act_rot_f16 = reinterpret_cast<__half*>(moe_sc.d_pf_act_rot_bf16);
+            __nv_bfloat16* d_xg_bf16      = moe_sc.d_pf_x_bf16_g;
+            __nv_bfloat16* d_xu_bf16_buf  = moe_sc.d_pf_x_bf16_u;
+            __nv_bfloat16* d_act_bf16     = moe_sc.d_pf_act_bf16;
+            __nv_bfloat16* d_act_rot_bf16 = moe_sc.d_pf_act_rot_bf16;
 
             /* 1. Exact FP32 Router */
             m3::k_moe3d_route_batch<<<mc, 256, 0, e->stream>>>(
@@ -4480,24 +4500,24 @@ struct Hy41Runtime {
                 moe_sc.d_pf_slot_tok, moe_sc.d_pf_slot_wt, moe_sc.d_pf_slot_le,
                 moe_sc.d_pf_tiles, moe_sc.d_pf_counters,
                 mc, top_k, E_loc, 0u, E_loc);
-            /* 3. Fused Gather + Row-Max Scaling + H32/H128 -> FP16 */
+            /* 3. Fused Gather + H32/H128 -> Overflow-Free BF16 */
             {
                 const uint32_t nr_g = xg_per_slot ? n_mk : mc;
-                m3::k_moe3d_gather_all_f16<<<(nr_g + 3u) >> 2u, 128, 0, e->stream>>>(
+                m3::k_moe3d_gather_all_bf16<<<(nr_g + 3u) >> 2u, 128, 0, e->stream>>>(
                     x_sub, moe_sc.d_pf_slot_tok, moe_sc.d_pf_slot_le, moe_sc.d_pf_counters,
-                    gate.d_su, gate.d_cs, gate.d_ocol, d_xg_f16, moe_sc.d_pf_x_scale_g,
+                    gate.d_su, gate.d_cs, gate.d_ocol, d_xg_bf16, moe_sc.d_pf_x_scale_g,
                     mc, K_in, gate.O, static_cast<uint32_t>(gate.kind), xg_per_slot ? 1u : 0u);
             }
-            const __half* d_xu_f16 = d_xg_f16;
-            const float*  d_xu_sc  = moe_sc.d_pf_x_scale_g;
+            const __nv_bfloat16* d_xu_bf16 = d_xg_bf16;
+            const float*         d_xu_sc   = moe_sc.d_pf_x_scale_g;
             if (!same_rot) {
                 const uint32_t nr_u = xu_per_slot ? n_mk : mc;
-                m3::k_moe3d_gather_all_f16<<<(nr_u + 3u) >> 2u, 128, 0, e->stream>>>(
+                m3::k_moe3d_gather_all_bf16<<<(nr_u + 3u) >> 2u, 128, 0, e->stream>>>(
                     x_sub, moe_sc.d_pf_slot_tok, moe_sc.d_pf_slot_le, moe_sc.d_pf_counters,
-                    up.d_su, up.d_cs, up.d_ocol, d_xu_f16_buf, moe_sc.d_pf_x_scale_u,
+                    up.d_su, up.d_cs, up.d_ocol, d_xu_bf16_buf, moe_sc.d_pf_x_scale_u,
                     mc, K_in, up.O, static_cast<uint32_t>(up.kind), xu_per_slot ? 1u : 0u);
-                d_xu_f16 = d_xu_f16_buf;
-                d_xu_sc  = moe_sc.d_pf_x_scale_u;
+                d_xu_bf16 = d_xu_bf16_buf;
+                d_xu_sc   = moe_sc.d_pf_x_scale_u;
                 e->cur_launches++;
             }
             /* 4. Grouped Tensor-Core Fused Gate + Up + Clamped SwiGLU */
@@ -4506,72 +4526,72 @@ struct Hy41Runtime {
             if (gate.kind == up.kind) {
                 if (gate.kind == m3::MOE3D_JANGH2) {
                     m3::k_moe3d_grp_gu_jangh2_tc<<<gu_grid, 256, 0, e->stream>>>(
-                        gate, up, d_xg_f16, moe_sc.d_pf_x_scale_g, moe_sc.d_pf_slot_tok, moe_sc.d_pf_tiles, moe_sc.d_pf_counters,
-                        d_act_f16, static_cast<uint32_t>(m3::ACT_PRESILU_CLAMP10), clamp_limit, do_out_h32);
+                        gate, up, d_xg_bf16, moe_sc.d_pf_x_scale_g, moe_sc.d_pf_slot_tok, moe_sc.d_pf_tiles, moe_sc.d_pf_counters,
+                        d_act_bf16, static_cast<uint32_t>(m3::ACT_PRESILU_CLAMP10), clamp_limit, do_out_h32);
                 } else if (gate.kind == m3::MOE3D_JANGT) {
                     if (same_rot) {
                         m3::k_moe3d_grp_gu_jangt_tc<true><<<gu_grid, 256, 0, e->stream>>>(
-                            gate, up, d_xg_f16, moe_sc.d_pf_x_scale_g, d_xu_f16, d_xu_sc, x_sub,
+                            gate, up, d_xg_bf16, moe_sc.d_pf_x_scale_g, d_xu_bf16, d_xu_sc, x_sub,
                             moe_sc.d_pf_slot_tok, moe_sc.d_pf_tiles, moe_sc.d_pf_counters,
-                            d_act_f16, static_cast<uint32_t>(m3::ACT_PRESILU_CLAMP10), clamp_limit, do_out_h32,
+                            d_act_bf16, static_cast<uint32_t>(m3::ACT_PRESILU_CLAMP10), clamp_limit, do_out_h32,
                             xg_per_slot ? 1u : 0u, xu_per_slot ? 1u : 0u);
                     } else {
                         m3::k_moe3d_grp_gu_jangt_tc<false><<<gu_grid, 256, 0, e->stream>>>(
-                            gate, up, d_xg_f16, moe_sc.d_pf_x_scale_g, d_xu_f16, d_xu_sc, x_sub,
+                            gate, up, d_xg_bf16, moe_sc.d_pf_x_scale_g, d_xu_bf16, d_xu_sc, x_sub,
                             moe_sc.d_pf_slot_tok, moe_sc.d_pf_tiles, moe_sc.d_pf_counters,
-                            d_act_f16, static_cast<uint32_t>(m3::ACT_PRESILU_CLAMP10), clamp_limit, do_out_h32,
+                            d_act_bf16, static_cast<uint32_t>(m3::ACT_PRESILU_CLAMP10), clamp_limit, do_out_h32,
                             xg_per_slot ? 1u : 0u, xu_per_slot ? 1u : 0u);
                     }
                 } else if (gate.bits == 4u && up.bits == 4u) {
                     m3::k_moe3d_grp_gu_affine_tc<4><<<gu_grid, 256, 0, e->stream>>>(
-                        gate, up, d_xg_f16, moe_sc.d_pf_x_scale_g, moe_sc.d_pf_slot_tok, moe_sc.d_pf_tiles, moe_sc.d_pf_counters,
-                        d_act_f16, static_cast<uint32_t>(m3::ACT_PRESILU_CLAMP10), clamp_limit, do_out_h32);
+                        gate, up, d_xg_bf16, moe_sc.d_pf_x_scale_g, moe_sc.d_pf_slot_tok, moe_sc.d_pf_tiles, moe_sc.d_pf_counters,
+                        d_act_bf16, static_cast<uint32_t>(m3::ACT_PRESILU_CLAMP10), clamp_limit, do_out_h32);
                 } else {
                     m3::k_moe3d_grp_gu_affine_tc<0><<<gu_grid, 256, 0, e->stream>>>(
-                        gate, up, d_xg_f16, moe_sc.d_pf_x_scale_g, moe_sc.d_pf_slot_tok, moe_sc.d_pf_tiles, moe_sc.d_pf_counters,
-                        d_act_f16, static_cast<uint32_t>(m3::ACT_PRESILU_CLAMP10), clamp_limit, do_out_h32);
+                        gate, up, d_xg_bf16, moe_sc.d_pf_x_scale_g, moe_sc.d_pf_slot_tok, moe_sc.d_pf_tiles, moe_sc.d_pf_counters,
+                        d_act_bf16, static_cast<uint32_t>(m3::ACT_PRESILU_CLAMP10), clamp_limit, do_out_h32);
                 }
             } else {
-                auto run_s = [&](const Moe3DProj& pr, const __half* xh, const float* xsc, uint32_t ps, float* out_f) {
+                auto run_s = [&](const Moe3DProj& pr, const __nv_bfloat16* xh, const float* xsc, uint32_t ps, float* out_f) {
                     if (pr.kind == m3::MOE3D_JANGH2)      m3::k_moe3d_grp_single_jangh2_tc<false><<<gu_grid, 256, 0, e->stream>>>(pr, xh, xsc, moe_sc.d_pf_slot_tok, moe_sc.d_pf_slot_wt, moe_sc.d_pf_tiles, moe_sc.d_pf_counters, out_f, ps);
                     else if (pr.kind == m3::MOE3D_JANGT)  m3::k_moe3d_grp_single_jangt_tc<false><<<gu_grid, 256, 0, e->stream>>>(pr, xh, xsc, x_sub, moe_sc.d_pf_slot_tok, moe_sc.d_pf_slot_wt, moe_sc.d_pf_tiles, moe_sc.d_pf_counters, out_f, ps);
                     else if (pr.bits == 4u)               m3::k_moe3d_grp_single_affine_tc<false, 4><<<gu_grid, 256, 0, e->stream>>>(pr, xh, xsc, moe_sc.d_pf_slot_tok, moe_sc.d_pf_slot_wt, moe_sc.d_pf_tiles, moe_sc.d_pf_counters, out_f, ps);
                     else                                  m3::k_moe3d_grp_single_affine_tc<false, 0><<<gu_grid, 256, 0, e->stream>>>(pr, xh, xsc, moe_sc.d_pf_slot_tok, moe_sc.d_pf_slot_wt, moe_sc.d_pf_tiles, moe_sc.d_pf_counters, out_f, ps);
                 };
-                run_s(gate, d_xg_f16, moe_sc.d_pf_x_scale_g, xg_per_slot ? 1u : 0u, moe_sc.d_pf_gate_f32);
-                run_s(up,   d_xu_f16, d_xu_sc,               xu_per_slot ? 1u : 0u, moe_sc.d_pf_up_f32);
-                m3::k_moe3d_combine_act_to_f16<<<dim3((n_mk + 3u) >> 2u, (I_loc + 31u) >> 5u), 128, 0, e->stream>>>(
-                    moe_sc.d_pf_gate_f32, moe_sc.d_pf_up_f32, moe_sc.d_pf_counters, d_act_f16,
+                run_s(gate, d_xg_bf16, moe_sc.d_pf_x_scale_g, xg_per_slot ? 1u : 0u, moe_sc.d_pf_gate_f32);
+                run_s(up,   d_xu_bf16, d_xu_sc,               xu_per_slot ? 1u : 0u, moe_sc.d_pf_up_f32);
+                m3::k_moe3d_combine_act_to_bf16<<<dim3((n_mk + 3u) >> 2u, (I_loc + 31u) >> 5u), 128, 0, e->stream>>>(
+                    moe_sc.d_pf_gate_f32, moe_sc.d_pf_up_f32, moe_sc.d_pf_counters, d_act_bf16,
                     I_loc, static_cast<uint32_t>(m3::ACT_PRESILU_CLAMP10), clamp_limit, do_out_h32);
                 e->cur_launches += 2u;
             }
-            const __half* d_down_in_f16 = d_act_f16;
-            const float*  d_down_in_sc  = nullptr;
+            const __nv_bfloat16* d_down_in_bf16 = d_act_bf16;
+            const float*         d_down_in_sc   = nullptr;
             if (down.kind == m3::MOE3D_JANGT) {
-                m3::k_moe3d_rot128_f16_slots<<<(n_mk + 3u) >> 2u, 128, 0, e->stream>>>(
-                    d_act_f16, moe_sc.d_pf_slot_le, moe_sc.d_pf_counters,
-                    down.d_su, down.d_cs, down.d_ocol, d_act_rot_f16, moe_sc.d_pf_act_scale, I_loc, down.O);
-                d_down_in_f16 = d_act_rot_f16;
-                d_down_in_sc  = moe_sc.d_pf_act_scale;
+                m3::k_moe3d_rot128_bf16_slots<<<(n_mk + 3u) >> 2u, 128, 0, e->stream>>>(
+                    d_act_bf16, moe_sc.d_pf_slot_le, moe_sc.d_pf_counters,
+                    down.d_su, down.d_cs, down.d_ocol, d_act_rot_bf16, moe_sc.d_pf_act_scale, I_loc, down.O);
+                d_down_in_bf16 = d_act_rot_bf16;
+                d_down_in_sc   = moe_sc.d_pf_act_scale;
                 e->cur_launches++;
             }
             /* 5. Zero-Atomic Grouped TC Down (IS_DOWN_SCATTER=false uses BN=64!) -> d_moe3d_det_slots[slot, H_out] */
             const dim3 dn_grid64((H_out + 63u) >> 6u, max_tiles);
             if (down.kind == m3::MOE3D_JANGH2) {
                 m3::k_moe3d_grp_single_jangh2_tc<false><<<dn_grid64, 256, 0, e->stream>>>(
-                    down, d_down_in_f16, d_down_in_sc, moe_sc.d_pf_slot_tok, moe_sc.d_pf_slot_wt,
+                    down, d_down_in_bf16, d_down_in_sc, moe_sc.d_pf_slot_tok, moe_sc.d_pf_slot_wt,
                     moe_sc.d_pf_tiles, moe_sc.d_pf_counters, d_moe3d_det_slots, 1u);
             } else if (down.kind == m3::MOE3D_JANGT) {
                 m3::k_moe3d_grp_single_jangt_tc<false><<<dn_grid64, 256, 0, e->stream>>>(
-                    down, d_down_in_f16, d_down_in_sc, d_act_f16, moe_sc.d_pf_slot_tok, moe_sc.d_pf_slot_wt,
+                    down, d_down_in_bf16, d_down_in_sc, d_act_bf16, moe_sc.d_pf_slot_tok, moe_sc.d_pf_slot_wt,
                     moe_sc.d_pf_tiles, moe_sc.d_pf_counters, d_moe3d_det_slots, 1u);
             } else if (down.bits == 4u) {
                 m3::k_moe3d_grp_single_affine_tc<false, 4><<<dn_grid64, 256, 0, e->stream>>>(
-                    down, d_down_in_f16, d_down_in_sc, moe_sc.d_pf_slot_tok, moe_sc.d_pf_slot_wt,
+                    down, d_down_in_bf16, d_down_in_sc, moe_sc.d_pf_slot_tok, moe_sc.d_pf_slot_wt,
                     moe_sc.d_pf_tiles, moe_sc.d_pf_counters, d_moe3d_det_slots, 1u);
             } else {
                 m3::k_moe3d_grp_single_affine_tc<false, 0><<<dn_grid64, 256, 0, e->stream>>>(
-                    down, d_down_in_f16, d_down_in_sc, moe_sc.d_pf_slot_tok, moe_sc.d_pf_slot_wt,
+                    down, d_down_in_bf16, d_down_in_sc, moe_sc.d_pf_slot_tok, moe_sc.d_pf_slot_wt,
                     moe_sc.d_pf_tiles, moe_sc.d_pf_counters, d_moe3d_det_slots, 1u);
             }
             /* 6. Canonical Ascending-Expert Deterministic Reduction (ZERO FP32 atomicAdd!) */

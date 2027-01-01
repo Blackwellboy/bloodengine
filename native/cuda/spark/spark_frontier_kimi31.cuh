@@ -157,10 +157,179 @@ void k_k31rt_embed_mxfp8(
     BE_PDL_TAIL();
 }
 
-static __global__ __launch_bounds__(1, 1)
-void k_k31rt_record_slot_tok(const int32_t* __restrict__ src, int32_t* __restrict__ dst, uint32_t slot) {
+/* Grouped Ragged-JANGT Prefill: Gather lat_x[tok_idx[r]] * inv_su[le] -> FWHT-128 -> BF16 [M_pad, K].
+ * Grid: M_pad blocks, Block: 256 (8 warps x 32 lanes). Zero-pads rows [R..M_pad). 0 spills, PDL-clean! */
+static __global__ __launch_bounds__(256, 4)
+void k_k31rt_gather_invsu_fwht128_bf16_pad(
+    const float*   __restrict__ x_in,     /* [M, K] FP32 */
+    const int32_t* __restrict__ tok_idx,  /* [R] token row indices */
+    const __half*  __restrict__ inv_su_e, /* [K] F16 pre-folded (jt_inv_dpre * jt_su) for expert le */
+    __nv_bfloat16* __restrict__ out_bf16, /* [M_pad, K] BF16 */
+    uint32_t R, uint32_t M_pad, uint32_t K)
+{
     BE_PDL_ENTRY();
-    dst[slot] = src[0];
+    const uint32_t r = blockIdx.x;
+    if (r < M_pad && (K & 127u) == 0u) {
+        const uint32_t warp   = threadIdx.x >> 5u;
+        const uint32_t lane   = threadIdx.x & 31u;
+        const uint32_t n_b128 = K >> 7u;
+        __nv_bfloat16* dst    = out_bf16 + static_cast<size_t>(r) * K;
+        if (r < R) {
+            const uint32_t tok = static_cast<uint32_t>(tok_idx[r]);
+            const float* xr    = x_in + static_cast<size_t>(tok) * K;
+            for (uint32_t b = warp; b < n_b128; b += 8u) {
+                const uint32_t base = (b << 7u) + (lane << 2u);
+                const float4 xv = *reinterpret_cast<const float4*>(xr + base);
+                float a0 = xv.x, a1 = xv.y, a2 = xv.z, a3 = xv.w;
+                if (inv_su_e != nullptr) {
+                    const uint2 s2 = *reinterpret_cast<const uint2*>(inv_su_e + base);
+                    const uint16_t u0 = static_cast<uint16_t>(s2.x & 0xFFFFu);
+                    const uint16_t u1 = static_cast<uint16_t>(s2.x >> 16u);
+                    const uint16_t u2 = static_cast<uint16_t>(s2.y & 0xFFFFu);
+                    const uint16_t u3 = static_cast<uint16_t>(s2.y >> 16u);
+                    a0 *= __half2float(__ushort_as_half(u0));
+                    a1 *= __half2float(__ushort_as_half(u1));
+                    a2 *= __half2float(__ushort_as_half(u2));
+                    a3 *= __half2float(__ushort_as_half(u3));
+                }
+                k31_warp_fwht128(a0, a1, a2, a3, lane);
+                const __nv_bfloat162 p0 = __floats2bfloat162_rn(a0, a1);
+                const __nv_bfloat162 p1 = __floats2bfloat162_rn(a2, a3);
+                *reinterpret_cast<uint2*>(dst + base) = make_uint2(
+                    *reinterpret_cast<const uint32_t*>(&p0),
+                    *reinterpret_cast<const uint32_t*>(&p1));
+            }
+        } else {
+            for (uint32_t b = warp; b < n_b128; b += 8u) {
+                const uint32_t base = (b << 7u) + (lane << 2u);
+                *reinterpret_cast<uint2*>(dst + base) = make_uint2(0u, 0u);
+            }
+        }
+    }
+    BE_PDL_TAIL();
+}
+
+/* Grouped Ragged-JANGT Prefill: Fused SiTU-GLU * w2_inv_su[le] -> FWHT-128 -> BF16 [M_pad, I_ff].
+ * Grid: M_pad blocks, Block: 256 (8 warps x 32 lanes). Zero-pads rows [R..M_pad). 0 spills, PDL-clean! */
+static __global__ __launch_bounds__(256, 4)
+void k_k31rt_situ_invsu_fwht128_bf16_pad(
+    const float*   __restrict__ gate,     /* [M_pad, I_ff] FP32 */
+    const float*   __restrict__ up,       /* [M_pad, I_ff] FP32 */
+    const __half*  __restrict__ inv_su_e, /* [I_ff] F16 pre-folded w2 (jt_inv_dpre * jt_su) */
+    __nv_bfloat16* __restrict__ out_bf16, /* [M_pad, I_ff] BF16 */
+    uint32_t R, uint32_t M_pad, uint32_t I_ff,
+    float beta, float lin_beta)
+{
+    BE_PDL_ENTRY();
+    const uint32_t r = blockIdx.x;
+    if (r < M_pad && (I_ff & 127u) == 0u) {
+        const uint32_t warp   = threadIdx.x >> 5u;
+        const uint32_t lane   = threadIdx.x & 31u;
+        const uint32_t n_b128 = I_ff >> 7u;
+        __nv_bfloat16* dst    = out_bf16 + static_cast<size_t>(r) * I_ff;
+        if (r < R) {
+            const float* gr    = gate + static_cast<size_t>(r) * I_ff;
+            const float* ur    = up   + static_cast<size_t>(r) * I_ff;
+            const float inv_b  = 1.0f / beta;
+            const float inv_lb = (lin_beta > 0.0f) ? (1.0f / lin_beta) : 0.0f;
+            for (uint32_t b = warp; b < n_b128; b += 8u) {
+                const uint32_t base = (b << 7u) + (lane << 2u);
+                const float4 gv = *reinterpret_cast<const float4*>(gr + base);
+                const float4 uv = *reinterpret_cast<const float4*>(ur + base);
+                float a0 = k31_situ_f32(gv.x, uv.x, beta, inv_b, lin_beta, inv_lb);
+                float a1 = k31_situ_f32(gv.y, uv.y, beta, inv_b, lin_beta, inv_lb);
+                float a2 = k31_situ_f32(gv.z, uv.z, beta, inv_b, lin_beta, inv_lb);
+                float a3 = k31_situ_f32(gv.w, uv.w, beta, inv_b, lin_beta, inv_lb);
+                if (inv_su_e != nullptr) {
+                    const uint2 s2 = *reinterpret_cast<const uint2*>(inv_su_e + base);
+                    const uint16_t u0 = static_cast<uint16_t>(s2.x & 0xFFFFu);
+                    const uint16_t u1 = static_cast<uint16_t>(s2.x >> 16u);
+                    const uint16_t u2 = static_cast<uint16_t>(s2.y & 0xFFFFu);
+                    const uint16_t u3 = static_cast<uint16_t>(s2.y >> 16u);
+                    a0 *= __half2float(__ushort_as_half(u0));
+                    a1 *= __half2float(__ushort_as_half(u1));
+                    a2 *= __half2float(__ushort_as_half(u2));
+                    a3 *= __half2float(__ushort_as_half(u3));
+                }
+                k31_warp_fwht128(a0, a1, a2, a3, lane);
+                const __nv_bfloat162 p0 = __floats2bfloat162_rn(a0, a1);
+                const __nv_bfloat162 p1 = __floats2bfloat162_rn(a2, a3);
+                *reinterpret_cast<uint2*>(dst + base) = make_uint2(
+                    *reinterpret_cast<const uint32_t*>(&p0),
+                    *reinterpret_cast<const uint32_t*>(&p1));
+            }
+        } else {
+            for (uint32_t b = warp; b < n_b128; b += 8u) {
+                const uint32_t base = (b << 7u) + (lane << 2u);
+                *reinterpret_cast<uint2*>(dst + base) = make_uint2(0u, 0u);
+            }
+        }
+    }
+    BE_PDL_TAIL();
+}
+
+/* PDL-Clean Gather Rows for Small-Expert (cnt <= 2) Batched GEMV Fallback. */
+static __global__ __launch_bounds__(256, 4)
+void k_k31rt_gather_rows_f32(
+    const float*   __restrict__ src,
+    const int32_t* __restrict__ idx,
+    float*         __restrict__ dst,
+    uint32_t R, uint32_t K)
+{
+    BE_PDL_ENTRY();
+    const uint32_t r = blockIdx.y;
+    const uint32_t c = blockIdx.x * 256u + threadIdx.x;
+    if (r < R && c < K) {
+        dst[static_cast<size_t>(r) * K + c] = src[static_cast<size_t>(idx[r]) * K + c];
+    }
+    BE_PDL_TAIL();
+}
+
+/* PDL-Clean Weighted Scatter-Add for Single-Expert TC GEMM Output (distinct idx per expert!). */
+static __global__ __launch_bounds__(256, 4)
+void k_k31rt_scatter_add_weighted_f32(
+    const float*   __restrict__ src,
+    const int32_t* __restrict__ idx,
+    const float*   __restrict__ wts,
+    float*         __restrict__ dst,
+    uint32_t R, uint32_t K)
+{
+    BE_PDL_ENTRY();
+    const uint32_t r = blockIdx.y;
+    const uint32_t c = blockIdx.x * 256u + threadIdx.x;
+    if (r < R && c < K) {
+        const size_t di = static_cast<size_t>(idx[r]) * K + c;
+        dst[di] = fmaf(wts[r], src[static_cast<size_t>(r) * K + c], dst[di]);
+    }
+    BE_PDL_TAIL();
+}
+
+/* Deterministic Atomic-Free CSR Scatter-Add for Batched Small Experts (cnt <= 2).
+ * Grid: dim3((K + 255) / 256, U), Block: 256. Each CTA owns a distinct token row comb_toks[u]. */
+static __global__ __launch_bounds__(256, 4)
+void k_k31rt_small_combine_indexed(
+    const float*   __restrict__ down_slots, /* [S_chunk, K] FP32 */
+    const int32_t* __restrict__ comb_slots, /* [S_chunk] slot idx per CSR entry */
+    const float*   __restrict__ comb_wts,   /* [S_chunk] routing weight per CSR entry */
+    const int32_t* __restrict__ comb_toks,  /* [U] unique token row index */
+    const int32_t* __restrict__ comb_offs,  /* [U + 1] CSR offsets */
+    float*         __restrict__ y_out,      /* [M, K] FP32 accumulated in-place */
+    uint32_t U, uint32_t K)
+{
+    BE_PDL_ENTRY();
+    const uint32_t u = blockIdx.y;
+    const uint32_t c = blockIdx.x * 256u + threadIdx.x;
+    if (u < U && c < K) {
+        const int32_t beg  = comb_offs[u];
+        const int32_t end  = comb_offs[u + 1u];
+        const uint32_t tok = static_cast<uint32_t>(comb_toks[u]);
+        float acc = y_out[static_cast<size_t>(tok) * K + c];
+        for (int32_t p = beg; p < end; ++p) {
+            const uint32_t s = static_cast<uint32_t>(comb_slots[p]);
+            acc = fmaf(down_slots[static_cast<size_t>(s) * K + c], comb_wts[p], acc);
+        }
+        y_out[static_cast<size_t>(tok) * K + c] = acc;
+    }
     BE_PDL_TAIL();
 }
 
@@ -1063,39 +1232,54 @@ static inline bool k31_load_lm_head_b16(
     return load_matrix(ts, lm_name, V, H, 0u, 0u, 1u, 0u, out, tot_bytes, false);
 }
 
-/* Unified embedding gather supporting all BloodEngine embedding codecs */
-static inline void k31_embed_lookup(be_engine* e, const int32_t* d_ids, float* d_out, uint32_t M, uint32_t H) {
+/* Unified embedding gather supporting all BloodEngine embedding codecs (+ TP row-sharded dense) */
+static inline bool k31_embed_lookup(
+    be_engine* e, const int32_t* d_ids, float* d_out, uint32_t M, uint32_t H,
+    bool embed_sharded = false, uint32_t emb_start = 0u, uint32_t emb_count = 0u)
+{
     const dim3 g((H + 255u) / 256u, M);
-    if (e->embed_tokens.kind == MAT_JANG_AFFINE) {
+    if (embed_sharded &&
+        (e->embed_tokens.kind == MAT_F32 || e->embed_tokens.kind == MAT_BF16 || e->embed_tokens.kind == MAT_F16)) {
+        const uint32_t dt = (e->embed_tokens.kind == MAT_F32) ? 0u
+                          : ((e->embed_tokens.kind == MAT_BF16) ? 1u : 2u);
+        bloodengine::spark::glm54::k_glm54_embed_dense_sharded<<<g, 256, 0, e->stream>>>(
+            e->embed_tokens.d_w, d_ids, d_out, M, H, emb_start, emb_count, dt, e->embed_scale);
+        e->cur_launches++;
+        if (!frontier_allreduce_f32(e, d_out, static_cast<size_t>(M) * H, "k31_embed_ar")) return false;
+    } else if (e->embed_tokens.kind == MAT_JANG_AFFINE) {
         k_eng_embed_affine<<<g, 256, 0, e->stream>>>(
             reinterpret_cast<const uint32_t*>(e->embed_tokens.d_w),
             reinterpret_cast<const __nv_bfloat16*>(e->embed_tokens.d_s),
             reinterpret_cast<const __nv_bfloat16*>(e->embed_tokens.d_b),
             d_ids, d_out, M, H,
             e->embed_tokens.bits, e->embed_tokens.gs, e->embed_tokens.wpr, e->embed_scale);
+        e->cur_launches++;
     } else if (e->embed_tokens.kind == MAT_FP4_MICRO) {
         k_eng_embed_fp4_micro<<<g, 256, 0, e->stream>>>(
             reinterpret_cast<const uint32_t*>(e->embed_tokens.d_w),
             reinterpret_cast<const uint8_t*>(e->embed_tokens.d_s),
             d_ids, d_out, M, H, e->embed_tokens.bits, e->embed_tokens.global_mult, e->embed_scale);
+        e->cur_launches++;
     } else if (e->embed_tokens.kind == MAT_MXFP8) {
         k_k31rt_embed_mxfp8<<<g, 256, 0, e->stream>>>(
             reinterpret_cast<const uint8_t*>(e->embed_tokens.d_w),
             reinterpret_cast<const uint8_t*>(e->embed_tokens.d_s),
             d_ids, d_out, M, H, e->embed_scale);
+        e->cur_launches++;
     } else {
         const uint32_t dt = (e->embed_tokens.kind == MAT_F32) ? 0u
                           : ((e->embed_tokens.kind == MAT_BF16) ? 1u : 2u);
         k_eng_embed_dense<<<g, 256, 0, e->stream>>>(
             e->embed_tokens.d_w, d_ids, d_out, M, H, dt, e->embed_scale);
+        e->cur_launches++;
     }
-    e->cur_launches++;
     if (e->embed_tokens.d_signs != nullptr && e->embed_tokens.had_block >= 64u &&
         (H % e->embed_tokens.had_block) == 0u) {
         k_eng_prism_fwht_rows<<<dim3(H / e->embed_tokens.had_block, M), 256, 0, e->stream>>>(
             d_out, e->embed_tokens.d_signs, d_out, M, H, e->embed_tokens.had_block, 1u);
         e->cur_launches++;
     }
+    return true;
 }
 
 /* Pre-fold Block-AttnRes score vector cw = res_norm * res_proj (F32 [H]) on GPU */
@@ -1306,54 +1490,65 @@ struct K31RaggedJangtMoe {
         std::vector<uint16_t> hw13_isu(static_cast<size_t>(eloc) * k_lat, 0u);
         std::vector<uint16_t> hw2_isu(static_cast<size_t>(eloc) * i_ff, 0u);
 
-        auto read_f16_vec = [&](const std::string& tname, uint32_t len, uint16_t* dst, const std::vector<float>* mul_su) -> bool {
-            const TensorEntry* te = ts.get(tname);
-            if (!te) return false;
-            const size_t esz = (te->dtype == "F32") ? 4u : 2u;
-            std::vector<uint8_t> raw(static_cast<size_t>(len) * esz);
-            ts.read_named(tname, 0ULL, raw.data(), raw.size());
-            if (!mul_su && te->dtype == "F16") {
-                memcpy(dst, raw.data(), static_cast<size_t>(len) * 2ULL);
-            } else {
-                for (uint32_t i = 0u; i < len; ++i) {
-                    float v = host_elem_to_f32(raw.data(), te->dtype, i);
-                    if (mul_su) v *= (*mul_su)[i];
-                    dst[i] = host_f32_to_fp16_bits(v);
-                }
-            }
-            return true;
+        struct ExpEntries {
+            const TensorEntry *w1, *w3, *w2, *s1, *s3, *s2, *i1, *i2;
         };
-
+        std::vector<ExpEntries> ents(eloc);
         for (uint32_t le = 0u; le < eloc; ++le) {
-            const uint32_t eg = ep0 + le;
-            const std::string ep = exp_pfx + "." + std::to_string(eg);
-            const size_t n1 = static_cast<size_t>(i_ff)  * static_cast<size_t>(h_w1_W[le]);
-            const size_t n2 = static_cast<size_t>(k_lat) * static_cast<size_t>(h_w2_W[le]);
-
-            ts.read_named(ep + ".w1.jt_packed", 0ULL, hw1_ar.data() + off1[le], n1 * 4ULL);
-            ts.read_named(ep + ".w3.jt_packed", 0ULL, hw3_ar.data() + off1[le], n1 * 4ULL);
-            ts.read_named(ep + ".w2.jt_packed", 0ULL, hw2_ar.data() + off2[le], n2 * 4ULL);
-
-            if (!read_f16_vec(ep + ".w1.jt_scale", i_ff,  hw1_sc.data() + static_cast<size_t>(le) * i_ff,  nullptr) ||
-                !read_f16_vec(ep + ".w3.jt_scale", i_ff,  hw3_sc.data() + static_cast<size_t>(le) * i_ff,  nullptr) ||
-                !read_f16_vec(ep + ".w2.jt_scale", k_lat, hw2_sc.data() + static_cast<size_t>(le) * k_lat, nullptr)) {
+            const std::string ep = exp_pfx + "." + std::to_string(ep0 + le);
+            ents[le] = {
+                ts.get(ep + ".w1.jt_packed"), ts.get(ep + ".w3.jt_packed"), ts.get(ep + ".w2.jt_packed"),
+                ts.get(ep + ".w1.jt_scale"),  ts.get(ep + ".w3.jt_scale"),  ts.get(ep + ".w2.jt_scale"),
+                ts.get(ep + ".w1.jt_inv_dpre"), ts.get(ep + ".w2.jt_inv_dpre")
+            };
+            if (!ents[le].w1 || !ents[le].w3 || !ents[le].w2 || !ents[le].s1 || !ents[le].s3 || !ents[le].s2) {
                 return false;
             }
-            if (ts.has(ep + ".w1.jt_inv_dpre")) {
-                if (!read_f16_vec(ep + ".w1.jt_inv_dpre", k_lat, hw13_isu.data() + static_cast<size_t>(le) * k_lat, &su_gu)) {
-                    return false;
+        }
+
+        const bool ok_io = frontier_parallel_experts(eloc, ts.use_dio, [&](uint32_t le, DioSliceCache& dio, bool use_dio) -> bool {
+            const auto& en = ents[le];
+            const size_t n1 = static_cast<size_t>(i_ff)  * static_cast<size_t>(h_w1_W[le]);
+            const size_t n2 = static_cast<size_t>(k_lat) * static_cast<size_t>(h_w2_W[le]);
+            if (!frontier_dio_read_entry(dio, use_dio, en.w1, 0ULL, hw1_ar.data() + off1[le], n1 * 4ULL) ||
+                !frontier_dio_read_entry(dio, use_dio, en.w3, 0ULL, hw3_ar.data() + off1[le], n1 * 4ULL) ||
+                !frontier_dio_read_entry(dio, use_dio, en.w2, 0ULL, hw2_ar.data() + off2[le], n2 * 4ULL)) {
+                return false;
+            }
+            auto read_f16 = [&](const TensorEntry* te, uint32_t len, uint16_t* dst, const std::vector<float>* mul_su) -> bool {
+                if (!te) return false;
+                const size_t esz = (te->dtype == "F32") ? 4u : 2u;
+                std::vector<uint8_t> raw(static_cast<size_t>(len) * esz);
+                if (!frontier_dio_read_entry(dio, use_dio, te, 0ULL, raw.data(), raw.size())) return false;
+                if (!mul_su && te->dtype == "F16") {
+                    memcpy(dst, raw.data(), static_cast<size_t>(len) * 2ULL);
+                } else {
+                    for (uint32_t i = 0u; i < len; ++i) {
+                        float v = host_elem_to_f32(raw.data(), te->dtype, i);
+                        if (mul_su) v *= (*mul_su)[i];
+                        dst[i] = host_f32_to_fp16_bits(v);
+                    }
                 }
+                return true;
+            };
+            if (!read_f16(en.s1, i_ff,  hw1_sc.data() + static_cast<size_t>(le) * i_ff,  nullptr) ||
+                !read_f16(en.s3, i_ff,  hw3_sc.data() + static_cast<size_t>(le) * i_ff,  nullptr) ||
+                !read_f16(en.s2, k_lat, hw2_sc.data() + static_cast<size_t>(le) * k_lat, nullptr)) {
+                return false;
+            }
+            if (en.i1) {
+                if (!read_f16(en.i1, k_lat, hw13_isu.data() + static_cast<size_t>(le) * k_lat, &su_gu)) return false;
             } else {
                 for (uint32_t c = 0u; c < k_lat; ++c) hw13_isu[static_cast<size_t>(le) * k_lat + c] = host_f32_to_fp16_bits(su_gu[c]);
             }
-            if (ts.has(ep + ".w2.jt_inv_dpre")) {
-                if (!read_f16_vec(ep + ".w2.jt_inv_dpre", i_ff, hw2_isu.data() + static_cast<size_t>(le) * i_ff, &su_dn)) {
-                    return false;
-                }
+            if (en.i2) {
+                if (!read_f16(en.i2, i_ff, hw2_isu.data() + static_cast<size_t>(le) * i_ff, &su_dn)) return false;
             } else {
                 for (uint32_t c = 0u; c < i_ff; ++c) hw2_isu[static_cast<size_t>(le) * i_ff + c] = host_f32_to_fp16_bits(su_dn[c]);
             }
-        }
+            return true;
+        });
+        if (!ok_io) return false;
 
         /* Pass 3: Allocate flat GPU arenas + device pointer tables */
         if (cudaMalloc(&d_w1_arena,   hw1_ar.size()   * 4ULL) != cudaSuccess ||
@@ -1734,6 +1929,15 @@ struct Kimi31Runtime {
     int32_t*       d_rj_top_ids    = nullptr; /* [M_slots] */
     float*         d_rj_top_w      = nullptr; /* [M_slots] */
     size_t         rj_cap_slots    = 0u;
+    /* Grouped TC Prefill + Small-Expert CSR Metadata Scratch */
+    int32_t*       d_rj_exp_toks   = nullptr; /* [rj_exp_cap] grouped token row indices */
+    float*         d_rj_exp_wts    = nullptr; /* [rj_exp_cap] grouped routing weights */
+    size_t         rj_exp_cap      = 0u;
+    int32_t*       d_rj_small_toks = nullptr; /* [256] token indices for small-expert GEMV chunk */
+    int32_t*       d_rj_comb_slots = nullptr; /* [256] CSR slot indices */
+    float*         d_rj_comb_wts   = nullptr; /* [256] CSR routing weights */
+    int32_t*       d_rj_comb_toks  = nullptr; /* [256] CSR unique token rows */
+    int32_t*       d_rj_comb_offs  = nullptr; /* [257] CSR offsets */
 
     /* Standard 3D MoE Scratch (when MOE_3D / MOE_BF16 backend is used) */
     bloodengine::spark::moe3d::Moe3DScratch moe_sc{};
@@ -1750,11 +1954,14 @@ struct Kimi31Runtime {
     bool     step_snap_restored = false;
     uint32_t step_snap_pos      = 0u;
     uint32_t step_snap_M        = 0u;
-    int32_t  step_snap_ids[16]{};
+    int32_t  step_snap_ids[17]{};
 
-    /* Dynamic-Pos CUDA Graphs (M=1 AR + M=2..8 Verify, TP=1..4 safe!) */
-    static constexpr uint32_t kK31MaxGraphM = 8u;
-    static constexpr uint32_t kStepSnapMax  = 7u;
+    /* Dynamic-Pos CUDA Graphs (M=1 AR + M=2..16 Verify, TP=1..4 safe!) */
+    uint32_t        embed_row_start = 0u;
+    uint32_t        embed_row_count = 0u;
+    bool            embed_sharded   = false;
+    static constexpr uint32_t kK31MaxGraphM = 16u;
+    static constexpr uint32_t kStepSnapMax  = 8u;
     int32_t*        d_graph_pos = nullptr; /* [1] */
     int32_t*        h_k31_pin   = nullptr; /* [32] pinned staging */
     cudaGraph_t     bb_graphs[kK31MaxGraphM + 1u][2]{};
@@ -1763,6 +1970,60 @@ struct Kimi31Runtime {
     const int32_t*  bb_graph_ids_ptr[kK31MaxGraphM + 1u][2]{};
     uint32_t        bb_graph_hits[kK31MaxGraphM + 1u][2]{};
     bool            bb_graph_ready[kK31MaxGraphM + 1u][2]{};
+
+    /* Rule-0 Adaptive SpecDec Controller (seeds from df2_block_size-1=4; scales up to K=8 via 2-block chaining!) */
+    struct AdaptiveCtrl {
+        static constexpr uint32_t kMaxLadder = 8u;
+        double pos_acc[kMaxLadder]{};
+        double pos_obs[kMaxLadder]{};
+        uint32_t cur_depth = 4u;
+        uint32_t consec_zero = 0u;
+
+        void reset(uint32_t seed_k) {
+            for (uint32_t i = 0u; i < kMaxLadder; ++i) { pos_acc[i] = 0.0; pos_obs[i] = 0.0; }
+            cur_depth   = std::clamp<uint32_t>(seed_k, 1u, kMaxLadder);
+            consec_zero = 0u;
+        }
+        uint32_t choose_depth(uint32_t rem_budget, uint32_t fixed_k) const {
+            if (rem_budget <= 1u) return 0u;
+            const uint32_t lim = std::min<uint32_t>(rem_budget - 1u, kMaxLadder);
+            if (fixed_k > 0u) return std::min(fixed_k, lim);
+            return std::min(cur_depth, lim);
+        }
+        void observe(uint32_t K, uint32_t accepted) {
+            constexpr double kDecay = 0.90;
+            for (uint32_t j = 0u; j < K && j < kMaxLadder; ++j) {
+                if (j < accepted) {
+                    pos_acc[j] = pos_acc[j] * kDecay + 1.0;
+                    pos_obs[j] = pos_obs[j] * kDecay + 1.0;
+                } else if (j == accepted) {
+                    pos_acc[j] = pos_acc[j] * kDecay;
+                    pos_obs[j] = pos_obs[j] * kDecay + 1.0;
+                    break;
+                }
+            }
+            if (accepted == K) {
+                consec_zero = 0u;
+                if (cur_depth < kMaxLadder) cur_depth = std::min(kMaxLadder, cur_depth + 2u);
+            } else if (accepted == 0u) {
+                ++consec_zero;
+                if (consec_zero >= 2u && cur_depth > 2u) cur_depth = std::max<uint32_t>(2u, cur_depth - 2u);
+            } else {
+                consec_zero = 0u;
+                if (accepted + 2u < cur_depth && cur_depth > 4u) {
+                    cur_depth = std::max<uint32_t>(4u, accepted + 2u);
+                }
+            }
+        }
+    };
+    AdaptiveCtrl spec_ctrl{};
+
+    uint32_t choose_spec_depth(uint32_t rem_budget, uint32_t fixed_k) const {
+        return df2_loaded ? spec_ctrl.choose_depth(rem_budget, fixed_k) : 0u;
+    }
+    void observe_spec(uint32_t K, uint32_t accepted) {
+        if (df2_loaded) spec_ctrl.observe(K, accepted);
+    }
 
     /* ========================================================================
      * Bundled Native 5-Layer DFlash2 MLA Speculative Drafter State
@@ -1782,6 +2043,7 @@ struct Kimi31Runtime {
     uint32_t df2_conv_k          = 2u;
     uint32_t df2_conv_g          = 16u;
     uint32_t df2_sel_rank        = 256u;
+    uint32_t df2_sel_top_k       = 32u;
     uint32_t df2_vocab_loc       = 163840u;
     uint32_t df2_fc_c0           = 0u;
     uint32_t df2_fc_k_loc        = 43008u;
@@ -1800,7 +2062,7 @@ struct Kimi31Runtime {
     float*         d_df2_inv_freq    = nullptr; /* [32] YaRN inv_freq */
     bloodengine::spark::kimi31_rt::K31Linear df2_sel_proj;
     __nv_bfloat16* d_df2_pred_cb     = nullptr; /* [V, 256] BF16 */
-    __nv_bfloat16* d_df2_succ_cb     = nullptr; /* [V_loc, 256] BF16 Block-16 aligned */
+    __nv_bfloat16* d_df2_succ_cb     = nullptr; /* [V, 256] BF16 replicated for Top-32 Markov selector */
 
     struct Df2Layer {
         float*         d_in_norm        = nullptr;
@@ -1844,6 +2106,9 @@ struct Kimi31Runtime {
     float*   d_df2_act      = nullptr; /* [B_max, df2_inter_loc] */
     float*   d_df2_sel_h    = nullptr; /* [B_max, sel_rank] */
     float*   d_df2_logits   = nullptr; /* [B_max, df2_vocab_loc] */
+    bloodengine::spark::kimi31::K31TopKCand* d_df2_top32     = nullptr; /* [B_max, 32] */
+    bloodengine::spark::kimi31::K31TopKCand* d_df2_top32_all = nullptr; /* [4, B_max, 32] */
+    bloodengine::spark::kimi31::K31TopKCand* d_df2_top32_mrg = nullptr; /* [B_max, 32] */
     int32_t* d_df2_ids      = nullptr; /* [B_max] */
     int32_t* d_df2_prev_tok = nullptr; /* [1] */
     int32_t* d_df2_out_ids  = nullptr; /* [B_max] */
@@ -1989,6 +2254,35 @@ struct Kimi31Runtime {
         return true;
     }
 
+    bool ensure_rj_grouped_scratch(size_t exp_slots_need) {
+        if (exp_slots_need > rj_exp_cap || !d_rj_exp_toks || !d_rj_exp_wts) {
+            if (d_rj_exp_toks) { cudaFree(d_rj_exp_toks); d_rj_exp_toks = nullptr; }
+            if (d_rj_exp_wts)  { cudaFree(d_rj_exp_wts);  d_rj_exp_wts  = nullptr; }
+            rj_exp_cap = 0u;
+            const size_t cap = std::max<size_t>(exp_slots_need, 4096u);
+            if (cudaMalloc(&d_rj_exp_toks, cap * sizeof(int32_t)) != cudaSuccess ||
+                cudaMalloc(&d_rj_exp_wts,  cap * sizeof(float))   != cudaSuccess) {
+                if (d_rj_exp_toks) { cudaFree(d_rj_exp_toks); d_rj_exp_toks = nullptr; }
+                if (d_rj_exp_wts)  { cudaFree(d_rj_exp_wts);  d_rj_exp_wts  = nullptr; }
+                return false;
+            }
+            rj_exp_cap = cap;
+        }
+        if (!d_rj_small_toks) {
+            if (cudaMalloc(&d_rj_small_toks, 256ULL * sizeof(int32_t)) != cudaSuccess ||
+                cudaMalloc(&d_rj_comb_slots, 256ULL * sizeof(int32_t)) != cudaSuccess ||
+                cudaMalloc(&d_rj_comb_wts,   256ULL * sizeof(float))   != cudaSuccess ||
+                cudaMalloc(&d_rj_comb_toks,  256ULL * sizeof(int32_t)) != cudaSuccess ||
+                cudaMalloc(&d_rj_comb_offs,  257ULL * sizeof(int32_t)) != cudaSuccess) {
+                auto cf = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+                cf(d_rj_small_toks); cf(d_rj_comb_slots); cf(d_rj_comb_wts);
+                cf(d_rj_comb_toks);  cf(d_rj_comb_offs);
+                return false;
+            }
+        }
+        return true;
+    }
+
     bool ensure_df2_taps(uint32_t M) {
         if (!df2_loaded || M == 0u || df2_fc_k_loc == 0u) return true;
         if (M <= df2_tap_cap_rows && d_df2_taps != nullptr) return true;
@@ -2126,7 +2420,9 @@ struct Kimi31Runtime {
         cf(d_df2_taps); cf(d_df2_ctx); cf(d_df2_h); cf(d_df2_x); cf(d_df2_prep); cf(d_df2_y);
         cf(d_df2_delta); cf(d_df2_q_a); cf(d_df2_q_b); cf(d_df2_q_abs); cf(d_df2_attn_lat);
         cf(d_df2_kv_a); cf(d_df2_c_kv); cf(d_df2_blk_kpe); cf(d_df2_gate); cf(d_df2_up); cf(d_df2_act);
-        cf(d_df2_sel_h); cf(d_df2_logits); cf(d_df2_ids); cf(d_df2_prev_tok); cf(d_df2_out_ids);
+        cf(d_df2_sel_h); cf(d_df2_logits);
+        cf(d_df2_top32); cf(d_df2_top32_all); cf(d_df2_top32_mrg);
+        cf(d_df2_ids); cf(d_df2_prev_tok); cf(d_df2_out_ids);
         df2_tap_layers.clear();
         df2_tap_cap_rows = 0u;
         df2_kv_len = 0u;
@@ -2199,6 +2495,8 @@ struct Kimi31Runtime {
         df2_conv_k     = static_cast<uint32_t>(di64("conv_kernel_size", kDf2ConvKernelSize));
         df2_conv_g     = static_cast<uint32_t>(di64("conv_group_size", kDf2ConvGroupSize));
         df2_sel_rank   = static_cast<uint32_t>(di64("selector_rank", kDf2SelRank));
+        df2_sel_top_k  = static_cast<uint32_t>(di64("selector_top_k", kDf2SelTopK));
+        if (df2_sel_top_k == 0u || df2_sel_top_k > kDf2SelTopK) df2_sel_top_k = kDf2SelTopK;
         df2_rms_eps    = static_cast<float>(df64("rms_norm_eps", rms_eps));
 
         df2_tap_layers.clear();
@@ -2255,7 +2553,7 @@ struct Kimi31Runtime {
             return false;
         }
 
-        /* Optional 256-rank Markov Candidate Selector (Block-16 aligned with lm_head!) */
+        /* Optional 256-rank CP-Trilinear Markov Candidate Selector over Top-K base logits */
         df2_vocab_loc = e->lm_head_sharded_b16 ? k31_b16_local_rows(V, tp_rank, tp_ws) : V;
         const std::string spfx = pfx + "candidate_selector.";
         if (k31_has_linear(dts, spfx + "hidden_projection") &&
@@ -2266,10 +2564,9 @@ struct Kimi31Runtime {
                                       df2_sel_proj, df_w_bytes, false, tp_rank) &&
                 k31_load_mat_bf16_b16(dts, spfx + "predecessor_codebook", V, df2_sel_rank, false, 0u, 1u,
                                       &d_df2_pred_cb, pred_rows, df_w_bytes) &&
-                k31_load_mat_bf16_b16(dts, spfx + "successor_codebook", V, df2_sel_rank,
-                                      e->lm_head_sharded_b16, tp_rank, tp_ws,
+                k31_load_mat_bf16_b16(dts, spfx + "successor_codebook", V, df2_sel_rank, false, 0u, 1u,
                                       &d_df2_succ_cb, succ_rows, df_w_bytes) &&
-                succ_rows == df2_vocab_loc) {
+                pred_rows == V && succ_rows == V) {
                 df2_has_selector = true;
             }
         }
@@ -2361,9 +2658,12 @@ struct Kimi31Runtime {
             !ck(cudaMalloc(&d_df2_gate,     static_cast<size_t>(kDf2MaxB) * df2_inter_loc * sizeof(float))) ||
             !ck(cudaMalloc(&d_df2_up,       static_cast<size_t>(kDf2MaxB) * df2_inter_loc * sizeof(float))) ||
             !ck(cudaMalloc(&d_df2_act,      static_cast<size_t>(kDf2MaxB) * df2_inter_loc * sizeof(float))) ||
-            !ck(cudaMalloc(&d_df2_sel_h,    static_cast<size_t>(kDf2MaxB) * std::max<uint32_t>(1u, df2_sel_rank) * sizeof(float))) ||
-            !ck(cudaMalloc(&d_df2_logits,   static_cast<size_t>(kDf2MaxB) * df2_vocab_loc * sizeof(float))) ||
-            !ck(cudaMalloc(&d_df2_ids,      kDf2MaxB * sizeof(int32_t))) ||
+            !ck(cudaMalloc(&d_df2_sel_h,     static_cast<size_t>(kDf2MaxB) * std::max<uint32_t>(1u, df2_sel_rank) * sizeof(float))) ||
+            !ck(cudaMalloc(&d_df2_logits,    static_cast<size_t>(kDf2MaxB) * df2_vocab_loc * sizeof(float))) ||
+            !ck(cudaMalloc(&d_df2_top32,     static_cast<size_t>(kDf2MaxB) * kDf2SelTopK * sizeof(K31TopKCand))) ||
+            !ck(cudaMalloc(&d_df2_top32_all, 4ULL * static_cast<size_t>(kDf2MaxB) * kDf2SelTopK * sizeof(K31TopKCand))) ||
+            !ck(cudaMalloc(&d_df2_top32_mrg, static_cast<size_t>(kDf2MaxB) * kDf2SelTopK * sizeof(K31TopKCand))) ||
+            !ck(cudaMalloc(&d_df2_ids,       kDf2MaxB * sizeof(int32_t))) ||
             !ck(cudaMalloc(&d_df2_prev_tok, sizeof(int32_t))) ||
             !ck(cudaMalloc(&d_df2_out_ids,  kDf2MaxB * sizeof(int32_t)))) {
             free_df2_gpu();
@@ -2373,6 +2673,7 @@ struct Kimi31Runtime {
         tot_bytes += df_w_bytes;
         kv_tot    += df_kv_bytes;
         df2_loaded = true;
+        spec_ctrl.reset((df2_block_size > 1u) ? (df2_block_size - 1u) : 4u);
         return true;
     }
 
@@ -2504,8 +2805,27 @@ struct Kimi31Runtime {
         if (e->eos_ids.empty()) e->eos_ids = read_eos_ids(root_cfg, V);
         if (e->eos_ids.empty()) e->eos_ids.push_back(163586);
 
-        /* 4. Load Top-Level Weights (embed_tokens, norm, output_attn_res, Block-16 lm_head) */
-        if (!load_matrix(ts, pfx + "embed_tokens", V, H, 0u, 0u, 1u, 0u, e->embed_tokens, tot_bytes, false) ||
+        /* 4. Load Top-Level Weights (TP-sharded embed_tokens, norm, output_attn_res, Block-16 lm_head) */
+        embed_sharded   = false;
+        embed_row_start = 0u;
+        embed_row_count = V;
+        bool emb_ok = false;
+        if (tp_ws > 1u && !tie_embeddings &&
+            k31_tp_partition(V, 16u, tp_rank, tp_ws, embed_row_start, embed_row_count)) {
+            const TensorEntry* pe = ts.get(pfx + "embed_tokens.weight");
+            if (pe && pe->shape.size() == 2 && pe->shape[0] == V && pe->shape[1] == H &&
+                (pe->dtype == "BF16" || pe->dtype == "F16" || pe->dtype == "F32")) {
+                emb_ok = load_matrix(ts, pfx + "embed_tokens", embed_row_count, H, 0u, 0u, 1u, 0u,
+                                     e->embed_tokens, tot_bytes, false, embed_row_start);
+                if (emb_ok) embed_sharded = true;
+            }
+        }
+        if (!emb_ok) {
+            embed_row_start = 0u;
+            embed_row_count = V;
+            emb_ok = load_matrix(ts, pfx + "embed_tokens", V, H, 0u, 0u, 1u, 0u, e->embed_tokens, tot_bytes, false);
+        }
+        if (!emb_ok ||
             !load_vec_f32(ts, pfx + "norm.weight", &e->d_final_norm, nullptr, &tot_bytes)) {
             free_gpu();
             return false;
@@ -2830,6 +3150,9 @@ struct Kimi31Runtime {
                     }
                 }
             }
+#if defined(__linux__)
+            if (((li + 1u) & 7u) == 0u) (void)malloc_trim(0);
+#endif
         }
 
         /* Summarize quantization format */
@@ -2859,7 +3182,11 @@ struct Kimi31Runtime {
     }
 
     /* ========================================================================
-     * Ragged JANGT MoE Forward (M <= 16 Law-7 0-ULP + M >= 17 Prefill Chunks)
+     * Ragged JANGT MoE Forward:
+     *   - M <= 16: Law-7 0-ULP Per-Slot Ragged GEMV (CUDA-Graph capturable)
+     *   - M >= 17: Grouped Expert-Bucketing + Single-Dequant cuBLASLt BF16
+     *              Tensor-Core Prefill (cnt >= 3) + Deterministic Batched GEMV
+     *              CSR Fallback (cnt <= 2) -> eliminates the 36x prefill cliff!
      * ======================================================================== */
 
     void run_ragged_jangt_moe(
@@ -2881,6 +3208,271 @@ struct Kimi31Runtime {
         }
         k31_run_linear(e, L.moe_router, d_router_in, e->d_moe_grp_logits, M, true);
 
+#ifdef BE_HAS_CUBLASLT
+        const uint32_t max_gate_cols = std::max(e->inter_loc, e->info.hidden_size);
+        const uint32_t max_rows_13   = (rm.K_lat > 0u) ? (static_cast<uint32_t>(e->bf16_w_cap / rm.K_lat) & ~15u) : 0u;
+        const uint32_t max_rows_2    = (rm.I_ff  > 0u) ? (static_cast<uint32_t>(e->bf16_w_cap / rm.I_ff)  & ~15u) : 0u;
+        const uint32_t n_tile_13     = std::min<uint32_t>(rm.I_ff,  max_rows_13);
+        const uint32_t n_tile_2      = std::min<uint32_t>(rm.K_lat, max_rows_2);
+        const uint32_t max_tc_rows   = (std::max(rm.K_lat, rm.I_ff) > 0u)
+            ? std::min<uint32_t>(e->alloc_m_rows,
+                                 static_cast<uint32_t>(e->bf16_x_cap / std::max(rm.K_lat, rm.I_ff)) & ~15u)
+            : 0u;
+        const bool can_grouped_tc =
+            !graph_mode && (M > 16u) && (M <= e->alloc_m_rows) &&
+            (e->lt_handle != nullptr) && (e->d_bf16_x != nullptr) && (e->d_bf16_w != nullptr) &&
+            (e->d_moe_ids != nullptr) && (e->d_moe_w != nullptr) &&
+            ((rm.K_lat & 127u) == 0u) && ((rm.I_ff & 127u) == 0u) &&
+            (rm.I_ff <= max_gate_cols) && (rm.K_lat <= e->info.hidden_size) &&
+            (n_tile_13 >= 16u) && (n_tile_2 >= 16u) && (max_tc_rows >= 16u) &&
+            (rm.E_loc == rm.h_w1_ptrs.size());
+
+        const size_t total_slots = static_cast<size_t>(M) * moe_top_k;
+        if (can_grouped_tc &&
+            ensure_latent_moe_scratch((M + 15u) & ~15u, 256u) &&
+            ensure_rj_grouped_scratch(total_slots))
+        {
+            /* 1. Route all M tokens in one launch & zero output latent accumulator */
+            k_k31_moe_router_sigmoid_bias<<<M, 256, 0, e->stream>>>(
+                e->d_moe_grp_logits, L.d_expert_bias, e->d_moe_ids, e->d_moe_w,
+                M, moe_num_experts, moe_top_k, moe_route_scale, 1u);
+            e->cur_launches++;
+            cudaMemsetAsync(d_lat_y, 0, static_cast<size_t>(M) * rm.K_lat * sizeof(float), e->stream);
+
+            std::vector<int32_t> h_ids(total_slots);
+            std::vector<float>   h_wts(total_slots);
+            cudaMemcpyAsync(h_ids.data(), e->d_moe_ids, total_slots * sizeof(int32_t), cudaMemcpyDeviceToHost, e->stream);
+            cudaMemcpyAsync(h_wts.data(), e->d_moe_w,   total_slots * sizeof(float),   cudaMemcpyDeviceToHost, e->stream);
+            cudaStreamSynchronize(e->stream);
+
+            /* 2. CSR-bucket active local experts [ep_start .. ep_end) on host */
+            std::vector<uint32_t> exp_cnt(rm.E_loc, 0u);
+            for (size_t s = 0u; s < total_slots; ++s) {
+                const int32_t gid = h_ids[s];
+                if (gid >= static_cast<int32_t>(rm.ep_start) && gid < static_cast<int32_t>(rm.ep_end)) {
+                    ++exp_cnt[static_cast<uint32_t>(gid) - rm.ep_start];
+                }
+            }
+            std::vector<uint32_t> exp_offs(rm.E_loc + 1u, 0u);
+            for (uint32_t le = 0u; le < rm.E_loc; ++le) exp_offs[le + 1u] = exp_offs[le] + exp_cnt[le];
+            const uint32_t tot_local = exp_offs[rm.E_loc];
+            if (tot_local == 0u) return;
+
+            std::vector<uint32_t> cursor = exp_offs;
+            std::vector<int32_t>  exp_toks(tot_local);
+            std::vector<float>    exp_wts(tot_local);
+            for (uint32_t m = 0u; m < M; ++m) {
+                const size_t base = static_cast<size_t>(m) * moe_top_k;
+                for (uint32_t k = 0u; k < moe_top_k; ++k) {
+                    const int32_t gid = h_ids[base + k];
+                    if (gid >= static_cast<int32_t>(rm.ep_start) && gid < static_cast<int32_t>(rm.ep_end)) {
+                        const uint32_t le  = static_cast<uint32_t>(gid) - rm.ep_start;
+                        const uint32_t pos = cursor[le]++;
+                        exp_toks[pos] = static_cast<int32_t>(m);
+                        exp_wts[pos]  = h_wts[base + k];
+                    }
+                }
+            }
+
+            /* One bulk H2D upload of all grouped token indices & routing weights */
+            cudaMemcpyAsync(d_rj_exp_toks, exp_toks.data(), static_cast<size_t>(tot_local) * sizeof(int32_t),
+                            cudaMemcpyHostToDevice, e->stream);
+            cudaMemcpyAsync(d_rj_exp_wts,  exp_wts.data(),  static_cast<size_t>(tot_local) * sizeof(float),
+                            cudaMemcpyHostToDevice, e->stream);
+
+            std::vector<int32_t> sm_gids, sm_toks;
+            std::vector<float>   sm_wts;
+            sm_gids.reserve(tot_local);
+            sm_toks.reserve(tot_local);
+            sm_wts.reserve(tot_local);
+
+            /* 3. Grouped Single-Dequant BF16 Tensor-Core GEMM for every local expert with cnt >= 3 */
+            const uint32_t dq_bx_13 = ((rm.K_lat >> 3u) + 255u) / 256u;
+            const uint32_t dq_bx_2  = ((rm.I_ff  >> 3u) + 255u) / 256u;
+            const uint32_t sc_bx    = (rm.K_lat + 255u) / 256u;
+
+            for (uint32_t le = 0u; le < rm.E_loc; ++le) {
+                const uint32_t beg = exp_offs[le];
+                const uint32_t cnt = exp_offs[le + 1u] - beg;
+                if (cnt == 0u) continue;
+                if (cnt <= 2u) {
+                    const int32_t gid = static_cast<int32_t>(rm.ep_start + le);
+                    for (uint32_t i = 0u; i < cnt; ++i) {
+                        sm_gids.push_back(gid);
+                        sm_toks.push_back(exp_toks[beg + i]);
+                        sm_wts.push_back(exp_wts[beg + i]);
+                    }
+                    continue;
+                }
+
+                const uint32_t w1_W = static_cast<uint32_t>(rm.h_w1_W[le]);
+                const uint32_t w2_W = static_cast<uint32_t>(rm.h_w2_W[le]);
+                const uint32_t p0   = static_cast<uint32_t>(rm.h_p0[le]);
+                const uint32_t p1   = static_cast<uint32_t>(rm.h_p1[le]);
+                const uint32_t* w1_base = reinterpret_cast<const uint32_t*>(rm.h_w1_ptrs[le]);
+                const uint32_t* w3_base = reinterpret_cast<const uint32_t*>(rm.h_w3_ptrs[le]);
+                const uint32_t* w2_base = reinterpret_cast<const uint32_t*>(rm.h_w2_ptrs[le]);
+                const __half*   w1_sc   = rm.d_w1_scale   + static_cast<size_t>(le) * rm.I_ff;
+                const __half*   w3_sc   = rm.d_w3_scale   + static_cast<size_t>(le) * rm.I_ff;
+                const __half*   w2_sc   = rm.d_w2_scale   + static_cast<size_t>(le) * rm.K_lat;
+                const __half*   w13_isu = rm.d_w13_inv_su + static_cast<size_t>(le) * rm.K_lat;
+                const __half*   w2_isu  = rm.d_w2_inv_su  + static_cast<size_t>(le) * rm.I_ff;
+
+                for (uint32_t c0 = 0u; c0 < cnt; c0 += max_tc_rows) {
+                    const uint32_t rc      = std::min(max_tc_rows, cnt - c0);
+                    const uint32_t M_pad_e = (rc + 15u) & ~15u;
+                    const int32_t* d_etok  = d_rj_exp_toks + beg + c0;
+                    const float*   d_ewt   = d_rj_exp_wts  + beg + c0;
+
+                    /* 3a. Gather x * w13_inv_su -> FWHT128 -> BF16 [M_pad_e, K_lat] */
+                    k_k31rt_gather_invsu_fwht128_bf16_pad<<<M_pad_e, 256, 0, e->stream>>>(
+                        d_lat_x, d_etok, w13_isu, e->d_bf16_x, rc, M_pad_e, rm.K_lat);
+                    e->cur_launches++;
+
+                    /* 3b. Dequant W1 once -> cuBLASLt BF16 TC GEMM -> e->d_gate [M_pad_e, I_ff] */
+                    bool tc_ok = true;
+                    for (uint32_t n0 = 0u; tc_ok && n0 < rm.I_ff; n0 += n_tile_13) {
+                        const uint32_t nc = std::min(n_tile_13, rm.I_ff - n0);
+                        k_k31_ragged_jangt_dequant_bf16<<<dim3(dq_bx_13, nc), 256, 0, e->stream>>>(
+                            w1_base + static_cast<size_t>(n0) * w1_W, w1_sc + n0,
+                            e->d_bf16_w, nc, rm.K_lat, w1_W, p0, p1);
+                        e->cur_launches++;
+                        tc_ok = k31_run_cublaslt_bf16_tile(
+                            e, e->d_bf16_w, e->d_bf16_x, e->d_gate, M_pad_e, rm.I_ff, n0, nc, rm.K_lat);
+                    }
+
+                    /* 3c. Dequant W3 once -> cuBLASLt BF16 TC GEMM -> e->d_up [M_pad_e, I_ff] */
+                    for (uint32_t n0 = 0u; tc_ok && n0 < rm.I_ff; n0 += n_tile_13) {
+                        const uint32_t nc = std::min(n_tile_13, rm.I_ff - n0);
+                        k_k31_ragged_jangt_dequant_bf16<<<dim3(dq_bx_13, nc), 256, 0, e->stream>>>(
+                            w3_base + static_cast<size_t>(n0) * w1_W, w3_sc + n0,
+                            e->d_bf16_w, nc, rm.K_lat, w1_W, p0, p1);
+                        e->cur_launches++;
+                        tc_ok = k31_run_cublaslt_bf16_tile(
+                            e, e->d_bf16_w, e->d_bf16_x, e->d_up, M_pad_e, rm.I_ff, n0, nc, rm.K_lat);
+                    }
+
+                    /* 3d. Fused SiTU-GLU * w2_inv_su -> FWHT128 -> BF16 [M_pad_e, I_ff] */
+                    if (tc_ok) {
+                        k_k31rt_situ_invsu_fwht128_bf16_pad<<<M_pad_e, 256, 0, e->stream>>>(
+                            e->d_gate, e->d_up, w2_isu, e->d_bf16_x, rc, M_pad_e, rm.I_ff,
+                            situ_beta, situ_linear_beta);
+                        e->cur_launches++;
+                    }
+
+                    /* 3e. Dequant W2 once -> cuBLASLt BF16 TC GEMM -> e->d_o [M_pad_e, K_lat] */
+                    for (uint32_t n0 = 0u; tc_ok && n0 < rm.K_lat; n0 += n_tile_2) {
+                        const uint32_t nc = std::min(n_tile_2, rm.K_lat - n0);
+                        k_k31_ragged_jangt_dequant_bf16<<<dim3(dq_bx_2, nc), 256, 0, e->stream>>>(
+                            w2_base + static_cast<size_t>(n0) * w2_W, w2_sc + n0,
+                            e->d_bf16_w, nc, rm.I_ff, w2_W, p0, p1);
+                        e->cur_launches++;
+                        tc_ok = k31_run_cublaslt_bf16_tile(
+                            e, e->d_bf16_w, e->d_bf16_x, e->d_o, M_pad_e, rm.K_lat, n0, nc, rm.I_ff);
+                    }
+
+                    if (tc_ok) {
+                        /* 3f. Race-free Weighted Scatter-Add (distinct token rows within expert le!) */
+                        k_k31rt_scatter_add_weighted_f32<<<dim3(sc_bx, rc), 256, 0, e->stream>>>(
+                            e->d_o, d_etok, d_ewt, d_lat_y, rc, rm.K_lat);
+                        e->cur_launches++;
+                    } else {
+                        /* Seamless fallback to GEMV if cuBLASLt declined a tile shape */
+                        const int32_t gid = static_cast<int32_t>(rm.ep_start + le);
+                        for (uint32_t i = 0u; i < rc; ++i) {
+                            sm_gids.push_back(gid);
+                            sm_toks.push_back(exp_toks[beg + c0 + i]);
+                            sm_wts.push_back(exp_wts[beg + c0 + i]);
+                        }
+                    }
+                }
+            }
+
+            /* 4. Batched Deterministic GEMV + Atomic-Free CSR Combine for small experts (cnt <= 2) */
+            const uint32_t n_sm = static_cast<uint32_t>(sm_gids.size());
+            if (n_sm > 0u) {
+                constexpr uint32_t kSmChunk = 256u;
+                std::vector<int32_t> tok_to_u(M, -1);
+                std::vector<int32_t> h_comb_toks;
+                std::vector<int32_t> h_comb_offs;
+                std::vector<int32_t> h_comb_slots;
+                std::vector<float>   h_comb_wts;
+                std::vector<int32_t> h_u_cnt;
+                h_comb_toks.reserve(kSmChunk);
+                h_comb_offs.reserve(kSmChunk + 1u);
+                h_comb_slots.reserve(kSmChunk);
+                h_comb_wts.reserve(kSmChunk);
+                h_u_cnt.reserve(kSmChunk);
+
+                for (uint32_t s0 = 0u; s0 < n_sm; s0 += kSmChunk) {
+                    const uint32_t sc = std::min(kSmChunk, n_sm - s0);
+                    h_comb_toks.clear();
+                    h_u_cnt.clear();
+                    for (uint32_t i = 0u; i < sc; ++i) {
+                        const int32_t t = sm_toks[s0 + i];
+                        int32_t u = tok_to_u[static_cast<size_t>(t)];
+                        if (u < 0) {
+                            u = static_cast<int32_t>(h_comb_toks.size());
+                            tok_to_u[static_cast<size_t>(t)] = u;
+                            h_comb_toks.push_back(t);
+                            h_u_cnt.push_back(0);
+                        }
+                        ++h_u_cnt[static_cast<size_t>(u)];
+                    }
+                    const uint32_t U = static_cast<uint32_t>(h_comb_toks.size());
+                    h_comb_offs.resize(U + 1u);
+                    h_comb_offs[0] = 0;
+                    for (uint32_t u = 0u; u < U; ++u) h_comb_offs[u + 1u] = h_comb_offs[u] + h_u_cnt[u];
+
+                    std::vector<int32_t> u_cur(h_comb_offs.begin(), h_comb_offs.begin() + U);
+                    h_comb_slots.resize(sc);
+                    h_comb_wts.resize(sc);
+                    for (uint32_t i = 0u; i < sc; ++i) {
+                        const int32_t u = tok_to_u[static_cast<size_t>(sm_toks[s0 + i])];
+                        const int32_t p = u_cur[static_cast<size_t>(u)]++;
+                        h_comb_slots[static_cast<size_t>(p)] = static_cast<int32_t>(i);
+                        h_comb_wts[static_cast<size_t>(p)]   = sm_wts[s0 + i];
+                    }
+                    for (uint32_t u = 0u; u < U; ++u) tok_to_u[static_cast<size_t>(h_comb_toks[u])] = -1;
+
+                    cudaMemcpyAsync(d_rj_top_ids,    sm_gids.data() + s0, static_cast<size_t>(sc) * sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
+                    cudaMemcpyAsync(d_rj_small_toks, sm_toks.data() + s0, static_cast<size_t>(sc) * sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
+                    cudaMemcpyAsync(d_rj_comb_slots, h_comb_slots.data(), static_cast<size_t>(sc) * sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
+                    cudaMemcpyAsync(d_rj_comb_wts,   h_comb_wts.data(),   static_cast<size_t>(sc) * sizeof(float),   cudaMemcpyHostToDevice, e->stream);
+                    cudaMemcpyAsync(d_rj_comb_toks,  h_comb_toks.data(),  static_cast<size_t>(U)  * sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
+                    cudaMemcpyAsync(d_rj_comb_offs,  h_comb_offs.data(),  static_cast<size_t>(U + 1u) * sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
+
+                    /* Gather lat_x rows -> d_rj_down_slots (free before w2_slots!) -> FWHT128 -> w13_situ -> FWHT128 -> w2 -> CSR combine */
+                    k_k31rt_gather_rows_f32<<<dim3(sc_bx, sc), 256, 0, e->stream>>>(
+                        d_lat_x, d_rj_small_toks, d_rj_down_slots, sc, rm.K_lat);
+                    k_k31_ragged_jangt_prep_fwht128<<<sc, 256, 0, e->stream>>>(
+                        d_rj_down_slots, d_rj_top_ids, rm.d_w13_inv_su, d_rj_x_rot,
+                        sc, 1u, rm.K_lat, rm.ep_start, rm.ep_end, 1u);
+                    k_k31_ragged_jangt_w13_situ<<<dim3((rm.I_ff + 7u) / 8u, sc), 256, 0, e->stream>>>(
+                        d_rj_x_rot, d_rj_top_ids,
+                        rm.d_w1_ptrs, rm.d_w3_ptrs, rm.d_w1_W, rm.d_p0, rm.d_p1,
+                        rm.d_w1_scale, rm.d_w3_scale, rm.d_w2_inv_su, d_rj_mid,
+                        sc, rm.I_ff, rm.K_lat, rm.ep_start, rm.ep_end,
+                        situ_beta, situ_linear_beta);
+                    k_k31_ragged_jangt_prep_fwht128<<<sc, 256, 0, e->stream>>>(
+                        d_rj_mid, d_rj_top_ids, nullptr, d_rj_mid_rot,
+                        sc, 1u, rm.I_ff, rm.ep_start, rm.ep_end, 1u);
+                    k_k31_ragged_jangt_w2_slots<<<dim3((rm.K_lat + 7u) / 8u, sc), 256, 0, e->stream>>>(
+                        d_rj_mid_rot, d_rj_top_ids,
+                        rm.d_w2_ptrs, rm.d_w2_W, rm.d_p0, rm.d_p1,
+                        rm.d_w2_scale, d_rj_down_slots,
+                        sc, rm.K_lat, rm.I_ff, rm.ep_start, rm.ep_end);
+                    k_k31rt_small_combine_indexed<<<dim3(sc_bx, U), 256, 0, e->stream>>>(
+                        d_rj_down_slots, d_rj_comb_slots, d_rj_comb_wts,
+                        d_rj_comb_toks, d_rj_comb_offs, d_lat_y, U, rm.K_lat);
+                    e->cur_launches += 6u;
+                }
+            }
+            return;
+        }
+#endif
+
+        /* Law-7 0-ULP Decode / Verify Path (M <= 16, CUDA-Graph safe) + fallback */
         const uint32_t chunk_m = (M <= 16u) ? M : 16u;
         if (!graph_mode) ensure_latent_moe_scratch((M + 15u) & ~15u, chunk_m * moe_top_k);
 
@@ -3002,7 +3594,7 @@ struct Kimi31Runtime {
 
         /* 1. Embedding lookup -> d_res_prefix [M, H] FP32 */
         e->prof_mark(be_engine::PB_EMBED);
-        k31_embed_lookup(e, d_ids, d_res_prefix, M, H);
+        if (!k31_embed_lookup(e, d_ids, d_res_prefix, M, H, embed_sharded, embed_row_start, embed_row_count)) return false;
         k31_invalidate_fp8_x(e);
 
         /* 2. 93-Layer Hybrid Block-AttnRes Forward (69 KDA + 24 DSA-MLA; L0 Dense + L1..92 LatentMoE) */
@@ -3069,7 +3661,7 @@ struct Kimi31Runtime {
                     do_snap ? L.d_v_conv_snap : nullptr);
                 e->cur_launches++;
 
-                if (M <= 8u) {
+                if (M <= 16u) {
                     k_k31_kda_decode_vsplit<<<dim3(4u, H_loc), 128, 0, e->stream>>>(
                         d_kda_q, d_kda_k, d_kda_v, d_kda_f, d_kda_b,
                         L.d_a_log, L.d_dt_bias, L.d_ssm_st, d_kda_y,
@@ -3155,8 +3747,8 @@ struct Kimi31Runtime {
                     }
                 }
 
-                /* Absorbed NoPE MLA SDPA: consistent S=8 Split-KV on M <= 8 (Law-7 0-ULP M=1 == M=8!) */
-                if (M <= 8u) {
+                /* Absorbed NoPE MLA SDPA: consistent S=8 Split-KV on M <= 16 (Law-7 0-ULP M=1 == M=16!) */
+                if (M <= 16u) {
                     k_k31_mla_sdpa_dsa_splitk<<<dim3(kMlaSplitK, H_loc, M), 128, 0, e->stream>>>(
                         d_mla_q_abs, d_mla_q_b,
                         L.d_c_kv_bf16, L.d_c_kv_fp8, L.d_c_kv_scale, L.d_k_pe_bf16, topk_ptr,
@@ -3486,24 +4078,24 @@ struct Kimi31Runtime {
         k31_invalidate_fp8_x(e);
     }
 
-    bool dflash_propose(be_engine* e, int32_t anchor_tok, uint32_t pos, uint32_t K, std::vector<int32_t>& out_draft) {
+    bool dflash_propose_pass(
+        be_engine* e, const int32_t* pfx_ids, uint32_t prefix_len, uint32_t n_pred,
+        uint32_t pos, uint32_t kv_len, std::vector<int32_t>& out_draft)
+    {
         using namespace bloodengine::spark::kimi31;
         using namespace bloodengine::spark::kimi31_rt;
-        out_draft.clear();
-        if (!e || !df2_loaded || K == 0u || df2_block_size < 2u) return false;
+        if (!e || !df2_loaded || prefix_len == 0u || n_pred == 0u) return false;
 
-        const uint32_t max_k = df2_block_size - 1u; /* 4 draft slots for block_size = 5 */
-        const uint32_t n_pred = std::min(K, max_k);
-        const uint32_t B = n_pred + 1u;             /* [anchor_tok, mask_tok x n_pred] */
-        const uint32_t kv_len = std::min(pos, df2_kv_len);
+        const uint32_t B = prefix_len + n_pred; /* [pfx_ids[0..prefix_len-1], mask_tok x n_pred] */
+        if (B > kDf2MaxB || (1u + B) > 16u) return false;
 
-        h_k31_pin[1] = anchor_tok;
-        for (uint32_t r = 1u; r < B; ++r) h_k31_pin[1u + r] = df2_mask_tok;
-        cudaMemcpyAsync(d_df2_ids,      &h_k31_pin[1], static_cast<size_t>(B) * sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
-        cudaMemcpyAsync(d_df2_prev_tok, &h_k31_pin[1], sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
+        for (uint32_t r = 0u; r < prefix_len; ++r) h_k31_pin[1u + r] = pfx_ids[r];
+        for (uint32_t r = prefix_len; r < B; ++r)  h_k31_pin[1u + r] = df2_mask_tok;
+        cudaMemcpyAsync(d_df2_ids,      &h_k31_pin[1],          static_cast<size_t>(B) * sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
+        cudaMemcpyAsync(d_df2_prev_tok, &h_k31_pin[prefix_len], sizeof(int32_t),                          cudaMemcpyHostToDevice, e->stream);
 
         /* 1. Shared Target Embedding + First Layer input_layernorm */
-        k31_embed_lookup(e, d_df2_ids, d_df2_h, B, H);
+        if (!k31_embed_lookup(e, d_df2_ids, d_df2_h, B, H, embed_sharded, embed_row_start, embed_row_count)) return false;
         k_eng_rmsnorm_rows<<<B, 256, 0, e->stream>>>(d_df2_h, df2_layers[0].d_in_norm, d_df2_x, B, H, df2_rms_eps, 0u);
         e->cur_launches++;
         k31_invalidate_fp8_x(e);
@@ -3591,48 +4183,78 @@ struct Kimi31Runtime {
             e->cur_launches++;
         }
 
-        /* 3. Predict draft[0..n_pred-1] from rows [1..n_pred] via Shared Target LM Head + 256-Rank Candidate Selector */
-        const float* pred_x = d_df2_x + static_cast<size_t>(H); /* skip row 0 (anchor) */
+        /* 3. Predict draft slots from rows [prefix_len .. prefix_len + n_pred - 1] via Shared LM Head +
+         *    Top-32 TP AllGather + 256-Rank CP-Trilinear Markov Candidate Selector (1 RoCE op total!) */
+        const float* pred_x = d_df2_x + static_cast<size_t>(prefix_len) * H;
         k31_invalidate_fp8_x(e);
         const BeMatrix& head = e->tie_embeddings ? e->embed_tokens : e->lm_head;
         run_linear(e, head, pred_x, d_df2_logits, n_pred, false);
-        if (df2_has_selector) {
+        const char* no_sel_env = std::getenv("BE_K31_DF2_NO_SEL");
+        const bool use_sel = df2_has_selector && !(no_sel_env && no_sel_env[0] == '1');
+        if (use_sel) {
             k31_invalidate_fp8_x(e);
             k31_run_linear(e, df2_sel_proj, pred_x, d_df2_sel_h, n_pred, false);
         }
 
         const bool sharded_b16 = e->lm_head_sharded_b16 && (e->roce != nullptr) && (tp_ws > 1u);
-        for (uint32_t s = 0u; s < n_pred; ++s) {
-            float* slot_logits = d_df2_logits + static_cast<size_t>(s) * df2_vocab_loc;
-            if (df2_has_selector) {
-                k_k31_df2_selector_add_logits<<<(df2_vocab_loc + 3u) / 4u, 128, 0, e->stream>>>(
-                    slot_logits,
-                    d_df2_sel_h + static_cast<size_t>(s) * df2_sel_rank,
-                    d_df2_pred_cb, d_df2_succ_cb, d_df2_prev_tok,
-                    df2_vocab_loc, V, df2_sel_rank);
-                e->cur_launches++;
+        k_k31_df2_extract_top32<<<n_pred, 256, 0, e->stream>>>(
+            d_df2_logits, d_df2_top32, n_pred, df2_vocab_loc,
+            sharded_b16 ? tp_rank : 0u, sharded_b16 ? tp_ws : 1u);
+        e->cur_launches++;
+
+        const K31TopKCand* final_top32 = d_df2_top32;
+        if (sharded_b16) {
+            const size_t top_bytes = static_cast<size_t>(n_pred) * kDf2SelTopK * sizeof(K31TopKCand);
+            if (!check_roce_rc(e, be_roce_allgather_fp8(
+                    e->roce, d_df2_top32, d_df2_top32_all, top_bytes, e->stream), "k31_df2_top32_ag")) {
+                return false;
             }
-            if (sharded_b16) {
-                k_eng_argmax_sharded_b16_u64<<<1, 256, 0, e->stream>>>(
-                    slot_logits, 1u, df2_vocab_loc, tp_rank, tp_ws, e->d_argmax_pairs);
-                if (!check_roce_rc(e, be_roce_argmax_allgather_u64(
-                        e->roce, e->d_argmax_pairs, d_df2_prev_tok, 1u, e->stream), "k31_df2_argmax")) {
-                    return false;
-                }
-                e->cur_launches += 2u;
-            } else {
-                k_eng_argmax_f32<<<1, 256, 0, e->stream>>>(slot_logits, df2_vocab_loc, d_df2_prev_tok);
-                e->cur_launches++;
-            }
-            k_k31rt_record_slot_tok<<<1, 1, 0, e->stream>>>(d_df2_prev_tok, d_df2_out_ids, s);
-            e->cur_launches++;
+            k_k31_df2_merge_top32_tp<<<n_pred, 128, 0, e->stream>>>(
+                d_df2_top32_all, d_df2_top32_mrg, n_pred, tp_ws);
+            e->cur_launches += 2u;
+            final_top32 = d_df2_top32_mrg;
         }
+
+        k_k31_df2_markov_select<<<1, 256, 0, e->stream>>>(
+            final_top32,
+            use_sel ? d_df2_sel_h   : nullptr,
+            use_sel ? d_df2_pred_cb : nullptr,
+            use_sel ? d_df2_succ_cb : nullptr,
+            d_df2_prev_tok,
+            n_pred, V, df2_sel_rank, df2_sel_top_k, d_df2_out_ids);
+        e->cur_launches++;
 
         int32_t* h_out = &h_k31_pin[16];
         cudaMemcpyAsync(h_out, d_df2_out_ids, static_cast<size_t>(n_pred) * sizeof(int32_t), cudaMemcpyDeviceToHost, e->stream);
         cudaStreamSynchronize(e->stream);
-        out_draft.assign(h_out, h_out + n_pred);
+        out_draft.insert(out_draft.end(), h_out, h_out + n_pred);
         k31_invalidate_fp8_x(e);
+        return true;
+    }
+
+    /* Native DFlash2 Proposal (Single-block K <= 4 OR Chained 2-block K = 5..8!) */
+    bool dflash_propose(be_engine* e, int32_t anchor_tok, uint32_t pos, uint32_t K, std::vector<int32_t>& out_draft) {
+        out_draft.clear();
+        if (!e || !df2_loaded || K == 0u || df2_block_size < 2u) return false;
+
+        const uint32_t block_d = df2_block_size - 1u; /* 4 draft slots for block_size = 5 */
+        const uint32_t eff_K   = std::min<uint32_t>(K, AdaptiveCtrl::kMaxLadder); /* up to 8 */
+        const uint32_t kv_len  = std::min(pos, df2_kv_len);
+
+        /* Pass 1: [anchor_tok, MASK x d1] -> predicts up to 4 draft tokens */
+        const uint32_t d1 = std::min(eff_K, block_d);
+        int32_t pfx[kDf2MaxB]{};
+        pfx[0] = anchor_tok;
+        if (!dflash_propose_pass(e, pfx, 1u, d1, pos, kv_len, out_draft)) return false;
+
+        /* Pass 2 (Chained Block-2 when K > block_d): [anchor_tok, d0..d{d1-1}, MASK x d2] -> up to 4 more! */
+        if (eff_K > d1 && out_draft.size() == d1 && (1u + d1) < kDf2MaxB) {
+            const uint32_t d2 = std::min(eff_K - d1, std::min(block_d, kDf2MaxB - (1u + d1)));
+            if (d2 > 0u) {
+                for (uint32_t j = 0u; j < d1; ++j) pfx[1u + j] = out_draft[j];
+                if (!dflash_propose_pass(e, pfx, 1u + d1, d2, pos, kv_len, out_draft)) return false;
+            }
+        }
         return !out_draft.empty();
     }
 
@@ -3640,11 +4262,11 @@ struct Kimi31Runtime {
      * Recurrent State Snapshot / Restore (KDA Rollback for SpecDec)
      * ======================================================================== */
 
-    bool save_recurrent_state(be_engine* e) {
+    bool save_recurrent_state(be_engine* e, uint32_t verify_W = 0u) {
         using namespace bloodengine::spark::kimi31;
         if (!e || !loaded) return false;
         step_snap_valid = step_snap_restored = false;
-        step_snap_armed = ensure_step_snap();
+        step_snap_armed = (verify_W == 0u || verify_W <= kStepSnapMax + 1u) && ensure_step_snap();
         if (step_snap_armed) return true;
 
         const size_t conv_b = 3ULL * dim_loc * sizeof(float);
@@ -3712,6 +4334,7 @@ struct Kimi31Runtime {
         df2_kv_len = 0u;
         df2_last_tap_M = 0u;
         step_snap_armed = step_snap_valid = step_snap_restored = false;
+        if (df2_loaded) spec_ctrl.reset((df2_block_size > 1u) ? (df2_block_size - 1u) : 4u);
     }
 
     void free_gpu() {
@@ -3770,6 +4393,9 @@ struct Kimi31Runtime {
         cf(d_lat_in); cf(d_lat_out); cf(d_lat_up_in); lat_cap_m = 0u;
         cf(d_rj_x_rot); cf(d_rj_mid); cf(d_rj_mid_rot); cf(d_rj_down_slots);
         cf(d_rj_top_ids); cf(d_rj_top_w); rj_cap_slots = 0u;
+        cf(d_rj_exp_toks); cf(d_rj_exp_wts); rj_exp_cap = 0u;
+        cf(d_rj_small_toks); cf(d_rj_comb_slots); cf(d_rj_comb_wts);
+        cf(d_rj_comb_toks); cf(d_rj_comb_offs);
 
         frontier_free_moe3d_scratch(moe_sc);
         moe_cap_rg = moe_cap_ru = moe_cap_act = moe_cap_ar = moe_cap_ut = moe_cap_ids = 0u;

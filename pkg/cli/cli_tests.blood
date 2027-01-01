@@ -190,6 +190,91 @@ test "standardized cross-backend CLI flags and legacy aliases parse cleanly" {
             assert z.ple == "auto"
             assert z.expert_offload == "auto"
             assert z.max_batch == 16u32
+            assert z.prefix_delta_4k
+            assert z.engram_dio_align == 512u32
+            assert z.verify_tree_width == 1u32
+            assert z.enable_thinking
+        }
+
+        // Full 29-flag CLI -> C ABI v2 Spark opts lowering preserves every flag without dropping any
+        let v2_cli = parse_run_config(
+            [
+                "run",
+                "--model", "/models/deepseek_v4",
+                "--ids", "1,2,3",
+                "--kv-cache", "q4",
+                "--prefix-cache-dir", "/nvme/pfx",
+                "--prefix-cache-mb", "4096",
+                "--ram-cache-mb", "1024",
+                "--direct-io", "on",
+                "--prefix-delta-4k", "on",
+                "--engram-in-ram",
+                "--engram-ram-mb", "2048",
+                "--engram-dio-align", "4096",
+                "--expert-offload", "strata_ssd",
+                "--expert-vram-mb", "24576",
+                "--expert-ram-mb", "0",
+                "--expert-lookahead", "on",
+                "--spec", "dspark",
+                "--draft-k", "12",
+                "--verify-tree-width", "4",
+                "--tp", "4",
+                "--rank", "2",
+                "--peer", "10.0.0.1",
+                "--port", "29600",
+                "--max-context", "131072",
+                "--max-batch", "32",
+                "--cuda-graph", "on",
+                "--temperature", "0.7",
+                "--top-p", "0.9",
+                "--top-k", "50",
+                "--min-p", "0.05",
+                "--repeat-penalty", "1.1",
+                "--seed", "1337",
+                "--reasoning-budget", "2048",
+                "--enable-thinking", "on",
+                "--json-schema-mode", "strict",
+                "--logprobs-top-k", "5",
+            ],
+            false,
+        )
+        assert v2_cli.is_ok()
+        if v2_cli is .Ok(c2) {
+            let raw_v2 = build_spark_opts_v2_from_cli(c2)
+            let val = bloodengine.cuda.spark.validate_spark_opts_v2(move raw_v2) catch {
+                _ => { assert false; return },
+            }
+            assert !val.blocks_load
+            assert val.rule0_adaptive_uncapped
+            assert val.opts.ssd_cache_dir_len == 9u32
+            assert val.opts.ssd_cache_mb == 4096u32
+            assert val.opts.ram_cache_mb == 1024u32
+            assert val.opts.use_direct_io == 1u32
+            assert val.opts.prefix_delta_4k == 1u32
+            assert val.opts.engram_in_ram == 1u32
+            assert val.opts.engram_ram_mb == 2048u32
+            assert val.opts.engram_dio_align == 4096u32
+            assert val.opts.expert_offload_mode == 2u32
+            assert val.opts.expert_vram_mb == 24576u32
+            assert val.opts.expert_ram_mb == 0u32
+            assert val.opts.expert_lookahead == 1u32
+            assert val.opts.spec_mode == 4u32
+            assert val.opts.draft_k_seed == 12u32
+            assert val.opts.verify_tree_width == 4u32
+            assert val.opts.kv_mode == 3u32
+            assert val.opts.tp_world_size == 4u32
+            assert val.opts.tp_rank == 2u32
+            assert val.opts.peer_addr_len == 8u32
+            assert val.opts.port == 29600u32
+            assert val.opts.max_context == 131072u32
+            assert val.opts.max_batch_size == 32u32
+            assert val.opts.use_cuda_graph == 1u32
+            assert val.opts.top_k == 50u32
+            assert val.opts.seed == 1337u64
+            assert val.opts.reasoning_budget == 2048u32
+            assert val.opts.enable_thinking == 1u32
+            assert val.opts.json_schema_mode == 1u32
+            assert val.opts.logprobs_top_k == 5u32
         }
     }
 }

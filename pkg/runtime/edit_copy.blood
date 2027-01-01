@@ -1,0 +1,2497 @@
+namespace bloodengine.runtime
+
+// Clean-Room Zero-Alloc UTF-8 Byte-Level Copy Speculation (`ByteEditCopy` + `CopyCompete`)
+// Supersedes token-level `SkeletonSam` by operating directly on raw UTF-8 prompt bytes and
+// completed `</think>` cross-phase bytes, defeating BPE token-boundary drift across edits,
+// indentation changes, editor line-number gutters, JSON-escaped tool-call payloads, and
+// unified diffs while maintaining `@budget(max_heap_allocs: 0)` on all hot paths.
+
+pub const EDIT_COPY_MAX_TWINS: u32 = 6u32
+pub const EDIT_COPY_MAX_CURSORS: u32 = 7u32
+pub const EDIT_COPY_REALIGN_RADIUS: u32 = 400u32
+pub const EDIT_COPY_FAST_REBOUND_BYTES: u32 = 4u32
+pub const EDIT_COPY_MAX_LINE_BYTES: u32 = 16384u32
+pub const EDIT_COPY_SURVIVAL_BUCKETS: u32 = 20u32
+pub const EDIT_COPY_HASH_BUCKETS: u32 = 4096u32
+pub const EDIT_COPY_INDEX_UNIT_BYTES: u32 = 64u32
+pub const EDIT_COPY_MAX_RULES: u32 = 16u32
+pub const EDIT_COPY_MAX_PHASES: u32 = 16u32
+pub const EDIT_COPY_NONE: u32 = 4294967295u32
+
+pub const COPY_COMPETE_MAX_WIDE_M: u32 = 2048u32
+pub const COPY_COMPETE_BATCH_MIN_ANCHOR_REGULAR: u32 = 128u32
+pub const COPY_COMPETE_BATCH_MIN_ANCHOR_WIDE: u32 = 160u32
+
+pub const PHASE_KIND_PROMPT: u8 = 0u8
+pub const PHASE_KIND_COMPLETED_THINK: u8 = 1u8
+pub const PHASE_KIND_CONFIRMED_ASSISTANT: u8 = 2u8
+pub const PHASE_KIND_UNCONFIRMED: u8 = 3u8
+
+pub const RULE_KIND_NONE: u8 = 0u8
+pub const RULE_KIND_KEY_COLUMN: u8 = 1u8
+pub const RULE_KIND_IDENT_SUB: u8 = 2u8
+pub const RULE_KIND_PREFIX_INSERT: u8 = 3u8
+pub const RULE_KIND_PREFIX_DELETE: u8 = 4u8
+pub const RULE_KIND_SUFFIX_INSERT: u8 = 5u8
+pub const RULE_KIND_SUFFIX_DELETE: u8 = 6u8
+pub const RULE_KIND_NUM_INCREMENT: u8 = 7u8
+
+/// Columnar `@derive(std.SoA)` cursor table storing primary cursor (`slot 0`) and up to
+/// `EDIT_COPY_MAX_TWINS` (`6`) disambiguating twin cursors (`slots 1..=6`).
+@derive(Copy, Eq, Show, std.SoA)
+pub struct CopyCursorRow {
+    pub source_pos: u32,
+    pub phase_id: u32,
+    pub anchor_start: u32,
+    pub verbatim_run_bytes: u32,
+    pub score: u32,
+    pub line_number_1based: u32,
+    pub active: bool,
+    pub is_primary: bool,
+    pub confirmed_phase: bool,
+}
+
+/// Columnar `@derive(std.SoA)` 20-bucket Bayesian Beta-Binomial survival probability table
+/// estimating expected copy acceptance `E[acc_copy]` from empirical verify outcomes.
+@derive(Copy, Eq, Show, std.SoA)
+pub struct SurvivalBucketRow {
+    pub trials: u32,
+    pub successes: u32,
+    pub prior_alpha: f32,
+    pub prior_beta: f32,
+}
+
+/// Columnar `@derive(std.SoA)` source-phase span table separating prompt bytes, completed
+/// `</think>` reasoning bytes, and unconfirmed in-progress generation bytes.
+@derive(Copy, Eq, Show, std.SoA)
+pub struct SourcePhaseRow {
+    pub phase_id: u32,
+    pub start_byte: u32,
+    pub end_byte: u32,
+    pub kind: u8,
+    pub confirmed: bool,
+}
+
+/// Columnar `@derive(std.SoA)` online intra-request rewrite rule table covering:
+/// - Class 1 (`RULE_KIND_KEY_COLUMN`): source key/column lookup transform (`<= 16,384 B` line cap)
+/// - Class 2 (`RULE_KIND_IDENT_SUB`): online identifier / word substitution (`old_ident -> new_ident`)
+/// - Class 3 (`RULE_KIND_PREFIX_*` / `SUFFIX_*` / `NUM_INCREMENT`): line affixes & numeric auto-increment
+@derive(Copy, Eq, Show, std.SoA)
+pub struct OnlineRuleRow {
+    pub kind: u8,
+    pub delim: u8,
+    pub key_col: u16,
+    pub val_col: u16,
+    pub lhs_off: u32,
+    pub lhs_len: u32,
+    pub rhs_off: u32,
+    pub rhs_len: u32,
+    pub num_delta: i32,
+    pub hits: u32,
+    pub active: bool,
+}
+
+/// Classification of a unified diff line prefix (`' '`, `'+'`, `'-'`, `@@`, `---`/`+++`, or plain).
+@derive(Copy, Eq, Show)
+pub enum DiffLineKind {
+    Plain,
+    Context,
+    Added,
+    Removed,
+    HunkHeader,
+    FileHeader,
+}
+
+/// Result of zero-alloc JSON-escaped tool-call string matching against raw unescaped prompt bytes.
+@derive(Copy, Eq, Show)
+pub struct JsonUnescapeMatch {
+    pub matched: bool,
+    pub escaped_consumed: u64,
+    pub raw_consumed: u64,
+    pub pending_escape: bool,
+    pub hit_closing_quote: bool,
+}
+
+/// Configuration for front-of-step `CopyCompete` neural bypass and multi-slot safety gates.
+@derive(Copy, Show)
+pub struct CopyCompeteConfig {
+    pub front_margin: f32,
+    pub regular_max_m: u32,
+    pub max_wide_m: u32,
+    pub min_single_anchor_bytes: u32,
+    pub batch_min_anchor_regular: u32,
+    pub batch_min_anchor_wide: u32,
+    pub min_confidence: f32,
+    pub allow_wide_linear: bool,
+}
+
+pub fn CopyCompeteConfig.default() -> CopyCompeteConfig {
+    CopyCompeteConfig {
+        front_margin: 0.50f32,
+        regular_max_m: 32u32,
+        max_wide_m: COPY_COMPETE_MAX_WIDE_M,
+        min_single_anchor_bytes: 8u32,
+        batch_min_anchor_regular: COPY_COMPETE_BATCH_MIN_ANCHOR_REGULAR,
+        batch_min_anchor_wide: COPY_COMPETE_BATCH_MIN_ANCHOR_WIDE,
+        min_confidence: 0.65f32,
+        allow_wide_linear: true,
+    }
+}
+
+/// Reason code explaining a `CopyCompeteDecision`.
+@derive(Copy, Eq, Show)
+pub enum CopyCompeteReason {
+    CopyWinsBypassNeural,
+    CopyWinsWideLinearBypass,
+    NeuralWinsMargin,
+    NoActiveCursor,
+    LowConfidenceOrOpenEdit,
+    MultiSlotGateUnconfirmedPhase,
+    MultiSlotGateAnchorTooShort,
+    MultiSlotGateActiveTwins,
+    MultiSlotGateOpenEdit,
+    MultiSlotGateMismatchDrop,
+}
+
+/// Front-of-step `CopyCompete` decision executed BEFORE neural drafting.
+/// When `use_copy == true`, `k_neural == 0` skips the neural drafter completely.
+@derive(Copy, Show)
+pub struct CopyCompeteDecision {
+    pub use_copy: bool,
+    pub wide_linear: bool,
+    pub k_neural: u32,
+    pub copy_draft_len: u32,
+    pub expected_copy_acc: f32,
+    pub expected_neural_acc: f32,
+    pub reason: CopyCompeteReason,
+}
+
+/// Fixed-capacity pre-allocated workspace backing zero-allocation `ByteEditCopy` hot paths.
+pub struct EditCopyWorkspace {
+    pub source_bytes: Vec<u8>,
+    pub source_cap: u32,
+    pub index_heads: Vec<u32>,
+    pub index_next: Vec<u32>,
+    pub recent_out: Vec<u8>,
+    pub recent_cap: u32,
+    pub edit_new_buf: Vec<u8>,
+    pub edit_new_cap: u32,
+    pub rule_pool: Vec<u8>,
+    pub rule_pool_cap: u32,
+    pub preview_buf: Vec<u8>,
+    pub preview_cap: u32,
+    pub scratch_unescaped: Vec<u8>,
+    pub escaped_tail: Vec<u8>,
+}
+
+pub fn EditCopyWorkspace.with_capacity(max_source_bytes: u32) -> EditCopyWorkspace {
+    let cap = if max_source_bytes < 4096u32 { 4096u32 } else { max_source_bytes }
+    EditCopyWorkspace {
+        source_bytes: Vec.with_capacity(cap.to_u64()),
+        source_cap: cap,
+        index_heads: Vec.filled(EDIT_COPY_HASH_BUCKETS.to_u64(), EDIT_COPY_NONE),
+        index_next: Vec.filled(cap.to_u64(), EDIT_COPY_NONE),
+        recent_out: Vec.with_capacity(4096u64),
+        recent_cap: 4096u32,
+        edit_new_buf: Vec.with_capacity(1024u64),
+        edit_new_cap: 1024u32,
+        rule_pool: Vec.with_capacity(4096u64),
+        rule_pool_cap: 4096u32,
+        preview_buf: Vec.with_capacity(4096u64),
+        preview_cap: 4096u32,
+        scratch_unescaped: Vec.with_capacity(512u64),
+        escaped_tail: Vec.with_capacity(16u64),
+    }
+}
+
+/// Zero-allocation UTF-8 byte-level edit-copy speculative engine superseding `SkeletonSam`.
+pub struct ByteEditCopy {
+    pub ws: EditCopyWorkspace,
+    pub cursors: CopyCursorRow.SoA,
+    pub survival: SurvivalBucketRow.SoA,
+    pub phases: SourcePhaseRow.SoA,
+    pub rules: OnlineRuleRow.SoA,
+    pub indexed_upto: u32,
+    pub copy_mode_active: bool,
+    pub catch_up_units: u32,
+    pub current_output_phase_id: u32,
+    pub confidence: f32,
+    pub in_open_edit: bool,
+    pub last_step_mismatched: bool,
+    pub edit_anchor_src_pos: u32,
+    pub realigned_streak: u32,
+    pub json_string_mode: bool,
+    pub gutter_strip_enabled: bool,
+    pub diff_mode: bool,
+    pub at_output_line_start: bool,
+    pub in_diff_added_line: bool,
+    pub capped_line_skips: u64,
+    pub total_realignments: u64,
+    pub total_fast_rebounds: u64,
+    pub total_twins_eliminated: u64,
+}
+
+// ============================================================================
+// Pure Zero-Alloc Hashing, Byte Utilities & Coding-Agent Native Matchers
+// ============================================================================
+
+@inline(always)
+@overflow(wrap)
+priv fn edit_copy_hash4(b0: u8, b1: u8, b2: u8, b3: u8) -> u64 {
+    let v = b0.to_u64()
+        | (b1.to_u64() << 8)
+        | (b2.to_u64() << 16)
+        | (b3.to_u64() << 24)
+    let x = v * 0x9e3779b185ebca87u64
+    (x ^ (x >> 28)) & 4095u64
+}
+
+@inline(always)
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+@inline(always)
+priv fn is_ident_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '_'
+}
+
+@inline(always)
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+@inline(always)
+priv fn decode_hex_nibble(b: u8) -> i32 {
+    if b >= '0' && b <= '9' {
+        return (b - '0').to_i32()
+    }
+    if b >= 'a' && b <= 'f' {
+        return 10i32 + (b - 'a').to_i32()
+    }
+    if b >= 'A' && b <= 'F' {
+        return 10i32 + (b - 'A').to_i32()
+    }
+    -1i32
+}
+
+@inline
+priv fn slice_eq_range(a: [u8], a_off: u64, b: [u8], b_off: u64, len: u64) -> bool {
+    if a_off + len > a.len() || b_off + len > b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < len {
+        if a[a_off + i] != b[b_off + i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Compute the leading editor line-number gutter byte length on `line` from line 2+ onward (`0` allocs).
+/// Recognizes `123\t`, `123→` (`\xE2\x86\x92`), `123:`, and `123 | ` (with optional leading spaces).
+@inline
+pub fn strip_editor_gutter_len(line: [u8], line_index_1based: u32) -> u64 {
+    if line_index_1based < 2u32 {
+        return 0u64
+    }
+    let n = line.len()
+    let i: u64 = 0u64
+    while i < n && line[i] == ' ' {
+        i += 1u64
+    }
+    let digit_start = i
+    while i < n && is_ascii_digit(line[i]) && (i - digit_start) < 10u64 {
+        i += 1u64
+    }
+    if i == digit_start || i >= n {
+        return 0u64
+    }
+    let sep = line[i]
+    if sep == '\t' {
+        return i + 1u64
+    }
+    if sep == ':' {
+        return i + 1u64
+    }
+    if sep == 0xE2u8 && i + 2u64 < n && line[i + 1u64] == 0x86u8 && line[i + 2u64] == 0x92u8 {
+        return i + 3u64
+    }
+    if sep == ' ' && i + 2u64 < n && line[i + 1u64] == '|' && line[i + 2u64] == ' ' {
+        return i + 3u64
+    }
+    0u64
+}
+
+/// Zero-copy, zero-allocation editor line-number gutter stripper for lines 2+ (`123\t`, `123→`, `123:`, `123 | `).
+@inline
+pub fn strip_editor_gutter(line: [u8], line_index_1based: u32) -> [u8] {
+    let skip = strip_editor_gutter_len(line, line_index_1based)
+    line[skip..]
+}
+
+/// Zero-allocation `str` convenience wrapper returning the gutter byte prefix length (`let raw: [u8] = s`).
+@inline
+pub fn strip_editor_gutter_str_len(s: str, line_index_1based: u32) -> u64 {
+    let raw: [u8] = s
+    strip_editor_gutter_len(raw, line_index_1based)
+}
+
+/// Classify and measure a unified diff line prefix (`' '`, `'+'`, `'-'`, `@@`, `---`/`+++`).
+@inline
+pub fn normalize_diff_line_prefix(line: [u8]) -> (DiffLineKind, u64) {
+    let n = line.len()
+    if n == 0u64 {
+        return (.Plain, 0u64)
+    }
+    if n >= 2u64 && line[0] == '@' && line[1] == '@' {
+        return (.HunkHeader, 0u64)
+    }
+    if n >= 4u64
+        && ((line[0] == '-' && line[1] == '-' && line[2] == '-' && line[3] == ' ')
+            || (line[0] == '+' && line[1] == '+' && line[2] == '+' && line[3] == ' '))
+    {
+        return (.FileHeader, 0u64)
+    }
+    if line[0] == ' ' {
+        return (.Context, 1u64)
+    }
+    if line[0] == '+' {
+        return (.Added, 1u64)
+    }
+    if line[0] == '-' {
+        return (.Removed, 1u64)
+    }
+    (.Plain, 0u64)
+}
+
+/// Match UTF-8 encoding of Unicode scalar `cp` directly against `raw_src[ri..]`.
+@inline
+priv fn match_scalar_utf8(cp: u32, raw_src: [u8], ri: u64) -> u64 {
+    let n = raw_src.len()
+    if cp < 0x80u32 {
+        if ri < n && raw_src[ri] == cp.to_u8() {
+            return 1u64
+        }
+        return 0u64
+    }
+    if cp < 0x800u32 {
+        if ri + 1u64 < n {
+            let b0 = (0xC0u32 | (cp >> 6)).to_u8()
+            let b1 = (0x80u32 | (cp & 0x3Fu32)).to_u8()
+            if raw_src[ri] == b0 && raw_src[ri + 1u64] == b1 {
+                return 2u64
+            }
+        }
+        return 0u64
+    }
+    if cp < 0x10000u32 {
+        if ri + 2u64 < n {
+            let b0 = (0xE0u32 | (cp >> 12)).to_u8()
+            let b1 = (0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8()
+            let b2 = (0x80u32 | (cp & 0x3Fu32)).to_u8()
+            if raw_src[ri] == b0 && raw_src[ri + 1u64] == b1 && raw_src[ri + 2u64] == b2 {
+                return 3u64
+            }
+        }
+        return 0u64
+    }
+    if ri + 3u64 < n {
+        let b0 = (0xF0u32 | (cp >> 18)).to_u8()
+        let b1 = (0x80u32 | ((cp >> 12) & 0x3Fu32)).to_u8()
+        let b2 = (0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8()
+        let b3 = (0x80u32 | (cp & 0x3Fu32)).to_u8()
+        if raw_src[ri] == b0
+            && raw_src[ri + 1u64] == b1
+            && raw_src[ri + 2u64] == b2
+            && raw_src[ri + 3u64] == b3
+        {
+            return 4u64
+        }
+    }
+    0u64
+}
+
+/// Zero-allocation matcher comparing JSON-escaped tool-call output bytes (`\n`, `\t`, `\"`, `\\`, `\uXXXX`)
+/// directly against raw unescaped source bytes in the prompt!
+@inline
+pub fn json_unescape_match(escaped_out: [u8], raw_src: [u8]) -> JsonUnescapeMatch {
+    let ei: u64 = 0u64
+    let ri: u64 = 0u64
+    let en = escaped_out.len()
+    let rn = raw_src.len()
+    while ei < en {
+        let b = escaped_out[ei]
+        if b == '"' {
+            return JsonUnescapeMatch {
+                matched: true,
+                escaped_consumed: ei,
+                raw_consumed: ri,
+                pending_escape: false,
+                hit_closing_quote: true,
+            }
+        }
+        if b == '\\' {
+            if ei + 1u64 >= en {
+                return JsonUnescapeMatch {
+                    matched: true,
+                    escaped_consumed: ei,
+                    raw_consumed: ri,
+                    pending_escape: true,
+                    hit_closing_quote: false,
+                }
+            }
+            let esc = escaped_out[ei + 1u64]
+            if esc == 'u' {
+                if ei + 5u64 >= en {
+                    return JsonUnescapeMatch {
+                        matched: true,
+                        escaped_consumed: ei,
+                        raw_consumed: ri,
+                        pending_escape: true,
+                        hit_closing_quote: false,
+                    }
+                }
+                let h0 = decode_hex_nibble(escaped_out[ei + 2u64])
+                let h1 = decode_hex_nibble(escaped_out[ei + 3u64])
+                let h2 = decode_hex_nibble(escaped_out[ei + 4u64])
+                let h3 = decode_hex_nibble(escaped_out[ei + 5u64])
+                if h0 < 0 || h1 < 0 || h2 < 0 || h3 < 0 {
+                    return JsonUnescapeMatch {
+                        matched: false,
+                        escaped_consumed: ei,
+                        raw_consumed: ri,
+                        pending_escape: false,
+                        hit_closing_quote: false,
+                    }
+                }
+                let cp1 = (h0.to_u32() << 12) | (h1.to_u32() << 8) | (h2.to_u32() << 4) | h3.to_u32()
+                let cp = cp1
+                let esc_len: u64 = 6u64
+                if cp1 >= 0xD800u32 && cp1 <= 0xDBFFu32 {
+                    if ei + 11u64 >= en {
+                        return JsonUnescapeMatch {
+                            matched: true,
+                            escaped_consumed: ei,
+                            raw_consumed: ri,
+                            pending_escape: true,
+                            hit_closing_quote: false,
+                        }
+                    }
+                    if escaped_out[ei + 6u64] != '\\' || escaped_out[ei + 7u64] != 'u' {
+                        return JsonUnescapeMatch {
+                            matched: false,
+                            escaped_consumed: ei,
+                            raw_consumed: ri,
+                            pending_escape: false,
+                            hit_closing_quote: false,
+                        }
+                    }
+                    let l0 = decode_hex_nibble(escaped_out[ei + 8u64])
+                    let l1 = decode_hex_nibble(escaped_out[ei + 9u64])
+                    let l2 = decode_hex_nibble(escaped_out[ei + 10u64])
+                    let l3 = decode_hex_nibble(escaped_out[ei + 11u64])
+                    if l0 < 0 || l1 < 0 || l2 < 0 || l3 < 0 {
+                        return JsonUnescapeMatch {
+                            matched: false,
+                            escaped_consumed: ei,
+                            raw_consumed: ri,
+                            pending_escape: false,
+                            hit_closing_quote: false,
+                        }
+                    }
+                    let cp2 = (l0.to_u32() << 12) | (l1.to_u32() << 8) | (l2.to_u32() << 4) | l3.to_u32()
+                    if cp2 < 0xDC00u32 || cp2 > 0xDFFFu32 {
+                        return JsonUnescapeMatch {
+                            matched: false,
+                            escaped_consumed: ei,
+                            raw_consumed: ri,
+                            pending_escape: false,
+                            hit_closing_quote: false,
+                        }
+                    }
+                    cp = 0x10000u32 + ((cp1 - 0xD800u32) << 10) + (cp2 - 0xDC00u32)
+                    esc_len = 12u64
+                }
+                let adv = match_scalar_utf8(cp, raw_src, ri)
+                if adv == 0u64 {
+                    return JsonUnescapeMatch {
+                        matched: false,
+                        escaped_consumed: ei,
+                        raw_consumed: ri,
+                        pending_escape: false,
+                        hit_closing_quote: false,
+                    }
+                }
+                ei += esc_len
+                ri += adv
+            } else {
+                let want: u8 = match esc {
+                    'n' => '\n',
+                    't' => '\t',
+                    'r' => '\r',
+                    '"' => '"',
+                    '\\' => '\\',
+                    '/' => '/',
+                    'b' => 8u8,
+                    'f' => 12u8,
+                    _ => {
+                        return JsonUnescapeMatch {
+                            matched: false,
+                            escaped_consumed: ei,
+                            raw_consumed: ri,
+                            pending_escape: false,
+                            hit_closing_quote: false,
+                        }
+                    },
+                }
+                if ri >= rn || raw_src[ri] != want {
+                    return JsonUnescapeMatch {
+                        matched: false,
+                        escaped_consumed: ei,
+                        raw_consumed: ri,
+                        pending_escape: false,
+                        hit_closing_quote: false,
+                    }
+                }
+                ei += 2u64
+                ri += 1u64
+            }
+        } else {
+            if ri >= rn || raw_src[ri] != b {
+                return JsonUnescapeMatch {
+                    matched: false,
+                    escaped_consumed: ei,
+                    raw_consumed: ri,
+                    pending_escape: false,
+                    hit_closing_quote: false,
+                }
+            }
+            ei += 1u64
+            ri += 1u64
+        }
+    }
+    JsonUnescapeMatch {
+        matched: true,
+        escaped_consumed: ei,
+        raw_consumed: ri,
+        pending_escape: false,
+        hit_closing_quote: false,
+    }
+}
+
+/// Zero-allocation JSON string escaper writing raw source bytes into caller's pre-allocated `out`.
+/// Returns `(raw_consumed, out_written)`.
+@inline
+pub fn json_escape_slice_into(
+    raw_src: [u8],
+    max_out_bytes: u64,
+    mut out: Vec<u8>,
+) -> (u64, u64) {
+    let ri: u64 = 0u64
+    let written: u64 = 0u64
+    let rn = raw_src.len()
+    while ri < rn && written < max_out_bytes {
+        let b = raw_src[ri]
+        let esc: u8 = match b {
+            '\n' => 'n',
+            '\t' => 't',
+            '\r' => 'r',
+            '"' => '"',
+            '\\' => '\\',
+            _ => 0u8,
+        }
+        if esc != 0u8 {
+            if written + 2u64 > max_out_bytes {
+                break
+            }
+            out.push('\\')
+            out.push(esc)
+            written += 2u64
+        } else {
+            out.push(b)
+            written += 1u64
+        }
+        ri += 1u64
+    }
+    (ri, written)
+}
+
+/// Unescape a JSON-escaped byte slice into a pre-allocated scratch buffer (capped at `max_out`, `0` allocs).
+@inline
+priv fn json_unescape_into_scratch(escaped: [u8], max_out: u64, mut dst: Vec<u8>) -> u64 {
+    dst.clear()
+    let i: u64 = 0u64
+    let n = escaped.len()
+    while i < n && dst.len() < max_out {
+        let b = escaped[i]
+        if b == '\\' && i + 1u64 < n {
+            let esc = escaped[i + 1u64]
+            let decoded: u8 = match esc {
+                'n' => '\n',
+                't' => '\t',
+                'r' => '\r',
+                '"' => '"',
+                '\\' => '\\',
+                '/' => '/',
+                'b' => 8u8,
+                'f' => 12u8,
+                _ => esc,
+            }
+            dst.push(decoded)
+            i += 2u64
+        } else if b == '"' {
+            break
+        } else {
+            dst.push(b)
+            i += 1u64
+        }
+    }
+    dst.len()
+}
+
+/// Extract column `col_idx` from a single line delimited by `delim`, strictly capping inspection
+/// to the first `EDIT_COPY_MAX_LINE_BYTES` (`16,384`) bytes so giant CSV/minified lines never stall CPU!
+@inline
+pub fn extract_column_capped(
+    line: [u8],
+    col_idx: u16,
+    delim: u8,
+    mut cap_hit: bool,
+) -> Option<[u8]> {
+    let cap = EDIT_COPY_MAX_LINE_BYTES.to_u64()
+    let eff_len = if line.len() > cap {
+        cap_hit = true
+        cap
+    } else {
+        line.len()
+    }
+    let cur_col: u16 = 0u16
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= eff_len {
+        let at_end = i == eff_len
+        if at_end || line[i] == delim {
+            if cur_col == col_idx {
+                if at_end && line.len() > cap {
+                    // Column was truncated by the 16 KiB safety cap; refuse incomplete match.
+                    return .None
+                }
+                return .Some(line[start..i])
+            }
+            cur_col += 1u16
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Class 1 zero-allocation source key/column lookup transform with `16,384 B` per-line safety cap.
+/// Searches lines in `source` for `col[key_col] == key` and writes `col[val_col]` into `out`.
+@inline
+pub fn lookup_source_column_into(
+    source: [u8],
+    key: [u8],
+    key_col: u16,
+    val_col: u16,
+    delim: u8,
+    mut out: Vec<u8>,
+    mut capped_skips: u64,
+) -> bool {
+    out.clear()
+    if key.is_empty() {
+        return false
+    }
+    let pos: u64 = 0u64
+    let n = source.len()
+    let cap = EDIT_COPY_MAX_LINE_BYTES.to_u64()
+    while pos < n {
+        let line_start = pos
+        let scan_limit = if line_start + cap < n { line_start + cap } else { n }
+        let nl = std.bytes.find_byte(source, line_start, scan_limit, '\n')
+        let oversized = nl == scan_limit && scan_limit < n && source[scan_limit] != '\n'
+        let line_end = nl
+        if oversized {
+            capped_skips += 1u64
+            // Still allow extracting complete columns strictly within the first 16,384 B;
+            // skip past the remainder of this oversized line safely without column parsing it.
+            let next_nl = std.bytes.find_byte(source, scan_limit, n, '\n')
+            pos = if next_nl < n { next_nl + 1u64 } else { n }
+        } else {
+            pos = if nl < n { nl + 1u64 } else { n }
+        }
+        let clean_end = if line_end > line_start && source[line_end - 1u64] == '\r' {
+            line_end - 1u64
+        } else {
+            line_end
+        }
+        let cap_flag = false
+        let line_slice = source[line_start..clean_end]
+        let k_opt = extract_column_capped(line_slice, key_col, delim, mut cap_flag)
+        if k_opt is .Some(k_bytes) && std.bytes.cmp(k_bytes, key) == .Equal {
+            let v_opt = extract_column_capped(line_slice, val_col, delim, mut cap_flag)
+            if v_opt is .Some(v_bytes) {
+                let j: u64 = 0u64
+                while j < v_bytes.len() {
+                    out.push(v_bytes[j])
+                    j += 1u64
+                }
+                return true
+            }
+        }
+    }
+    false
+}
+
+// ============================================================================
+// ByteEditCopy Constructor, Deferred Indexing & Phase Management
+// ============================================================================
+
+/// Construct a zero-alloc `ByteEditCopy` engine with pre-allocated `EditCopyWorkspace`
+/// and `@derive(std.SoA)` cursor, 20-bucket Bayesian survival, phase, and rule tables.
+pub fn ByteEditCopy.new(max_source_bytes: u32) -> ByteEditCopy {
+    let cursors = CopyCursorRow.SoA.new()
+    let ci: u32 = 0u32
+    while ci < EDIT_COPY_MAX_CURSORS {
+        cursors.push(CopyCursorRow {
+            source_pos: 0u32,
+            phase_id: 0u32,
+            anchor_start: 0u32,
+            verbatim_run_bytes: 0u32,
+            score: 0u32,
+            line_number_1based: 1u32,
+            active: false,
+            is_primary: ci == 0u32,
+            confirmed_phase: false,
+        })
+        ci += 1u32
+    }
+
+    let survival = SurvivalBucketRow.SoA.new()
+    let bi: u32 = 0u32
+    while bi < EDIT_COPY_SURVIVAL_BUCKETS {
+        // Mildly optimistic Beta(3.0, 0.5) prior that converges swiftly to empirical outcomes.
+        survival.push(SurvivalBucketRow {
+            trials: 0u32,
+            successes: 0u32,
+            prior_alpha: 3.0f32,
+            prior_beta: 0.5f32,
+        })
+        bi += 1u32
+    }
+
+    let phases = SourcePhaseRow.SoA.new()
+    let pi: u32 = 0u32
+    while pi < EDIT_COPY_MAX_PHASES {
+        phases.push(SourcePhaseRow {
+            phase_id: pi,
+            start_byte: 0u32,
+            end_byte: 0u32,
+            kind: PHASE_KIND_UNCONFIRMED,
+            confirmed: false,
+        })
+        pi += 1u32
+    }
+
+    let rules = OnlineRuleRow.SoA.new()
+    let ri: u32 = 0u32
+    while ri < EDIT_COPY_MAX_RULES {
+        rules.push(OnlineRuleRow {
+            kind: RULE_KIND_NONE,
+            delim: ',',
+            key_col: 0u16,
+            val_col: 0u16,
+            lhs_off: 0u32,
+            lhs_len: 0u32,
+            rhs_off: 0u32,
+            rhs_len: 0u32,
+            num_delta: 0i32,
+            hits: 0u32,
+            active: false,
+        })
+        ri += 1u32
+    }
+
+    ByteEditCopy {
+        ws: EditCopyWorkspace.with_capacity(max_source_bytes),
+        cursors: cursors,
+        survival: survival,
+        phases: phases,
+        rules: rules,
+        indexed_upto: 0u32,
+        copy_mode_active: false,
+        catch_up_units: 32u32,
+        current_output_phase_id: 0u32,
+        confidence: 0.0f32,
+        in_open_edit: false,
+        last_step_mismatched: false,
+        edit_anchor_src_pos: 0u32,
+        realigned_streak: 0u32,
+        json_string_mode: false,
+        gutter_strip_enabled: true,
+        diff_mode: false,
+        at_output_line_start: true,
+        in_diff_added_line: false,
+        capped_line_skips: 0u64,
+        total_realignments: 0u64,
+        total_fast_rebounds: 0u64,
+        total_twins_eliminated: 0u64,
+    }
+}
+
+/// Append a raw UTF-8 source phase (prompt, completed `</think>`, or earlier confirmed output)
+/// WITHOUT eagerly indexing it (preserving cold TTFT on 128K+ prompts!).
+pub fn ByteEditCopy.append_source_phase(
+    mut copy: ByteEditCopy,
+    bytes: [u8],
+    kind: u8,
+    confirmed: bool,
+) -> u32 {
+    let start = copy.ws.source_bytes.len().to_u32()
+    let avail = if copy.ws.source_cap > start { copy.ws.source_cap - start } else { 0u32 }
+    let take = if bytes.len() < avail.to_u64() { bytes.len() } else { avail.to_u64() }
+    let i: u64 = 0u64
+    while i < take {
+        copy.ws.source_bytes.push(bytes[i])
+        i += 1u64
+    }
+    let end = copy.ws.source_bytes.len().to_u32()
+    let pid = copy.current_output_phase_id
+    if pid < EDIT_COPY_MAX_PHASES {
+        let pu = pid.to_u64()
+        copy.phases.phase_id[pu] = pid
+        copy.phases.start_byte[pu] = start
+        copy.phases.end_byte[pu] = end
+        copy.phases.kind[pu] = kind
+        copy.phases.confirmed[pu] = confirmed
+    }
+    copy.current_output_phase_id = pid + 1u32
+    take.to_u32()
+}
+
+/// Load prompt bytes as Phase 0 (`confirmed = true`, lazy deferred indexing!).
+pub fn ByteEditCopy.load_prompt_bytes(mut copy: ByteEditCopy, bytes: [u8]) -> u32 {
+    copy.append_source_phase(bytes, PHASE_KIND_PROMPT, true)
+}
+
+/// Load prompt `str` as Phase 0 (`let raw: [u8] = s`).
+pub fn ByteEditCopy.load_prompt_str(mut copy: ByteEditCopy, s: str) -> u32 {
+    let raw: [u8] = s
+    copy.load_prompt_bytes(raw)
+}
+
+/// Append completed `</think>` reasoning bytes as a confirmed cross-phase source region.
+pub fn ByteEditCopy.append_think_phase_bytes(mut copy: ByteEditCopy, bytes: [u8]) -> u32 {
+    copy.append_source_phase(bytes, PHASE_KIND_COMPLETED_THINK, true)
+}
+
+/// Append completed `</think>` `str` (`let raw: [u8] = s`).
+pub fn ByteEditCopy.append_think_phase_str(mut copy: ByteEditCopy, s: str) -> u32 {
+    let raw: [u8] = s
+    copy.append_think_phase_bytes(raw)
+}
+
+/// Deferred incremental prompt indexer: indexes at most `max_units * EDIT_COPY_INDEX_UNIT_BYTES`
+/// bytes per call (`0` heap allocations!) only when copy mode activates.
+@inline
+pub fn ByteEditCopy.index_catch_up(mut copy: ByteEditCopy, max_units: u32) -> u32 {
+    let src_len = copy.ws.source_bytes.len().to_u32()
+    if src_len < 4u32 || copy.indexed_upto + 4u32 > src_len || max_units == 0u32 {
+        return 0u32
+    }
+    let max_idx_pos = src_len - 4u32
+    let budget = max_units * EDIT_COPY_INDEX_UNIT_BYTES
+    let target = copy.indexed_upto + budget
+    let limit = if target <= max_idx_pos + 1u32 { target } else { max_idx_pos + 1u32 }
+    let start = copy.indexed_upto
+    let p = start
+    while p < limit {
+        let pu = p.to_u64()
+        let h = edit_copy_hash4(
+            copy.ws.source_bytes[pu],
+            copy.ws.source_bytes[pu + 1u64],
+            copy.ws.source_bytes[pu + 2u64],
+            copy.ws.source_bytes[pu + 3u64],
+        )
+        copy.ws.index_next[pu] = copy.ws.index_heads[h]
+        copy.ws.index_heads[h] = p
+        p += 1u32
+    }
+    copy.indexed_upto = limit
+    limit - start
+}
+
+/// Locate the phase metadata `(phase_id, confirmed_earlier)` for byte offset `pos`.
+@inline
+priv fn phase_for_pos(copy: ByteEditCopy, pos: u32) -> (u32, bool) {
+    let limit = if copy.current_output_phase_id < EDIT_COPY_MAX_PHASES {
+        copy.current_output_phase_id
+    } else {
+        EDIT_COPY_MAX_PHASES
+    }
+    let i: u32 = 0u32
+    while i < limit {
+        let iu = i.to_u64()
+        if pos >= copy.phases.start_byte[iu] && pos < copy.phases.end_byte[iu] {
+            let confirmed_earlier = copy.phases.confirmed[iu] && i < copy.current_output_phase_id
+            return (i, confirmed_earlier)
+        }
+        i += 1u32
+    }
+    (0u32, false)
+}
+
+/// Count currently active disambiguating twin cursors (`slots 1..=6`).
+@inline
+pub fn ByteEditCopy.active_twins(copy: ByteEditCopy) -> u32 {
+    let count: u32 = 0u32
+    let i: u64 = 1u64
+    while i < EDIT_COPY_MAX_CURSORS.to_u64() {
+        if copy.cursors.active[i] {
+            count += 1u32
+        }
+        i += 1u64
+    }
+    count
+}
+
+/// Return `true` iff primary cursor (`slot 0`) is currently active.
+@inline
+pub fn ByteEditCopy.has_active_cursor(copy: ByteEditCopy) -> bool {
+    copy.cursors.active[0]
+}
+
+// ============================================================================
+// 20-Bucket Bayesian Survival Table (`@derive(std.SoA)`)
+// ============================================================================
+
+/// Posterior survival probability for bucket `b` (`0..20`): `(alpha + successes) / (alpha + beta + trials)`.
+@inline
+pub fn ByteEditCopy.bucket_survival_prob(copy: ByteEditCopy, bucket: u32) -> f32 {
+    let idx = if bucket >= EDIT_COPY_SURVIVAL_BUCKETS {
+        (EDIT_COPY_SURVIVAL_BUCKETS - 1u32).to_u64()
+    } else {
+        bucket.to_u64()
+    }
+    let alpha = copy.survival.prior_alpha[idx]
+    let beta = copy.survival.prior_beta[idx]
+    let s = copy.survival.successes[idx].to_f32()
+    let t = copy.survival.trials[idx].to_f32()
+    (alpha + s) / (alpha + beta + t)
+}
+
+/// Update the 20-bucket Bayesian survival table after one verification round (`0` allocs).
+@inline
+pub fn ByteEditCopy.record_verify_outcome(
+    mut copy: ByteEditCopy,
+    proposed_tokens: u32,
+    accepted_tokens: u32,
+) {
+    let acc = if accepted_tokens < proposed_tokens { accepted_tokens } else { proposed_tokens }
+    let max_b = if proposed_tokens < EDIT_COPY_SURVIVAL_BUCKETS {
+        proposed_tokens
+    } else {
+        EDIT_COPY_SURVIVAL_BUCKETS
+    }
+    let b: u32 = 0u32
+    while b < max_b {
+        let bu = b.to_u64()
+        if b < acc {
+            copy.survival.trials[bu] = copy.survival.trials[bu] + 1u32
+            copy.survival.successes[bu] = copy.survival.successes[bu] + 1u32
+        } else {
+            copy.survival.trials[bu] = copy.survival.trials[bu] + 1u32
+            break
+        }
+        b += 1u32
+    }
+}
+
+/// Estimate expected copy acceptance `E[acc_copy]` over `proposed_tokens` using the 20-bucket
+/// Bayesian survival table scaled by live cursor confidence (`0` allocs).
+@inline
+pub fn ByteEditCopy.expected_copy_accept(copy: ByteEditCopy, proposed_tokens: u32) -> f32 {
+    if proposed_tokens == 0u32 || !copy.cursors.active[0] || copy.in_open_edit {
+        return 0.0f32
+    }
+    let conf = if copy.confidence < 0.0f32 {
+        0.0f32
+    } else if copy.confidence > 1.0f32 {
+        1.0f32
+    } else {
+        copy.confidence
+    }
+    let steps = if proposed_tokens > COPY_COMPETE_MAX_WIDE_M {
+        COPY_COMPETE_MAX_WIDE_M
+    } else {
+        proposed_tokens
+    }
+    let expected: f32 = 0.0f32
+    let cum_surv: f32 = conf
+    let t: u32 = 0u32
+    while t < steps {
+        let p = copy.bucket_survival_prob(t)
+        cum_surv = cum_surv * p
+        expected = expected + cum_surv
+        if cum_surv < 1.0e-4f32 {
+            break
+        }
+        t += 1u32
+    }
+    expected
+}
+
+// ============================================================================
+// Online Intra-Request Rule Registration & Learning (3 Rule Classes, 0 Allocs!)
+// ============================================================================
+
+@inline
+priv fn push_rule_bytes(mut copy: ByteEditCopy, data: [u8]) -> (u32, u32, bool) {
+    let off = copy.ws.rule_pool.len().to_u32()
+    if off.to_u64() + data.len() > copy.ws.rule_pool_cap.to_u64() {
+        return (0u32, 0u32, false)
+    }
+    let i: u64 = 0u64
+    while i < data.len() {
+        copy.ws.rule_pool.push(data[i])
+        i += 1u64
+    }
+    (off, data.len().to_u32(), true)
+}
+
+@inline
+priv fn find_free_rule_slot(copy: ByteEditCopy) -> u32 {
+    let i: u32 = 0u32
+    while i < EDIT_COPY_MAX_RULES {
+        if !copy.rules.active[i.to_u64()] {
+            return i
+        }
+        i += 1u32
+    }
+    EDIT_COPY_NONE
+}
+
+/// Register a Class 1 key/column lookup rule (`0` allocs).
+pub fn ByteEditCopy.add_key_column_rule(
+    mut copy: ByteEditCopy,
+    delim: u8,
+    key_col: u16,
+    val_col: u16,
+) -> bool {
+    let slot = find_free_rule_slot(copy)
+    if slot == EDIT_COPY_NONE {
+        return false
+    }
+    let su = slot.to_u64()
+    copy.rules.kind[su] = RULE_KIND_KEY_COLUMN
+    copy.rules.delim[su] = delim
+    copy.rules.key_col[su] = key_col
+    copy.rules.val_col[su] = val_col
+    copy.rules.lhs_off[su] = 0u32
+    copy.rules.lhs_len[su] = 0u32
+    copy.rules.rhs_off[su] = 0u32
+    copy.rules.rhs_len[su] = 0u32
+    copy.rules.num_delta[su] = 0i32
+    copy.rules.hits[su] = 1u32
+    copy.rules.active[su] = true
+    true
+}
+
+/// Apply the first active Class 1 key/column lookup rule against `copy.ws.source_bytes`,
+/// honoring the `16,384 B` per-line safety cap (`@budget(max_heap_allocs: 0)`!).
+@inline
+pub fn ByteEditCopy.apply_key_column_rule_into(
+    mut copy: ByteEditCopy,
+    key: [u8],
+    mut out: Vec<u8>,
+) -> bool {
+    let i: u32 = 0u32
+    while i < EDIT_COPY_MAX_RULES {
+        let iu = i.to_u64()
+        if copy.rules.active[iu] && copy.rules.kind[iu] == RULE_KIND_KEY_COLUMN {
+            let skips = copy.capped_line_skips
+            let found = lookup_source_column_into(
+                copy.ws.source_bytes,
+                key,
+                copy.rules.key_col[iu],
+                copy.rules.val_col[iu],
+                copy.rules.delim[iu],
+                mut out,
+                mut skips,
+            )
+            copy.capped_line_skips = skips
+            if found {
+                copy.rules.hits[iu] = copy.rules.hits[iu] + 1u32
+                return true
+            }
+        }
+        i += 1u32
+    }
+    false
+}
+
+/// Register or reinforce a Class 2 identifier substitution rule (`old_ident -> new_ident`, `0` allocs).
+pub fn ByteEditCopy.add_ident_rule(
+    mut copy: ByteEditCopy,
+    old_ident: [u8],
+    new_ident: [u8],
+) -> bool {
+    if old_ident.is_empty() || new_ident.is_empty() || std.bytes.cmp(old_ident, new_ident) == .Equal {
+        return false
+    }
+    // Check if already learned -> reinforce!
+    let i: u32 = 0u32
+    while i < EDIT_COPY_MAX_RULES {
+        let iu = i.to_u64()
+        if copy.rules.active[iu]
+            && copy.rules.kind[iu] == RULE_KIND_IDENT_SUB
+            && copy.rules.lhs_len[iu].to_u64() == old_ident.len()
+            && copy.rules.rhs_len[iu].to_u64() == new_ident.len()
+        {
+            let lo = copy.rules.lhs_off[iu].to_u64()
+            let ro = copy.rules.rhs_off[iu].to_u64()
+            if slice_eq_range(copy.ws.rule_pool, lo, old_ident, 0u64, old_ident.len())
+                && slice_eq_range(copy.ws.rule_pool, ro, new_ident, 0u64, new_ident.len())
+            {
+                copy.rules.hits[iu] = copy.rules.hits[iu] + 1u32
+                return true
+            }
+        }
+        i += 1u32
+    }
+    let slot = find_free_rule_slot(copy)
+    if slot == EDIT_COPY_NONE {
+        return false
+    }
+    let lhs = push_rule_bytes(mut copy, old_ident)
+    if !lhs.2 {
+        return false
+    }
+    let rhs = push_rule_bytes(mut copy, new_ident)
+    if !rhs.2 {
+        return false
+    }
+    let su = slot.to_u64()
+    copy.rules.kind[su] = RULE_KIND_IDENT_SUB
+    copy.rules.lhs_off[su] = lhs.0
+    copy.rules.lhs_len[su] = lhs.1
+    copy.rules.rhs_off[su] = rhs.0
+    copy.rules.rhs_len[su] = rhs.1
+    copy.rules.hits[su] = 1u32
+    copy.rules.active[su] = true
+    true
+}
+
+/// Register a Class 3 line prefix/suffix insert or delete rule (`0` allocs).
+pub fn ByteEditCopy.add_line_affix_rule(
+    mut copy: ByteEditCopy,
+    kind: u8,
+    affix: [u8],
+) -> bool {
+    if affix.is_empty()
+        || (kind != RULE_KIND_PREFIX_INSERT
+            && kind != RULE_KIND_PREFIX_DELETE
+            && kind != RULE_KIND_SUFFIX_INSERT
+            && kind != RULE_KIND_SUFFIX_DELETE)
+    {
+        return false
+    }
+    let slot = find_free_rule_slot(copy)
+    if slot == EDIT_COPY_NONE {
+        return false
+    }
+    let stored = push_rule_bytes(mut copy, affix)
+    if !stored.2 {
+        return false
+    }
+    let su = slot.to_u64()
+    copy.rules.kind[su] = kind
+    copy.rules.lhs_off[su] = stored.0
+    copy.rules.lhs_len[su] = stored.1
+    copy.rules.rhs_off[su] = stored.0
+    copy.rules.rhs_len[su] = stored.1
+    copy.rules.hits[su] = 1u32
+    copy.rules.active[su] = true
+    true
+}
+
+/// Register a Class 3 numeric auto-increment rule (`delta != 0`, e.g. `+1`, `0` allocs).
+pub fn ByteEditCopy.add_numeric_increment_rule(mut copy: ByteEditCopy, delta: i32) -> bool {
+    if delta == 0i32 {
+        return false
+    }
+    let slot = find_free_rule_slot(copy)
+    if slot == EDIT_COPY_NONE {
+        return false
+    }
+    let su = slot.to_u64()
+    copy.rules.kind[su] = RULE_KIND_NUM_INCREMENT
+    copy.rules.num_delta[su] = delta
+    copy.rules.hits[su] = 1u32
+    copy.rules.active[su] = true
+    true
+}
+
+/// Count currently active learned online rules.
+@inline
+pub fn ByteEditCopy.active_rule_count(copy: ByteEditCopy) -> u32 {
+    let count: u32 = 0u32
+    let i: u32 = 0u32
+    while i < EDIT_COPY_MAX_RULES {
+        if copy.rules.active[i.to_u64()] {
+            count += 1u32
+        }
+        i += 1u32
+    }
+    count
+}
+
+@inline
+priv fn is_valid_ident_span(data: [u8], off: u64, len: u64) -> bool {
+    if len == 0u64 || len > 64u64 || off + len > data.len() {
+        return false
+    }
+    if !is_ident_start(data[off]) {
+        return false
+    }
+    let i: u64 = 1u64
+    while i < len {
+        if !is_ident_byte(data[off + i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@inline
+priv fn parse_small_decimal(data: [u8], off: u64, len: u64) -> (bool, i64) {
+    if len == 0u64 || len > 12u64 || off + len > data.len() {
+        return (false, 0i64)
+    }
+    let val: i64 = 0i64
+    let i: u64 = 0u64
+    while i < len {
+        let b = data[off + i]
+        if !is_ascii_digit(b) {
+            return (false, 0i64)
+        }
+        val = val * 10i64 + (b - '0').to_i64()
+        i += 1u64
+    }
+    (true, val)
+}
+
+@inline
+priv fn write_decimal_into(val: i64, mut out: Vec<u8>, max_out: u64) -> u64 {
+    if val < 0i64 {
+        return 0u64
+    }
+    let tmp: [u8; 20] = [0u8; 20]
+    let n: u64 = 0u64
+    if val == 0i64 {
+        tmp[0] = '0'
+        n = 1u64
+    } else {
+        let zero_b: u8 = '0'
+        let v = val
+        while v > 0i64 && n < 20u64 {
+            tmp[n] = (zero_b.to_i64() + (v % 10i64)).to_u8()
+            v = v / 10i64
+            n += 1u64
+        }
+    }
+    if out.len() + n > max_out {
+        return 0u64
+    }
+    let k = n
+    while k > 0u64 {
+        k -= 1u64
+        out.push(tmp[k])
+    }
+    n
+}
+
+/// Online intra-request rule learner invoked automatically whenever `±400 B` realignment
+/// closes an edit span `(old_start..old_end)` vs `edit_new_buf[0..new_len]` (`0` allocs!).
+priv fn learn_rule_from_closed_edit(
+    mut copy: ByteEditCopy,
+    old_start: u32,
+    old_end: u32,
+    new_len: u32,
+) {
+    let os = old_start.to_u64()
+    let oe = old_end.to_u64()
+    let nl = new_len.to_u64()
+    let src_len = copy.ws.source_bytes.len()
+    if oe > src_len || os > oe || nl > copy.ws.edit_new_buf.len() {
+        return
+    }
+    let old_len = oe - os
+
+    // Expand left across identifier bytes if the edit began mid-identifier (e.g. `foo_bar` -> `baz_bar`)
+    let exp_os = os
+    let exp_oe = oe
+    let exp_nl = nl
+    if old_len > 0u64 && nl > 0u64 {
+        // Class 3: numeric auto-increment check (`1` -> `2`, `10` -> `11`)
+        let old_num = parse_small_decimal(copy.ws.source_bytes, exp_os, old_len)
+        let new_num = parse_small_decimal(copy.ws.edit_new_buf, 0u64, exp_nl)
+        if old_num.0 && new_num.0 {
+            let delta = new_num.1 - old_num.1
+            if delta != 0i64 && delta >= -1000i64 && delta <= 1000i64 {
+                let _ = copy.add_numeric_increment_rule(delta.to_i32())
+                return
+            }
+        }
+
+        // Class 2: identifier substitution check (`old_ident -> new_ident`)
+        let left_bound = exp_os == 0u64 || !is_ident_byte(copy.ws.source_bytes[exp_os - 1u64])
+        let right_bound = exp_oe == src_len || !is_ident_byte(copy.ws.source_bytes[exp_oe])
+        if left_bound
+            && right_bound
+            && is_valid_ident_span(copy.ws.source_bytes, exp_os, old_len)
+            && is_valid_ident_span(copy.ws.edit_new_buf, 0u64, exp_nl)
+        {
+            // Copy spans into tiny stack arrays so `add_ident_rule` doesn't alias `copy`!
+            let old_arr: [u8; 64] = [0u8; 64]
+            let new_arr: [u8; 64] = [0u8; 64]
+            let i: u64 = 0u64
+            while i < old_len {
+                old_arr[i] = copy.ws.source_bytes[exp_os + i]
+                i += 1u64
+            }
+            let j: u64 = 0u64
+            while j < exp_nl {
+                new_arr[j] = copy.ws.edit_new_buf[j]
+                j += 1u64
+            }
+            let _ = copy.add_ident_rule(old_arr[..old_len], new_arr[..exp_nl])
+            return
+        }
+    }
+
+    // Class 3: line prefix/suffix insert or delete
+    let at_src_line_start = os == 0u64 || copy.ws.source_bytes[os - 1u64] == '\n'
+    let at_src_line_end = oe < src_len && copy.ws.source_bytes[oe] == '\n'
+    if old_len == 0u64 && nl > 0u64 && nl <= 32u64 {
+        let aff: [u8; 32] = [0u8; 32]
+        let i: u64 = 0u64
+        while i < nl {
+            aff[i] = copy.ws.edit_new_buf[i]
+            i += 1u64
+        }
+        if at_src_line_start {
+            let _ = copy.add_line_affix_rule(RULE_KIND_PREFIX_INSERT, aff[..nl])
+        } else if at_src_line_end {
+            let _ = copy.add_line_affix_rule(RULE_KIND_SUFFIX_INSERT, aff[..nl])
+        }
+    } else if nl == 0u64 && old_len > 0u64 && old_len <= 32u64 {
+        let aff: [u8; 32] = [0u8; 32]
+        let i: u64 = 0u64
+        while i < old_len {
+            aff[i] = copy.ws.source_bytes[os + i]
+            i += 1u64
+        }
+        if at_src_line_start {
+            let _ = copy.add_line_affix_rule(RULE_KIND_PREFIX_DELETE, aff[..old_len])
+        } else if at_src_line_end {
+            let _ = copy.add_line_affix_rule(RULE_KIND_SUFFIX_DELETE, aff[..old_len])
+        }
+    }
+}
+
+// ============================================================================
+// Anchor Seeding, Twin Disambiguation & ±400 B Post-Edit Realignment
+// ============================================================================
+
+@inline
+priv fn append_recent_out(mut copy: ByteEditCopy, data: [u8]) {
+    let cap = copy.ws.recent_cap.to_u64()
+    if data.len() >= cap {
+        copy.ws.recent_out.clear()
+        let start = data.len() - cap
+        let i = start
+        while i < data.len() {
+            copy.ws.recent_out.push(data[i])
+            i += 1u64
+        }
+        return
+    }
+    if copy.ws.recent_out.len() + data.len() > cap {
+        // Shift keeping the most recent half in-place (`0` heap allocs!).
+        let keep = cap / 2u64
+        let keep_clamped = if keep + data.len() > cap { cap - data.len() } else { keep }
+        let drop = copy.ws.recent_out.len() - keep_clamped
+        let j: u64 = 0u64
+        while j < keep_clamped {
+            copy.ws.recent_out[j] = copy.ws.recent_out[drop + j]
+            j += 1u64
+        }
+        copy.ws.recent_out.truncate(keep_clamped)
+    }
+    let i: u64 = 0u64
+    while i < data.len() {
+        copy.ws.recent_out.push(data[i])
+        i += 1u64
+    }
+}
+
+@inline
+priv fn clear_all_cursors(mut copy: ByteEditCopy) {
+    let i: u64 = 0u64
+    while i < EDIT_COPY_MAX_CURSORS.to_u64() {
+        copy.cursors.active[i] = false
+        copy.cursors.verbatim_run_bytes[i] = 0u32
+        copy.cursors.score[i] = 0u32
+        i += 1u64
+    }
+}
+
+/// Seed primary cursor (`slot 0`) and up to `EDIT_COPY_MAX_TWINS` (`6`) disambiguating twin
+/// cursors from the tail of `recent_out` (unescaped automatically in `json_string_mode`).
+priv fn seed_cursors_from_tail(mut copy: ByteEditCopy) -> bool {
+    let tail_len: u64 = if copy.json_string_mode {
+        let rlen = copy.ws.recent_out.len()
+        let start = if rlen > 128u64 { rlen - 128u64 } else { 0u64 }
+        // Copy tail to stack array so we don't alias `copy.ws` while writing `scratch_unescaped`
+        let tmp: [u8; 128] = [0u8; 128]
+        let tlen = rlen - start
+        let k: u64 = 0u64
+        while k < tlen {
+            tmp[k] = copy.ws.recent_out[start + k]
+            k += 1u64
+        }
+        json_unescape_into_scratch(tmp[..tlen], 256u64, mut copy.ws.scratch_unescaped)
+    } else {
+        copy.ws.recent_out.len()
+    }
+    if tail_len < 4u64 {
+        return false
+    }
+
+    let needle_b0: u8 = 0u8
+    let needle_b1: u8 = 0u8
+    let needle_b2: u8 = 0u8
+    let needle_b3: u8 = 0u8
+    if copy.json_string_mode {
+        needle_b0 = copy.ws.scratch_unescaped[tail_len - 4u64]
+        needle_b1 = copy.ws.scratch_unescaped[tail_len - 3u64]
+        needle_b2 = copy.ws.scratch_unescaped[tail_len - 2u64]
+        needle_b3 = copy.ws.scratch_unescaped[tail_len - 1u64]
+    } else {
+        needle_b0 = copy.ws.recent_out[tail_len - 4u64]
+        needle_b1 = copy.ws.recent_out[tail_len - 3u64]
+        needle_b2 = copy.ws.recent_out[tail_len - 2u64]
+        needle_b3 = copy.ws.recent_out[tail_len - 1u64]
+    }
+
+    let h = edit_copy_hash4(needle_b0, needle_b1, needle_b2, needle_b3)
+    let cur = copy.ws.index_heads[h]
+    if cur == EDIT_COPY_NONE {
+        return false
+    }
+
+    // Collect up to 7 (1 primary + 6 twins) matching source positions on stack (`0` allocs!)
+    let cand_pos: [u32; 7] = [0u32; 7]
+    let cand_len: [u32; 7] = [0u32; 7]
+    let cand_count: u64 = 0u64
+    let probes: u32 = 0u32
+    let max_back = if tail_len < 512u64 { tail_len } else { 512u64 }
+
+    while cur != EDIT_COPY_NONE && probes < 64u32 {
+        probes += 1u32
+        let cu = cur.to_u64()
+        if cu + 4u64 <= copy.ws.source_bytes.len()
+            && copy.ws.source_bytes[cu] == needle_b0
+            && copy.ws.source_bytes[cu + 1u64] == needle_b1
+            && copy.ws.source_bytes[cu + 2u64] == needle_b2
+            && copy.ws.source_bytes[cu + 3u64] == needle_b3
+        {
+            let mlen: u64 = 4u64
+            while mlen < max_back && cu >= (mlen - 3u64) {
+                let sb = copy.ws.source_bytes[cu + 3u64 - mlen]
+                let ob = if copy.json_string_mode {
+                    copy.ws.scratch_unescaped[tail_len - 1u64 - mlen]
+                } else {
+                    copy.ws.recent_out[tail_len - 1u64 - mlen]
+                }
+                if sb != ob {
+                    break
+                }
+                mlen += 1u64
+            }
+            let next_src = cur + 4u32
+            if cand_count < 7u64 {
+                cand_pos[cand_count] = next_src
+                cand_len[cand_count] = mlen.to_u32()
+                cand_count += 1u64
+            } else {
+                // Replace the lowest-scoring candidate if this match is strictly longer
+                let min_idx: u64 = 0u64
+                let k: u64 = 1u64
+                while k < 7u64 {
+                    if cand_len[k] < cand_len[min_idx] {
+                        min_idx = k
+                    }
+                    k += 1u64
+                }
+                if mlen.to_u32() > cand_len[min_idx] {
+                    cand_pos[min_idx] = next_src
+                    cand_len[min_idx] = mlen.to_u32()
+                }
+            }
+        }
+        cur = copy.ws.index_next[cu]
+    }
+
+    if cand_count == 0u64 {
+        return false
+    }
+
+    // Move highest-length candidate to index 0 (primary)
+    let best_idx: u64 = 0u64
+    let i: u64 = 1u64
+    while i < cand_count {
+        if cand_len[i] > cand_len[best_idx] {
+            best_idx = i
+        }
+        i += 1u64
+    }
+    if best_idx != 0u64 {
+        let tp = cand_pos[0]
+        let tl = cand_len[0]
+        cand_pos[0] = cand_pos[best_idx]
+        cand_len[0] = cand_len[best_idx]
+        cand_pos[best_idx] = tp
+        cand_len[best_idx] = tl
+    }
+
+    clear_all_cursors(mut copy)
+    let best_len = cand_len[0]
+    let placed: u64 = 0u64
+    let c: u64 = 0u64
+    while c < cand_count && placed < EDIT_COPY_MAX_CURSORS.to_u64() {
+        // Keep twins whose anchor length matches primary (genuine boilerplate ambiguity!)
+        if c == 0u64 || cand_len[c] + 2u32 >= best_len {
+            let p = cand_pos[c]
+            let ml = cand_len[c]
+            let astart = if p >= ml { p - ml } else { 0u32 }
+            let ph = phase_for_pos(copy, astart)
+            copy.cursors.source_pos[placed] = p
+            copy.cursors.phase_id[placed] = ph.0
+            copy.cursors.anchor_start[placed] = astart
+            copy.cursors.verbatim_run_bytes[placed] = ml
+            copy.cursors.score[placed] = ml
+            copy.cursors.line_number_1based[placed] = 1u32
+            copy.cursors.active[placed] = true
+            copy.cursors.is_primary[placed] = placed == 0u64
+            copy.cursors.confirmed_phase[placed] = ph.1
+            placed += 1u64
+        }
+        c += 1u64
+    }
+    copy.confidence = 0.80f32
+    copy.in_open_edit = false
+    copy.last_step_mismatched = false
+    true
+}
+
+/// Advance a single cursor slot `slot` against `committed`, applying gutter stripping, JSON
+/// unescape matching, unified diff prefix handling, and learned online rules (`0` allocs).
+/// Returns `(matched_all, matched_prefix_bytes, raw_verbatim_added)`.
+priv fn advance_single_cursor(
+    mut copy: ByteEditCopy,
+    slot: u64,
+    committed: [u8],
+    at_line_start_in: bool,
+) -> (bool, u64, u32) {
+    let pos = copy.cursors.source_pos[slot].to_u64()
+    let line_num = copy.cursors.line_number_1based[slot]
+    let src_len = copy.ws.source_bytes.len()
+    let at_ls = at_line_start_in
+    let ci: u64 = 0u64
+    let cn = committed.len()
+    let raw_verbatim: u32 = 0u32
+
+    if copy.json_string_mode {
+        // Match JSON-escaped bytes against raw unescaped source (with gutter skip on `\n`)!
+        while ci < cn {
+            if at_ls && copy.gutter_strip_enabled && line_num >= 2u32 && pos < src_len {
+                let gskip = strip_editor_gutter_len(copy.ws.source_bytes[pos..], line_num)
+                pos += gskip
+                at_ls = false
+            }
+            let b = committed[ci]
+            if b == '"' {
+                // Closing JSON string quote ends string copy cleanly
+                copy.cursors.source_pos[slot] = pos.to_u32()
+                copy.cursors.line_number_1based[slot] = line_num
+                return (true, ci, raw_verbatim)
+            }
+            // Combine any pending trailing `\` from previous token chunk
+            if !copy.ws.escaped_tail.is_empty() {
+                let pair: [u8; 2] = [copy.ws.escaped_tail[0], b]
+                let m = json_unescape_match(pair[..2], copy.ws.source_bytes[pos..])
+                if !m.matched {
+                    return (false, ci, raw_verbatim)
+                }
+                copy.ws.escaped_tail.clear()
+                if m.raw_consumed == 1u64 && copy.ws.source_bytes[pos] == '\n' {
+                    line_num += 1u32
+                    at_ls = true
+                }
+                pos += m.raw_consumed
+                raw_verbatim += m.raw_consumed.to_u32()
+                ci += 1u64
+                continue
+            }
+            if b == '\\' && ci + 1u64 == cn {
+                if slot == 0u64 {
+                    copy.ws.escaped_tail.clear()
+                    copy.ws.escaped_tail.push('\\')
+                }
+                ci += 1u64
+                break
+            }
+            let step_slice = if b == '\\' {
+                let end_e = if ci + 6u64 <= cn && committed[ci + 1u64] == 'u' {
+                    ci + 6u64
+                } else if ci + 2u64 <= cn {
+                    ci + 2u64
+                } else {
+                    cn
+                }
+                committed[ci..end_e]
+            } else {
+                committed[ci..ci + 1u64]
+            }
+            let m = json_unescape_match(step_slice, copy.ws.source_bytes[pos..])
+            if !m.matched {
+                return (false, ci, raw_verbatim)
+            }
+            if m.raw_consumed > 0u64 {
+                if copy.ws.source_bytes[pos + m.raw_consumed - 1u64] == '\n' {
+                    line_num += 1u32
+                    at_ls = true
+                } else {
+                    at_ls = false
+                }
+            }
+            pos += m.raw_consumed
+            raw_verbatim += m.raw_consumed.to_u32()
+            ci += m.escaped_consumed
+        }
+        copy.cursors.source_pos[slot] = pos.to_u32()
+        copy.cursors.line_number_1based[slot] = line_num
+        return (true, ci, raw_verbatim)
+    }
+
+    // Standard UTF-8 byte mode (+ gutter strip + diff prefix + online rules)
+    let in_added = copy.in_diff_added_line
+    while ci < cn {
+        if copy.diff_mode && in_added {
+            if committed[ci] == '\n' {
+                in_added = false
+                at_ls = true
+            }
+            ci += 1u64
+            continue
+        }
+        if at_ls {
+            if copy.diff_mode {
+                let dkind = normalize_diff_line_prefix(committed[ci..])
+                match dkind.0 {
+                    .Added => {
+                        in_added = true
+                        at_ls = false
+                        ci += 1u64
+                        continue
+                    },
+                    .Context | .Removed => {
+                        ci += 1u64
+                        if copy.gutter_strip_enabled && line_num >= 2u32 && pos < src_len {
+                            pos += strip_editor_gutter_len(copy.ws.source_bytes[pos..], line_num)
+                        }
+                        at_ls = false
+                        continue
+                    },
+                    _ => {},
+                }
+            }
+            if copy.gutter_strip_enabled && line_num >= 2u32 && pos < src_len {
+                pos += strip_editor_gutter_len(copy.ws.source_bytes[pos..], line_num)
+            }
+            // Check Class 3 line prefix insert/delete rules
+            let ri: u32 = 0u32
+            let prefix_handled = false
+            while ri < EDIT_COPY_MAX_RULES {
+                let ru = ri.to_u64()
+                if copy.rules.active[ru] {
+                    let rk = copy.rules.kind[ru]
+                    let lo = copy.rules.lhs_off[ru].to_u64()
+                    let ll = copy.rules.lhs_len[ru].to_u64()
+                    if rk == RULE_KIND_PREFIX_INSERT
+                        && ci + ll <= cn
+                        && slice_eq_range(copy.ws.rule_pool, lo, committed, ci, ll)
+                    {
+                        ci += ll
+                        at_ls = false
+                        prefix_handled = true
+                        break
+                    }
+                    if rk == RULE_KIND_PREFIX_DELETE
+                        && pos + ll <= src_len
+                        && slice_eq_range(copy.ws.rule_pool, lo, copy.ws.source_bytes, pos, ll)
+                    {
+                        pos += ll
+                        at_ls = false
+                        prefix_handled = true
+                        break
+                    }
+                }
+                ri += 1u32
+            }
+            if prefix_handled {
+                continue
+            }
+            at_ls = false
+        }
+
+        // Check Class 2 online identifier substitution rule at word boundaries
+        let sub_matched = false
+        if pos < src_len && is_ident_start(copy.ws.source_bytes[pos]) {
+            let left_ok = pos == 0u64 || !is_ident_byte(copy.ws.source_bytes[pos - 1u64])
+            if left_ok {
+                let ri: u32 = 0u32
+                while ri < EDIT_COPY_MAX_RULES {
+                    let ru = ri.to_u64()
+                    if copy.rules.active[ru] && copy.rules.kind[ru] == RULE_KIND_IDENT_SUB {
+                        let lo = copy.rules.lhs_off[ru].to_u64()
+                        let ll = copy.rules.lhs_len[ru].to_u64()
+                        let ro = copy.rules.rhs_off[ru].to_u64()
+                        let rl = copy.rules.rhs_len[ru].to_u64()
+                        let src_right_ok = pos + ll == src_len
+                            || (pos + ll < src_len && !is_ident_byte(copy.ws.source_bytes[pos + ll]))
+                        if src_right_ok
+                            && slice_eq_range(copy.ws.rule_pool, lo, copy.ws.source_bytes, pos, ll)
+                            && ci + rl <= cn
+                            && slice_eq_range(copy.ws.rule_pool, ro, committed, ci, rl)
+                        {
+                            pos += ll
+                            ci += rl
+                            sub_matched = true
+                            break
+                        }
+                    }
+                    ri += 1u32
+                }
+            }
+        }
+        if sub_matched {
+            continue
+        }
+
+        // Check Class 3 line suffix delete right before `\n`
+        let sfx_del_handled = false
+        let ri_sd: u32 = 0u32
+        while ri_sd < EDIT_COPY_MAX_RULES {
+            let ru = ri_sd.to_u64()
+            if copy.rules.active[ru] && copy.rules.kind[ru] == RULE_KIND_SUFFIX_DELETE {
+                let lo = copy.rules.lhs_off[ru].to_u64()
+                let ll = copy.rules.lhs_len[ru].to_u64()
+                if pos + ll < src_len
+                    && copy.ws.source_bytes[pos + ll] == '\n'
+                    && slice_eq_range(copy.ws.rule_pool, lo, copy.ws.source_bytes, pos, ll)
+                {
+                    pos += ll
+                    sfx_del_handled = true
+                    break
+                }
+            }
+            ri_sd += 1u32
+        }
+        if sfx_del_handled {
+            continue
+        }
+
+        // Check Class 3 line suffix insert right before `\n`
+        if pos < src_len && copy.ws.source_bytes[pos] == '\n' {
+            let sfx_handled = false
+            let ri: u32 = 0u32
+            while ri < EDIT_COPY_MAX_RULES {
+                let ru = ri.to_u64()
+                if copy.rules.active[ru] && copy.rules.kind[ru] == RULE_KIND_SUFFIX_INSERT {
+                    let lo = copy.rules.lhs_off[ru].to_u64()
+                    let ll = copy.rules.lhs_len[ru].to_u64()
+                    if ci + ll <= cn && slice_eq_range(copy.ws.rule_pool, lo, committed, ci, ll) {
+                        ci += ll
+                        sfx_handled = true
+                        break
+                    }
+                }
+                ri += 1u32
+            }
+            if sfx_handled {
+                continue
+            }
+        }
+
+        if pos >= src_len || copy.ws.source_bytes[pos] != committed[ci] {
+            return (false, ci, raw_verbatim)
+        }
+        if committed[ci] == '\n' {
+            line_num += 1u32
+            at_ls = true
+        }
+        pos += 1u64
+        ci += 1u64
+        raw_verbatim += 1u32
+    }
+
+    copy.cursors.source_pos[slot] = pos.to_u32()
+    copy.cursors.line_number_1based[slot] = line_num
+    if slot == 0u64 {
+        copy.at_output_line_start = at_ls
+        copy.in_diff_added_line = in_added
+    }
+    (true, ci, raw_verbatim)
+}
+
+/// Local `±400 B` post-edit realignment & `4`-byte fast confidence recovery (`0` allocs!).
+/// Searches `[edit_anchor_src_pos - 400, edit_anchor_src_pos + 400]` for a `>= 4`-byte suffix
+/// match, learns online rewrite rules from the closed edit span, and rebounds confidence immediately!
+priv fn try_local_realign(mut copy: ByteEditCopy) -> bool {
+    let eb_len = copy.ws.edit_new_buf.len()
+    if eb_len < EDIT_COPY_FAST_REBOUND_BYTES.to_u64() {
+        return false
+    }
+    let anchor = copy.edit_anchor_src_pos.to_u64()
+    let src_len = copy.ws.source_bytes.len()
+    let radius = EDIT_COPY_REALIGN_RADIUS.to_u64()
+    let win_lo = if anchor > radius { anchor - radius } else { 0u64 }
+    let win_hi = if anchor + radius < src_len { anchor + radius } else { src_len }
+    if win_hi <= win_lo + 3u64 {
+        return false
+    }
+
+    // Extract the 4-byte suffix needle from `edit_new_buf`
+    let n0 = copy.ws.edit_new_buf[eb_len - 4u64]
+    let n1 = copy.ws.edit_new_buf[eb_len - 3u64]
+    let n2 = copy.ws.edit_new_buf[eb_len - 2u64]
+    let n3 = copy.ws.edit_new_buf[eb_len - 1u64]
+
+    let best_found = false
+    let best_snap_end: u64 = 0u64
+    let best_mlen: u64 = 0u64
+    let best_score: i64 = -1_000_000_000i64
+
+    let p = win_lo
+    let limit = win_hi - 3u64
+    while p < limit {
+        if copy.ws.source_bytes[p] == n0
+            && copy.ws.source_bytes[p + 1u64] == n1
+            && copy.ws.source_bytes[p + 2u64] == n2
+            && copy.ws.source_bytes[p + 3u64] == n3
+        {
+            // Extend backward to find exact start of unchanged region
+            let mlen: u64 = 4u64
+            let max_back = if eb_len < 64u64 { eb_len } else { 64u64 }
+            while mlen < max_back && p >= (mlen - 3u64) {
+                if copy.ws.source_bytes[p + 3u64 - mlen] != copy.ws.edit_new_buf[eb_len - 1u64 - mlen] {
+                    break
+                }
+                mlen += 1u64
+            }
+            let snap_start = p + 4u64 - mlen
+            let cand_edit_len = eb_len - mlen
+            // If backward extension ran into a shared suffix of a renamed compound identifier
+            // (e.g. `old_val` vs `new_val`), trim `snap_start` forward to the identifier boundary
+            // so we snap cleanly after the rename and learn the full identifier (`old_val -> new_val`)!
+            if cand_edit_len > 0u64
+                && snap_start > 0u64
+                && is_ident_byte(copy.ws.source_bytes[snap_start - 1u64])
+                && is_ident_byte(copy.ws.source_bytes[snap_start])
+                && is_ident_byte(copy.ws.edit_new_buf[cand_edit_len - 1u64])
+            {
+                while mlen > 0u64 && is_ident_byte(copy.ws.source_bytes[snap_start]) {
+                    snap_start += 1u64
+                    mlen -= 1u64
+                }
+                if mlen < EDIT_COPY_FAST_REBOUND_BYTES.to_u64() {
+                    p += 1u64
+                    continue
+                }
+            }
+            let dist: i64 = if snap_start >= anchor {
+                (snap_start - anchor).to_i64()
+            } else {
+                (anchor - snap_start).to_i64()
+            }
+            let forward_bonus: i64 = if snap_start >= anchor { 512i64 } else { 0i64 }
+            let sc = (mlen.to_i64() * 1024i64) + forward_bonus - dist
+            if !best_found || sc > best_score {
+                best_found = true
+                best_score = sc
+                best_snap_end = p + 4u64
+                best_mlen = mlen
+            }
+        }
+        p += 1u64
+    }
+
+    if !best_found || best_mlen < EDIT_COPY_FAST_REBOUND_BYTES.to_u64() {
+        return false
+    }
+
+    let snap_start = best_snap_end - best_mlen
+    let new_edit_len = eb_len - best_mlen
+
+    // Automatically learn intra-request online rewrite rules from the closed edit!
+    if snap_start >= anchor {
+        learn_rule_from_closed_edit(mut copy, anchor.to_u32(), snap_start.to_u32(), new_edit_len.to_u32())
+    }
+
+    // Snap primary cursor onto the unchanged continuation & rebound confidence immediately!
+    let ph = phase_for_pos(copy, snap_start.to_u32())
+    clear_all_cursors(mut copy)
+    copy.cursors.source_pos[0] = best_snap_end.to_u32()
+    copy.cursors.phase_id[0] = ph.0
+    copy.cursors.anchor_start[0] = snap_start.to_u32()
+    copy.cursors.verbatim_run_bytes[0] = best_mlen.to_u32()
+    copy.cursors.score[0] = best_mlen.to_u32()
+    copy.cursors.line_number_1based[0] = if copy.ws.source_bytes[best_snap_end - 1u64] == '\n' {
+        2u32
+    } else {
+        1u32
+    }
+    copy.cursors.active[0] = true
+    copy.cursors.is_primary[0] = true
+    copy.cursors.confirmed_phase[0] = ph.1
+
+    copy.realigned_streak = best_mlen.to_u32()
+    copy.in_open_edit = false
+    copy.last_step_mismatched = false
+    copy.confidence = 0.90f32
+    copy.total_realignments += 1u64
+    copy.total_fast_rebounds += 1u64
+    copy.at_output_line_start = copy.ws.source_bytes[best_snap_end - 1u64] == '\n'
+    copy.ws.edit_new_buf.clear()
+    true
+}
+
+/// Commit verified output bytes into `ByteEditCopy` (`@budget(max_heap_allocs: 0)` hot path!).
+/// Handles lazy deferred indexing, anchor seeding with up to 6 twins, twin disambiguation,
+/// `±400 B` post-edit realignment, `4`-byte fast confidence recovery, and online rule learning!
+@inline
+pub fn ByteEditCopy.on_commit_bytes(mut copy: ByteEditCopy, committed: [u8]) {
+    if committed.is_empty() {
+        return
+    }
+    append_recent_out(mut copy, committed)
+
+    if !copy.copy_mode_active && copy.ws.recent_out.len() >= 4u64 {
+        copy.copy_mode_active = true
+    }
+    if copy.copy_mode_active && copy.indexed_upto + 4u32 <= copy.ws.source_bytes.len().to_u32() {
+        let _ = copy.index_catch_up(copy.catch_up_units)
+    }
+
+    if !copy.cursors.active[0] {
+        let _ = seed_cursors_from_tail(mut copy)
+        if copy.cursors.active[0] {
+            let last_b = committed[committed.len() - 1u64]
+            copy.at_output_line_start = last_b == '\n'
+            if last_b == '\n' {
+                copy.cursors.line_number_1based[0] = copy.cursors.line_number_1based[0] + 1u32
+            }
+        }
+        return
+    }
+
+    if copy.in_open_edit {
+        let i: u64 = 0u64
+        while i < committed.len() && copy.ws.edit_new_buf.len() < copy.ws.edit_new_cap.to_u64() {
+            copy.ws.edit_new_buf.push(committed[i])
+            i += 1u64
+        }
+        let _ = try_local_realign(mut copy)
+        return
+    }
+
+    let ls_before = copy.at_output_line_start
+    let prim_pos_before = copy.cursors.source_pos[0]
+    let prim_line_before = copy.cursors.line_number_1based[0]
+
+    // Advance primary cursor (`slot 0`)
+    let prim_res = advance_single_cursor(mut copy, 0u64, committed, ls_before)
+
+    // Advance all active twin cursors (`slots 1..=6`), eliminating mismatched twins
+    let surviving_twin: u64 = EDIT_COPY_NONE.to_u64()
+    let ti: u64 = 1u64
+    while ti < EDIT_COPY_MAX_CURSORS.to_u64() {
+        if copy.cursors.active[ti] {
+            let tres = advance_single_cursor(mut copy, ti, committed, ls_before)
+            if tres.0 {
+                copy.cursors.verbatim_run_bytes[ti] = copy.cursors.verbatim_run_bytes[ti] + tres.2
+                copy.cursors.score[ti] = copy.cursors.score[ti] + tres.2
+                if surviving_twin == EDIT_COPY_NONE.to_u64()
+                    || copy.cursors.score[ti] > copy.cursors.score[surviving_twin]
+                {
+                    surviving_twin = ti
+                }
+            } else {
+                copy.cursors.active[ti] = false
+                copy.total_twins_eliminated += 1u64
+            }
+        }
+        ti += 1u64
+    }
+
+    if prim_res.0 {
+        copy.cursors.verbatim_run_bytes[0] = copy.cursors.verbatim_run_bytes[0] + prim_res.2
+        copy.cursors.score[0] = copy.cursors.score[0] + prim_res.2
+        let next_conf = copy.confidence + 0.05f32
+        copy.confidence = if next_conf > 1.0f32 { 1.0f32 } else { next_conf }
+        copy.last_step_mismatched = false
+        return
+    }
+
+    // Primary mismatched: promote best surviving disambiguated twin seamlessly if one matched!
+    if surviving_twin != EDIT_COPY_NONE.to_u64() {
+        copy.cursors.source_pos[0] = copy.cursors.source_pos[surviving_twin]
+        copy.cursors.phase_id[0] = copy.cursors.phase_id[surviving_twin]
+        copy.cursors.anchor_start[0] = copy.cursors.anchor_start[surviving_twin]
+        copy.cursors.verbatim_run_bytes[0] = copy.cursors.verbatim_run_bytes[surviving_twin]
+        copy.cursors.score[0] = copy.cursors.score[surviving_twin]
+        copy.cursors.line_number_1based[0] = copy.cursors.line_number_1based[surviving_twin]
+        copy.cursors.active[0] = true
+        copy.cursors.is_primary[0] = true
+        copy.cursors.confirmed_phase[0] = copy.cursors.confirmed_phase[surviving_twin]
+        copy.cursors.active[surviving_twin] = false
+        copy.last_step_mismatched = false
+        copy.at_output_line_start = committed[committed.len() - 1u64] == '\n'
+        return
+    }
+
+    // Genuine edit divergence: enter open-edit state and prepare `±400 B` realignment!
+    copy.cursors.source_pos[0] = prim_pos_before + prim_res.2
+    copy.cursors.line_number_1based[0] = prim_line_before
+    copy.cursors.verbatim_run_bytes[0] = 0u32
+    copy.in_open_edit = true
+    copy.last_step_mismatched = true
+    copy.edit_anchor_src_pos = prim_pos_before + prim_res.2
+    copy.realigned_streak = 0u32
+    copy.confidence = 0.0f32
+    copy.ws.edit_new_buf.clear()
+
+    let mi = prim_res.1
+    while mi < committed.len() && copy.ws.edit_new_buf.len() < copy.ws.edit_new_cap.to_u64() {
+        copy.ws.edit_new_buf.push(committed[mi])
+        mi += 1u64
+    }
+    let _ = try_local_realign(mut copy)
+}
+
+/// Convenience `str` wrapper around `on_commit_bytes` (`let raw: [u8] = s`).
+@inline
+pub fn ByteEditCopy.on_commit_str(mut copy: ByteEditCopy, s: str) {
+    let raw: [u8] = s
+    copy.on_commit_bytes(raw)
+}
+
+// ============================================================================
+// Zero-Alloc Copy Preview (`preview_step_into` & `preview_step`)
+// ============================================================================
+
+/// Propose up to `max_bytes` UTF-8 continuation bytes directly into caller's pre-allocated `out`
+/// buffer (`@budget(max_heap_allocs: 0)`!), applying gutter stripping, JSON escaping, diff
+/// prefixes, and all 3 online intra-request rewrite rule classes!
+@inline
+pub fn ByteEditCopy.preview_step_into(
+    copy: ByteEditCopy,
+    max_bytes: u32,
+    mut out: Vec<u8>,
+) -> u32 {
+    out.clear()
+    if max_bytes == 0u32 || !copy.cursors.active[0] || copy.in_open_edit {
+        return 0u32
+    }
+    let limit = max_bytes.to_u64()
+    let pos = copy.cursors.source_pos[0].to_u64()
+    let line_num = copy.cursors.line_number_1based[0]
+    let at_ls = copy.at_output_line_start
+    let src_len = copy.ws.source_bytes.len()
+
+    while pos < src_len && out.len() < limit {
+        if at_ls {
+            if copy.gutter_strip_enabled && line_num >= 2u32 {
+                pos += strip_editor_gutter_len(copy.ws.source_bytes[pos..], line_num)
+                if pos >= src_len {
+                    break
+                }
+            }
+            if copy.diff_mode && !copy.json_string_mode {
+                out.push(' ')
+                if out.len() >= limit {
+                    break
+                }
+            }
+            // Apply Class 3 line prefix delete/insert rules
+            let ri: u32 = 0u32
+            while ri < EDIT_COPY_MAX_RULES {
+                let ru = ri.to_u64()
+                if copy.rules.active[ru] {
+                    let rk = copy.rules.kind[ru]
+                    let lo = copy.rules.lhs_off[ru].to_u64()
+                    let ll = copy.rules.lhs_len[ru].to_u64()
+                    if rk == RULE_KIND_PREFIX_DELETE
+                        && pos + ll <= src_len
+                        && slice_eq_range(copy.ws.rule_pool, lo, copy.ws.source_bytes, pos, ll)
+                    {
+                        pos += ll
+                        break
+                    }
+                    if rk == RULE_KIND_PREFIX_INSERT && out.len() + ll <= limit {
+                        let k: u64 = 0u64
+                        while k < ll {
+                            out.push(copy.ws.rule_pool[lo + k])
+                            k += 1u64
+                        }
+                        break
+                    }
+                }
+                ri += 1u32
+            }
+            at_ls = false
+            if pos >= src_len || out.len() >= limit {
+                break
+            }
+        }
+
+        // Apply Class 2 identifier substitution rule at word boundaries
+        let applied_rule = false
+        if is_ident_start(copy.ws.source_bytes[pos]) {
+            let left_ok = pos == 0u64 || !is_ident_byte(copy.ws.source_bytes[pos - 1u64])
+            if left_ok {
+                let ri: u32 = 0u32
+                while ri < EDIT_COPY_MAX_RULES {
+                    let ru = ri.to_u64()
+                    if copy.rules.active[ru] && copy.rules.kind[ru] == RULE_KIND_IDENT_SUB {
+                        let lo = copy.rules.lhs_off[ru].to_u64()
+                        let ll = copy.rules.lhs_len[ru].to_u64()
+                        let ro = copy.rules.rhs_off[ru].to_u64()
+                        let rl = copy.rules.rhs_len[ru].to_u64()
+                        let right_ok = pos + ll == src_len
+                            || (pos + ll < src_len && !is_ident_byte(copy.ws.source_bytes[pos + ll]))
+                        if right_ok
+                            && slice_eq_range(copy.ws.rule_pool, lo, copy.ws.source_bytes, pos, ll)
+                        {
+                            if copy.json_string_mode {
+                                let _ = json_escape_slice_into(
+                                    copy.ws.rule_pool[ro..ro + rl],
+                                    limit - out.len(),
+                                    mut out,
+                                )
+                            } else if out.len() + rl <= limit {
+                                let k: u64 = 0u64
+                                while k < rl {
+                                    out.push(copy.ws.rule_pool[ro + k])
+                                    k += 1u64
+                                }
+                            } else {
+                                return out.len().to_u32()
+                            }
+                            pos += ll
+                            applied_rule = true
+                            break
+                        }
+                    }
+                    ri += 1u32
+                }
+            }
+        }
+        if applied_rule {
+            continue
+        }
+
+        // Apply Class 3 numeric auto-increment rule at decimal integer boundaries
+        if is_ascii_digit(copy.ws.source_bytes[pos]) {
+            let left_ok = pos == 0u64 || !is_ascii_digit(copy.ws.source_bytes[pos - 1u64])
+            if left_ok {
+                let ri: u32 = 0u32
+                while ri < EDIT_COPY_MAX_RULES {
+                    let ru = ri.to_u64()
+                    if copy.rules.active[ru] && copy.rules.kind[ru] == RULE_KIND_NUM_INCREMENT {
+                        let d_end = pos
+                        while d_end < src_len && is_ascii_digit(copy.ws.source_bytes[d_end]) && (d_end - pos) < 12u64 {
+                            d_end += 1u64
+                        }
+                        let parsed = parse_small_decimal(copy.ws.source_bytes, pos, d_end - pos)
+                        if parsed.0 {
+                            let next_v = parsed.1 + copy.rules.num_delta[ru].to_i64()
+                            let w = write_decimal_into(next_v, mut out, limit)
+                            if w > 0u64 {
+                                pos = d_end
+                                applied_rule = true
+                                break
+                            }
+                        }
+                    }
+                    ri += 1u32
+                }
+            }
+        }
+        if applied_rule {
+            continue
+        }
+
+        // Apply Class 3 line suffix delete right before `\n`
+        let sfx_del_applied = false
+        let ri_sd: u32 = 0u32
+        while ri_sd < EDIT_COPY_MAX_RULES {
+            let ru = ri_sd.to_u64()
+            if copy.rules.active[ru] && copy.rules.kind[ru] == RULE_KIND_SUFFIX_DELETE {
+                let lo = copy.rules.lhs_off[ru].to_u64()
+                let ll = copy.rules.lhs_len[ru].to_u64()
+                if pos + ll < src_len
+                    && copy.ws.source_bytes[pos + ll] == '\n'
+                    && slice_eq_range(copy.ws.rule_pool, lo, copy.ws.source_bytes, pos, ll)
+                {
+                    pos += ll
+                    sfx_del_applied = true
+                    break
+                }
+            }
+            ri_sd += 1u32
+        }
+        if sfx_del_applied {
+            continue
+        }
+
+        // Apply Class 3 line suffix insert right before `\n`
+        let b = copy.ws.source_bytes[pos]
+        if b == '\n' {
+            let ri: u32 = 0u32
+            while ri < EDIT_COPY_MAX_RULES {
+                let ru = ri.to_u64()
+                if copy.rules.active[ru] && copy.rules.kind[ru] == RULE_KIND_SUFFIX_INSERT {
+                    let lo = copy.rules.lhs_off[ru].to_u64()
+                    let ll = copy.rules.lhs_len[ru].to_u64()
+                    if out.len() + ll <= limit {
+                        let k: u64 = 0u64
+                        while k < ll {
+                            out.push(copy.ws.rule_pool[lo + k])
+                            k += 1u64
+                        }
+                    }
+                    break
+                }
+                ri += 1u32
+            }
+            if out.len() >= limit {
+                break
+            }
+        }
+
+        // Emit raw or JSON-escaped byte
+        if copy.json_string_mode {
+            let esc: u8 = match b {
+                '\n' => 'n',
+                '\t' => 't',
+                '\r' => 'r',
+                '"' => '"',
+                '\\' => '\\',
+                _ => 0u8,
+            }
+            if esc != 0u8 {
+                if out.len() + 2u64 > limit {
+                    break
+                }
+                out.push('\\')
+                out.push(esc)
+            } else {
+                out.push(b)
+            }
+        } else {
+            out.push(b)
+        }
+        if b == '\n' {
+            line_num += 1u32
+            at_ls = true
+        }
+        pos += 1u64
+    }
+    out.len().to_u32()
+}
+
+/// Zero-allocation preview writing into `copy.ws.preview_buf` and returning a borrowed `[u8]` slice.
+@inline
+pub fn ByteEditCopy.preview_step(mut copy: ByteEditCopy, max_bytes: u32) -> [u8] from { copy } {
+    let cap = if max_bytes < copy.ws.preview_cap { max_bytes } else { copy.ws.preview_cap }
+    // Temporarily move `preview_buf` out so `preview_step_into` borrows `copy` cleanly (`0` allocs!)
+    let buf = std.mem.take(mut copy.ws.preview_buf)
+    let _ = copy.preview_step_into(cap, mut buf)
+    copy.ws.preview_buf = buf
+    copy.ws.preview_buf.view_of()
+}
+
+// ============================================================================
+// Front-of-Step `CopyCompete` Neural Bypass + Strict Multi-Slot (`B >= 2`) Gate
+// ============================================================================
+
+/// Front-of-step `CopyCompete` decision executed BEFORE neural drafting (`@budget(max_heap_allocs: 0)`!).
+///
+/// - When copy wins by `cfg.front_margin`, sets `k_neural = 0` (bypassing neural drafter completely!)
+///   and proposes linear copy draft length up to `min(cfg.max_wide_m, 2048)` for Wide Linear Verify.
+/// - For multi-slot batches (`batch_size >= 2`), enforces strict safety gate:
+///   * `!in_open_edit` and `!last_step_mismatched` (immediate drop back to neural on any mismatch!)
+///   * Unbroken verbatim anchor from an earlier confirmed phase (`>= 128 B` regular / `>= 160 B` wide)
+///   * `active_twins == 0` (zero boilerplate ambiguity)
+@inline
+pub fn preview_copy_compete(
+    copy: ByteEditCopy,
+    cfg: CopyCompeteConfig,
+    batch_size: u32,
+    neural_k: u32,
+    neural_expected_acc: f32,
+    available_copy_tokens: u32,
+) -> CopyCompeteDecision {
+    if !copy.cursors.active[0] {
+        return CopyCompeteDecision {
+            use_copy: false,
+            wide_linear: false,
+            k_neural: neural_k,
+            copy_draft_len: 0u32,
+            expected_copy_acc: 0.0f32,
+            expected_neural_acc: neural_expected_acc,
+            reason: .NoActiveCursor,
+        }
+    }
+
+    let wide_cap = if cfg.max_wide_m > COPY_COMPETE_MAX_WIDE_M {
+        COPY_COMPETE_MAX_WIDE_M
+    } else {
+        cfg.max_wide_m
+    }
+    let reg_cap = if cfg.regular_max_m > wide_cap { wide_cap } else { cfg.regular_max_m }
+    let vrun = copy.cursors.verbatim_run_bytes[0]
+    let confirmed_earlier = copy.cursors.confirmed_phase[0]
+    let twins = copy.active_twins()
+
+    let proposed_m: u32 = 0u32
+    let wide_linear = false
+
+    if batch_size >= 2u32 {
+        // Strict multi-slot (`B >= 2`) safety gate!
+        if copy.last_step_mismatched {
+            return CopyCompeteDecision {
+                use_copy: false,
+                wide_linear: false,
+                k_neural: neural_k,
+                copy_draft_len: 0u32,
+                expected_copy_acc: 0.0f32,
+                expected_neural_acc: neural_expected_acc,
+                reason: .MultiSlotGateMismatchDrop,
+            }
+        }
+        if copy.in_open_edit {
+            return CopyCompeteDecision {
+                use_copy: false,
+                wide_linear: false,
+                k_neural: neural_k,
+                copy_draft_len: 0u32,
+                expected_copy_acc: 0.0f32,
+                expected_neural_acc: neural_expected_acc,
+                reason: .MultiSlotGateOpenEdit,
+            }
+        }
+        if !confirmed_earlier {
+            return CopyCompeteDecision {
+                use_copy: false,
+                wide_linear: false,
+                k_neural: neural_k,
+                copy_draft_len: 0u32,
+                expected_copy_acc: 0.0f32,
+                expected_neural_acc: neural_expected_acc,
+                reason: .MultiSlotGateUnconfirmedPhase,
+            }
+        }
+        if twins != 0u32 {
+            return CopyCompeteDecision {
+                use_copy: false,
+                wide_linear: false,
+                k_neural: neural_k,
+                copy_draft_len: 0u32,
+                expected_copy_acc: 0.0f32,
+                expected_neural_acc: neural_expected_acc,
+                reason: .MultiSlotGateActiveTwins,
+            }
+        }
+        if vrun < cfg.batch_min_anchor_regular {
+            return CopyCompeteDecision {
+                use_copy: false,
+                wide_linear: false,
+                k_neural: neural_k,
+                copy_draft_len: 0u32,
+                expected_copy_acc: 0.0f32,
+                expected_neural_acc: neural_expected_acc,
+                reason: .MultiSlotGateAnchorTooShort,
+            }
+        }
+        let want_wide = cfg.allow_wide_linear && available_copy_tokens > reg_cap
+        if want_wide && vrun >= cfg.batch_min_anchor_wide {
+            proposed_m = if available_copy_tokens < wide_cap { available_copy_tokens } else { wide_cap }
+            wide_linear = proposed_m > reg_cap
+        } else {
+            // Between 128 B and 159 B (or wide disabled): cap strictly to regular mode!
+            proposed_m = if available_copy_tokens < reg_cap { available_copy_tokens } else { reg_cap }
+            wide_linear = false
+        }
+    } else {
+        // Single-slot (`B == 1`) path
+        if copy.in_open_edit || copy.confidence < cfg.min_confidence || vrun < cfg.min_single_anchor_bytes {
+            return CopyCompeteDecision {
+                use_copy: false,
+                wide_linear: false,
+                k_neural: neural_k,
+                copy_draft_len: 0u32,
+                expected_copy_acc: 0.0f32,
+                expected_neural_acc: neural_expected_acc,
+                reason: .LowConfidenceOrOpenEdit,
+            }
+        }
+        let cap_m = if cfg.allow_wide_linear { wide_cap } else { reg_cap }
+        proposed_m = if available_copy_tokens < cap_m { available_copy_tokens } else { cap_m }
+        wide_linear = proposed_m > reg_cap
+    }
+
+    let e_copy = copy.expected_copy_accept(proposed_m)
+    if proposed_m > 0u32 && e_copy >= neural_expected_acc + cfg.front_margin {
+        return CopyCompeteDecision {
+            use_copy: true,
+            wide_linear: wide_linear,
+            k_neural: 0u32,
+            copy_draft_len: proposed_m,
+            expected_copy_acc: e_copy,
+            expected_neural_acc: neural_expected_acc,
+            reason: if wide_linear { .CopyWinsWideLinearBypass } else { .CopyWinsBypassNeural },
+        }
+    }
+
+    CopyCompeteDecision {
+        use_copy: false,
+        wide_linear: false,
+        k_neural: neural_k,
+        copy_draft_len: 0u32,
+        expected_copy_acc: e_copy,
+        expected_neural_acc: neural_expected_acc,
+        reason: .NeuralWinsMargin,
+    }
+}

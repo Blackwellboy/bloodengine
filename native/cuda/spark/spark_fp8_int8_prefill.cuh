@@ -99,16 +99,8 @@ static __device__ __forceinline__ uint32_t pf_pack4_fp8(float a, float b, float 
 }
 
 static __device__ __forceinline__ float2 pf_e4m3x2_to_f32x2(uint32_t u16) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
-    uint32_t h2;
-    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"(static_cast<uint16_t>(u16)));
-    return __half22float2(*reinterpret_cast<const __half2*>(&h2));
-#else
-    __nv_fp8_e4m3 a, b;
-    a.__x = static_cast<uint8_t>(u16 & 0xFFu);
-    b.__x = static_cast<uint8_t>((u16 >> 8) & 0xFFu);
-    return make_float2(static_cast<float>(a), static_cast<float>(b));
-#endif
+    /* BOS-safe unpack directly to IEEE float2 via be_quant_math.cuh (zero __half2 intermediate). */
+    return fp8_e4m3x2_to_f32x2(static_cast<uint16_t>(u16));
 }
 
 static __device__ __forceinline__ uint4 pf_ld_stream_u4(const void* p) {
@@ -132,10 +124,7 @@ static __device__ __forceinline__ void pf_st_cs_u4(void* p, uint4 v) {
 }
 
 static __device__ __forceinline__ uint32_t pf_pack_bf16_pair(float a, float b) {
-    __nv_bfloat162 p = __floats2bfloat162_rn(a, b);
-    uint32_t out;
-    memcpy(&out, &p, 4);
-    return out;
+    return pack_bf16x2_u32(a, b);
 }
 
 static __device__ __forceinline__ float pf_warp_fwht32(float v, int lane) {
