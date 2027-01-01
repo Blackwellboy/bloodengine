@@ -2,7 +2,7 @@
 
 ## Architecture & Scope
 
-BloodEngine is a native LLM inference engine written in Blood (`v0.0.28+`) with three dedicated native GPU backends behind a clean-room C11 FFI boundary (`native/include/bloodengine_abi.h`):
+BloodEngine is a native LLM inference engine written in Blood (`v0.0.30+`) with three dedicated native GPU backends behind a clean-room C11 FFI boundary (`native/include/bloodengine_abi.h`):
 
 1. **Metal (`pkg/metal`)** — Apple Silicon M1–M5 Max/Ultra (Metal 3 + Metal 4 NAX/MPP).
 2. **CUDA Spark (`pkg/cuda_spark` + `native/cuda/spark`)** — NVIDIA DGX Spark GB10 (`sm_121a`/`sm_121f`) UMA + ConnectX-7 RoCEv2 + `io_uring` `O_DIRECT`.
