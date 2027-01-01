@@ -793,20 +793,23 @@ struct Hy41Runtime {
         uint8_t  use_sparse;
         uint8_t  compute_logits;
         uint8_t  ssd_engram_mask;
-        uint8_t  pad;
+        uint8_t  cert_head;
         bool operator==(const TargetGraphKey& o) const {
             return M == o.M && use_sparse == o.use_sparse &&
-                   compute_logits == o.compute_logits && ssd_engram_mask == o.ssd_engram_mask;
+                   compute_logits == o.compute_logits && ssd_engram_mask == o.ssd_engram_mask &&
+                   cert_head == o.cert_head;
         }
     };
     struct TargetGraphKeyHash {
         size_t operator()(const TargetGraphKey& k) const {
-            return (static_cast<size_t>(k.M) << 6u) |
+            return (static_cast<size_t>(k.M) << 7u) |
+                   (static_cast<size_t>(k.cert_head) << 6u) |
                    (static_cast<size_t>(k.use_sparse) << 5u) |
                    (static_cast<size_t>(k.compute_logits) << 4u) |
                    static_cast<size_t>(k.ssd_engram_mask);
         }
     };
+    uint32_t graph_scratch_rows = 16u;
     struct TargetGraphBundle {
         uint32_t num_segs = 0u; /* 1 (VRAM/Full-RAM/Off), 3 (TP=2 Partial-RAM [0,1,0,1]), or 5 (All-SSD) */
         int32_t  split_slots[4] = {-1, -1, -1, -1};
@@ -4829,6 +4832,7 @@ struct Hy41Runtime {
         /* Ensure full router logits [M, num_experts] and run router once */
         const size_t need_lg = static_cast<size_t>(std::max<uint32_t>(M, e->alloc_m_rows)) * num_experts;
         if (need_lg > e->moe_grp_logits_cap) {
+            invalidate_graphs();
             if (e->d_moe_grp_logits) cudaFree(e->d_moe_grp_logits);
             cudaMalloc(&e->d_moe_grp_logits, need_lg * sizeof(float));
             e->moe_grp_logits_cap = need_lg;
@@ -4921,6 +4925,7 @@ struct Hy41Runtime {
         const size_t   need_ds  = need_mk * H_out;
 
         if (need_mk > cap_ids) {
+            invalidate_graphs();
             if (moe_sc.d_top_ids) cudaFree(moe_sc.d_top_ids);
             if (moe_sc.d_top_w)   cudaFree(moe_sc.d_top_w);
             cudaMalloc(&moe_sc.d_top_ids, need_mk * sizeof(int32_t));
@@ -6718,6 +6723,15 @@ struct Hy41Runtime {
     {
         namespace hy = bloodengine::spark::hy41;
         if (!e || M == 0u || layers.empty()) return false;
+        if (M > graph_scratch_rows) {
+            invalidate_graphs();
+            if (e->graph_ready) {
+                cudaGraphExecDestroy(e->decode_exec);
+                cudaGraphDestroy(e->decode_graph);
+                e->graph_ready = false;
+            }
+            graph_scratch_rows = M;
+        }
         if (!ensure_scratch(M)) return false;
 
         /* Resolve concrete host position */
@@ -6898,7 +6912,7 @@ struct Hy41Runtime {
                 g_sparse ? uint8_t(1) : uint8_t(0),
                 compute_logits ? uint8_t(1) : uint8_t(0),
                 ssd_engram_mask,
-                0u
+                (compute_logits && e->cert_head_ready) ? uint8_t(1) : uint8_t(0)
             };
             auto it = target_graphs.find(gkey);
             bool capture_ok = (it != target_graphs.end());

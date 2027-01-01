@@ -2059,6 +2059,8 @@ struct Kimi31Runtime {
     const int32_t*  bb_graph_ids_ptr[kK31MaxGraphM + 1u][2][2]{};
     uint32_t        bb_graph_hits[kK31MaxGraphM + 1u][2][2]{};
     bool            bb_graph_ready[kK31MaxGraphM + 1u][2][2]{};
+    uint8_t         bb_graph_cert_head[kK31MaxGraphM + 1u][2][2]{};
+    uint32_t        graph_scratch_rows = kK31MaxGraphM;
 
     /* Dynamic-Pos CUDA Graphs for DFlash2 Commit Taps (M=1..16) */
     cudaGraph_t     df2_commit_graphs[kK31MaxGraphM + 1u]{};
@@ -2224,8 +2226,9 @@ struct Kimi31Runtime {
                     if (bb_graphs[m][lg][sn]) { cudaGraphDestroy(bb_graphs[m][lg][sn]);    bb_graphs[m][lg][sn] = nullptr; }
                     bb_graph_launches[m][lg][sn] = 0u;
                     bb_graph_ids_ptr[m][lg][sn]  = nullptr;
-                    bb_graph_hits[m][lg][sn]     = 0u;
-                    bb_graph_ready[m][lg][sn]    = false;
+                    bb_graph_hits[m][lg][sn]      = 0u;
+                    bb_graph_ready[m][lg][sn]     = false;
+                    bb_graph_cert_head[m][lg][sn] = 0u;
                 }
             }
         }
@@ -2488,6 +2491,7 @@ struct Kimi31Runtime {
 
         const size_t need_lg = static_cast<size_t>(std::max<uint32_t>(mg, e->alloc_m_rows)) * moe_num_experts;
         if (need_lg > e->moe_grp_logits_cap) {
+            destroy_bb_graphs();
             if (e->d_moe_grp_logits) cudaFree(e->d_moe_grp_logits);
             if (cudaMalloc(&e->d_moe_grp_logits, need_lg * sizeof(float)) != cudaSuccess) {
                 e->d_moe_grp_logits = nullptr;
@@ -4183,6 +4187,16 @@ struct Kimi31Runtime {
     {
         using namespace bloodengine::spark::kimi31_rt;
         if (!e || !loaded || !d_ids || M == 0u) return false;
+        if (M > graph_scratch_rows) {
+            destroy_bb_graphs();
+            destroy_df2_commit_graphs();
+            if (e->graph_ready) {
+                cudaGraphExecDestroy(e->decode_exec);
+                cudaGraphDestroy(e->decode_graph);
+                e->graph_ready = false;
+            }
+            graph_scratch_rows = M;
+        }
 
         /* Zero-Replay Fast Path for KDA SpecDec Rollback */
         if (!compute_logits && d_start_pos == nullptr && step_snap_restored && step_snap_valid &&
@@ -4225,13 +4239,16 @@ struct Kimi31Runtime {
         if (graph_allowed) {
             const int lg = compute_logits ? 1 : 0;
             const int sn = rec_snap ? 1 : 0;
+            const uint8_t cur_ch = (lg > 0 && e->cert_head_ready) ? 1u : 0u;
             const uint32_t min_hits = ((M == 1u && lg == 1) || (M >= 2u && lg == 0)) ? 1u : 5u;
-            if (bb_graph_ready[M][lg][sn] && bb_graph_ids_ptr[M][lg][sn] != d_ids) {
+            if (bb_graph_ready[M][lg][sn] &&
+                (bb_graph_ids_ptr[M][lg][sn] != d_ids || bb_graph_cert_head[M][lg][sn] != cur_ch)) {
                 cudaGraphExecDestroy(bb_execs[M][lg][sn]); bb_execs[M][lg][sn] = nullptr;
                 cudaGraphDestroy(bb_graphs[M][lg][sn]);    bb_graphs[M][lg][sn] = nullptr;
-                bb_graph_ready[M][lg][sn]   = false;
-                bb_graph_hits[M][lg][sn]    = 0u;
-                bb_graph_ids_ptr[M][lg][sn] = nullptr;
+                bb_graph_ready[M][lg][sn]     = false;
+                bb_graph_hits[M][lg][sn]      = 0u;
+                bb_graph_ids_ptr[M][lg][sn]   = nullptr;
+                bb_graph_cert_head[M][lg][sn] = 0u;
             }
             if (!bb_graph_ready[M][lg][sn] && bb_graph_hits[M][lg][sn] < min_hits) {
                 if (!prealloc_bb_graph_scratch(e)) {
@@ -4258,8 +4275,9 @@ struct Kimi31Runtime {
                         if (cap_ok && cudaGraphInstantiate(&bb_execs[M][lg][sn], g, nullptr, nullptr, 0) == cudaSuccess) {
                             bb_graphs[M][lg][sn]         = g;
                             bb_graph_launches[M][lg][sn] = e->cur_launches - l0;
-                            bb_graph_ids_ptr[M][lg][sn]  = d_ids;
-                            bb_graph_ready[M][lg][sn]    = true;
+                            bb_graph_ids_ptr[M][lg][sn]   = d_ids;
+                            bb_graph_cert_head[M][lg][sn] = cur_ch;
+                            bb_graph_ready[M][lg][sn]     = true;
                         } else {
                             cudaGraphDestroy(g);
                         }

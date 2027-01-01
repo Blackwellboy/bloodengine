@@ -843,6 +843,7 @@ struct Mistral5Runtime {
     uint32_t        graph_hits[kMaxGraphM + 1u][4]{};
     bool            graph_ready[kMaxGraphM + 1u][4]{};
     bool            graph_eligible = false;
+    uint32_t        graph_scratch_rows = kMaxGraphM;
 
     bool has_native_spec() const { return loaded && mtp_depth > 0u && !mtp_stages.empty(); }
 
@@ -869,6 +870,7 @@ struct Mistral5Runtime {
             return cudaMalloc(&p, elems * sizeof(float)) == cudaSuccess;
         };
         if (m_need > scratch_m_cap) {
+            destroy_graphs();
             bool ok = true;
             ok = ok && realloc_f(d_R,           static_cast<size_t>(m_need) * num_residuals * dim);
             ok = ok && realloc_f(d_x_mix,       static_cast<size_t>(m_need) * dim);
@@ -911,12 +913,14 @@ struct Mistral5Runtime {
     bool ensure_dsa_buffers(uint32_t M, uint32_t score_stride) {
         const size_t need_sc = static_cast<size_t>(M) * score_stride;
         if (need_sc > idx_scores_cap) {
+            destroy_graphs();
             if (d_idx_scores) { cudaFree(d_idx_scores); d_idx_scores = nullptr; }
             if (cudaMalloc(&d_idx_scores, need_sc * sizeof(float)) != cudaSuccess) return false;
             idx_scores_cap = need_sc;
         }
         const size_t need_tk = static_cast<size_t>(M) * dsa_topk;
         if (need_tk > idx_topk_cap) {
+            destroy_graphs();
             if (d_idx_topk) { cudaFree(d_idx_topk); d_idx_topk = nullptr; }
             if (cudaMalloc(&d_idx_topk, need_tk * sizeof(int32_t)) != cudaSuccess) return false;
             idx_topk_cap = need_tk;
@@ -2240,6 +2244,7 @@ struct Mistral5Runtime {
             if (N.exp_fmt != M5_EXP_MOE3D) {
                 const size_t need_lg = static_cast<size_t>(std::max<uint32_t>(M, e->alloc_m_rows)) * moe_num_experts;
                 if (!graph_mode && need_lg > e->moe_grp_logits_cap) {
+                    destroy_graphs();
                     if (e->d_moe_grp_logits) cudaFree(e->d_moe_grp_logits);
                     cudaMalloc(&e->d_moe_grp_logits, need_lg * sizeof(float));
                     e->moe_grp_logits_cap = need_lg;
@@ -2460,6 +2465,7 @@ struct Mistral5Runtime {
         if (!ensure_dsa_buffers(kMaxGraphM, max_seq)) return false;
         const size_t need_lg = static_cast<size_t>(std::max<uint32_t>(kMaxGraphM, e->alloc_m_rows)) * moe_num_experts;
         if (need_lg > e->moe_grp_logits_cap) {
+            destroy_graphs();
             if (e->d_moe_grp_logits) cudaFree(e->d_moe_grp_logits);
             if (cudaMalloc(&e->d_moe_grp_logits, need_lg * sizeof(float)) != cudaSuccess) return false;
             e->moe_grp_logits_cap = need_lg;
@@ -2491,6 +2497,15 @@ struct Mistral5Runtime {
         (void)h_ids;
         if (!loaded || !e || M == 0u) return false;
         if (!d_start_pos && (start_pos >= max_seq || M > max_seq - start_pos)) return false;
+        if (M > graph_scratch_rows) {
+            destroy_graphs();
+            if (e->graph_ready) {
+                cudaGraphExecDestroy(e->decode_exec);
+                cudaGraphDestroy(e->decode_graph);
+                e->graph_ready = false;
+            }
+            graph_scratch_rows = M;
+        }
 
         /* Check if any MoE layer uses per-expert host sync fallback (not graph-safe) */
         bool has_perexp = false;
