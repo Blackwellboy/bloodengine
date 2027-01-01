@@ -38,11 +38,11 @@ extern "C" {
 #define BE_SSD_IO_CHUNK       (4u << 20) /* Fixed 4 MiB mmap bounce window — O(1) RAM ceiling! */
 #define BE_SSD_HASH_BUCKETS   512u
 #define BE_SSD_HDR_MAGIC      0x31435342u /* 'BSC1' */
-#define BE_SSD_HDR_VERSION    2u
+#define BE_SSD_HDR_VERSION    3u
 #define BE_SSD_BLK_MAGIC      0x314B4242u /* 'BBK1' */
-#define BE_SSD_BLK_VERSION    1u
+#define BE_SSD_BLK_VERSION    2u
 #define BE_SSD_MAN_MAGIC      0x324D5342u /* 'BSM2' */
-#define BE_SSD_MAN_VERSION    3u
+#define BE_SSD_MAN_VERSION    4u
 #define BE_SSD_UNLINK_Q_CAP   64u
 
 typedef struct be_ssd_iov {
@@ -53,8 +53,8 @@ typedef struct be_ssd_iov {
 typedef struct be_ssd_slot_meta {
     uint64_t key_hash;
     uint64_t parent_hash;
-    uint64_t payload_fnv1a;
-    uint64_t payload_hash2;  /* Independent 64-bit digest (paired with payload_fnv1a = 128-bit check) */
+    uint64_t payload_sum_lo;
+    uint64_t payload_sum_hi;
     uint64_t model_tag;      /* Model/architecture/KV-layout tag verified on lookup */
     uint64_t token_hash_lo;  /* 128-bit token-prefix verification tag (low 64 bits) */
     uint64_t token_hash_hi;  /* 128-bit token-prefix verification tag (high 64 bits) */
@@ -130,8 +130,8 @@ typedef struct be_ssd_entry_hdr {
     uint64_t key_hash;
     uint64_t parent_hash;
     uint64_t payload_bytes;
-    uint64_t payload_fnv1a;
-    uint64_t payload_hash2;
+    uint64_t payload_sum_lo;
+    uint64_t payload_sum_hi;
     uint64_t model_tag;
     uint64_t token_hash_lo;
     uint64_t token_hash_hi;
@@ -145,8 +145,8 @@ typedef struct be_ssd_blk_hdr {
     uint64_t block_hash;
     uint64_t model_tag;
     uint64_t payload_bytes;
-    uint64_t payload_fnv1a;
-    uint64_t payload_hash2;
+    uint64_t payload_sum_lo;
+    uint64_t payload_sum_hi;
     uint64_t reserved;
 } be_ssd_blk_hdr_t;
 
@@ -234,12 +234,88 @@ static inline uint64_t be_ssd_mix_64_final(const be_ssd_mix_state_t *st) {
     return z ^ (z >> 31u);
 }
 
-/* Independent 64-bit SplitMix/wyhash-style avalanche digest paired with FNV-1a for 128-bit integrity. */
+/* Independent 64-bit SplitMix/wyhash-style avalanche digest, for short keys. */
 static inline uint64_t be_ssd_mix_64(const void *data, size_t len) {
     be_ssd_mix_state_t st;
     be_ssd_mix_64_init(&st, (uint64_t)len);
     be_ssd_mix_64_update(&st, data, len);
     return be_ssd_mix_64_final(&st);
+}
+
+static inline uint64_t be_ssd_fmix_64(uint64_t z) {
+    z = (z ^ (z >> 30u)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27u)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31u);
+}
+
+/* Streaming 128-bit checksum of a payload. A saved prompt can be several GiB and the reply waits for it, so this reads
+ * 64 bytes at a time in eight independent lanes. Every step of a lane is one-to-one: a change within one 8-byte word
+ * always changes the lane. The sum does not depend on how the payload is cut into pieces. */
+typedef struct be_ssd_sum_state {
+    uint64_t h[8];
+    uint64_t total_len;
+    uint8_t  rem[64];
+    size_t   rem_len;
+} be_ssd_sum_state_t;
+
+static inline void be_ssd_sum_128_init(be_ssd_sum_state_t *st, uint64_t total_len) {
+    for (unsigned k = 0; k < 8u; ++k) st->h[k] = be_ssd_fmix_64(total_len + (k + 1u) * 0x9E3779B97F4A7C15ULL);
+    st->total_len = total_len;
+    st->rem_len = 0u;
+}
+
+static inline void be_ssd_sum_128_blocks(uint64_t *h_io, const uint8_t *p, size_t n_blocks) {
+    uint64_t h[8], w[8];
+    memcpy(h, h_io, 64u); /* local, so the compiler keeps the lanes in registers */
+    for (; n_blocks; --n_blocks, p += 64u) {
+        memcpy(w, p, 64u);
+        for (unsigned k = 0; k < 8u; ++k) h[k] = be_ssd_rotl64(h[k] + w[k] * 0xC2B2AE3D27D4EB4FULL, 31u) * 0x9E3779B185EBCA87ULL;
+    }
+    memcpy(h_io, h, 64u);
+}
+
+static inline void be_ssd_sum_128_update(be_ssd_sum_state_t *st, const void *data, size_t len) {
+    const uint8_t *p = (const uint8_t *)data;
+    if (len == 0u) return;
+    if (st->rem_len > 0u) {
+        size_t need = 64u - st->rem_len;
+        size_t take = (len < need) ? len : need;
+        memcpy(st->rem + st->rem_len, p, take);
+        st->rem_len += take;
+        p += take;
+        len -= take;
+        if (st->rem_len < 64u) return;
+        be_ssd_sum_128_blocks(st->h, st->rem, 1u);
+        st->rem_len = 0u;
+    }
+    be_ssd_sum_128_blocks(st->h, p, len / 64u);
+    st->rem_len = len % 64u;
+    if (st->rem_len > 0u) memcpy(st->rem, p + (len - st->rem_len), st->rem_len);
+}
+
+static inline void be_ssd_sum_128_final(const be_ssd_sum_state_t *st, uint64_t *out_lo, uint64_t *out_hi) {
+    uint64_t h[8];
+    memcpy(h, st->h, 64u);
+    if (st->rem_len > 0u) {
+        uint8_t last[64];
+        memset(last, 0, 64u);
+        memcpy(last, st->rem, st->rem_len);
+        be_ssd_sum_128_blocks(h, last, 1u);
+    }
+    uint64_t lo = st->total_len, hi = ~st->total_len;
+    for (unsigned k = 0; k < 8u; ++k) {
+        lo = be_ssd_fmix_64(lo ^ h[k]);
+        hi = be_ssd_fmix_64(hi + be_ssd_rotl64(h[7u - k], 23u));
+    }
+    *out_lo = lo;
+    *out_hi = hi;
+}
+
+static inline void be_ssd_sum_128(const void *data, size_t len, uint64_t *out_lo, uint64_t *out_hi) {
+    be_ssd_sum_state_t st;
+    be_ssd_sum_128_init(&st, (uint64_t)len);
+    be_ssd_sum_128_update(&st, data, len);
+    be_ssd_sum_128_final(&st, out_lo, out_hi);
 }
 
 /* Compute collision-resistant 128-bit verification tag over (model_tag, token_count, tokens[0..n-1]). */
@@ -698,19 +774,18 @@ static inline int be_ssd_stream_write_iov(
 }
 
 /* Stream-read hdr + scatter-gather iovs through fixed 4 MiB aligned mmap bounce buffer via pread
- * while computing exact streaming 128-bit (FNV-1a + mix64) integrity check! */
+ * while computing the streaming 128-bit checksum! */
 static inline int be_ssd_stream_read_iov(
     be_ssd_cache_t *c, int fd, uint64_t aligned_bytes,
     void *out_hdr, size_t hdr_len,
     const be_ssd_iov_t *iovs, size_t n_iovs,
     uint64_t expected_payload_bytes,
-    uint64_t *out_fnv1a, uint64_t *out_mix64)
+    uint64_t *out_sum_lo, uint64_t *out_sum_hi)
 {
     uint8_t *buf = (uint8_t *)be_ssd_get_bounce(c);
     if (!buf) return -3;
-    uint64_t fnv = 14695981039346656037ULL;
-    be_ssd_mix_state_t mst;
-    be_ssd_mix_64_init(&mst, expected_payload_bytes);
+    be_ssd_sum_state_t sum;
+    be_ssd_sum_128_init(&sum, expected_payload_bytes);
 
     size_t hdr_got = 0u;
     size_t iov_idx = 0u, iov_off = 0u;
@@ -747,8 +822,7 @@ static inline int be_ssd_stream_read_iov(
             if (rem_iov < take) take = rem_iov;
             if (rem_pay < (uint64_t)take) take = (size_t)rem_pay;
             memcpy((uint8_t *)iovs[iov_idx].ptr + iov_off, buf + cur, take);
-            fnv = be_ssd_fnv1a_64_step(fnv, buf + cur, take);
-            be_ssd_mix_64_update(&mst, buf + cur, take);
+            be_ssd_sum_128_update(&sum, buf + cur, take);
             cur += take;
             iov_off += take;
             pay_got += (uint64_t)take;
@@ -756,8 +830,7 @@ static inline int be_ssd_stream_read_iov(
         }
     }
     if (hdr_got < hdr_len || pay_got < expected_payload_bytes) return 1;
-    if (out_fnv1a) *out_fnv1a = fnv;
-    if (out_mix64) *out_mix64 = be_ssd_mix_64_final(&mst);
+    be_ssd_sum_128_final(&sum, out_sum_lo, out_sum_hi);
     return 0;
 }
 
@@ -815,14 +888,10 @@ static inline int be_ssd_cache_put_iov(
         }
     }
 
-    uint64_t fnv = 14695981039346656037ULL;
-    be_ssd_mix_state_t mst;
-    be_ssd_mix_64_init(&mst, (uint64_t)payload_bytes);
+    be_ssd_sum_state_t sum;
+    be_ssd_sum_128_init(&sum, (uint64_t)payload_bytes);
     for (size_t i = 0u; i < n_iovs; ++i) {
-        if (iovs[i].ptr && iovs[i].len > 0u) {
-            fnv = be_ssd_fnv1a_64_step(fnv, iovs[i].ptr, iovs[i].len);
-            be_ssd_mix_64_update(&mst, iovs[i].ptr, iovs[i].len);
-        }
+        if (iovs[i].ptr && iovs[i].len > 0u) be_ssd_sum_128_update(&sum, iovs[i].ptr, iovs[i].len);
     }
 
     be_ssd_entry_hdr_t hdr;
@@ -831,8 +900,7 @@ static inline int be_ssd_cache_put_iov(
     hdr.key_hash = key_hash;
     hdr.parent_hash = parent_hash;
     hdr.payload_bytes = (uint64_t)payload_bytes;
-    hdr.payload_fnv1a = fnv;
-    hdr.payload_hash2 = be_ssd_mix_64_final(&mst);
+    be_ssd_sum_128_final(&sum, &hdr.payload_sum_lo, &hdr.payload_sum_hi);
     hdr.model_tag = model_tag;
     hdr.token_hash_lo = token_hash_lo;
     hdr.token_hash_hi = token_hash_hi;
@@ -858,8 +926,8 @@ static inline int be_ssd_cache_put_iov(
     s->slot_id = slot_idx;
     s->key_hash = key_hash;
     s->parent_hash = parent_hash;
-    s->payload_fnv1a = hdr.payload_fnv1a;
-    s->payload_hash2 = hdr.payload_hash2;
+    s->payload_sum_lo = hdr.payload_sum_lo;
+    s->payload_sum_hi = hdr.payload_sum_hi;
     s->model_tag = model_tag;
     s->token_hash_lo = token_hash_lo;
     s->token_hash_hi = token_hash_hi;
@@ -932,8 +1000,8 @@ static inline int be_ssd_cache_get_iov(
         ((expected_token_hash_lo != 0ULL || expected_token_hash_hi != 0ULL) &&
          (hdr.token_hash_lo != expected_token_hash_lo || hdr.token_hash_hi != expected_token_hash_hi)) ||
         (expected_token_count != 0u && hdr.token_count != expected_token_count) ||
-        chk1 != hdr.payload_fnv1a || chk1 != s->payload_fnv1a ||
-        chk2 != hdr.payload_hash2 || chk2 != s->payload_hash2) {
+        chk1 != hdr.payload_sum_lo || chk1 != s->payload_sum_lo ||
+        chk2 != hdr.payload_sum_hi || chk2 != s->payload_sum_hi) {
         c->checksum_rejects++;
         c->misses++;
         return -4;
@@ -954,21 +1022,20 @@ static inline int be_ssd_block_put_iov(
     if (!c || !iovs || n_iovs == 0u) return -1;
     char bpath[592];
     be_ssd_block_path(c, block_hash, bpath, sizeof(bpath));
-    struct stat st;
-    if (stat(bpath, &st) == 0 && st.st_size >= (off_t)sizeof(be_ssd_blk_hdr_t)) {
-        return 0; /* Content-addressed deduplication: already persisted on SSD! */
+    FILE *old = fopen(bpath, "rb");
+    if (old) {
+        uint32_t head[2] = { 0u, 0u };
+        const int same = fread(head, sizeof(head), 1, old) == 1 && head[0] == BE_SSD_BLK_MAGIC && head[1] == BE_SSD_BLK_VERSION;
+        fclose(old);
+        if (same) return 0; /* Content-addressed deduplication: already persisted on SSD! A block of another version is replaced. */
     }
     size_t payload_bytes = 0u;
-    uint64_t fnv = 14695981039346656037ULL;
     for (size_t i = 0u; i < n_iovs; ++i) payload_bytes += iovs[i].len;
     if (payload_bytes == 0u) return -1;
-    be_ssd_mix_state_t mst;
-    be_ssd_mix_64_init(&mst, (uint64_t)payload_bytes);
+    be_ssd_sum_state_t sum;
+    be_ssd_sum_128_init(&sum, (uint64_t)payload_bytes);
     for (size_t i = 0u; i < n_iovs; ++i) {
-        if (iovs[i].ptr && iovs[i].len > 0u) {
-            fnv = be_ssd_fnv1a_64_step(fnv, iovs[i].ptr, iovs[i].len);
-            be_ssd_mix_64_update(&mst, iovs[i].ptr, iovs[i].len);
-        }
+        if (iovs[i].ptr && iovs[i].len > 0u) be_ssd_sum_128_update(&sum, iovs[i].ptr, iovs[i].len);
     }
     be_ssd_blk_hdr_t bh;
     bh.magic = BE_SSD_BLK_MAGIC;
@@ -976,8 +1043,7 @@ static inline int be_ssd_block_put_iov(
     bh.block_hash = block_hash;
     bh.model_tag = model_tag;
     bh.payload_bytes = (uint64_t)payload_bytes;
-    bh.payload_fnv1a = fnv;
-    bh.payload_hash2 = be_ssd_mix_64_final(&mst);
+    be_ssd_sum_128_final(&sum, &bh.payload_sum_lo, &bh.payload_sum_hi);
     bh.reserved = 0u;
 
     char tpath[608];
@@ -1024,7 +1090,7 @@ static inline int be_ssd_block_get_iov(
         bh.block_hash != block_hash ||
         (expected_model_tag != 0ULL && bh.model_tag != expected_model_tag) ||
         bh.payload_bytes != (uint64_t)want_bytes ||
-        chk1 != bh.payload_fnv1a || chk2 != bh.payload_hash2) {
+        chk1 != bh.payload_sum_lo || chk2 != bh.payload_sum_hi) {
         c->checksum_rejects++;
         return -4;
     }

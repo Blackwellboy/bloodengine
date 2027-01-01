@@ -7303,7 +7303,7 @@ static int32_t save_prefix(be_engine* e, const char* path, uint32_t seq_len, dou
     if (posix_memalign(&buf, 4096, tot_aligned) != 0) return BE_ERR_ALLOC_FAILED;
     memset(buf, 0, tot_aligned);
     SsdKvHeader* hdr = static_cast<SsdKvHeader*>(buf);
-    hdr->magic = 0x42454B33u; /* BEK3 (128-bit content + token-prefix verification) */
+    hdr->magic = 0x42454B34u; /* BEK4 (128-bit content + token-prefix verification) */
     hdr->kv_mode = e->opts.kv_mode;
     hdr->num_layers = e->info.num_layers;
     hdr->seq_len = seq_len;
@@ -7318,8 +7318,7 @@ static int32_t save_prefix(be_engine* e, const char* path, uint32_t seq_len, dou
     }
     uint8_t* payload = static_cast<uint8_t*>(buf) + sizeof(*hdr);
     if (!copy_prefix(e, seq_len, payload, false)) { free(buf); return BE_ERR_IO_FAILED; }
-    hdr->checksum  = be_ssd_fnv1a_64(payload, pay);
-    hdr->checksum2 = be_ssd_mix_64(payload, pay);
+    be_ssd_sum_128(payload, pay, &hdr->checksum, &hdr->checksum2);
     int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_DIRECT, 0644);
     if (fd < 0) fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) { free(buf); return BE_ERR_IO_FAILED; }
@@ -7360,7 +7359,7 @@ static int32_t load_prefix(be_engine* e, const char* path, uint32_t* out_seq_len
     if (prompt && seq_len < prompt_len) {
         be_ssd_hash_tokens_128(prompt, seq_len, e->prefix_model, &exp_tok_lo, &exp_tok_hi);
     }
-    if (hdr->magic != 0x42454B33u || hdr->model != e->prefix_model ||
+    if (hdr->magic != 0x42454B34u || hdr->model != e->prefix_model ||
         hdr->kv_mode != e->opts.kv_mode || hdr->num_layers != e->info.num_layers ||
         !pay || hdr->payload_bytes != pay || sz != 4096 + be_ssd_align_up(pay) ||
         (prompt && ((!hdr->tokens && !hdr->tokens_hi) || seq_len >= prompt_len ||
@@ -7368,8 +7367,9 @@ static int32_t load_prefix(be_engine* e, const char* path, uint32_t* out_seq_len
         free(buf); return BE_ERR_ABI_MISMATCH;
     }
     uint8_t* payload = static_cast<uint8_t*>(buf) + sizeof(*hdr);
-    if (hdr->checksum != be_ssd_fnv1a_64(payload, pay) ||
-        hdr->checksum2 != be_ssd_mix_64(payload, pay) ||
+    uint64_t sum_lo = 0, sum_hi = 0;
+    be_ssd_sum_128(payload, pay, &sum_lo, &sum_hi);
+    if (hdr->checksum != sum_lo || hdr->checksum2 != sum_hi ||
         !copy_prefix(e, seq_len, payload, true)) {
         free(buf); return BE_ERR_IO_FAILED;
     }
