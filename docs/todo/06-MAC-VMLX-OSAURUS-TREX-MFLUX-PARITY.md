@@ -54,11 +54,11 @@
 
 ## Wave 12C — Core LLM Metal Megakernels, QSA, Tq4/FP8 KV, KDA-WY, Quant Fixes & 16 GB Safety (`native/metal/metal_engine.mm`, `metal_nax_int8.h`, `metal_gguf_fp4.h`, `metal_mla_frontier.h`, `metal_dflash2.h`, `metal_mtp.h`, `be_ssd_cache.h`)
 
-- [ ] **P0 Quant, Arithmetic & Safety Fixes:**
+- [x] **P0 Quant, Arithmetic & Safety Fixes:**
   - Fix FP8 `[128,128]` non-divisible edge-block bug (`metal_engine.mm:5566`, `jangq#99`) + add `F8_E5M2` (`jangq#172`).
   - Extend `JANGT` bitrates (`1.00..4.00 bpw` by `0.25`, `jangq v2.7.0`); load all 5 PLE shard prefixes (`vmlx-swift#874`) + `ngram_embedding.weight_scale` (`vmlx#442`); enforce `K=(wpr*32)/bits`; fix bare `exp()` -> `metal::precise::exp()` in `metal_dflash2.h`; clamp `[-65504, 65504]` on M3 `h8x8`; INT8 NAX group-sum overflow safety (`osaurus-ai/mlx#86`); audit `int32`/`int16` overflows in SDPA/MoE; add `< 1 µs` prompt bounds & `M,N,K>0` dispatch guards + `newBufferWithLength` nil-check/retry (`vmlx-swift#862/#960`).
   - Gate `MTLResidencySet` on `safe_wired_ceiling`, add closed-loop `AdaptivePrefillChunker` (`1.60s` NAX / `0.75s` M3) + `split_submit`, `HostBytes` (`mmap`/`munmap >= 1 MiB`), and `NSProcessInfo` `AppNapGuard`.
-- [ ] **Core Metal Megakernels (M5 NAX + M1–M4 Metal 3):**
+- [x] **Core Metal Megakernels (M5 NAX + M1–M4 Metal 3):**
   - Un-stub `--kv-cache int8|tq4|fp8|bf16`: Native **`Tq4` KV cache** (H32 1-launch inverse `be_m_kv_dequant_tq4_pair` -> Tier-A NAX FA + contiguous `stride=1` `float2` decode w/ `<= 256` split-K cap) + Native **`FP8 E4M3` KV cache**.
   - Head-Dim-Split **`sdpa_nax_bdv`** (`WM=2×WN=2`, `6.25 KiB`, `0 B` alloca) + Metal 3 **`sdpa_q8_mma`** (`simdgroup_half8x8 -> float8x8`, `<= 12.6 KiB`, inline tree-mask) + Fixed-Block 0-ULP **`sdpa_q8_flash`** (`<= 128` splits for 1M ctx, 10M YaRN).
   - **Qwen4 `QSA` Sparse Block Attention (`indexer_budget=2048`)** + Single-Pass Register-Cached **GDN `conv1d+SiLU+QKNorm`** (`0 B` TG, `0` barriers) + In-Kernel GDN `ChunkedNax` Recurrent Checkpoints.

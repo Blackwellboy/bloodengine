@@ -188,7 +188,7 @@ kernel void be_m_mtp_idx_lm_affine(
         }
     }
     float v = simd_sum(acc) * p.scale;
-    if (p.softcap > 0.0f) v = p.softcap * tanh(v / p.softcap);
+    if (p.softcap > 0.0f) v = p.softcap * metal::precise::tanh(v / p.softcap);
     if (lane == 0u) logits[ai] = v;
 }
 
@@ -214,7 +214,7 @@ kernel void be_m_mtp_idx_lm_bf16(
         acc += dot(x4[c], float4(mtp_bf16(wu.x), mtp_bf16(wu.y), mtp_bf16(wu.z), mtp_bf16(wu.w)));
     }
     float v = simd_sum(acc) * p.scale;
-    if (p.softcap > 0.0f) v = p.softcap * tanh(v / p.softcap);
+    if (p.softcap > 0.0f) v = p.softcap * metal::precise::tanh(v / p.softcap);
     if (lane == 0u) logits[ai] = v;
 }
 
@@ -261,7 +261,7 @@ kernel void be_m_mtp_idx_lm_fp4(
         acc = fma(d, sc, acc);
     }
     float v = simd_sum(acc) * p.scale;
-    if (p.softcap > 0.0f) v = p.softcap * tanh(v / p.softcap);
+    if (p.softcap > 0.0f) v = p.softcap * metal::precise::tanh(v / p.softcap);
     if (lane == 0u) logits[ai] = v;
 }
 
@@ -294,7 +294,7 @@ kernel void be_m_mtp_idx_lm_jangh2(
     }
     #undef MTP_JH2
     float v = simd_sum(acc) * rsc * p.scale;
-    if (p.softcap > 0.0f) v = p.softcap * tanh(v / p.softcap);
+    if (p.softcap > 0.0f) v = p.softcap * metal::precise::tanh(v / p.softcap);
     if (lane == 0u) logits[ai] = v;
 }
 
@@ -413,6 +413,8 @@ struct BeMtpAdaptiveCtrl {
 struct BeMetalNativeMtp {
     bool loaded = false;
     bool is_mhc = false;
+    bool opt_kv_cache_only = true; /* Wave 12C: .kvCacheOnly skips SDPA/o_proj/MoE on priming final layer */
+    bool opt_last_row_only = true; /* Wave 12C: .lastRowOnly slices final-layer MLP/MoE to row M-1 */
     uint32_t H = 0, hc_count = 0, V = 0, max_seq = 0, max_m = 0;
     uint32_t kv_len = 0;
     float eps = 1e-6f;
