@@ -3421,7 +3421,26 @@ struct Qwen4Runtime {
             }
 
             const float* gate_ptr = L.fused_q_gate ? d_bank2 : nullptr;
-            const bool kv_fp8_or_bf16 = (e->opts.kv_mode == BE_KV_FP8_DEFAULT || e->opts.kv_mode == BE_KV_BF16);
+            /* Reading with TQ4 chat memory: unpack what this pass can see to BF16 once, then go on as with BF16 memory. */
+            uint32_t kv_mode = static_cast<uint32_t>(e->opts.kv_mode);
+            auto*    d_kc    = L.d_k_cache;
+            auto*    d_vc    = L.d_v_cache;
+            if (kv_mode != BE_KV_FP8_DEFAULT && kv_mode != BE_KV_BF16 && M >= 17u && !e->exact_prefill_parity &&
+                d_start_pos == nullptr && Hd == 256u) {
+                const size_t per_pos = static_cast<size_t>(Hkv_loc) * Hd;
+                if (__nv_bfloat16* d_kv = e->ensure_tq4_bf16(start_pos + M, max_seq, per_pos)) {
+                    __nv_bfloat16* d_vv = d_kv + e->tq4_bf16_cap;
+                    k_eng_tq4_unpack_bf16<<<static_cast<unsigned>((static_cast<size_t>(start_pos + M) * per_pos + 255ULL) / 256ULL), 256, 0, e->stream>>>(
+                        reinterpret_cast<const uint32_t*>(L.d_k_cache), L.d_k_scale,
+                        reinterpret_cast<const uint32_t*>(L.d_v_cache), L.d_v_scale,
+                        d_kv, d_vv, 0u, start_pos + M, Hkv_loc, Hd, max_seq, 0u);
+                    e->cur_launches++;
+                    d_kc    = reinterpret_cast<decltype(d_kc)>(d_kv);
+                    d_vc    = reinterpret_cast<decltype(d_vc)>(d_vv);
+                    kv_mode = BE_KV_BF16;
+                }
+            }
+            const bool kv_fp8_or_bf16 = (kv_mode == BE_KV_FP8_DEFAULT || kv_mode == BE_KV_BF16);
             const bool need_sparse_score = L.has_indexer && kv_fp8_or_bf16 &&
                                            ((force_sparse >= 0) ? (force_sparse != 0)
                                                                 : (d_start_pos != nullptr || (start_pos + M > 2051u)));
@@ -3437,16 +3456,16 @@ struct Qwen4Runtime {
                 if (M >= 4u && M <= 16u && !e->exact_prefill_parity && Hd == 256u &&
                     kv_fp8_or_bf16 && Hkv_loc > 0u && (Hq_loc / Hkv_loc) <= 16u && d_qsa_pm != nullptr) {
                     /* Wave 28D: QSA BQ=16 Fused Split-KV Sparse Tensor-Core Verify (64x KV reuse!) */
-                    const bool is_bf16_kv = (e->opts.kv_mode == BE_KV_BF16);
+                    const bool is_bf16_kv = (kv_mode == BE_KV_BF16);
                     const uint32_t n_splits = (Hq_loc >= 8u) ? 8u : 16u;
                     launch_q4_qsa_bq16_sparse_tc_verify_pdl(
                         d_bank1,
-                        is_bf16_kv ? nullptr : reinterpret_cast<const uint8_t*>(L.d_k_cache),
+                        is_bf16_kv ? nullptr : reinterpret_cast<const uint8_t*>(d_kc),
                         is_bf16_kv ? nullptr : L.d_k_scale,
-                        is_bf16_kv ? nullptr : reinterpret_cast<const uint8_t*>(L.d_v_cache),
+                        is_bf16_kv ? nullptr : reinterpret_cast<const uint8_t*>(d_vc),
                         is_bf16_kv ? nullptr : L.d_v_scale,
-                        is_bf16_kv ? reinterpret_cast<const __nv_bfloat16*>(L.d_k_cache) : nullptr,
-                        is_bf16_kv ? reinterpret_cast<const __nv_bfloat16*>(L.d_v_cache) : nullptr,
+                        is_bf16_kv ? reinterpret_cast<const __nv_bfloat16*>(d_kc) : nullptr,
+                        is_bf16_kv ? reinterpret_cast<const __nv_bfloat16*>(d_vc) : nullptr,
                         gate_ptr, d_top_blocks, d_qsa_pm, d_qsa_pl, d_qsa_po, d_bank3,
                         M, start_pos, d_start_pos, max_seq, 0u, n_splits,
                         Hq_loc, Hkv_loc, idx_block_size, idx_top_k, attn_scale,
@@ -3454,17 +3473,17 @@ struct Qwen4Runtime {
                     e->cur_launches += 2u;
                 } else if (M <= 16u && d_qsa_pm != nullptr) {
                     const uint32_t n_splits = (Hq_loc >= 8u) ? 8u : 16u;
-                    if (e->opts.kv_mode == BE_KV_FP8_DEFAULT) {
+                    if (kv_mode == BE_KV_FP8_DEFAULT) {
                         launch_q4_qsa_splitkv_sdpa_gate_fp8(
-                            d_bank1, reinterpret_cast<const uint8_t*>(L.d_k_cache), L.d_k_scale,
-                            reinterpret_cast<const uint8_t*>(L.d_v_cache), L.d_v_scale,
+                            d_bank1, reinterpret_cast<const uint8_t*>(d_kc), L.d_k_scale,
+                            reinterpret_cast<const uint8_t*>(d_vc), L.d_v_scale,
                             gate_ptr, d_top_blocks, d_qsa_pm, d_qsa_pl, d_qsa_po, d_bank3,
                             M, start_pos, d_start_pos, max_seq, n_splits, 0u,
                             Hq_loc, Hkv_loc, Hd, idx_block_size, idx_top_k, attn_scale, e->stream);
                     } else {
                         launch_q4_qsa_splitkv_sdpa_gate_bf16(
-                            d_bank1, reinterpret_cast<const __nv_bfloat16*>(L.d_k_cache),
-                            reinterpret_cast<const __nv_bfloat16*>(L.d_v_cache),
+                            d_bank1, reinterpret_cast<const __nv_bfloat16*>(d_kc),
+                            reinterpret_cast<const __nv_bfloat16*>(d_vc),
                             gate_ptr, d_top_blocks, d_qsa_pm, d_qsa_pl, d_qsa_po, d_bank3,
                             M, start_pos, d_start_pos, max_seq, n_splits, 0u,
                             Hq_loc, Hkv_loc, Hd, idx_block_size, idx_top_k, attn_scale, e->stream);
@@ -3472,30 +3491,30 @@ struct Qwen4Runtime {
                     e->cur_launches += 2u;
                 } else if (M >= 17u && !e->exact_prefill_parity && d_start_pos == nullptr &&
                            Hd == 256u && kv_fp8_or_bf16 && Hkv_loc > 0u && (Hq_loc / Hkv_loc) <= 16u) {
-                    const bool is_bf16_kv = (e->opts.kv_mode == BE_KV_BF16);
+                    const bool is_bf16_kv = (kv_mode == BE_KV_BF16);
                     launch_q4_qsa_sparse_tc_prefill_pdl(
                         d_bank1,
-                        is_bf16_kv ? nullptr : reinterpret_cast<const uint8_t*>(L.d_k_cache),
+                        is_bf16_kv ? nullptr : reinterpret_cast<const uint8_t*>(d_kc),
                         is_bf16_kv ? nullptr : L.d_k_scale,
-                        is_bf16_kv ? nullptr : reinterpret_cast<const uint8_t*>(L.d_v_cache),
+                        is_bf16_kv ? nullptr : reinterpret_cast<const uint8_t*>(d_vc),
                         is_bf16_kv ? nullptr : L.d_v_scale,
-                        is_bf16_kv ? reinterpret_cast<const __nv_bfloat16*>(L.d_k_cache) : nullptr,
-                        is_bf16_kv ? reinterpret_cast<const __nv_bfloat16*>(L.d_v_cache) : nullptr,
+                        is_bf16_kv ? reinterpret_cast<const __nv_bfloat16*>(d_kc) : nullptr,
+                        is_bf16_kv ? reinterpret_cast<const __nv_bfloat16*>(d_vc) : nullptr,
                         gate_ptr, d_top_blocks, d_bank3,
                         M, start_pos, max_seq, 0u, Hq_loc, Hkv_loc,
                         idx_block_size, idx_top_k, attn_scale, e->stream, frontier_pdl_enabled());
                     e->cur_launches++;
                 } else {
-                    if (e->opts.kv_mode == BE_KV_FP8_DEFAULT) {
+                    if (kv_mode == BE_KV_FP8_DEFAULT) {
                         launch_q4_qsa_sparse_sdpa_gate_fp8(
-                            d_bank1, reinterpret_cast<const uint8_t*>(L.d_k_cache), L.d_k_scale,
-                            reinterpret_cast<const uint8_t*>(L.d_v_cache), L.d_v_scale,
+                            d_bank1, reinterpret_cast<const uint8_t*>(d_kc), L.d_k_scale,
+                            reinterpret_cast<const uint8_t*>(d_vc), L.d_v_scale,
                             gate_ptr, d_top_blocks, d_bank3, M, start_pos, d_start_pos,
                             max_seq, 0u, Hq_loc, Hkv_loc, Hd, idx_block_size, idx_top_k, attn_scale, e->stream);
                     } else {
                         launch_q4_qsa_sparse_sdpa_gate_bf16(
-                            d_bank1, reinterpret_cast<const __nv_bfloat16*>(L.d_k_cache),
-                            reinterpret_cast<const __nv_bfloat16*>(L.d_v_cache),
+                            d_bank1, reinterpret_cast<const __nv_bfloat16*>(d_kc),
+                            reinterpret_cast<const __nv_bfloat16*>(d_vc),
                             gate_ptr, d_top_blocks, d_bank3, M, start_pos, d_start_pos,
                             max_seq, 0u, Hq_loc, Hkv_loc, Hd, idx_block_size, idx_top_k, attn_scale, e->stream);
                     }
@@ -3513,13 +3532,13 @@ struct Qwen4Runtime {
                         const uint32_t gqa = Hq_loc / Hkv_loc;
                         const uint32_t h_tiles = (gqa + 3u) >> 2u;
                         const dim3 tc_grid((M + 15u) >> 4u, Hkv_loc * h_tiles);
-                        if (e->opts.kv_mode == BE_KV_FP8_DEFAULT) {
+                        if (kv_mode == BE_KV_FP8_DEFAULT) {
                             bloodengine::spark::prefill::k_spark_tc_flash_prefill<256, true><<<tc_grid, 128, 0, e->stream>>>(
-                                d_q_bf16, L.d_k_cache, L.d_k_scale, L.d_v_cache, L.d_v_scale,
+                                d_q_bf16, d_kc, L.d_k_scale, d_vc, L.d_v_scale,
                                 gate_ptr, d_bank3, M, Hq_loc, Hkv_loc, start_pos, max_seq, 0u, attn_scale, 0.0f, 0u);
                         } else {
                             bloodengine::spark::prefill::k_spark_tc_flash_prefill<256, false><<<tc_grid, 128, 0, e->stream>>>(
-                                d_q_bf16, L.d_k_cache, nullptr, L.d_v_cache, nullptr,
+                                d_q_bf16, d_kc, nullptr, d_vc, nullptr,
                                 gate_ptr, d_bank3, M, Hq_loc, Hkv_loc, start_pos, max_seq, 0u, attn_scale, 0.0f, 0u);
                         }
                         e->cur_launches += 2u;
@@ -3533,33 +3552,33 @@ struct Qwen4Runtime {
                     const bool do_split = true;
                     if (do_split) {
                         const uint32_t n_splits = (Hq_loc >= 8u) ? 8u : 16u;
-                        if (e->opts.kv_mode == BE_KV_FP8_DEFAULT) {
+                        if (kv_mode == BE_KV_FP8_DEFAULT) {
                             launch_q4_qsa_splitkv_sdpa_gate_fp8(
-                                d_bank1, reinterpret_cast<const uint8_t*>(L.d_k_cache), L.d_k_scale,
-                                reinterpret_cast<const uint8_t*>(L.d_v_cache), L.d_v_scale,
+                                d_bank1, reinterpret_cast<const uint8_t*>(d_kc), L.d_k_scale,
+                                reinterpret_cast<const uint8_t*>(d_vc), L.d_v_scale,
                                 gate_ptr, nullptr, d_qsa_pm, d_qsa_pl, d_qsa_po, d_bank3,
                                 M, start_pos, d_start_pos, max_seq, n_splits, 0u,
                                 Hq_loc, Hkv_loc, Hd, idx_block_size, idx_top_k, attn_scale, e->stream);
                         } else {
                             launch_q4_qsa_splitkv_sdpa_gate_bf16(
-                                d_bank1, reinterpret_cast<const __nv_bfloat16*>(L.d_k_cache),
-                                reinterpret_cast<const __nv_bfloat16*>(L.d_v_cache),
+                                d_bank1, reinterpret_cast<const __nv_bfloat16*>(d_kc),
+                                reinterpret_cast<const __nv_bfloat16*>(d_vc),
                                 gate_ptr, nullptr, d_qsa_pm, d_qsa_pl, d_qsa_po, d_bank3,
                                 M, start_pos, d_start_pos, max_seq, n_splits, 0u,
                                 Hq_loc, Hkv_loc, Hd, idx_block_size, idx_top_k, attn_scale, e->stream);
                         }
                         e->cur_launches += 2u;
                     } else {
-                        if (e->opts.kv_mode == BE_KV_FP8_DEFAULT) {
+                        if (kv_mode == BE_KV_FP8_DEFAULT) {
                             launch_q4_qsa_sparse_sdpa_gate_fp8(
-                                d_bank1, reinterpret_cast<const uint8_t*>(L.d_k_cache), L.d_k_scale,
-                                reinterpret_cast<const uint8_t*>(L.d_v_cache), L.d_v_scale,
+                                d_bank1, reinterpret_cast<const uint8_t*>(d_kc), L.d_k_scale,
+                                reinterpret_cast<const uint8_t*>(d_vc), L.d_v_scale,
                                 gate_ptr, nullptr, d_bank3, M, start_pos, d_start_pos,
                                 max_seq, 0u, Hq_loc, Hkv_loc, Hd, idx_block_size, idx_top_k, attn_scale, e->stream);
                         } else {
                             launch_q4_qsa_sparse_sdpa_gate_bf16(
-                                d_bank1, reinterpret_cast<const __nv_bfloat16*>(L.d_k_cache),
-                                reinterpret_cast<const __nv_bfloat16*>(L.d_v_cache),
+                                d_bank1, reinterpret_cast<const __nv_bfloat16*>(d_kc),
+                                reinterpret_cast<const __nv_bfloat16*>(d_vc),
                                 gate_ptr, nullptr, d_bank3, M, start_pos, d_start_pos,
                                 max_seq, 0u, Hq_loc, Hkv_loc, Hd, idx_block_size, idx_top_k, attn_scale, e->stream);
                         }
@@ -3568,22 +3587,22 @@ struct Qwen4Runtime {
                     ran_fast = true;
                 }
                 if (!ran_fast) {
-                    if (e->opts.kv_mode == BE_KV_FP8_DEFAULT) {
+                    if (kv_mode == BE_KV_FP8_DEFAULT) {
                         k_eng_sdpa_fp8<<<dim3(Hq_loc, M), 32, 0, e->stream>>>(
-                            d_bank1, reinterpret_cast<const uint8_t*>(L.d_k_cache), L.d_k_scale,
-                            reinterpret_cast<const uint8_t*>(L.d_v_cache), L.d_v_scale,
+                            d_bank1, reinterpret_cast<const uint8_t*>(d_kc), L.d_k_scale,
+                            reinterpret_cast<const uint8_t*>(d_vc), L.d_v_scale,
                             nullptr, d_bank3, M, start_pos, d_start_pos,
                             Hq_loc, Hkv_loc, Hd, max_seq, 0u, attn_scale, 0.0f, 0u);
-                    } else if (e->opts.kv_mode == BE_KV_BF16) {
+                    } else if (kv_mode == BE_KV_BF16) {
                         k_eng_sdpa_bf16<<<dim3(Hq_loc, M), 32, 0, e->stream>>>(
-                            d_bank1, reinterpret_cast<const __nv_bfloat16*>(L.d_k_cache),
-                            reinterpret_cast<const __nv_bfloat16*>(L.d_v_cache),
+                            d_bank1, reinterpret_cast<const __nv_bfloat16*>(d_kc),
+                            reinterpret_cast<const __nv_bfloat16*>(d_vc),
                             nullptr, d_bank3, M, start_pos, d_start_pos,
                             Hq_loc, Hkv_loc, Hd, max_seq, 0u, attn_scale, 0.0f, 0u);
                     } else {
                         k_eng_sdpa_tq4<<<dim3(Hq_loc, M), 32, 0, e->stream>>>(
-                            d_bank1, reinterpret_cast<const uint32_t*>(L.d_k_cache), L.d_k_scale,
-                            reinterpret_cast<const uint32_t*>(L.d_v_cache), L.d_v_scale,
+                            d_bank1, reinterpret_cast<const uint32_t*>(d_kc), L.d_k_scale,
+                            reinterpret_cast<const uint32_t*>(d_vc), L.d_v_scale,
                             nullptr, d_bank3, M, start_pos, d_start_pos,
                             Hq_loc, Hkv_loc, Hd, max_seq, 0u, attn_scale, 0.0f, 0u);
                     }
