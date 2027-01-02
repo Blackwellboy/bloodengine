@@ -257,6 +257,61 @@ int32_t be_roce_reducescatter_fp32_paired_4(
     float          *d_out_shard_f32,
     size_t          shard_elems,
     void           *cuda_stream);
+/* 1-launch zero-sync 800Gbps 4-rail MXFP8-wire RS4 + Relay-Free 3S AG4 BF16 AllReduce (1.94x less wire, 0-ULP rank parity) */
+int32_t be_roce_allreduce_bf16_mxfp8_4(
+    be_roce_comm_t *comm,
+    void           *d_buf_bf16,
+    size_t          elems,
+    void           *cuda_stream);
+/* Zero-sync 800Gbps 4-rail MXFP8-wire ReduceScatter (4*shard_elems BF16 -> shard_elems BF16, 0 host sync) */
+int32_t be_roce_reducescatter_bf16_mxfp8_4(
+    be_roce_comm_t *comm,
+    const void     *d_in_full_bf16,
+    void           *d_out_shard_bf16,
+    size_t          shard_elems,
+    void           *cuda_stream);
+/* Same as above with optional fused residual add `d_out_shard = bf16(reduce_scatter) + d_add_opt` (0-ULP identical) */
+int32_t be_roce_reducescatter_bf16_mxfp8_4_add(
+    be_roce_comm_t *comm,
+    const void     *d_in_full_bf16,
+    void           *d_out_shard_bf16,
+    const void     *d_add_opt_bf16,
+    size_t          shard_elems,
+    void           *cuda_stream);
+/* Direct-to-NIC fused MoE MXFP8-slot combine + 4-rank MXFP8 RS4 prepack (zero intermediate BF16 round-trip).
+ * Returns 1 if shard fits in a single RS4 slot and launched cleanly, 0 if caller should fall back. */
+int32_t be_roce_rs4_mxfp8_try_combine_pack_half(
+    be_roce_comm_t *comm,
+    const uint8_t  *down_fp8,
+    const uint8_t  *down_sc,
+    const int32_t  *inv_sorted,
+    const int32_t  *top_ids,
+    const float    *top_w,
+    void           *d_own_shard_bf16,
+    int32_t         M_loc,
+    int32_t         M_h_loc,
+    int32_t         half_idx,
+    int32_t         D,
+    int32_t         topk,
+    int32_t         ep_start,
+    int32_t         ep_end,
+    void           *cuda_stream);
+/* Finish prepacked RS4: 1-warp RDMA xchg -> optional cudaEventRecord(ev_after_xchg) -> unpack + optional add */
+int32_t be_roce_rs4_mxfp8_finish_prepacked_add(
+    be_roce_comm_t *comm,
+    const void     *d_own_shard_bf16,
+    void           *d_out_shard_bf16,
+    const void     *d_add_opt_bf16,
+    size_t          shard_elems,
+    void           *ev_after_xchg,
+    void           *cuda_stream);
+/* Zero-sync 4-rail Relay-Free 3S byte AllGather for arbitrary 32B-aligned sizes (0 CPU relay) */
+int32_t be_roce_allgather_bytes_relayfree_4(
+    be_roce_comm_t *comm,
+    const void     *d_in_local,
+    void           *d_out_full,
+    size_t          local_bytes,
+    void           *cuda_stream);
 /* Switchless 3-node triangle ring 1-hop full-duplex BF16 AllReduce ((r0+r1)+r2, 2S wire, 0-ULP) */
 int32_t be_roce_allreduce_bf16_triangle_3(
     be_roce_comm_t *comm,

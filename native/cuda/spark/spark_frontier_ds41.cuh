@@ -35,6 +35,7 @@
 #pragma once
 
 #include "spark_ds41.cuh"
+#include "spark_ds41_pack.cuh"
 #include "spark_frontier_common.cuh"
 #include "spark_engram_fp8_fused.cuh"
 #include "spark_strata_pager.cuh"
@@ -369,6 +370,9 @@ static inline bool ds41_is_fast_mxfp8(const BeMatrix& w) {
 /* A 4-bit copy of a dense matrix (BE_DS41_DENSE_W4=1), or nothing. */
 struct Ds41DenseW4 { uint8_t* w = nullptr; uint8_t* s = nullptr; };
 
+/* A Blackwell NVFP4 (E2M1 + 128x4 swizzled VEC16_UE4M3) shadow of a dense MXFP8 matrix for prefill. */
+struct Ds41Nvfp4Mat { uint8_t* w = nullptr; uint8_t* sc = nullptr; float gscale = 0.0f; };
+
 static inline const uint8_t* ds41_dense_w(const BeMatrix& m, const Ds41DenseW4& c) { return c.w ? c.w : reinterpret_cast<const uint8_t*>(m.d_w); }
 static inline const uint8_t* ds41_dense_s(const BeMatrix& m, const Ds41DenseW4& c) { return c.w ? c.s : reinterpret_cast<const uint8_t*>(m.d_s); }
 
@@ -471,54 +475,48 @@ static inline bool ds41_reducescatter_fp32(
     return false;
 }
 
+/* Cached compute capability major version (used to gate sm_12x-only QMMA.SF / OMMA.SF kernels across 4 archs). */
+static inline int ds41_sm_major() noexcept {
+    static const int maj = []() {
+        int dev = 0, v = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&v, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) {
+            return v;
+        }
+        return 0;
+    }();
+    return maj;
+}
+
 /* Unified 1x/2x/3x/4x BF16 AllReduce dispatcher:
- *   - 3x: Wave 23 1-hop switchless triangle ring (`be_roce_allreduce_bf16_triangle_3`, 2S wire, 0-ULP `(r0+r1)+r2`)
- *   - 4x (BE_ROCE_RELAYFREE=1, default ON): zero-CPU-relay `be_roce_reducescatter_fp32_paired_4`
- *     (`((r0+r1)+(r2+r3))`, 0-ULP) + `be_roce_allgather_bf16_relayfree_4` (`3S`, -25% wire!)
+ *   - 3x: Switchless 1-hop triangle ring (`be_roce_allreduce_bf16_triangle_3`, 2S wire, 0-ULP `(r0+r1)+r2`)
+ *   - 4x decode/verify (`count <= 16*6144`): 1-CTA zero-sync `be_roce_allreduce_bf16` (~14 us, Graph-safe!)
+ *   - 4x prefill (`count > 16*6144`): 800 Gbps 4-rail MXFP8-wire RS4 + Relay-Free 3S AG4 (`be_roce_allreduce_bf16_mxfp8_4`,
+ *     1.94x less wire, 0-ULP rank parity) unless `exact_prefill_parity` or `BE_DS41_ROCE_BF16=1`, in which case
+ *     use zero-sync full-BF16 `be_roce_allreduce_bf16` (32 MiB chunks, 100% 0-ULP).
  *   - 2x or fallback: `be_roce_allreduce_bf16` */
 static inline bool ds41_allreduce_bf16(
     be_engine* e, __nv_bfloat16* d_buf, size_t count, const char* tag,
     float* d_rf_f32 = nullptr, size_t rf_f32_cap = 0u,
     __nv_bfloat16* d_rf_bf16 = nullptr, size_t rf_bf16_cap = 0u)
 {
+    (void)d_rf_f32; (void)rf_f32_cap; (void)d_rf_bf16; (void)rf_bf16_cap;
     if (!e || !e->roce || e->opts.tp_world_size <= 1u || count == 0u) return true;
     if (e->opts.tp_world_size == 3u) {
         return check_roce_rc(e, be_roce_allreduce_bf16_triangle_3(e->roce, d_buf, count, e->stream), tag);
     }
-    if (e->opts.tp_world_size == 4u && ds41_roce_relayfree_enabled() &&
-        (count & 3ULL) == 0ULL && d_rf_f32 != nullptr && d_rf_bf16 != nullptr &&
-        rf_f32_cap >= 20u && rf_bf16_cap >= 4u)
-    {
-        /* Max chunk capped so 2 * shard_elems * sizeof(float) <= 8 MiB <= default 16 MiB RoCE staging buf. */
-        const size_t max_sh = std::min<size_t>(
-            std::min<size_t>(rf_f32_cap / 5ULL, rf_bf16_cap),
-            1024ULL * 1024ULL);
-        const size_t total_sh = count >> 2u;
-        size_t off_sh = 0u;
-        while (off_sh < total_sh) {
-            const size_t cur_sh  = std::min<size_t>(max_sh, total_sh - off_sh);
-            const size_t cur_tot = cur_sh << 2u;
-            __nv_bfloat16* chunk_bf16 = d_buf + (off_sh << 2u);
-            float*         f32_full   = d_rf_f32;
-            float*         f32_shard  = d_rf_f32 + cur_tot;
-            const unsigned g_full = static_cast<unsigned>((cur_tot + 255ULL) >> 8u);
-            const unsigned g_sh   = static_cast<unsigned>((cur_sh  + 255ULL) >> 8u);
-            ds41_rt_pdl(e->stream, dim3(g_full), dim3(256u), 0u, k_ds41_bf16_to_f32_pdl,
-                        chunk_bf16, f32_full, cur_tot);
-            if (!check_roce_rc(e, be_roce_reducescatter_fp32_paired_4(
-                    e->roce, f32_full, f32_shard, cur_sh, e->stream), tag)) {
-                return false;
-            }
-            ds41_rt_pdl(e->stream, dim3(g_sh), dim3(256u), 0u, k_ds41_f32_to_bf16_pdl,
-                        f32_shard, d_rf_bf16, cur_sh);
-            if (!check_roce_rc(e, be_roce_allgather_bf16_relayfree_4(
-                    e->roce, d_rf_bf16, chunk_bf16, cur_sh, e->stream), tag)) {
-                return false;
-            }
-            e->cur_launches += 2u;
-            off_sh += cur_sh;
+    if (e->opts.tp_world_size == 4u && ds41_roce_relayfree_enabled()) {
+        if (count <= 16ULL * 6144ULL) {
+            return check_roce_rc(e, be_roce_allreduce_bf16(e->roce, d_buf, count, e->stream), tag);
         }
-        return true;
+        static const bool force_bf16_pf = []() {
+            const char* env = std::getenv("BE_DS41_ROCE_BF16");
+            return (env != nullptr && env[0] != '\0' && env[0] != '0');
+        }();
+        if (!e->exact_prefill_parity && !force_bf16_pf) {
+            return check_roce_rc(e, be_roce_allreduce_bf16_mxfp8_4(e->roce, d_buf, count, e->stream), tag);
+        }
+        return check_roce_rc(e, be_roce_allreduce_bf16(e->roce, d_buf, count, e->stream), tag);
     }
     return check_roce_rc(e, be_roce_allreduce_bf16(e->roce, d_buf, count, e->stream), tag);
 }
@@ -1029,6 +1027,10 @@ static inline std::unordered_map<Ds41LtBfKey, Ds41LtAlgoEntry, Ds41LtBfKeyHash>&
     static std::unordered_map<Ds41LtBfKey, Ds41LtAlgoEntry, Ds41LtBfKeyHash> c;
     return c;
 }
+static inline std::unordered_map<Ds41LtMxKey, Ds41LtAlgoEntry, Ds41LtMxKeyHash>& ds41_lt_nv4_cache() {
+    static std::unordered_map<Ds41LtMxKey, Ds41LtAlgoEntry, Ds41LtMxKeyHash> c;
+    return c;
+}
 
 static inline bool ds41_cublaslt_bf16(
     cublasLtHandle_t lt, void* ws, size_t ws_bytes,
@@ -1347,7 +1349,216 @@ static inline bool ds41_autotune_cublaslt_mxfp8(
     }
     return entry.valid;
 }
+
+/* Blackwell sm_121a 345-TFLOPS NVFP4 (CUDA_R_4F_E2M1 + VEC16_UE4M3) cuBLASLt GEMM + Autotuner. */
+static inline bool ds41_cublaslt_nvfp4(
+    cublasLtHandle_t lt, void* ws, size_t ws_bytes,
+    const uint8_t* x_fp4, const uint8_t* x_sc_swz,
+    const uint8_t* w_fp4, const uint8_t* w_sc_swz,
+    __nv_bfloat16* y_bf16, float alpha,
+    int M, int N, int K, int lda_stride, int ldc_stride, cudaStream_t s)
+{
+    if (!lt || !x_fp4 || !x_sc_swz || !w_fp4 || !w_sc_swz || !y_bf16 || M <= 0 || N <= 0 || K <= 0) return false;
+    cublasLtMatmulDesc_t opDesc = nullptr;
+    cublasLtMatrixLayout_t aDesc = nullptr, bDesc = nullptr, cDesc = nullptr;
+    if (cublasLtMatmulDescCreate(&opDesc, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) return false;
+    cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
+    cublasLtMatmulDescSetAttribute(opDesc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT));
+    cublasLtMatmulDescSetAttribute(opDesc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN));
+
+    cublasLtMatmulMatrixScale_t scaleMode = CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3;
+    cublasLtMatmulDescSetAttribute(opDesc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &scaleMode, sizeof(scaleMode));
+    cublasLtMatmulDescSetAttribute(opDesc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &scaleMode, sizeof(scaleMode));
+    cublasLtMatmulDescSetAttribute(opDesc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &w_sc_swz, sizeof(w_sc_swz));
+    cublasLtMatmulDescSetAttribute(opDesc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &x_sc_swz, sizeof(x_sc_swz));
+
+    cublasLtMatrixLayoutCreate(&aDesc, CUDA_R_4F_E2M1, K, N, K);
+    cublasLtMatrixLayoutCreate(&bDesc, CUDA_R_4F_E2M1, K, M, lda_stride);
+    cublasLtMatrixLayoutCreate(&cDesc, CUDA_R_16BF,    N, M, ldc_stride);
+
+    int dev = 0;
+    (void)cudaGetDevice(&dev);
+    const Ds41LtMxKey key{dev, N, K, lda_stride, ldc_stride};
+    Ds41LtAlgoEntry entry{};
+    bool found = false;
+    {
+        std::lock_guard<std::mutex> lk(ds41_lt_cache_mu());
+        auto it = ds41_lt_nv4_cache().find(key);
+        if (it != ds41_lt_nv4_cache().end()) { entry = it->second; found = true; }
+    }
+    if (!found) {
+        constexpr int kCanonM = 4096;
+        cublasLtMatrixLayout_t bCanon = nullptr, cCanon = nullptr;
+        cublasLtMatrixLayoutCreate(&bCanon, CUDA_R_4F_E2M1, K, kCanonM, lda_stride);
+        cublasLtMatrixLayoutCreate(&cCanon, CUDA_R_16BF,    N, kCanonM, ldc_stride);
+        cublasLtMatmulPreference_t pref = nullptr;
+        cublasLtMatmulPreferenceCreate(&pref);
+        cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes, sizeof(ws_bytes));
+        const uint32_t red_mask = CUBLASLT_REDUCTION_SCHEME_NONE;
+        cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK, &red_mask, sizeof(red_mask));
+        cublasLtMatmulHeuristicResult_t heur{};
+        int returned = 0;
+        const cublasStatus_t hst = cublasLtMatmulAlgoGetHeuristic(
+            lt, opDesc, aDesc, bCanon, cCanon, cCanon, pref, 1, &heur, &returned);
+        cublasLtMatmulPreferenceDestroy(pref);
+        cublasLtMatrixLayoutDestroy(cCanon);
+        cublasLtMatrixLayoutDestroy(bCanon);
+        entry.valid = (hst == CUBLAS_STATUS_SUCCESS && returned > 0);
+        if (entry.valid) entry.algo = heur.algo;
+        std::lock_guard<std::mutex> lk(ds41_lt_cache_mu());
+        if (ds41_lt_nv4_cache().size() < 4096u) ds41_lt_nv4_cache()[key] = entry;
+    }
+
+    const float beta = 0.0f;
+    bool ok = false;
+    if (entry.valid) {
+        ok = (cublasLtMatmul(lt, opDesc, &alpha, w_fp4, aDesc, x_fp4, bDesc, &beta,
+                             y_bf16, cDesc, y_bf16, cDesc, &entry.algo, ws, ws_bytes, s) == CUBLAS_STATUS_SUCCESS);
+    }
+    if (!ok) {
+        cublasLtMatmulPreference_t pref = nullptr;
+        cublasLtMatmulPreferenceCreate(&pref);
+        cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes, sizeof(ws_bytes));
+        const uint32_t red_mask = CUBLASLT_REDUCTION_SCHEME_NONE;
+        cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK, &red_mask, sizeof(red_mask));
+        cublasLtMatmulHeuristicResult_t heur{};
+        int returned = 0;
+        if (cublasLtMatmulAlgoGetHeuristic(lt, opDesc, aDesc, bDesc, cDesc, cDesc, pref, 1, &heur, &returned) == CUBLAS_STATUS_SUCCESS && returned > 0) {
+            ok = (cublasLtMatmul(lt, opDesc, &alpha, w_fp4, aDesc, x_fp4, bDesc, &beta,
+                                 y_bf16, cDesc, y_bf16, cDesc, &heur.algo, ws, ws_bytes, s) == CUBLAS_STATUS_SUCCESS);
+        }
+        cublasLtMatmulPreferenceDestroy(pref);
+    }
+    cublasLtMatrixLayoutDestroy(cDesc);
+    cublasLtMatrixLayoutDestroy(bDesc);
+    cublasLtMatrixLayoutDestroy(aDesc);
+    cublasLtMatmulDescDestroy(opDesc);
+    return ok;
+}
+
+static inline bool ds41_autotune_cublaslt_nvfp4(
+    cublasLtHandle_t lt, void* ws, size_t ws_bytes,
+    const uint8_t* x_fp4, const uint8_t* x_sc_swz,
+    const uint8_t* w_fp4, const uint8_t* w_sc_swz,
+    __nv_bfloat16* y_bf16,
+    int tune_m, int N, int K, int lda_stride, int ldc_stride, cudaStream_t s)
+{
+    if (!lt || !x_fp4 || !x_sc_swz || !w_fp4 || !w_sc_swz || !y_bf16 || tune_m <= 0 || N <= 0 || K <= 0) return false;
+    int dev = 0;
+    (void)cudaGetDevice(&dev);
+    const Ds41LtMxKey key{dev, N, K, lda_stride, ldc_stride};
+    {
+        std::lock_guard<std::mutex> lk(ds41_lt_cache_mu());
+        if (ds41_lt_nv4_cache().find(key) != ds41_lt_nv4_cache().end()) return true;
+    }
+    cublasLtMatmulDesc_t opDesc = nullptr;
+    cublasLtMatrixLayout_t aDesc = nullptr, bDesc = nullptr, cDesc = nullptr;
+    if (cublasLtMatmulDescCreate(&opDesc, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) return false;
+    cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
+    cublasLtMatmulDescSetAttribute(opDesc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT));
+    cublasLtMatmulDescSetAttribute(opDesc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN));
+    cublasLtMatmulMatrixScale_t scaleMode = CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3;
+    cublasLtMatmulDescSetAttribute(opDesc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &scaleMode, sizeof(scaleMode));
+    cublasLtMatmulDescSetAttribute(opDesc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &scaleMode, sizeof(scaleMode));
+    cublasLtMatmulDescSetAttribute(opDesc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &w_sc_swz, sizeof(w_sc_swz));
+    cublasLtMatmulDescSetAttribute(opDesc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &x_sc_swz, sizeof(x_sc_swz));
+
+    cublasLtMatrixLayoutCreate(&aDesc, CUDA_R_4F_E2M1, K, N, K);
+    cublasLtMatrixLayoutCreate(&bDesc, CUDA_R_4F_E2M1, K, tune_m, lda_stride);
+    cublasLtMatrixLayoutCreate(&cDesc, CUDA_R_16BF,    N, tune_m, ldc_stride);
+
+    cublasLtMatmulPreference_t pref = nullptr;
+    cublasLtMatmulPreferenceCreate(&pref);
+    cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes, sizeof(ws_bytes));
+    const uint32_t red_mask = CUBLASLT_REDUCTION_SCHEME_NONE;
+    cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK, &red_mask, sizeof(red_mask));
+    cublasLtMatmulHeuristicResult_t heurs[16]{};
+    int returned = 0;
+    const cublasStatus_t hst = cublasLtMatmulAlgoGetHeuristic(
+        lt, opDesc, aDesc, bDesc, cDesc, cDesc, pref, 16, heurs, &returned);
+    cublasLtMatmulPreferenceDestroy(pref);
+
+    Ds41LtAlgoEntry entry{};
+    if (hst == CUBLAS_STATUS_SUCCESS && returned > 0) {
+        int best_idx = 0;
+        const float alpha = 1.0f, beta = 0.0f;
+        cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+        if (returned > 1 && cudaEventCreate(&ev0) == cudaSuccess && cudaEventCreate(&ev1) == cudaSuccess) {
+            float best_ms = 1e30f;
+            for (int ai = 0; ai < returned; ++ai) {
+                if (cublasLtMatmul(lt, opDesc, &alpha, w_fp4, aDesc, x_fp4, bDesc, &beta,
+                                   y_bf16, cDesc, y_bf16, cDesc, &heurs[ai].algo, ws, ws_bytes, s) != CUBLAS_STATUS_SUCCESS) continue;
+                if (cudaStreamSynchronize(s) != cudaSuccess) continue;
+                float samples[5]{};
+                int n_ok = 0;
+                for (int r = 0; r < 5; ++r) {
+                    cudaEventRecord(ev0, s);
+                    const cublasStatus_t s1 = cublasLtMatmul(lt, opDesc, &alpha, w_fp4, aDesc, x_fp4, bDesc, &beta,
+                                                             y_bf16, cDesc, y_bf16, cDesc, &heurs[ai].algo, ws, ws_bytes, s);
+                    const cublasStatus_t s2 = cublasLtMatmul(lt, opDesc, &alpha, w_fp4, aDesc, x_fp4, bDesc, &beta,
+                                                             y_bf16, cDesc, y_bf16, cDesc, &heurs[ai].algo, ws, ws_bytes, s);
+                    cudaEventRecord(ev1, s);
+                    if (s1 != CUBLAS_STATUS_SUCCESS || s2 != CUBLAS_STATUS_SUCCESS) break;
+                    if (cudaEventSynchronize(ev1) != cudaSuccess) break;
+                    float ms = 0.0f;
+                    if (cudaEventElapsedTime(&ms, ev0, ev1) == cudaSuccess && ms > 0.0f) samples[n_ok++] = ms;
+                }
+                if (n_ok < 5) continue;
+                std::sort(samples, samples + 5);
+                const float med_ms = samples[2];
+                if (best_ms >= 1e29f || med_ms < best_ms * 0.95f) {
+                    best_ms  = med_ms;
+                    best_idx = ai;
+                }
+            }
+        }
+        if (ev0) cudaEventDestroy(ev0);
+        if (ev1) cudaEventDestroy(ev1);
+        entry.valid = true;
+        entry.algo  = heurs[best_idx].algo;
+    }
+    cublasLtMatrixLayoutDestroy(cDesc);
+    cublasLtMatrixLayoutDestroy(bDesc);
+    cublasLtMatrixLayoutDestroy(aDesc);
+    cublasLtMatmulDescDestroy(opDesc);
+    if (entry.valid) {
+        std::lock_guard<std::mutex> lk(ds41_lt_cache_mu());
+        if (ds41_lt_nv4_cache().size() < 4096u) ds41_lt_nv4_cache()[key] = entry;
+    }
+    return entry.valid;
+}
 #endif
+
+static inline bool ds41_build_nvfp4_from_mxfp8_gpu(
+    const uint8_t* w_fp8, const uint8_t* sc_raw,
+    uint8_t* out_w, uint8_t* out_sc_swz,
+    int N, int K, unsigned int* d_amax_u32, float& out_gscale, cudaStream_t s)
+{
+    using namespace bloodengine::spark::ds41;
+    if (!w_fp8 || !sc_raw || !out_w || !out_sc_swz || !d_amax_u32 || N <= 0 || K <= 0 || (K & 31) != 0) return false;
+    cudaMemsetAsync(d_amax_u32, 0, sizeof(unsigned int), s);
+    const size_t tot_blks32 = static_cast<size_t>(N) * static_cast<size_t>(K >> 5);
+    const unsigned g_am = static_cast<unsigned>(std::min<size_t>(1024ULL, (tot_blks32 + 255ULL) / 256ULL));
+    ds41_rt_pdl(s, dim3(std::max(1u, g_am)), dim3(256u), 0u, k_ds41_mxfp8_weight_amax,
+                w_fp8, sc_raw, N, K, d_amax_u32);
+    unsigned int h_amax_u32 = 0u;
+    if (cudaMemcpyAsync(&h_amax_u32, d_amax_u32, sizeof(unsigned int), cudaMemcpyDeviceToHost, s) != cudaSuccess ||
+        cudaStreamSynchronize(s) != cudaSuccess) {
+        return false;
+    }
+    float amax = 0.0f;
+    memcpy(&amax, &h_amax_u32, sizeof(float));
+    const float gscale = std::max(amax / (6.0f * 448.0f), 1.0f / 65536.0f);
+    out_gscale = gscale;
+    const int n_pad   = (N + 127) & ~127;
+    const int kb16    = K >> 4;
+    const int kb16_p  = (kb16 + 3) & ~3;
+    const size_t thrs = static_cast<size_t>(n_pad) * static_cast<size_t>(kb16_p) * 2ULL;
+    const unsigned g_b = static_cast<unsigned>((thrs + 255ULL) / 256ULL);
+    ds41_rt_pdl(s, dim3(g_b), dim3(256u), 0u, k_ds41_build_nvfp4_from_mxfp8,
+                w_fp8, sc_raw, out_w, out_sc_swz, N, K, n_pad, kb16, kb16_p, gscale);
+    return true;
+}
 
 /* ============================================================================
  * 1. Lightweight Zero-Spill Runtime Helper Kernels
@@ -3875,11 +4086,15 @@ struct Ds41Runtime {
         __nv_bfloat16* d_attn_norm_bf16 = nullptr; /* [D] */
         __nv_bfloat16* d_ffn_norm_bf16  = nullptr; /* [D] */
         __nv_bfloat16* d_hc_attn_fn_bf16 = nullptr; /* [24, 4*D] BF16 */
-        float*         d_hc_attn_scale  = nullptr; /* [3] */
-        float*         d_hc_attn_base   = nullptr; /* [24] */
-        __nv_bfloat16* d_hc_ffn_fn_bf16 = nullptr; /* [24, 4*D] BF16 */
-        float*         d_hc_ffn_scale   = nullptr; /* [3] */
-        float*         d_hc_ffn_base    = nullptr; /* [24] */
+        int8_t*        d_hc_attn_fn_i8   = nullptr; /* [24, 4*D] INT8 decode shadow (inside d_ctrl_i8_slab) */
+        float*         d_hc_attn_fn_sc   = nullptr; /* [24] */
+        float*         d_hc_attn_scale   = nullptr; /* [3] */
+        float*         d_hc_attn_base    = nullptr; /* [24] */
+        __nv_bfloat16* d_hc_ffn_fn_bf16  = nullptr; /* [24, 4*D] BF16 */
+        int8_t*        d_hc_ffn_fn_i8    = nullptr; /* [24, 4*D] INT8 decode shadow (inside d_ctrl_i8_slab) */
+        float*         d_hc_ffn_fn_sc    = nullptr; /* [24] */
+        float*         d_hc_ffn_scale    = nullptr; /* [3] */
+        float*         d_hc_ffn_base     = nullptr; /* [24] */
 
         /* Single-Latent K=V MLA + SWA-128 + Grouped wo_a/wo_b */
         BeMatrix              wq_a{};                  /* [q_lora, D] replicated */
@@ -3903,10 +4118,13 @@ struct Ds41Runtime {
         BeMatrix idx_weights_proj{}; /* [32, D] replicated */
         uint8_t* d_idx_wq_b_sc_swz = nullptr;
         bloodengine::spark::ds41_rt::Ds41DenseW4 w4_q_a, w4_q_b, w4_kv, w4_o_a, w4_o_b, w4_idx, w4_sh_g, w4_sh_u, w4_sh_d; /* inside d_dense_w4 */
+        bloodengine::spark::ds41_rt::Ds41Nvfp4Mat nv4_wq_a, nv4_wkv, nv4_wq_b, nv4_idx_wq_b, nv4_wo_a, nv4_wo_b, nv4_sh_g, nv4_sh_u, nv4_sh_d; /* inside d_pf_nvfp4_slab */
         uint8_t* d_idx_wp_sc_swz   = nullptr;
 
         /* 384E Top-6 MoE + Shared Experts (Asymmetric H128 TP=4 Sharding) */
         BeMatrix  moe_router{};                /* [E, D] replicated, allow_bias=false */
+        int8_t*   d_router_i8      = nullptr;  /* [E, D] INT8 decode shadow (inside d_ctrl_i8_slab) */
+        float*    d_router_i8_sc   = nullptr;  /* [E] */
         uint8_t*  d_router_sc_swz  = nullptr;
         float*    d_router_bias    = nullptr;  /* [E] F32 text selection bias */
         float*    d_router_bias_vl = nullptr;  /* [E] F32 optional VL bias */
@@ -3978,6 +4196,8 @@ struct Ds41Runtime {
         __nv_bfloat16* d_q_w_bf16    = nullptr; /* [4, D] */
         BeMatrix       wkv{};                   /* [25600, 6144] */
         uint8_t*       d_wkv_sc_swz  = nullptr;
+        bloodengine::spark::ds41_rt::Ds41DenseW4  w4_wkv{};
+        bloodengine::spark::ds41_rt::Ds41Nvfp4Mat nv4_wkv{};
         /* Format 1 (PACKED4K_SHARD): */
         std::vector<EngramPackedShard> packed_shards{};
         std::vector<bloodengine::spark::ds41_rt::Ds41EngramShardDesc> packed_descs{};
@@ -4052,6 +4272,10 @@ struct Ds41Runtime {
         Moe3DProj exp_gate{};
         Moe3DProj exp_up{};
         Moe3DProj exp_down{};
+        bloodengine::spark::ds41_rt::Ds41Fp4MoeProj fp4_gate{};
+        bloodengine::spark::ds41_rt::Ds41Fp4MoeProj fp4_up{};
+        bloodengine::spark::ds41_rt::Ds41Fp4MoeProj fp4_down{};
+        bool      fast_mxfp4_moe         = false;
         bool      fast_janght_moe        = false;
         bool      gu_has_active_outliers = false;
         bool      dn_has_active_outliers = false;
@@ -4061,16 +4285,27 @@ struct Ds41Runtime {
         BeMatrix  shared_gate{};                    /* [sh_i_len, D] */
         BeMatrix  shared_up{};                      /* [sh_i_len, D] */
         BeMatrix  shared_down{};                    /* [D, sh_i_len] */
+        bloodengine::spark::ds41_rt::Ds41DenseW4 w4_q_a, w4_q_b, w4_kv, w4_o_a, w4_o_b, w4_sh_g, w4_sh_u, w4_sh_d;
     };
 
     struct DsparkGraphKey {
         uint32_t blk;
         uint32_t n_slots;
+        uint32_t head_off = 0u;
         bool operator<(const DsparkGraphKey& o) const noexcept {
+            if (head_off != o.head_off) return head_off < o.head_off;
             if (blk != o.blk) return blk < o.blk;
             return n_slots < o.n_slots;
         }
     };
+
+    /* Optional O_DIRECT Pre-Packed DS41JHT1 Weight Slab + Vision Pointers (non-owning views in Layers) */
+    bloodengine::spark::ds41_pack::BeDs41PackSlab      pack_slab{};
+    bloodengine::spark::ds41_pack::BeDs41VisionWeights vision{};
+
+    inline bool in_pack_slab(const void* p) const noexcept {
+        return pack_slab.contains_ptr(p);
+    }
 
     /* Geometry & Runtime Flags */
     uint32_t num_layers   = bloodengine::spark::ds41::kNumLayers;
@@ -4108,6 +4343,8 @@ struct Ds41Runtime {
     bool     graph_in_prof      = false;
     bool     mq64_smem_set      = false;
     bool     mq64_bm64_smem_set = false;
+    bool     mq64_nvf4_smem_set = false;
+    uint8_t* d_ctrl_i8_slab     = nullptr; /* Per-row INT8 shadows for mHC hc_fn + MoE router (~118 MB) */
 
     /* Global Model Tables (note: e->embed_tokens, e->lm_head, e->d_final_norm are owned by be_engine) */
     __nv_bfloat16* d_final_norm_bf16 = nullptr;
@@ -4152,6 +4389,7 @@ struct Ds41Runtime {
     int32_t*                                     d_graph_ids     = nullptr; /* [16] */
     uint8_t*                                     h_is_img_pin    = nullptr; /* [16] */
     std::map<Ds41GraphKey, Ds41GraphBundle>      graphs{};
+    std::map<Ds41GraphKey, uint32_t>             graph_seen_cnt{};
 
     /* Persistent 3D MoE Scratch */
     Moe3DScratch moe_sc{};
@@ -4167,6 +4405,7 @@ struct Ds41Runtime {
     float*         d_comb          = nullptr; /* [M_cap, 16] */
     float*         d_mhc_part_dot  = nullptr; /* [16, 24, 4] fixed for M<=16 Split-K */
     float*         d_mhc_part_sq   = nullptr; /* [16, 4]     fixed for M<=16 Split-K */
+    uint32_t*      d_mhc_done_cnt  = nullptr; /* [4]         self-resetting CTA counters for 1-launch INT8 mHC */
     float*         d_rh_h4         = nullptr; /* [M_cap]     prefill Sinkhorn rh */
     float*         d_mhc_dots_f32  = nullptr; /* [M_cap, 24] prefill Sinkhorn cuBLASLt dots */
     __nv_bfloat16* d_x_norm_bf16   = nullptr; /* [M_cap, D] */
@@ -4261,6 +4500,10 @@ struct Ds41Runtime {
     __nv_bfloat162* d_jmoe_mid_h2         = nullptr; /* [16 * top_k, moe_i_len/2] (packed BF16x2, zero FP16) */
     float*         d_jmoe_mid_sc         = nullptr; /* [16 * top_k] */
     float*         d_jmoe_mid_bias       = nullptr; /* [16 * top_k] */
+    uint8_t*       d_jmoe_m16_x_fp8      = nullptr; /* [16, D] E4M3 for QMMA.SF MXFP4 decode */
+    uint8_t*       d_jmoe_m16_x_sc       = nullptr; /* [16, D/32] UE8M0 */
+    uint8_t*       d_jmoe_m16_mid_fp8    = nullptr; /* [16 * top_k, moe_i_len] E4M3 */
+    uint8_t*       d_jmoe_m16_mid_sc     = nullptr; /* [16 * top_k, moe_i_len/32] UE8M0 */
     __nv_bfloat16* d_jmoe_mid_bf16       = nullptr; /* [M_cap * top_k, moe_i_len] */
     __nv_bfloat16* d_jmoe_down_slot_bf16 = nullptr; /* [M_cap * top_k, D] */
     int32_t*       d_jmoe_exp_offs       = nullptr; /* [E + 1] */
@@ -4341,8 +4584,8 @@ struct Ds41Runtime {
 
     /* Native 3-Layer DSpark SpecDec Drafter & <0.1ms Zero-Replay Target Rollback State */
     static constexpr uint32_t kDsparkCommitCap = 8u;
-    static constexpr uint32_t kDsparkMaxBlk    = 8u;
-    static constexpr uint32_t kVerifyMaxRows   = 16u; /* widest check: a copy draft plus the newest token */
+    static constexpr uint32_t kDsparkMaxBlk    = 16u;
+    static constexpr uint32_t kVerifyMaxRows   = 16u; /* widest check: up to 15 drafted/copied + newest token */
     bool     dspark_loaded     = false;
     bool     dsp_use_graphs    = true;
     bool     dsp_has_markov    = false;
@@ -4370,6 +4613,7 @@ struct Ds41Runtime {
     bool     graph_replayed      = false; /* the last forward_rows ran a graph recorded earlier */
 
     BeMatrix       dsp_main_proj{};
+    bloodengine::spark::ds41_rt::Ds41DenseW4 dsp_w4_main_proj{};
     __nv_bfloat16* d_dsp_main_norm_bf16  = nullptr;
     __nv_bfloat16* d_dsp_final_norm_bf16 = nullptr;
     __nv_bfloat16* d_dsp_mh_embed        = nullptr; /* [V, 256] replicated */
@@ -4409,17 +4653,64 @@ struct Ds41Runtime {
     __nv_bfloat16* d_verify_cgate_save[3]{nullptr, nullptr, nullptr}; /* [16, 512] BF16 each */
     int32_t        verify_saved_prev3[3]{0, 0, 0};
 
-    /* Copy drafts from the chat itself (BE_DS41_COPY_ROWS=8..16 rows a check, unset or 0 = off) */
+    /* Copy drafts from the chat itself (BE_DS41_COPY_ROWS=8..16 rows a check, default 16 on ds41j, 0 = off) */
     uint32_t  copy_rows = 0u;
     CopyDraft copy_draft;
 
+    /* Wave 27A-B: Data-Parallel Full-Head + Full-Shared Encoder (L0..L19, M_loc = M / tp_ws) */
+    static constexpr uint32_t kNumEncoderLayers = 20u;
+    struct DpEncLayer {
+        uint8_t* wq_b_w   = nullptr; uint8_t* wq_b_sc   = nullptr; float wq_b_gs = 0.0f;
+        uint8_t* wo_a_w   = nullptr; uint8_t* wo_a_sc   = nullptr; float wo_a_gs = 0.0f;
+        uint8_t* wo_b_w   = nullptr; uint8_t* wo_b_sc   = nullptr; float wo_b_gs = 0.0f;
+        float*   attn_sink = nullptr;
+        uint8_t* sh_g_w   = nullptr; uint8_t* sh_g_sc   = nullptr; float sh_g_gs = 0.0f;
+        uint8_t* sh_u_w   = nullptr; uint8_t* sh_u_sc   = nullptr; float sh_u_gs = 0.0f;
+        uint8_t* sh_d_w   = nullptr; uint8_t* sh_d_sc   = nullptr; float sh_d_gs = 0.0f;
+        bool     has_shared = false;
+        bool     is_nvfp4   = false;
+    };
+    bool                    dp_enc_ready       = false;
+    uint8_t*                d_dp_enc_slab      = nullptr;
+    size_t                  dp_enc_slab_bytes  = 0u;
+    std::vector<DpEncLayer> dp_enc_layers{};
+    bool                    pf_nvfp4_ready     = false;
+    uint8_t*                d_pf_nvfp4_slab    = nullptr;
+    size_t                  pf_nvfp4_slab_bytes = 0u;
+    uint32_t                dp_enc_m_cap       = 0u;
+    __nv_bfloat16*          d_dp_sh_out        = nullptr; /* [M_loc, D] BF16 */
+    uint8_t*                d_dp_ffn_pkt_loc   = nullptr; /* [M_loc, pkt_bytes] */
+    uint8_t*                d_dp_ffn_pkt_all   = nullptr; /* [M, pkt_bytes] */
+    __nv_bfloat16*          d_dp_kv_loc        = nullptr; /* [M_loc, 512] BF16 */
+    __nv_bfloat16*          d_dp_kv_tail       = nullptr; /* [tp_ws, 128, 512] BF16 boundary SWA tail */
+    __nv_bfloat16*          d_dp_ckv_loc       = nullptr; /* [M_loc, 512] BF16 */
+    __nv_bfloat16*          d_dp_cgate_loc     = nullptr; /* [M_loc, 512] BF16 */
+    __nv_bfloat16*          d_eng_kv_ag_tmp    = nullptr; /* [16, 5*D] BF16 for TP-sharded M<=16 Engram wkv */
+    cudaStream_t            stream_comm        = nullptr; /* high-priority async RoCE overlap stream */
+    cudaEvent_t             ev_kv_ready        = nullptr;
+    cudaEvent_t             ev_kv_ag_done      = nullptr;
+    cudaEvent_t             ev_ffn_prep_done   = nullptr;
+    cudaEvent_t             ev_ffn_ag_done     = nullptr;
+    cudaEvent_t             ev_moe_comb_h0     = nullptr;
+    cudaEvent_t             ev_moe_comb_h1     = nullptr;
+    cudaEvent_t             ev_xchg_h0_done    = nullptr;
+    cudaEvent_t             ev_rs_h0_done      = nullptr;
+    cudaEvent_t             ev_rs_h1_done      = nullptr;
+    bool                    dp_comm_ready      = false;
+
     /* Rule-0 Adaptive SpecDec State (owns draft depth when opts.draft_k == 0; NEVER hard-capped!) */
-    float    dsp_q_ema[8]{ 1.0f, 0.78f, 0.68f, 0.58f, 0.48f, 0.38f, 0.28f, 0.22f };
-    float    dsp_draft_ms_ema = 3.5f;
-    float    dsp_ver_base_ms  = 28.0f;
-    float    dsp_ver_slope_ms = 4.5f;
-    uint32_t dsp_cur_k        = 5u;
-    uint32_t dsp_zero_steps   = 0u;
+    float    dsp_q_ema[16]{
+        1.0f, 0.80f, 0.72f, 0.65f, 0.58f, 0.50f, 0.44f, 0.38f,
+        0.34f, 0.30f, 0.27f, 0.24f, 0.21f, 0.19f, 0.17f, 0.15f
+    };
+    float    dsp_conf_bias     = 0.0f;
+    float    dsp_last_confs[16]{};
+    uint32_t dsp_last_k        = 0u;
+    float    dsp_draft_ms_ema  = 2.6f;
+    float    dsp_ver_base_ms   = 15.5f;
+    float    dsp_ver_slope_ms  = 2.2f;
+    uint32_t dsp_cur_k         = 5u;
+    uint32_t dsp_zero_steps    = 0u;
 
     Ds41Runtime() = default;
     ~Ds41Runtime() { free_gpu(); }
@@ -4447,6 +4738,7 @@ struct Ds41Runtime {
             }
         }
         graphs.clear();
+        graph_seen_cnt.clear();
         for (auto& kv : dsp_graphs) {
             if (kv.second != nullptr) {
                 cudaGraphExecDestroy(kv.second);
@@ -4472,8 +4764,15 @@ struct Ds41Runtime {
             std::max<size_t>(D, static_cast<size_t>(bloodengine::spark::ds41::kEngramInDim)),
             std::max<size_t>(static_cast<size_t>(g_loc) * o_group_in, static_cast<size_t>(max_sh_i_len)));
         const size_t max_kb_x   = (max_k_x + 31ULL) >> 5u;
-        const size_t max_kb_swz = std::max<size_t>((max_kb_x + 3ULL) & ~3ULL, static_cast<size_t>(g_loc) * 128ULL);
-        const size_t ql_kb_pad  = ((static_cast<size_t>(q_lora) >> 5u) + 3ULL) & ~3ULL;
+        const size_t max_kb16_x = (max_k_x + 15ULL) >> 4u;
+        const size_t max_kb_swz = std::max<size_t>((max_kb16_x + 3ULL) & ~3ULL, static_cast<size_t>(g_loc) * 256ULL);
+        const size_t dp_m_pad128 = std::max<size_t>(
+            m_pad128,
+            ((static_cast<size_t>(m_pad) / std::max<size_t>(1ULL, tp_ws) + 127ULL) & ~127ULL) * std::max<size_t>(1ULL, tp_ws));
+        const size_t x_sc_swz_b = std::max<size_t>(
+            dp_m_pad128 * max_kb_swz,
+            static_cast<size_t>(o_groups) * (((static_cast<size_t>(m_pad) / std::max<size_t>(1ULL, tp_ws)) + 127ULL) & ~127ULL) * 256ULL);
+        const size_t ql_kb_pad  = ((static_cast<size_t>(q_lora) >> 4u) + 3ULL) & ~3ULL;
         const size_t sk_n0      = std::max<size_t>(D, std::max<size_t>(q_lora, max_sh_i_len));
         const size_t sk_n1      = std::max<size_t>(head_dim, max_sh_i_len);
         auto alloc = [](auto** p, size_t nbytes) -> bool {
@@ -4488,13 +4787,14 @@ struct Ds41Runtime {
             alloc(&d_comb,          static_cast<size_t>(m_pad) * 16u * sizeof(float)) &&
             alloc(&d_mhc_part_dot,  16ULL * 24ULL * 4ULL * sizeof(float)) &&
             alloc(&d_mhc_part_sq,   16ULL * 4ULL * sizeof(float)) &&
+            alloc(&d_mhc_done_cnt,  4ULL * sizeof(uint32_t)) &&
             alloc(&d_rh_h4,         static_cast<size_t>(m_pad) * sizeof(float)) &&
             alloc(&d_mhc_dots_f32,  static_cast<size_t>(m_pad) * 24u * sizeof(float)) &&
             alloc(&d_x_norm_bf16,   static_cast<size_t>(m_pad) * D * sizeof(__nv_bfloat16)) &&
             alloc(&d_x_norm_f32,    static_cast<size_t>(m_pad) * D * sizeof(float)) &&
             alloc(&d_x_fp8,         static_cast<size_t>(m_pad) * max_k_x) &&
             alloc(&d_x_sc_lin,      static_cast<size_t>(m_pad) * max_kb_x) &&
-            alloc(&d_x_sc_swz,      m_pad128 * max_kb_swz) &&
+            alloc(&d_x_sc_swz,      x_sc_swz_b) &&
             alloc(&d_qlora_fp8,     static_cast<size_t>(m_pad) * q_lora) &&
             alloc(&d_qlora_sc,      m_pad128 * ql_kb_pad) &&
             alloc(&d_q_lora_bf16,   static_cast<size_t>(m_pad) * q_lora * sizeof(__nv_bfloat16)) &&
@@ -4532,6 +4832,7 @@ struct Ds41Runtime {
             free_runtime_scratch();
             return false;
         }
+        cudaMemset(d_mhc_done_cnt, 0, 4ULL * sizeof(uint32_t));
         scratch_m_cap = m_pad;
         return true;
     }
@@ -4588,14 +4889,16 @@ struct Ds41Runtime {
             if (d_eng_kv_bf16)    { cudaFree(d_eng_kv_bf16);    d_eng_kv_bf16    = nullptr; }
             eng_m_cap = 0;
             const size_t kv_out = static_cast<size_t>(5u) * hidden_size;
+            const bool need_eng_f32 = !(bloodengine::spark::ds41_rt::ds41_is_fast_mxfp8(engram_layers[0].wkv) &&
+                                        bloodengine::spark::ds41_rt::ds41_is_fast_mxfp8(engram_layers[1].wkv));
             if (cudaMalloc(&d_eng_rows[0],    static_cast<size_t>(m_pad) * bloodengine::spark::ds41::kEngramRowsPerTok * sizeof(int64_t)) != cudaSuccess ||
                 cudaMalloc(&d_eng_rows[1],    static_cast<size_t>(m_pad) * bloodengine::spark::ds41::kEngramRowsPerTok * sizeof(int64_t)) != cudaSuccess ||
                 cudaMalloc(&d_eng_packed,     static_cast<size_t>(m_pad) * kPackedTokStride) != cudaSuccess ||
                 cudaMalloc(&d_eng_fp8_raw,    static_cast<size_t>(m_pad) * bloodengine::spark::ds41::kEngramInDim) != cudaSuccess ||
                 cudaMalloc(&d_eng_scales_raw, static_cast<size_t>(m_pad) * bloodengine::spark::ds41::kEngramRowsPerTok * sizeof(float)) != cudaSuccess ||
                 cudaMalloc(&d_eng_in_bf16,    static_cast<size_t>(m_pad) * bloodengine::spark::ds41::kEngramInDim * sizeof(__nv_bfloat16)) != cudaSuccess ||
-                cudaMalloc(&d_eng_in_f32,     static_cast<size_t>(m_pad) * bloodengine::spark::ds41::kEngramInDim * sizeof(float)) != cudaSuccess ||
-                cudaMalloc(&d_eng_kv_f32,     static_cast<size_t>(m_pad) * kv_out * sizeof(float)) != cudaSuccess ||
+                (need_eng_f32 && cudaMalloc(&d_eng_in_f32, static_cast<size_t>(m_pad) * bloodengine::spark::ds41::kEngramInDim * sizeof(float)) != cudaSuccess) ||
+                (need_eng_f32 && cudaMalloc(&d_eng_kv_f32, static_cast<size_t>(m_pad) * kv_out * sizeof(float)) != cudaSuccess) ||
                 cudaMalloc(&d_eng_kv_bf16,    static_cast<size_t>(m_pad) * kv_out * sizeof(__nv_bfloat16)) != cudaSuccess) {
                 for (int i = 0; i < 2; ++i) {
                     if (d_eng_rows[i]) { cudaFree(d_eng_rows[i]); d_eng_rows[i] = nullptr; }
@@ -4754,23 +5057,38 @@ struct Ds41Runtime {
             if (nbytes == 0u) { *p = nullptr; return true; }
             return cudaMalloc(p, nbytes) == cudaSuccess && (*p != nullptr);
         };
+        bool slim_mxfp4_only = !layers.empty() &&
+                               bloodengine::spark::ds41_rt::ds41_sm_major() >= 12 &&
+                               bloodengine::spark::ds41_rt::ds41_parse_bool_env("BE_DS41_PF_MXFP4_V2", true);
+        if (slim_mxfp4_only) {
+            for (const auto& L : layers) {
+                if (!L.fast_mxfp4_moe || L.fast_nvfp4_moe || L.fast_janght_moe) {
+                    slim_mxfp4_only = false;
+                    break;
+                }
+            }
+        }
         if (d_jmoe_grp_exp == nullptr) {
             const size_t r16 = 16ULL * static_cast<size_t>(top_k);
             const bool ok16 =
-                alloc(&d_jmoe_grp_exp,   r16 * sizeof(int32_t)) &&
-                alloc(&d_jmoe_grp_cnt,   r16 * sizeof(int32_t)) &&
-                alloc(&d_jmoe_grp_slots, r16 * 16ULL * sizeof(int32_t)) &&
-                alloc(&d_jmoe_num_grps,  sizeof(int32_t)) &&
-                alloc(&d_jmoe_tile_ctr,  4ULL * sizeof(int32_t)) &&
-                alloc(&d_jmoe_x_h2,      r16 * static_cast<size_t>(hidden_size >> 1u) * sizeof(__nv_bfloat162)) &&
-                alloc(&d_jmoe_x_sc,      r16 * sizeof(float)) &&
-                alloc(&d_jmoe_x_bias,    r16 * sizeof(float)) &&
-                alloc(&d_jmoe_xout_g,    r16 * 4ULL * sizeof(float)) &&
-                alloc(&d_jmoe_xout_u,    r16 * 4ULL * sizeof(float)) &&
-                alloc(&d_jmoe_xout_dn,   r16 * 4ULL * sizeof(float)) &&
-                alloc(&d_jmoe_mid_h2,    r16 * static_cast<size_t>(moe_i_len >> 1u) * sizeof(__nv_bfloat162)) &&
-                alloc(&d_jmoe_mid_sc,    r16 * sizeof(float)) &&
-                alloc(&d_jmoe_mid_bias,  r16 * sizeof(float));
+                alloc(&d_jmoe_grp_exp,    r16 * sizeof(int32_t)) &&
+                alloc(&d_jmoe_grp_cnt,    r16 * sizeof(int32_t)) &&
+                alloc(&d_jmoe_grp_slots,  r16 * 16ULL * sizeof(int32_t)) &&
+                alloc(&d_jmoe_num_grps,   sizeof(int32_t)) &&
+                alloc(&d_jmoe_tile_ctr,   4ULL * sizeof(int32_t)) &&
+                alloc(&d_jmoe_x_h2,       r16 * static_cast<size_t>(hidden_size >> 1u) * sizeof(__nv_bfloat162)) &&
+                alloc(&d_jmoe_x_sc,       r16 * sizeof(float)) &&
+                alloc(&d_jmoe_x_bias,     r16 * sizeof(float)) &&
+                alloc(&d_jmoe_xout_g,     r16 * 4ULL * sizeof(float)) &&
+                alloc(&d_jmoe_xout_u,     r16 * 4ULL * sizeof(float)) &&
+                alloc(&d_jmoe_xout_dn,    r16 * 4ULL * sizeof(float)) &&
+                alloc(&d_jmoe_mid_h2,     r16 * static_cast<size_t>(moe_i_len >> 1u) * sizeof(__nv_bfloat162)) &&
+                alloc(&d_jmoe_mid_sc,     r16 * sizeof(float)) &&
+                alloc(&d_jmoe_mid_bias,   r16 * sizeof(float)) &&
+                alloc(&d_jmoe_m16_x_fp8,  16ULL * static_cast<size_t>(hidden_size)) &&
+                alloc(&d_jmoe_m16_x_sc,   16ULL * static_cast<size_t>(hidden_size >> 5u)) &&
+                alloc(&d_jmoe_m16_mid_fp8, r16 * static_cast<size_t>(moe_i_len)) &&
+                alloc(&d_jmoe_m16_mid_sc,  r16 * static_cast<size_t>(moe_i_len >> 5u));
             if (!ok16) return false;
         }
         if (m_need > jmoe_m_cap || d_jmoe_mid_bf16 == nullptr) {
@@ -4778,9 +5096,10 @@ struct Ds41Runtime {
             if (d_jmoe_mid_bf16)       { cudaFree(d_jmoe_mid_bf16);       d_jmoe_mid_bf16       = nullptr; }
             if (d_jmoe_down_slot_bf16) { cudaFree(d_jmoe_down_slot_bf16); d_jmoe_down_slot_bf16 = nullptr; }
             jmoe_m_cap = 0;
-            const size_t routes = static_cast<size_t>(m_need) * top_k;
-            if (!alloc(&d_jmoe_mid_bf16,       routes * moe_i_len   * sizeof(__nv_bfloat16)) ||
-                !alloc(&d_jmoe_down_slot_bf16, routes * hidden_size * sizeof(__nv_bfloat16))) {
+            const size_t routes     = static_cast<size_t>(m_need) * top_k;
+            const size_t mid_routes = slim_mxfp4_only ? (16ULL * static_cast<size_t>(top_k)) : routes;
+            if (!alloc(&d_jmoe_mid_bf16,       mid_routes * moe_i_len * sizeof(__nv_bfloat16)) ||
+                !alloc(&d_jmoe_down_slot_bf16, routes * hidden_size   * sizeof(__nv_bfloat16))) {
                 return false;
             }
             jmoe_m_cap = m_need;
@@ -4806,24 +5125,395 @@ struct Ds41Runtime {
             const size_t i_pad128  = (static_cast<size_t>(moe_i_len)   + 127ULL) & ~127ULL;
             const size_t max_nb    = (std::max<size_t>(hidden_size, moe_i_len) + 63ULL) / 64ULL;
             const size_t max_tiles = (e_loc + (routes + 31ULL) / 32ULL + 2ULL) * max_nb;
+            const size_t pf_x_b    = slim_mxfp4_only ? (static_cast<size_t>(M) * (d_pad128 >> 1u)) : (routes * d_pad128);
+            const size_t pf_xsc_b  = slim_mxfp4_only ? (static_cast<size_t>(M) * (d_pad128 >> 5u)) : (routes * (d_pad128 >> 4u));
+            const size_t pf_m_b    = slim_mxfp4_only ? (routes * (i_pad128 >> 1u)) : (routes * i_pad128);
+            const size_t pf_msc_b  = slim_mxfp4_only ? (routes * (i_pad128 >> 5u)) : (routes * (i_pad128 >> 4u));
             if (!alloc(&d_jmoe_exp_offs,       (e_loc + 1ULL) * sizeof(int32_t)) ||
                 !alloc(&d_jmoe_sorted_slots,   routes * sizeof(int32_t)) ||
                 !alloc(&d_jmoe_inv_sorted_pos, routes * sizeof(int32_t)) ||
                 !alloc(&d_jmoe_tile_meta,      max_tiles * 4ULL * sizeof(int32_t)) ||
-                !alloc(&d_jmoe_num_tiles,      8ULL * sizeof(int32_t)) ||
-                !alloc(&d_jmoe_pf_x_fp8,       routes * d_pad128) ||
-                !alloc(&d_jmoe_pf_x_sc,        routes * sizeof(float)) ||
-                !alloc(&d_jmoe_pf_x_sc_u8,     routes * (d_pad128 >> 4u)) ||
-                !alloc(&d_jmoe_pf_x_gsc,       routes * sizeof(float)) ||
-                !alloc(&d_jmoe_pf_mid_fp8,     routes * i_pad128) ||
-                !alloc(&d_jmoe_pf_mid_sc,      routes * sizeof(float)) ||
-                !alloc(&d_jmoe_pf_mid_sc_u8,   routes * (i_pad128 >> 4u)) ||
-                !alloc(&d_jmoe_pf_mid_gsc,     routes * sizeof(float))) {
+                !alloc(&d_jmoe_num_tiles,      12ULL * sizeof(int32_t)) ||
+                !alloc(&d_jmoe_pf_x_fp8,       pf_x_b) ||
+                !alloc(&d_jmoe_pf_x_sc,        slim_mxfp4_only ? 0u : (routes * sizeof(float))) ||
+                !alloc(&d_jmoe_pf_x_sc_u8,     pf_xsc_b) ||
+                !alloc(&d_jmoe_pf_x_gsc,       slim_mxfp4_only ? 0u : (routes * sizeof(float))) ||
+                !alloc(&d_jmoe_pf_mid_fp8,     pf_m_b) ||
+                !alloc(&d_jmoe_pf_mid_sc,      slim_mxfp4_only ? 0u : (routes * sizeof(float))) ||
+                !alloc(&d_jmoe_pf_mid_sc_u8,   pf_msc_b) ||
+                !alloc(&d_jmoe_pf_mid_gsc,     slim_mxfp4_only ? 0u : (routes * sizeof(float)))) {
                 return false;
             }
             jmoe_pf_m_cap = M;
         }
         return true;
+    }
+
+    void free_pf_nvfp4() {
+        if (d_pf_nvfp4_slab) { cudaFree(d_pf_nvfp4_slab); d_pf_nvfp4_slab = nullptr; }
+        pf_nvfp4_slab_bytes = 0u;
+        pf_nvfp4_ready = false;
+        for (auto& L : layers) {
+            L.nv4_wq_a = L.nv4_wkv = L.nv4_wq_b = L.nv4_idx_wq_b = {};
+            L.nv4_wo_a = L.nv4_wo_b = L.nv4_sh_g = L.nv4_sh_u = L.nv4_sh_d = {};
+        }
+        for (auto& el : engram_layers) el.nv4_wkv = {};
+    }
+
+    void free_dp_enc() {
+        auto cf = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+        auto ce = [](cudaEvent_t& ev) { if (ev) { cudaEventDestroy(ev); ev = nullptr; } };
+        if (stream_comm) { cudaStreamSynchronize(stream_comm); cudaStreamDestroy(stream_comm); stream_comm = nullptr; }
+        ce(ev_kv_ready); ce(ev_kv_ag_done); ce(ev_ffn_prep_done); ce(ev_ffn_ag_done);
+        ce(ev_moe_comb_h0); ce(ev_moe_comb_h1); ce(ev_xchg_h0_done); ce(ev_rs_h0_done); ce(ev_rs_h1_done);
+        dp_comm_ready = false;
+        cf(d_dp_sh_out); cf(d_dp_ffn_pkt_loc); cf(d_dp_ffn_pkt_all);
+        cf(d_dp_kv_loc); cf(d_dp_kv_tail); cf(d_dp_ckv_loc); cf(d_dp_cgate_loc);
+        dp_enc_m_cap = 0u;
+        cf(d_dp_enc_slab);
+        dp_enc_slab_bytes = 0u;
+        dp_enc_layers.clear();
+        dp_enc_ready = false;
+    }
+
+    bool ensure_dp_enc_scratch(uint32_t M) {
+        if (!dp_enc_ready || tp_ws <= 1u || (M % tp_ws) != 0u) return false;
+        const uint32_t M_loc = M / tp_ws;
+        if (!dp_comm_ready && stream_comm == nullptr) {
+            int p_lo = 0, p_hi = 0;
+            (void)cudaDeviceGetStreamPriorityRange(&p_lo, &p_hi);
+            const bool ok_sc =
+                (cudaStreamCreateWithPriority(&stream_comm, cudaStreamNonBlocking, p_hi) == cudaSuccess) &&
+                (cudaEventCreateWithFlags(&ev_kv_ready,      cudaEventDisableTiming) == cudaSuccess) &&
+                (cudaEventCreateWithFlags(&ev_kv_ag_done,    cudaEventDisableTiming) == cudaSuccess) &&
+                (cudaEventCreateWithFlags(&ev_ffn_prep_done, cudaEventDisableTiming) == cudaSuccess) &&
+                (cudaEventCreateWithFlags(&ev_ffn_ag_done,   cudaEventDisableTiming) == cudaSuccess) &&
+                (cudaEventCreateWithFlags(&ev_moe_comb_h0,   cudaEventDisableTiming) == cudaSuccess) &&
+                (cudaEventCreateWithFlags(&ev_moe_comb_h1,   cudaEventDisableTiming) == cudaSuccess) &&
+                (cudaEventCreateWithFlags(&ev_xchg_h0_done,  cudaEventDisableTiming) == cudaSuccess) &&
+                (cudaEventCreateWithFlags(&ev_rs_h0_done,    cudaEventDisableTiming) == cudaSuccess) &&
+                (cudaEventCreateWithFlags(&ev_rs_h1_done,    cudaEventDisableTiming) == cudaSuccess);
+            dp_comm_ready = ok_sc;
+        }
+        if (M <= dp_enc_m_cap && d_dp_sh_out != nullptr && d_dp_ffn_pkt_all != nullptr && d_dp_kv_tail != nullptr) return true;
+        auto cf = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+        cf(d_dp_sh_out); cf(d_dp_ffn_pkt_loc); cf(d_dp_ffn_pkt_all);
+        cf(d_dp_kv_loc); cf(d_dp_kv_tail); cf(d_dp_ckv_loc); cf(d_dp_cgate_loc);
+        dp_enc_m_cap = 0u;
+        const size_t D        = hidden_size;
+        const size_t d_pad128 = (D + 127ULL) & ~127ULL;
+        const size_t x_half   = d_pad128 >> 1u;
+        const size_t x_blk    = d_pad128 >> 5u;
+        const size_t ids_off  = (x_half + x_blk + 15ULL) & ~15ULL;
+        const size_t wts_off  = (ids_off + static_cast<size_t>(top_k) * 4ULL + 15ULL) & ~15ULL;
+        const size_t pkt_b    = (wts_off + static_cast<size_t>(top_k) * 4ULL + 31ULL) & ~31ULL;
+        auto alloc = [](auto** p, size_t nbytes) -> bool {
+            return cudaMalloc(p, nbytes) == cudaSuccess && (*p != nullptr);
+        };
+        const size_t tail_b = static_cast<size_t>(tp_ws) * static_cast<size_t>(bloodengine::spark::ds41::kSwaWindow) * head_dim * sizeof(__nv_bfloat16);
+        if (!alloc(&d_dp_sh_out,      static_cast<size_t>(M_loc) * D * sizeof(__nv_bfloat16)) ||
+            !alloc(&d_dp_ffn_pkt_loc, static_cast<size_t>(M_loc) * pkt_b) ||
+            !alloc(&d_dp_ffn_pkt_all, static_cast<size_t>(M) * pkt_b) ||
+            !alloc(&d_dp_kv_loc,      static_cast<size_t>(M_loc) * head_dim * sizeof(__nv_bfloat16)) ||
+            !alloc(&d_dp_kv_tail,     tail_b) ||
+            !alloc(&d_dp_ckv_loc,     static_cast<size_t>(M_loc) * head_dim * sizeof(__nv_bfloat16)) ||
+            !alloc(&d_dp_cgate_loc,   static_cast<size_t>(M_loc) * head_dim * sizeof(__nv_bfloat16))) {
+            cf(d_dp_sh_out); cf(d_dp_ffn_pkt_loc); cf(d_dp_ffn_pkt_all);
+            cf(d_dp_kv_loc); cf(d_dp_kv_tail); cf(d_dp_ckv_loc); cf(d_dp_cgate_loc);
+            return false;
+        }
+        dp_enc_m_cap = M;
+        return true;
+    }
+
+    /* Gather full 64H wq_b/wo_a/wo_b/attn_sink + full shared_w1/w3/w2 for L0..L19.
+     * On sm_12x with BE_DS41_PF_NVFP4=1 (default), converts directly to NVFP4 (~1.72 GiB vs 3.59 GiB MXFP8 -> +1.87 GiB FREE & 345 TFLOPS)! */
+    void build_dp_encoder(be_engine* e, uint64_t& tot_bytes) {
+        using namespace bloodengine::spark::ds41;
+        using namespace bloodengine::spark::ds41_rt;
+        dp_enc_ready = false;
+        if (!e || !e->roce || tp_ws < 2u || num_layers < kNumEncoderLayers || !mq64_bm64_smem_set) return;
+        if (!ds41_parse_bool_env("BE_DS41_DP_ENCODER", true)) return;
+        if (num_heads != static_cast<uint32_t>(kNumHeads) || o_groups != static_cast<uint32_t>(kOGroups) ||
+            o_group_in != static_cast<uint32_t>(kOGroupInDim) || o_lora != static_cast<uint32_t>(kOLoraRank)) {
+            return;
+        }
+        const bool use_nvfp4 = (ds41_sm_major() >= 12) && !e->exact_prefill_parity &&
+                               ds41_parse_bool_env("BE_DS41_PF_NVFP4", true);
+        auto align256 = [](size_t n) -> size_t { return (n + 255ULL) & ~255ULL; };
+        auto mat_bytes = [&](size_t N, size_t K) -> size_t {
+            if (use_nvfp4) {
+                return align256(ds41_nvfp4_w_bytes(static_cast<int>(N), static_cast<int>(K))) +
+                       align256(ds41_nvfp4_s_bytes(static_cast<int>(N), static_cast<int>(K)));
+            }
+            const size_t n_pad = (N + 127ULL) & ~127ULL;
+            const size_t kb_p  = ((K >> 5u) + 3ULL) & ~3ULL;
+            return align256(N * K) + align256(n_pad * kb_p);
+        };
+        const size_t W = static_cast<size_t>(tp_ws);
+        size_t tot = 0u;
+        size_t max_part_b = 0u;
+        size_t max_raw_b  = 0u;
+        bool want_shared  = true;
+        for (uint32_t l = 0u; l < kNumEncoderLayers; ++l) {
+            const Layer& L = layers[l];
+            if (!ds41_is_fast_mxfp8(L.wq_b) || !ds41_is_fast_mxfp8(L.wo_a) || !ds41_is_fast_mxfp8(L.wo_b) ||
+                !L.d_attn_sink || L.wq_b.d_bias || L.wo_a.d_bias || L.wo_b.d_bias ||
+                L.wq_b.N * tp_ws != num_heads * head_dim ||
+                L.wo_a.N * tp_ws != o_groups * o_lora ||
+                L.wo_b.K * tp_ws != o_groups * o_lora) {
+                return;
+            }
+            const size_t qb_w = static_cast<size_t>(num_heads * head_dim) * q_lora;
+            const size_t oa_w = static_cast<size_t>(o_groups * o_lora) * o_group_in;
+            const size_t ob_w = static_cast<size_t>(hidden_size) * (o_groups * o_lora);
+            tot += mat_bytes(num_heads * head_dim, q_lora) +
+                   mat_bytes(o_groups * o_lora, o_group_in) +
+                   mat_bytes(hidden_size, o_groups * o_lora) +
+                   align256(static_cast<size_t>(num_heads) * sizeof(float));
+            max_part_b = std::max(max_part_b, std::max(qb_w, std::max(oa_w, ob_w)));
+            max_raw_b  = std::max(max_raw_b,  std::max(qb_w, std::max(oa_w, ob_w)) >> 5u);
+            if (!L.has_shared_expert || !ds41_is_fast_mxfp8(L.shared_gate) ||
+                !ds41_is_fast_mxfp8(L.shared_up) || !ds41_is_fast_mxfp8(L.shared_down) ||
+                L.shared_gate.d_bias || L.shared_up.d_bias || L.shared_down.d_bias ||
+                L.sh_i_len * tp_ws != static_cast<uint32_t>(kMoeInterSize)) {
+                want_shared = false;
+            }
+        }
+        if (want_shared) {
+            const size_t sh_w = static_cast<size_t>(kMoeInterSize) * hidden_size;
+            tot += static_cast<size_t>(kNumEncoderLayers) * (
+                2ULL * mat_bytes(kMoeInterSize, hidden_size) +
+                mat_bytes(hidden_size, kMoeInterSize));
+            max_part_b = std::max(max_part_b, sh_w);
+            max_raw_b  = std::max(max_raw_b,  sh_w >> 5u);
+        }
+        const uint64_t avail = ds41_host_avail_bytes();
+        const uint64_t need_spare = tot + (use_nvfp4 ? 2ULL : 1ULL) * max_part_b + max_raw_b + (5ULL << 30);
+        int32_t ok_flag = (avail == 0ULL || avail >= need_spare) ? 1 : 0;
+        if (ok_flag) {
+            if (cudaMalloc(&d_dp_enc_slab, tot) != cudaSuccess) {
+                d_dp_enc_slab = nullptr;
+                ok_flag = 0;
+            }
+        }
+        int agree = 1;
+        uint64_t msg[8]{ static_cast<uint64_t>(ok_flag), static_cast<uint64_t>(want_shared ? 1 : 0),
+                         static_cast<uint64_t>(use_nvfp4 ? 1 : 0), 0, 0, 0, 0, 0 };
+        (void)be_roce_agree_ctrl_64b(e->roce, msg, &agree);
+        if (!ok_flag || !agree) {
+            if (d_dp_enc_slab) { cudaFree(d_dp_enc_slab); d_dp_enc_slab = nullptr; }
+            return;
+        }
+        uint8_t* d_parts = nullptr;
+        uint8_t* d_fullw = nullptr;
+        uint8_t* d_raw   = nullptr;
+        unsigned int* d_amax = nullptr;
+        if (cudaMalloc(&d_parts, align256(max_part_b)) != cudaSuccess ||
+            (use_nvfp4 && cudaMalloc(&d_fullw, align256(max_part_b)) != cudaSuccess) ||
+            cudaMalloc(&d_raw,   align256(max_raw_b))  != cudaSuccess ||
+            (use_nvfp4 && cudaMalloc(&d_amax, sizeof(unsigned int)) != cudaSuccess)) {
+            if (d_parts) cudaFree(d_parts);
+            if (d_fullw) cudaFree(d_fullw);
+            if (d_raw)   cudaFree(d_raw);
+            if (d_amax)  cudaFree(d_amax);
+            cudaFree(d_dp_enc_slab);
+            d_dp_enc_slab = nullptr;
+            return;
+        }
+
+        auto ag_bytes = [&](const void* src, void* dst, size_t loc_b) -> bool {
+            const int32_t rc = (tp_ws == 4u && (loc_b & 31ULL) == 0ULL &&
+                                (reinterpret_cast<uintptr_t>(src) & 15ULL) == 0ULL &&
+                                (reinterpret_cast<uintptr_t>(dst) & 15ULL) == 0ULL)
+                ? be_roce_allgather_bytes_relayfree_4(e->roce, src, dst, loc_b, e->stream)
+                : be_roce_allgather_fp8(e->roce, src, dst, loc_b, e->stream);
+            return check_roce_rc(e, rc, "ds41_dp_enc_ag");
+        };
+        auto gather_cols = [&](const uint8_t* src, uint8_t* dst, size_t rows, size_t cols) -> bool {
+            if (!ag_bytes(src, d_parts, rows * cols)) return false;
+            for (size_t p = 0u; p < W; ++p) {
+                if (cudaMemcpy2DAsync(dst + p * cols, W * cols, d_parts + p * rows * cols,
+                                      cols, cols, rows, cudaMemcpyDeviceToDevice, e->stream) != cudaSuccess) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        uint8_t* at = d_dp_enc_slab;
+        auto take = [&](size_t n) -> uint8_t* { uint8_t* p = at; at += align256(n); return p; };
+        auto gather_mat = [&](const BeMatrix& m, bool by_col, uint8_t*& out_w, uint8_t*& out_sc, float& out_gs) -> bool {
+            const size_t full_N = by_col ? static_cast<size_t>(m.N) : (static_cast<size_t>(m.N) * W);
+            const size_t full_K = by_col ? (static_cast<size_t>(m.K) * W) : static_cast<size_t>(m.K);
+            if (use_nvfp4) {
+                out_w  = take(ds41_nvfp4_w_bytes(static_cast<int>(full_N), static_cast<int>(full_K)));
+                out_sc = take(ds41_nvfp4_s_bytes(static_cast<int>(full_N), static_cast<int>(full_K)));
+                if (by_col) {
+                    if (!gather_cols(reinterpret_cast<const uint8_t*>(m.d_w), d_fullw, m.N, m.K) ||
+                        !gather_cols(reinterpret_cast<const uint8_t*>(m.d_s), d_raw,   m.N, m.K >> 5u)) return false;
+                } else {
+                    const size_t loc_w = static_cast<size_t>(m.N) * m.K;
+                    if (!ag_bytes(m.d_w, d_fullw, loc_w) ||
+                        !ag_bytes(m.d_s, d_raw,   loc_w >> 5u)) return false;
+                }
+                return ds41_build_nvfp4_from_mxfp8_gpu(
+                    d_fullw, d_raw, out_w, out_sc, static_cast<int>(full_N), static_cast<int>(full_K),
+                    d_amax, out_gs, e->stream);
+            }
+            const size_t w_b    = full_N * full_K;
+            const size_t n_pad  = (full_N + 127ULL) & ~127ULL;
+            const size_t kb     = full_K >> 5u;
+            const size_t kb_pad = (kb + 3ULL) & ~3ULL;
+            out_w  = take(w_b);
+            out_sc = take(n_pad * kb_pad);
+            out_gs = 1.0f;
+            if (by_col) {
+                if (!gather_cols(reinterpret_cast<const uint8_t*>(m.d_w), out_w, m.N, m.K) ||
+                    !gather_cols(reinterpret_cast<const uint8_t*>(m.d_s), d_raw, m.N, m.K >> 5u)) return false;
+            } else {
+                const size_t loc_w = static_cast<size_t>(m.N) * m.K;
+                if (!ag_bytes(m.d_w, out_w, loc_w) ||
+                    !ag_bytes(m.d_s, d_raw, loc_w >> 5u)) return false;
+            }
+            const unsigned g = static_cast<unsigned>((n_pad * kb_pad + 255ULL) / 256ULL);
+            ds41_rt_pdl(e->stream, dim3(g), dim3(256u), 0u, k_ds41_swizzle_ue8m0_128x4,
+                        d_raw, out_sc, static_cast<int>(full_N), static_cast<int>(kb),
+                        static_cast<int>(n_pad), static_cast<int>(kb_pad));
+            return true;
+        };
+
+        dp_enc_layers.assign(kNumEncoderLayers, DpEncLayer{});
+        bool all_ok = true;
+        for (uint32_t l = 0u; l < kNumEncoderLayers && all_ok; ++l) {
+            const Layer& L = layers[l];
+            DpEncLayer& dp = dp_enc_layers[l];
+            dp.is_nvfp4 = use_nvfp4;
+            all_ok = gather_mat(L.wq_b, false, dp.wq_b_w, dp.wq_b_sc, dp.wq_b_gs) &&
+                     gather_mat(L.wo_a, false, dp.wo_a_w, dp.wo_a_sc, dp.wo_a_gs) &&
+                     gather_mat(L.wo_b, true,  dp.wo_b_w, dp.wo_b_sc, dp.wo_b_gs);
+            dp.attn_sink = reinterpret_cast<float*>(take(static_cast<size_t>(num_heads) * sizeof(float)));
+            if (all_ok) {
+                all_ok = ag_bytes(L.d_attn_sink, dp.attn_sink, static_cast<size_t>(h_loc) * sizeof(float));
+            }
+            if (all_ok && want_shared) {
+                all_ok = gather_mat(L.shared_gate, false, dp.sh_g_w, dp.sh_g_sc, dp.sh_g_gs) &&
+                         gather_mat(L.shared_up,   false, dp.sh_u_w, dp.sh_u_sc, dp.sh_u_gs) &&
+                         gather_mat(L.shared_down, true,  dp.sh_d_w, dp.sh_d_sc, dp.sh_d_gs);
+                dp.has_shared = all_ok;
+            }
+        }
+        cudaStreamSynchronize(e->stream);
+        cudaFree(d_parts);
+        if (d_fullw) cudaFree(d_fullw);
+        cudaFree(d_raw);
+        if (d_amax)  cudaFree(d_amax);
+        if (!all_ok) {
+            free_dp_enc();
+            return;
+        }
+        dp_enc_slab_bytes = tot;
+        dp_enc_ready      = true;
+        tot_bytes        += tot;
+        if (tp_rank == 0u) {
+            fprintf(stderr, "[ds41_pack] DP-Encoder L0..19 READY (%s 64H+BM64%s, %.2f GiB/rank)\n",
+                    use_nvfp4 ? "NVFP4" : "MXFP8", want_shared ? "+DPShared" : "",
+                    static_cast<double>(tot) / (1024.0 * 1024.0 * 1024.0));
+        }
+    }
+
+    /* Build Blackwell NVFP4 shadows for replicated/local prefill dense GEMMs:
+     *   - L0..19: wq_a, wkv, idx_wq_b (~0.11 GiB -> completes 100% NVFP4 DP-Encoder!)
+     *   - L20..39: wq_a, wkv, wq_b, idx_wq_b, wo_a, wo_b, shared_gate/up/down (~0.55 GiB on TP4!)
+     *   - Engram L1/L14: wkv (~0.18 GiB -> 2.5x faster DP Engram!) */
+    void build_pf_nvfp4_shadows(be_engine* e, uint64_t& tot_bytes) {
+        using namespace bloodengine::spark::ds41;
+        using namespace bloodengine::spark::ds41_rt;
+        free_pf_nvfp4();
+        if (!e || ds41_sm_major() < 12 || e->exact_prefill_parity || !ds41_parse_bool_env("BE_DS41_PF_NVFP4", true)) return;
+        struct Item { const BeMatrix* m; Ds41Nvfp4Mat* dst; };
+        std::vector<Item> items;
+        auto add = [&](const BeMatrix& m, Ds41Nvfp4Mat& dst, bool ok) {
+            if (ok && ds41_is_fast_mxfp8(m) && (m.K & 31u) == 0u) items.push_back({&m, &dst});
+        };
+        for (uint32_t li = 0u; li < num_layers; ++li) {
+            Layer& L = layers[li];
+            add(L.wq_a, L.nv4_wq_a, true);
+            add(L.wkv,  L.nv4_wkv,  true);
+            add(L.idx_wq_b, L.nv4_idx_wq_b, L.is_idx_src);
+            if (!dp_enc_ready || li >= kNumEncoderLayers) {
+                add(L.wq_b, L.nv4_wq_b, true);
+                add(L.wo_a, L.nv4_wo_a, true);
+                add(L.wo_b, L.nv4_wo_b, true);
+                add(L.shared_gate, L.nv4_sh_g, L.has_shared_expert);
+                add(L.shared_up,   L.nv4_sh_u, L.has_shared_expert);
+                add(L.shared_down, L.nv4_sh_d, L.has_shared_expert);
+            }
+        }
+        if (engram_active) {
+            for (int i = 0; i < kNumEngramLayers; ++i) {
+                add(engram_layers[i].wkv, engram_layers[i].nv4_wkv, true);
+            }
+        }
+        if (items.empty()) return;
+        auto align256 = [](size_t n) -> size_t { return (n + 255ULL) & ~255ULL; };
+        size_t tot = 0u;
+        for (const Item& it : items) {
+            tot += align256(ds41_nvfp4_w_bytes(static_cast<int>(it.m->N), static_cast<int>(it.m->K))) +
+                   align256(ds41_nvfp4_s_bytes(static_cast<int>(it.m->N), static_cast<int>(it.m->K)));
+        }
+        const uint64_t avail = ds41_host_avail_bytes();
+        int32_t ok_flag = (avail == 0ULL || avail >= tot + (4ULL << 30)) ? 1 : 0;
+        if (ok_flag && cudaMalloc(&d_pf_nvfp4_slab, tot) != cudaSuccess) {
+            d_pf_nvfp4_slab = nullptr;
+            ok_flag = 0;
+        }
+        if (tp_ws > 1u && e->roce != nullptr) {
+            int agree = 1;
+            uint64_t msg[8]{ static_cast<uint64_t>(ok_flag), 0, 0, 0, 0, 0, 0, 0 };
+            (void)be_roce_agree_ctrl_64b(e->roce, msg, &agree);
+            if (!ok_flag || !agree) {
+                if (d_pf_nvfp4_slab) { cudaFree(d_pf_nvfp4_slab); d_pf_nvfp4_slab = nullptr; }
+                return;
+            }
+        } else if (!ok_flag) {
+            return;
+        }
+        unsigned int* d_amax = nullptr;
+        if (cudaMalloc(&d_amax, sizeof(unsigned int)) != cudaSuccess) {
+            free_pf_nvfp4();
+            return;
+        }
+        uint8_t* at = d_pf_nvfp4_slab;
+        bool all_ok = true;
+        for (const Item& it : items) {
+            const size_t wb = align256(ds41_nvfp4_w_bytes(static_cast<int>(it.m->N), static_cast<int>(it.m->K)));
+            const size_t sb = align256(ds41_nvfp4_s_bytes(static_cast<int>(it.m->N), static_cast<int>(it.m->K)));
+            uint8_t* pw = at; at += wb;
+            uint8_t* ps = at; at += sb;
+            float gs = 0.0f;
+            if (!ds41_build_nvfp4_from_mxfp8_gpu(
+                    reinterpret_cast<const uint8_t*>(it.m->d_w),
+                    reinterpret_cast<const uint8_t*>(it.m->d_s),
+                    pw, ps, static_cast<int>(it.m->N), static_cast<int>(it.m->K),
+                    d_amax, gs, e->stream)) {
+                all_ok = false;
+                break;
+            }
+            *it.dst = {pw, ps, gs};
+        }
+        cudaStreamSynchronize(e->stream);
+        cudaFree(d_amax);
+        if (!all_ok) {
+            free_pf_nvfp4();
+            return;
+        }
+        pf_nvfp4_slab_bytes = tot;
+        pf_nvfp4_ready      = true;
+        tot_bytes          += tot;
+        if (tp_rank == 0u) {
+            fprintf(stderr, "[ds41_pack] Prefill NVFP4 dense shadows READY (%zu mats, %.2f GiB/rank)\n",
+                    items.size(), static_cast<double>(tot) / (1024.0 * 1024.0 * 1024.0));
+        }
     }
 
     /* Advisory LM Head Accelerator Builder for DS4.1:
@@ -4866,6 +5556,18 @@ struct Ds41Runtime {
         if (ch_env && ch_env[0] == '0') return;
         const bool ch_force = (ch_env && ch_env[0] == '1');
         if (head.kind == MAT_BF16 && head.N >= 4096u) {
+            /* Build fast 2-bit Lloyd-Max exact-rescore Proxy2 shadow (~49.6 MB on TP4 -> ~0.25 ms M=1 / ~0.40 ms M=6..16!) */
+            const bool want_proxy2 = ds41_parse_bool_env("BE_DS41_BF16_PROXY2", true);
+            const uint64_t avail_b = ds41_host_avail_bytes();
+            if (want_proxy2 && head.N >= 8192u && (head.K & 63u) == 0u &&
+                (ch_force || avail_b == 0ULL || avail_b >= (512ULL << 20))) {
+                if (proxy2_head.build(
+                        DS41_PROXY2_BF16, head.d_w, nullptr, nullptr,
+                        head.N, head.K, 16u, 32u, head.K >> 1u, e->stream) == cudaSuccess) {
+                    cudaStreamSynchronize(e->stream);
+                }
+            }
+            /* Also build INT4-g32 cert_head (~99 MB on TP4): fallback for exact_prefill_parity AND 4.5x faster DSpark slot_logits! */
             if (e->cert_head.build_bf16(
                     reinterpret_cast<const __nv_bfloat16*>(head.d_w), head.N, head.K, e->stream) == cudaSuccess) {
                 cudaStreamSynchronize(e->stream);
@@ -5712,7 +6414,7 @@ struct Ds41Runtime {
     void free_runtime_scratch() {
         auto cf = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
         cf(d_h4); cf(d_pre_a); cf(d_pre_b); cf(d_post); cf(d_comb);
-        cf(d_mhc_part_dot); cf(d_mhc_part_sq); cf(d_rh_h4); cf(d_mhc_dots_f32);
+        cf(d_mhc_part_dot); cf(d_mhc_part_sq); cf(d_mhc_done_cnt); cf(d_rh_h4); cf(d_mhc_dots_f32);
         cf(d_x_norm_bf16); cf(d_x_norm_f32);
         cf(d_x_fp8); cf(d_x_sc_lin); cf(d_x_sc_swz);
         cf(d_qlora_fp8); cf(d_qlora_sc); cf(d_q_lora_bf16);
@@ -5739,6 +6441,7 @@ struct Ds41Runtime {
         cf(d_jmoe_x_h2); cf(d_jmoe_x_sc); cf(d_jmoe_x_bias);
         cf(d_jmoe_xout_g); cf(d_jmoe_xout_u); cf(d_jmoe_xout_dn);
         cf(d_jmoe_mid_h2); cf(d_jmoe_mid_sc); cf(d_jmoe_mid_bias);
+        cf(d_jmoe_m16_x_fp8); cf(d_jmoe_m16_x_sc); cf(d_jmoe_m16_mid_fp8); cf(d_jmoe_m16_mid_sc);
         cf(d_jmoe_mid_bf16); cf(d_jmoe_down_slot_bf16);
         cf(d_jmoe_exp_offs); cf(d_jmoe_sorted_slots); cf(d_jmoe_inv_sorted_pos);
         cf(d_jmoe_tile_meta); cf(d_jmoe_num_tiles);
@@ -5788,10 +6491,14 @@ struct Ds41Runtime {
         for (int i = 0; i < bloodengine::spark::ds41::kNumEngramLayers; ++i) {
             auto& el = engram_layers[i];
             el.fp8_cache.destroy();
-            if (el.d_k_w_bf16)   { cudaFree(el.d_k_w_bf16);   el.d_k_w_bf16   = nullptr; }
-            if (el.d_q_w_bf16)   { cudaFree(el.d_q_w_bf16);   el.d_q_w_bf16   = nullptr; }
-            if (el.d_wkv_sc_swz) { cudaFree(el.d_wkv_sc_swz); el.d_wkv_sc_swz = nullptr; }
-            if (el.d_table_vram) { cudaFree(el.d_table_vram); el.d_table_vram = nullptr; }
+            if (el.d_k_w_bf16)   { if (!in_pack_slab(el.d_k_w_bf16))   cudaFree(el.d_k_w_bf16);   el.d_k_w_bf16   = nullptr; }
+            if (el.d_q_w_bf16)   { if (!in_pack_slab(el.d_q_w_bf16))   cudaFree(el.d_q_w_bf16);   el.d_q_w_bf16   = nullptr; }
+            if (el.d_wkv_sc_swz) { if (!in_pack_slab(el.d_wkv_sc_swz)) cudaFree(el.d_wkv_sc_swz); el.d_wkv_sc_swz = nullptr; }
+            el.w4_wkv = {};
+            if (el.d_table_vram) { if (!in_pack_slab(el.d_table_vram)) cudaFree(el.d_table_vram); el.d_table_vram = nullptr; }
+            if (in_pack_slab(el.wkv.d_w)) el.wkv.d_w = nullptr;
+            if (in_pack_slab(el.wkv.d_s)) el.wkv.d_s = nullptr;
+            if (in_pack_slab(el.wkv.d_b)) el.wkv.d_b = nullptr;
             el.wkv.free_gpu();
             for (auto& ps : el.packed_shards) {
                 if (ps.fd >= 0) { ::close(ps.fd); ps.fd = -1; }
@@ -6383,7 +7090,7 @@ struct Ds41Runtime {
             if (M <= 16u) {
                 bloodengine::spark::ds41_rt::ds41_rt_pdl(e->stream, dim3(static_cast<unsigned>((in_elems + 255ULL) / 256ULL)), dim3(256), 0, k_ds41_engram_packed_to_bf16, 
                     d_eng_packed, d_eng_in_bf16, static_cast<int>(M));
-                ds41_launch_dense<false, false>(e->stream, el.wkv, Ds41DenseW4{}, d_eng_in_bf16, d_eng_kv_bf16,
+                ds41_launch_dense<false, false>(e->stream, el.wkv, el.w4_wkv, d_eng_in_bf16, d_eng_kv_bf16,
                                                 nullptr, nullptr, 0u, 0, M, static_cast<int>(el.wkv.N), static_cast<int>(el.wkv.K), 1);
                 e->cur_launches += 1u + ((M + 7u) >> 3u);
                 wkv_done = true;
@@ -6438,11 +7145,86 @@ struct Ds41Runtime {
             if (do_engram_ar) {
                 if (!run_allreduce_bf16(e, d_eng_in_bf16, in_elems, "ds41_engram_ar")) return false;
             }
+            bool post_ar_done = false;
             if (fast_wkv_mx && M <= 16u) {
-                ds41_launch_dense<false, false>(e->stream, el.wkv, Ds41DenseW4{}, d_eng_in_bf16, d_eng_kv_bf16,
-                                                nullptr, nullptr, 0u, 0, M, static_cast<int>(el.wkv.N), static_cast<int>(el.wkv.K), 1);
-                e->cur_launches += ((M + 7u) >> 3u);
-            } else {
+                const uint32_t n_loc = (tp_ws > 1u && e->roce != nullptr && (el.wkv.N % tp_ws) == 0u)
+                                     ? (el.wkv.N / tp_ws) : 0u;
+                const bool can_tp_wkv = (n_loc > 0u) && ((n_loc & 31u) == 0u) &&
+                                        (n_loc <= h_loc * head_dim) &&
+                                        (d_attn_out_bf16 != nullptr) &&
+                                        (M == 1u || d_eng_kv_ag_tmp != nullptr) &&
+                                        !e->exact_prefill_parity;
+                if (can_tp_wkv) {
+                    BeMatrix wkv_s = el.wkv;
+                    wkv_s.N   = n_loc;
+                    wkv_s.d_w = static_cast<uint8_t*>(el.wkv.d_w) + static_cast<size_t>(tp_rank) * n_loc * el.wkv.K;
+                    wkv_s.d_s = static_cast<uint8_t*>(el.wkv.d_s) + static_cast<size_t>(tp_rank) * n_loc * (el.wkv.K >> 5u);
+                    if (el.wkv.d_bias != nullptr) wkv_s.d_bias = el.wkv.d_bias + static_cast<size_t>(tp_rank) * n_loc;
+                    Ds41DenseW4 w4_s{};
+                    if (el.w4_wkv.w != nullptr && el.w4_wkv.s != nullptr) {
+                        w4_s.w = el.w4_wkv.w + static_cast<size_t>(tp_rank) * n_loc * (el.wkv.K >> 1u);
+                        w4_s.s = el.w4_wkv.s + static_cast<size_t>(tp_rank) * n_loc * (el.wkv.K >> 5u);
+                    }
+                    ds41_launch_dense<false, false>(e->stream, wkv_s, w4_s, d_eng_in_bf16, d_attn_out_bf16,
+                                                    nullptr, nullptr, 0u, 0, M, static_cast<int>(n_loc), static_cast<int>(el.wkv.K), 1);
+                    e->cur_launches += ((M + 7u) >> 3u);
+                    const size_t ag_bytes = static_cast<size_t>(M) * n_loc * sizeof(__nv_bfloat16);
+                    __nv_bfloat16* ag_dst = (M == 1u) ? d_eng_kv_bf16 : d_eng_kv_ag_tmp;
+                    const int32_t ag_rc = (tp_ws == 4u && (ag_bytes & 31ULL) == 0ULL)
+                        ? be_roce_allgather_bytes_relayfree_4(e->roce, d_attn_out_bf16, ag_dst, ag_bytes, e->stream)
+                        : be_roce_allgather_fp8(e->roce, d_attn_out_bf16, ag_dst, ag_bytes, e->stream);
+                    if (!check_roce_rc(e, ag_rc, "ds41_engram_wkv_ag")) return false;
+                    e->cur_launches++;
+                    if (M > 1u) {
+                        const uint32_t tot8 = tp_ws * M * (n_loc >> 3u);
+                        ds41_rt_pdl(e->stream, dim3((tot8 + 255u) / 256u), dim3(256u), 0u,
+                            k_ds41_transpose_ws_m_n_bf16,
+                            d_eng_kv_ag_tmp, d_eng_kv_bf16,
+                            static_cast<int>(tp_ws), static_cast<int>(M), static_cast<int>(n_loc));
+                        e->cur_launches++;
+                    }
+                    post_ar_done = true;
+                } else {
+                    ds41_launch_dense<false, false>(e->stream, el.wkv, el.w4_wkv, d_eng_in_bf16, d_eng_kv_bf16,
+                                                    nullptr, nullptr, 0u, 0, M, static_cast<int>(el.wkv.N), static_cast<int>(el.wkv.K), 1);
+                    e->cur_launches += ((M + 7u) >> 3u);
+                    post_ar_done = true;
+                }
+            }
+#ifdef BE_HAS_CUBLASLT
+            if (!post_ar_done && fast_wkv_mx && M >= 17u && el.d_wkv_sc_swz != nullptr && e->lt_handle) {
+                const int ek     = static_cast<int>(el.wkv.K);
+                const int ek_blk = ek >> 5;
+                const int ek_pad = (ek_blk + 3) & ~3;
+                const unsigned gq = static_cast<unsigned>((static_cast<size_t>(m_pad128) * ek_pad * 4ULL + 255ULL) / 256ULL);
+                bloodengine::spark::ds41_rt::ds41_rt_pdl(e->stream, dim3(gq), dim3(256), 0, k_ds41_quant_bf16_to_mxfp8<true>,
+                    d_eng_in_bf16, d_x_fp8, d_x_sc_swz,
+                    static_cast<int>(M), ek, static_cast<int>(m_pad128), ek_blk, ek_pad);
+                e->cur_launches++;
+                if (ds41_cublaslt_mxfp8(
+                        e->lt_handle, d_lt_mxfp8_ws, lt_mxfp8_ws_bytes,
+                        d_x_fp8, d_x_sc_swz,
+                        reinterpret_cast<const uint8_t*>(el.wkv.d_w), el.d_wkv_sc_swz,
+                        d_eng_kv_bf16,
+                        static_cast<int>(M), static_cast<int>(el.wkv.N), ek,
+                        ek, static_cast<int>(el.wkv.N), e->stream)) {
+                    e->cur_launches++;
+                    if (el.wkv.d_bias != nullptr) {
+                        const size_t tot = static_cast<size_t>(M) * el.wkv.N;
+                        bloodengine::spark::ds41_rt::ds41_rt_pdl(e->stream, dim3(static_cast<unsigned>((tot + 255ULL) / 256ULL)), dim3(256), 0, k_ds41_add_bias_bf16,
+                            d_eng_kv_bf16, el.wkv.d_bias, static_cast<int>(M), static_cast<int>(el.wkv.N));
+                        e->cur_launches++;
+                    }
+                    post_ar_done = true;
+                }
+            }
+#endif
+            if (!post_ar_done) {
+                if (d_eng_in_f32 == nullptr || d_eng_kv_f32 == nullptr) {
+                    const size_t kv_out = static_cast<size_t>(5u) * hidden_size;
+                    if (!d_eng_in_f32 && cudaMalloc(&d_eng_in_f32, static_cast<size_t>(eng_m_cap) * kEngramInDim * sizeof(float)) != cudaSuccess) return false;
+                    if (!d_eng_kv_f32 && cudaMalloc(&d_eng_kv_f32, static_cast<size_t>(eng_m_cap) * kv_out * sizeof(float)) != cudaSuccess) return false;
+                }
                 k_eng_bf16_to_f32<<<static_cast<unsigned>((in_elems + 255ULL) / 256ULL), 256, 0, e->stream>>>(
                     d_eng_in_bf16, d_eng_in_f32, in_elems);
                 e->cur_launches++;
@@ -6483,13 +7265,39 @@ struct Ds41Runtime {
         const __nv_bfloat16* h4,
         const __nv_bfloat16* hc_fn_bf16, const float* hc_scale, const float* hc_base,
         float* out_next_pre, float* out_post, float* out_comb,
-        uint32_t M, bool have_rh_h4)
+        uint32_t M, bool have_rh_h4,
+        const int8_t* hc_fn_i8 = nullptr, const float* hc_fn_sc = nullptr)
     {
         using namespace bloodengine::spark::ds41;
         using namespace bloodengine::spark::ds41_rt;
         const int d_flat = static_cast<int>(kHcMult * hidden_size);
         if (M <= 16u) {
             constexpr int kSplitK = 4;
+            if (hc_fn_i8 != nullptr && hc_fn_sc != nullptr && d_mhc_done_cnt != nullptr &&
+                d_flat == kHcFlatDim && !e->exact_prefill_parity) {
+                if (M == 1u) {
+                    ds41_rt_pdl(e->stream, dim3(24u, 4u), dim3(160u), 0u, k_ds41_mhc_fn_i8_splitk_sinkhorn<1>,
+                        h4, hc_fn_i8, hc_fn_sc, d_mhc_part_dot, d_mhc_part_sq, d_mhc_done_cnt,
+                        hc_scale, hc_base, out_next_pre, out_post, out_comb, 1);
+                    e->cur_launches++;
+                } else {
+                    for (uint32_t m0 = 0u; m0 < M; m0 += 8u) {
+                        const uint32_t mc = std::min<uint32_t>(8u, M - m0);
+                        ds41_rt_pdl(e->stream, dim3(24u, 4u), dim3(160u), 0u, k_ds41_mhc_fn_i8_splitk_sinkhorn<8>,
+                            h4 + static_cast<size_t>(m0) * d_flat, hc_fn_i8, hc_fn_sc,
+                            d_mhc_part_dot + static_cast<size_t>(m0) * 24u * kSplitK,
+                            d_mhc_part_sq  + static_cast<size_t>(m0) * kSplitK,
+                            d_mhc_done_cnt + (m0 >> 3u),
+                            hc_scale, hc_base,
+                            out_next_pre + static_cast<size_t>(m0) * 4u,
+                            out_post     + static_cast<size_t>(m0) * 4u,
+                            out_comb     + static_cast<size_t>(m0) * 16u,
+                            static_cast<int>(mc));
+                        e->cur_launches++;
+                    }
+                }
+                return;
+            }
             if (M == 1u) {
                 bloodengine::spark::ds41_rt::ds41_rt_pdl(e->stream, dim3(24u, static_cast<unsigned>(kSplitK)), dim3(256), 0, k_ds41_mhc_fn_bf16_splitk_batched<1>,
                     h4, hc_fn_bf16, d_mhc_part_dot, d_mhc_part_sq, 1, d_flat, kSplitK);
@@ -6751,7 +7559,10 @@ struct Ds41Runtime {
         const bloodengine::spark::ds41::Ds41GraphStepMeta& meta_host,
         const uint8_t* d_is_img_eff,
         bool any_img_tok,
-        float*& cur_pre, float*& next_pre)
+        float*& cur_pre, float*& next_pre,
+        bool& mhc_precomputed,
+        bool skip_kv_compress = false,
+        bool next_will_shrink = false)
     {
         using namespace bloodengine::spark::ds41;
         using namespace bloodengine::spark::ds41_rt;
@@ -6763,6 +7574,10 @@ struct Ds41Runtime {
         const uint32_t m_pad128  = (M + 127u) & ~127u;
         const bool     use_swz   = (M >= 17u);
         const bool     can_ext   = (D <= static_cast<uint32_t>(kHiddenSize) && (D & 31u) == 0u);
+        const bool     was_mhc_precomputed = mhc_precomputed;
+        const bool     use_nv4_l = (M >= 64u) && can_ext && pf_nvfp4_ready && !e->exact_prefill_parity &&
+                                   (L.nv4_wq_a.w != nullptr && L.nv4_wkv.w != nullptr && L.nv4_wq_b.w != nullptr &&
+                                    (!L.is_idx_src || L.nv4_idx_wq_b.w != nullptr));
         uint8_t* const d_x_sc_eff = use_swz ? d_x_sc_swz : d_x_sc_lin;
 
         /* Capture DSpark target hidden mean taps right BEFORE target layers {37, 38, 39} (Graph-safe!) */
@@ -6782,15 +7597,20 @@ struct Ds41Runtime {
          * A. ATTENTION SUBLAYER
          * -------------------------------------------------------------------- */
         e->prof_mark(be_engine::PB_NORM_HC);
-        emit_mhc_sinkhorn20_fast(
-            e, d_h4, L.d_hc_attn_fn_bf16, L.d_hc_attn_scale, L.d_hc_attn_base,
-            next_pre, d_post, d_comb, M, use_swz && can_ext);
+        if (!mhc_precomputed) {
+            emit_mhc_sinkhorn20_fast(
+                e, d_h4, L.d_hc_attn_fn_bf16, L.d_hc_attn_scale, L.d_hc_attn_base,
+                next_pre, d_post, d_comb, M, use_swz && can_ext,
+                L.d_hc_attn_fn_i8, L.d_hc_attn_fn_sc);
+        } else {
+            mhc_precomputed = false;
+        }
 
         e->prof_mark(be_engine::PB_QKV);
         const float* layer_inv_freq = L.uses_yarn ? d_yarn_inv_freq : d_std_inv_freq;
 
         /* A1. Small control projections sharing d_x_norm_bf16 / d_x_fp8 (BEFORE any buffer reuse!) */
-        if (L.is_kv_src && L.kv_src >= 0 && L.kv_src < kNumKvSources) {
+        if (L.is_kv_src && !skip_kv_compress && L.kv_src >= 0 && L.kv_src < kNumKvSources) {
             KvPool& kp = kv_pools[L.kv_src];
             emit_ctrl_proj(e, kp.comp_wkv, kp.d_comp_wkv_sc_swz,
                            d_x_norm_bf16, d_x_fp8, d_x_sc_eff,
@@ -6858,6 +7678,83 @@ struct Ds41Runtime {
             qkv_done = true;
         }
 #ifdef BE_HAS_CUBLASLT
+        if (!qkv_done && use_nv4_l && e->lt_handle) {
+            if (!was_mhc_precomputed) {
+                const int d_kb16   = static_cast<int>(D >> 4u);
+                const int d_kb16_p = (d_kb16 + 3) & ~3;
+                const unsigned gq  = static_cast<unsigned>((static_cast<size_t>(m_pad128) * d_kb16_p * 2ULL + 255ULL) / 256ULL);
+                ds41_rt_pdl(e->stream, dim3(gq), dim3(256u), 0u, k_ds41_quant_bf16_to_nvfp4_128x4,
+                    d_x_norm_bf16, d_x_fp8, d_x_sc_swz,
+                    static_cast<int>(M), static_cast<int>(D), static_cast<int>(m_pad128), d_kb16, d_kb16_p);
+                e->cur_launches++;
+            }
+            const bool ok_qa = ds41_cublaslt_nvfp4(
+                e->lt_handle, d_lt_mxfp8_ws, lt_mxfp8_ws_bytes,
+                d_x_fp8, d_x_sc_swz, L.nv4_wq_a.w, L.nv4_wq_a.sc, d_q_lora_bf16,
+                kDs41Nvfp4ActGScale * L.nv4_wq_a.gscale,
+                static_cast<int>(M), static_cast<int>(q_lora), static_cast<int>(D),
+                static_cast<int>(D), static_cast<int>(q_lora), e->stream);
+            const bool ok_kv = ok_qa && ds41_cublaslt_nvfp4(
+                e->lt_handle, d_lt_mxfp8_ws, lt_mxfp8_ws_bytes,
+                d_x_fp8, d_x_sc_swz, L.nv4_wkv.w, L.nv4_wkv.sc, d_kv_bf16,
+                kDs41Nvfp4ActGScale * L.nv4_wkv.gscale,
+                static_cast<int>(M), static_cast<int>(head_dim), static_cast<int>(D),
+                static_cast<int>(D), static_cast<int>(head_dim), e->stream);
+            if (ok_kv) {
+                e->cur_launches += 2u;
+                ds41_rt_pdl(e->stream, dim3(m_pad128, 2u), dim3(256u), 0u, k_ds41_qkv_norm_quant_prefill,
+                    d_q_lora_bf16, L.wq_a.d_bias, L.d_q_norm, d_qlora_fp8, d_qlora_sc,
+                    d_kv_bf16,     L.wkv.d_bias,  L.d_kv_norm, layer_inv_freq,
+                    static_cast<int>(eff_start_pos), static_cast<int>(M), rms_eps, true);
+                e->cur_launches++;
+                const bool ok_qb = ds41_cublaslt_nvfp4(
+                    e->lt_handle, d_lt_mxfp8_ws, lt_mxfp8_ws_bytes,
+                    d_qlora_fp8, d_qlora_sc, L.nv4_wq_b.w, L.nv4_wq_b.sc, d_q_bf16,
+                    kDs41Nvfp4ActGScale * L.nv4_wq_b.gscale,
+                    static_cast<int>(M), static_cast<int>(L.wq_b.N), static_cast<int>(q_lora),
+                    static_cast<int>(q_lora), static_cast<int>(L.wq_b.N), e->stream);
+                if (ok_qb) {
+                    e->cur_launches++;
+                    if (L.wq_b.d_bias != nullptr) {
+                        const size_t n = static_cast<size_t>(M) * L.wq_b.N;
+                        ds41_rt_pdl(e->stream, dim3(static_cast<unsigned>((n + 255ULL) / 256ULL)), dim3(256u), 0u, k_ds41_add_bias_bf16,
+                            d_q_bf16, L.wq_b.d_bias, static_cast<int>(M), static_cast<int>(L.wq_b.N));
+                        e->cur_launches++;
+                    }
+                    bool ok_iq = true;
+                    if (L.is_idx_src) {
+                        ok_iq = ds41_cublaslt_nvfp4(
+                            e->lt_handle, d_lt_mxfp8_ws, lt_mxfp8_ws_bytes,
+                            d_qlora_fp8, d_qlora_sc, L.nv4_idx_wq_b.w, L.nv4_idx_wq_b.sc, d_iq_bf16,
+                            kDs41Nvfp4ActGScale * L.nv4_idx_wq_b.gscale,
+                            static_cast<int>(M), static_cast<int>(L.idx_wq_b.N), static_cast<int>(q_lora),
+                            static_cast<int>(q_lora), static_cast<int>(L.idx_wq_b.N), e->stream);
+                        if (ok_iq) {
+                            e->cur_launches++;
+                            if (L.idx_wq_b.d_bias != nullptr) {
+                                const size_t n = static_cast<size_t>(M) * L.idx_wq_b.N;
+                                ds41_rt_pdl(e->stream, dim3(static_cast<unsigned>((n + 255ULL) / 256ULL)), dim3(256u), 0u, k_ds41_add_bias_bf16,
+                                    d_iq_bf16, L.idx_wq_b.d_bias, static_cast<int>(M), static_cast<int>(L.idx_wq_b.N));
+                                e->cur_launches++;
+                            }
+                            ds41_rt_pdl(e->stream, dim3(M, (kIndexHeads + 7u) / 8u), dim3(256u), 0u, k_ds41_rope_tail64,
+                                d_iq_bf16, d_yarn_inv_freq, nullptr,
+                                static_cast<int>(eff_start_pos), static_cast<int>(M),
+                                kIndexHeads, kIndexHeadDim, 0, d_meta_eff);
+                            e->cur_launches++;
+                        }
+                    }
+                    if (ok_iq) {
+                        ds41_rt_pdl(e->stream, dim3(M, (h_loc + 7u) / 8u), dim3(256u), 0u, k_ds41_rope_tail64,
+                            d_q_bf16, layer_inv_freq, nullptr,
+                            static_cast<int>(eff_start_pos), static_cast<int>(M),
+                            static_cast<int>(h_loc), static_cast<int>(head_dim), 0, d_meta_eff);
+                        e->cur_launches++;
+                        qkv_done = true;
+                    }
+                }
+            }
+        }
         if (!qkv_done && M >= 17u && can_ext && e->lt_handle &&
             L.d_wq_a_sc_swz != nullptr && L.d_wkv_sc_swz != nullptr && L.d_wq_b_sc_swz != nullptr &&
             (!L.is_idx_src || L.d_idx_wq_b_sc_swz != nullptr))
@@ -6882,7 +7779,7 @@ struct Ds41Runtime {
                 bloodengine::spark::ds41_rt::ds41_rt_pdl(e->stream, dim3(m_pad128, 2u), dim3(256), 0, k_ds41_qkv_norm_quant_prefill, 
                     d_q_lora_bf16, L.wq_a.d_bias, L.d_q_norm, d_qlora_fp8, d_qlora_sc,
                     d_kv_bf16,     L.wkv.d_bias,  L.d_kv_norm, layer_inv_freq,
-                    static_cast<int>(eff_start_pos), static_cast<int>(M), rms_eps);
+                    static_cast<int>(eff_start_pos), static_cast<int>(M), rms_eps, false);
                 e->cur_launches++;
 
                 const bool ok_qb = ds41_cublaslt_mxfp8(
@@ -6976,7 +7873,7 @@ struct Ds41Runtime {
 
         /* A3. KV Compression (Graph-safe via d_meta_eff when non-null!) */
         e->prof_mark(be_engine::PB_ATTN_KV);
-        if (L.is_kv_src && L.kv_src >= 0 && L.kv_src < kNumKvSources) {
+        if (L.is_kv_src && !skip_kv_compress && L.kv_src >= 0 && L.kv_src < kNumKvSources) {
             KvPool& kp = kv_pools[L.kv_src];
             const int s = L.kv_src;
             if (use_int4_mla_kv && kp.d_kv_int4 != nullptr) {
@@ -7172,24 +8069,102 @@ struct Ds41Runtime {
             if (li == static_cast<uint32_t>(kCandidateSourceLayer)) {
                 const bool launch_l20_cand = (d_meta_eff != nullptr) ? cand_possible : (meta_host.l20_use_cands != 0);
                 if (launch_l20_cand && d_l20_cand_blocks != nullptr && d_l20_cand_counts != nullptr) {
-                    /* Score the blocks on the whole chip first; the scores sit in d_split_o like the lists below */
-                    const int    score_stride = static_cast<int>((active_kp->cap + 7u) / 8u);
-                    const bool   split_scores = split_index_on() && M <= 16u && meta_host.l20_use_cands != 0 &&
-                                                splitk_m_cap >= M && static_cast<size_t>(M) * score_stride <= split_o_floats;
-                    if (split_scores) {
-                        bloodengine::spark::ds41_rt::ds41_rt_pdl(e->stream, dim3(std::max(8u, 96u / M), M), dim3(256), 0, k_ds41_csa2_l20_score_blocks,
-                            d_iq_bf16, d_iw_bf16, active_kp->d_ik_bf16, active_kp->d_ik_fp4,
-                            d_split_o, score_stride,
-                            static_cast<int>(eff_start_pos), static_cast<int>(M), active_c_len, d_meta_eff);
+                    const int score_stride = static_cast<int>((active_kp->cap + 7u) / 8u);
+                    const int n_blks_cur   = (active_c_len + kCandidateBlockSize - 1) / kCandidateBlockSize;
+                    const bool use_l20_mxfp4_tc =
+                        (d_meta_eff == nullptr) && (M >= 17u) && (n_blks_cur > kCandidateTopKBlocks) &&
+                        (active_kp->d_ik_fp4 != nullptr) && (active_kp->d_ik_bf16 == nullptr) &&
+                        (ds41_sm_major() >= 12) && (d_branch_f32 != nullptr) && (d_q_f32 != nullptr);
+                    if (use_l20_mxfp4_tc) {
+                        const size_t iq_fp4_b  = static_cast<size_t>(M) * (kIndexHeads * 64ULL);
+                        const size_t iq_sc_b   = static_cast<size_t>(M) * (kIndexHeads * 4ULL);
+                        const size_t br_cap_b  = static_cast<size_t>(scratch_m_cap) * D * sizeof(float);
+                        const size_t qf_cap_el = static_cast<size_t>(scratch_m_cap) *
+                            std::max<size_t>(static_cast<size_t>(h_loc) * head_dim,
+                                             static_cast<size_t>(kIndexHeads) * kIndexHeadDim);
+                        const size_t iq_fp4_al = (iq_fp4_b + 255ULL) & ~255ULL;
+                        if (iq_fp4_al + iq_sc_b <= br_cap_b && qf_cap_el >= static_cast<size_t>(n_blks_cur)) {
+                            uint8_t* d_iq_fp4 = reinterpret_cast<uint8_t*>(d_branch_f32);
+                            uint8_t* d_iq_sc  = d_iq_fp4 + iq_fp4_al;
+                            ds41_rt_pdl(e->stream, dim3(M), dim3(128u), 0u, k_ds41_csa2_quant_iq_mxfp4,
+                                d_iq_bf16, d_iq_fp4, d_iq_sc, static_cast<int>(M),
+                                static_cast<const Ds41GraphStepMeta*>(nullptr));
+                            e->cur_launches++;
+                            const uint32_t max_b_rows = static_cast<uint32_t>(
+                                std::min<size_t>(M, qf_cap_el / static_cast<size_t>(n_blks_cur)));
+                            const uint32_t b_step = std::max<uint32_t>(1u, std::min<uint32_t>(max_b_rows, 256u));
+                            const unsigned n_pages = static_cast<unsigned>((active_c_len + 63) / 64);
+                            for (uint32_t q0 = 0u; q0 < M; q0 += b_step) {
+                                const uint32_t qb = std::min<uint32_t>(b_step, M - q0);
+                                ds41_rt_pdl(e->stream, dim3(n_pages), dim3(128u), 0u, k_ds41_csa2_l20_score_blocks_mxfp4,
+                                    d_iq_fp4 + static_cast<size_t>(q0) * (kIndexHeads * 64ULL),
+                                    d_iq_sc  + static_cast<size_t>(q0) * (kIndexHeads * 4ULL),
+                                    d_iw_bf16 + static_cast<size_t>(q0) * kIndexHeads,
+                                    active_kp->d_ik_fp4, d_q_f32,
+                                    static_cast<int>(qb), static_cast<int>(eff_start_pos + q0),
+                                    active_c_len, n_blks_cur,
+                                    static_cast<const Ds41GraphStepMeta*>(nullptr));
+                                ds41_rt_pdl(e->stream, dim3(qb), dim3(256u), 0u, k_ds41_csa2_l20_cand_blocks,
+                                    d_iq_bf16 + static_cast<size_t>(q0) * (kIndexHeads * kIndexHeadDim),
+                                    d_iw_bf16 + static_cast<size_t>(q0) * kIndexHeads,
+                                    active_kp->d_ik_bf16, active_kp->d_ik_fp4,
+                                    static_cast<const int32_t*>(nullptr),
+                                    d_l20_cand_blocks + static_cast<size_t>(q0) * kCandidateTopKBlocks,
+                                    d_l20_cand_counts + q0,
+                                    static_cast<int>(eff_start_pos + q0), static_cast<int>(qb), active_c_len,
+                                    static_cast<const Ds41GraphStepMeta*>(nullptr),
+                                    d_q_f32, n_blks_cur);
+                                e->cur_launches += 2u;
+                            }
+                        } else {
+                            ds41_rt_pdl(e->stream, dim3(M), dim3(256), 0, k_ds41_csa2_l20_cand_blocks,
+                                d_iq_bf16, d_iw_bf16, active_kp->d_ik_bf16, active_kp->d_ik_fp4,
+                                nullptr, d_l20_cand_blocks, d_l20_cand_counts,
+                                static_cast<int>(eff_start_pos), static_cast<int>(M), active_c_len, d_meta_eff,
+                                nullptr, 0);
+                            e->cur_launches++;
+                        }
+                    } else {
+                        /* Score the blocks on the whole chip first; the scores sit in d_split_o like the lists below */
+                        const bool split_scores = split_index_on() && M <= 16u && meta_host.l20_use_cands != 0 &&
+                                                  splitk_m_cap >= M && static_cast<size_t>(M) * score_stride <= split_o_floats;
+                        if (split_scores) {
+                            const size_t iq_fp4_b  = static_cast<size_t>(M) * (kIndexHeads * 64ULL);
+                            const size_t iq_sc_b   = static_cast<size_t>(M) * (kIndexHeads * 4ULL);
+                            const size_t iq_fp4_al = (iq_fp4_b + 255ULL) & ~255ULL;
+                            const size_t br_cap_b  = static_cast<size_t>(scratch_m_cap) * D * sizeof(float);
+                            const bool use_m16_fp4_tc =
+                                (active_kp->d_ik_fp4 != nullptr) && (active_kp->d_ik_bf16 == nullptr) &&
+                                (ds41_sm_major() >= 12) && (d_branch_f32 != nullptr) &&
+                                (iq_fp4_al + iq_sc_b <= br_cap_b);
+                            if (use_m16_fp4_tc) {
+                                uint8_t* d_iq_fp4 = reinterpret_cast<uint8_t*>(d_branch_f32);
+                                uint8_t* d_iq_sc  = d_iq_fp4 + iq_fp4_al;
+                                const unsigned n_pages_tc = static_cast<unsigned>(
+                                    ((d_meta_eff != nullptr ? active_kp->cap : static_cast<uint32_t>(active_c_len)) + 63u) / 64u);
+                                bloodengine::spark::ds41_rt::ds41_rt_pdl(e->stream, dim3(M), dim3(128u), 0u, k_ds41_csa2_quant_iq_mxfp4,
+                                    d_iq_bf16, d_iq_fp4, d_iq_sc, static_cast<int>(M), d_meta_eff);
+                                bloodengine::spark::ds41_rt::ds41_rt_pdl(e->stream, dim3(n_pages_tc), dim3(128u), 0u, k_ds41_csa2_l20_score_blocks_mxfp4,
+                                    d_iq_fp4, d_iq_sc, d_iw_bf16, active_kp->d_ik_fp4,
+                                    d_split_o, static_cast<int>(M), static_cast<int>(eff_start_pos),
+                                    active_c_len, score_stride, d_meta_eff);
+                                e->cur_launches += 2u;
+                            } else {
+                                bloodengine::spark::ds41_rt::ds41_rt_pdl(e->stream, dim3(std::max(8u, 96u / M), M), dim3(256), 0, k_ds41_csa2_l20_score_blocks,
+                                    d_iq_bf16, d_iw_bf16, active_kp->d_ik_bf16, active_kp->d_ik_fp4,
+                                    d_split_o, score_stride,
+                                    static_cast<int>(eff_start_pos), static_cast<int>(M), active_c_len, d_meta_eff);
+                                e->cur_launches++;
+                            }
+                        }
+                        bloodengine::spark::ds41_rt::ds41_rt_pdl(e->stream, dim3(M), dim3(256), 0, k_ds41_csa2_l20_cand_blocks,
+                            d_iq_bf16, d_iw_bf16,
+                            active_kp->d_ik_bf16, active_kp->d_ik_fp4,
+                            nullptr, d_l20_cand_blocks, d_l20_cand_counts,
+                            static_cast<int>(eff_start_pos), static_cast<int>(M), active_c_len, d_meta_eff,
+                            split_scores ? d_split_o : nullptr, score_stride);
                         e->cur_launches++;
                     }
-                    bloodengine::spark::ds41_rt::ds41_rt_pdl(e->stream, dim3(M), dim3(256), 0, k_ds41_csa2_l20_cand_blocks,
-                        d_iq_bf16, d_iw_bf16,
-                        active_kp->d_ik_bf16, active_kp->d_ik_fp4,
-                        nullptr, d_l20_cand_blocks, d_l20_cand_counts,
-                        static_cast<int>(eff_start_pos), static_cast<int>(M), active_c_len, d_meta_eff,
-                        split_scores ? d_split_o : nullptr, score_stride);
-                    e->cur_launches++;
                 }
             }
             const bool pass_cands = (L.kv_src == 3) && (d_l20_cand_blocks != nullptr) &&
@@ -7328,7 +8303,7 @@ struct Ds41Runtime {
             const bool fuse_woa_fp8 = false;
 #endif
             const unsigned g_bm64 = fuse_woa_fp8 ? m_pad128 : M;
-            bloodengine::spark::ds41_rt::ds41_rt_pdl(e->stream, dim3(g_bm64), dim3(512), kDs41Mq64Bm64SmemBytes, k_ds41_kv_joint_swa_comp_sdpa_mq64_bm64, 
+            bloodengine::spark::ds41_rt::ds41_rt_pdl(e->stream, dim3(g_bm64), dim3(512), kDs41Mq64Bm64SmemBytes, k_ds41_kv_joint_swa_comp_sdpa_mq64_bm64<false>, 
                 d_q_bf16, L.d_swa_ring,
                 active_kp ? active_kp->d_kv_bf16 : nullptr,
                 active_kp ? active_kp->d_kv_fp4  : nullptr,
@@ -7432,6 +8407,30 @@ struct Ds41Runtime {
                         d_o_mid_bf16, L.wo_a.d_bias, static_cast<int>(M), n_mid);
                     e->cur_launches++;
                 }
+                if (use_nv4_l && L.nv4_wo_b.w != nullptr) {
+                    const int mid_kb16   = n_mid >> 4;
+                    const int mid_kb16_p = (mid_kb16 + 3) & ~3;
+                    const unsigned gq    = static_cast<unsigned>((static_cast<size_t>(m_pad128) * mid_kb16_p * 2ULL + 255ULL) / 256ULL);
+                    ds41_rt_pdl(e->stream, dim3(gq), dim3(256u), 0u, k_ds41_quant_bf16_to_nvfp4_128x4,
+                        d_o_mid_bf16, d_x_fp8, d_x_sc_swz,
+                        static_cast<int>(M), n_mid, static_cast<int>(m_pad128), mid_kb16, mid_kb16_p);
+                    e->cur_launches++;
+                    if (ds41_cublaslt_nvfp4(
+                            e->lt_handle, d_lt_mxfp8_ws, lt_mxfp8_ws_bytes,
+                            d_x_fp8, d_x_sc_swz, L.nv4_wo_b.w, L.nv4_wo_b.sc, d_branch_bf16,
+                            kDs41Nvfp4ActGScale * L.nv4_wo_b.gscale,
+                            static_cast<int>(M), static_cast<int>(D), n_mid,
+                            n_mid, static_cast<int>(D), e->stream)) {
+                        e->cur_launches++;
+                        if (L.wo_b.d_bias != nullptr) {
+                            ds41_rt_pdl(e->stream, dim3(grid_md), dim3(256u), 0u, k_ds41_add_bias_bf16,
+                                d_branch_bf16, L.wo_b.d_bias, static_cast<int>(M), static_cast<int>(D));
+                            e->cur_launches++;
+                        }
+                        wo_done = true;
+                    }
+                }
+                if (!wo_done) {
                 const int mid_kb     = n_mid >> 5;
                 const int mid_kb_pad = (mid_kb + 3) & ~3;
                 const unsigned gq    = static_cast<unsigned>((static_cast<size_t>(m_pad128) * mid_kb_pad * 4ULL + 255ULL) / 256ULL);
@@ -7453,6 +8452,7 @@ struct Ds41Runtime {
                         e->cur_launches++;
                     }
                     wo_done = true;
+                }
                 }
             }
         }
@@ -7507,14 +8507,30 @@ struct Ds41Runtime {
         if (!run_allreduce_bf16(e, d_branch_bf16, MD, "ds41_attn_wo_b")) return false;
 
         /* --------------------------------------------------------------------
-         * B. SUPER-FUSED Boundary: Attn Post-Combine + FFN Collapse + Norm + MXFP8!
+         * B. SUPER-FUSED Boundary: Attn Post-Combine + FFN Collapse + Norm + MXFP8 (+ Prefill TC Sinkhorn!)
          * -------------------------------------------------------------------- */
         e->prof_mark(be_engine::PB_NORM_HC);
-        emit_mhc_post_combine_and_next_collapse(e, d_branch_bf16, next_pre, L.d_ffn_norm_bf16, M, use_swz);
-        std::swap(cur_pre, next_pre);
-        emit_mhc_sinkhorn20_fast(
-            e, d_h4, L.d_hc_ffn_fn_bf16, L.d_hc_ffn_scale, L.d_hc_ffn_base,
-            next_pre, d_post, d_comb, M, use_swz && can_ext);
+        static const bool fused_mhc_pf_on = ds41_parse_bool_env("BE_DS41_FUSED_MHC_PF", true);
+        const bool use_nv4_sh = use_nv4_l && L.has_shared_expert &&
+                                (L.nv4_sh_g.w != nullptr && L.nv4_sh_u.w != nullptr && L.nv4_sh_d.w != nullptr);
+        if (use_swz && can_ext && D == static_cast<uint32_t>(kHiddenSize) && fused_mhc_pf_on) {
+            const unsigned g_mhc = (m_pad128 + 15u) >> 4u;
+            ds41_rt_pdl(e->stream, dim3(g_mhc), dim3(256u), 0u,
+                k_ds41_mhc_post_combine_fn_sinkhorn_pf_tc,
+                d_h4, d_branch_bf16, d_post, d_comb, d_h4,
+                next_pre, L.d_hc_ffn_fn_bf16, L.d_hc_ffn_scale, L.d_hc_ffn_base, L.d_ffn_norm_bf16,
+                cur_pre, d_post, d_comb, d_x_norm_bf16, d_x_fp8, d_x_sc_swz,
+                static_cast<int>(M), rms_eps, use_nv4_sh);
+            e->cur_launches++;
+            std::swap(cur_pre, next_pre);
+        } else {
+            emit_mhc_post_combine_and_next_collapse(e, d_branch_bf16, next_pre, L.d_ffn_norm_bf16, M, use_swz);
+            std::swap(cur_pre, next_pre);
+            emit_mhc_sinkhorn20_fast(
+                e, d_h4, L.d_hc_ffn_fn_bf16, L.d_hc_ffn_scale, L.d_hc_ffn_base,
+                next_pre, d_post, d_comb, M, use_swz && can_ext,
+                L.d_hc_ffn_fn_i8, L.d_hc_ffn_fn_sc);
+        }
 
         /* --------------------------------------------------------------------
          * C. FFN / SHARED EXPERT + 384E TOP-6 MoE SUBLAYER
@@ -7533,9 +8549,28 @@ struct Ds41Runtime {
             (L.strata_layout.codec != kDs41StrataCodecJangt) && !strata_prefill_dirty;
 
         if (use_strata_doorbell_first) {
-            emit_ctrl_proj(e, L.moe_router, L.d_router_sc_swz,
-                           d_x_norm_bf16, nullptr, nullptr,
-                           nullptr, e->d_moe_grp_logits, /*out_is_f32=*/true, M, /*add_bias=*/false);
+            if (M <= 16u && L.d_router_i8 != nullptr && L.d_router_i8_sc != nullptr &&
+                D == static_cast<uint32_t>(kHiddenSize) && !e->exact_prefill_parity) {
+                const unsigned rg = (num_experts + 3u) >> 2u;
+                if (M == 1u) {
+                    ds41_rt_pdl(e->stream, dim3(rg), dim3(128u), 0u, k_ds41_moe_router_i8_fused_mr<1>,
+                        d_x_norm_bf16, L.d_router_i8, L.d_router_i8_sc, e->d_moe_grp_logits, 1, static_cast<int>(num_experts));
+                    e->cur_launches++;
+                } else {
+                    for (uint32_t m0 = 0u; m0 < M; m0 += 8u) {
+                        const uint32_t mc = std::min<uint32_t>(8u, M - m0);
+                        ds41_rt_pdl(e->stream, dim3(rg), dim3(128u), 0u, k_ds41_moe_router_i8_fused_mr<8>,
+                            d_x_norm_bf16 + static_cast<size_t>(m0) * D, L.d_router_i8, L.d_router_i8_sc,
+                            e->d_moe_grp_logits + static_cast<size_t>(m0) * num_experts,
+                            static_cast<int>(mc), static_cast<int>(num_experts));
+                        e->cur_launches++;
+                    }
+                }
+            } else {
+                emit_ctrl_proj(e, L.moe_router, L.d_router_sc_swz,
+                               d_x_norm_bf16, nullptr, nullptr,
+                               nullptr, e->d_moe_grp_logits, /*out_is_f32=*/true, M, /*add_bias=*/false);
+            }
             launch_ds41_moe_router_topk(
                 e->d_moe_grp_logits, L.d_router_bias,
                 use_vl_router ? L.d_router_bias_vl : nullptr,
@@ -7585,6 +8620,57 @@ struct Ds41Runtime {
                 sh_done = true;
             }
 #ifdef BE_HAS_CUBLASLT
+            if (!sh_done && use_nv4_sh && fast_sh_mx && e->lt_handle) {
+                const bool ok_g = ds41_cublaslt_nvfp4(
+                    e->lt_handle, d_lt_mxfp8_ws, lt_mxfp8_ws_bytes,
+                    d_x_fp8, d_x_sc_swz, L.nv4_sh_g.w, L.nv4_sh_g.sc, d_sh_gate_bf16,
+                    kDs41Nvfp4ActGScale * L.nv4_sh_g.gscale,
+                    static_cast<int>(M), static_cast<int>(L.sh_i_len), static_cast<int>(D),
+                    static_cast<int>(D), static_cast<int>(L.sh_i_len), e->stream);
+                const bool ok_u = ok_g && ds41_cublaslt_nvfp4(
+                    e->lt_handle, d_lt_mxfp8_ws, lt_mxfp8_ws_bytes,
+                    d_x_fp8, d_x_sc_swz, L.nv4_sh_u.w, L.nv4_sh_u.sc, d_sh_up_bf16,
+                    kDs41Nvfp4ActGScale * L.nv4_sh_u.gscale,
+                    static_cast<int>(M), static_cast<int>(L.sh_i_len), static_cast<int>(D),
+                    static_cast<int>(D), static_cast<int>(L.sh_i_len), e->stream);
+                if (ok_u) {
+                    e->cur_launches += 2u;
+                    if (L.shared_gate.d_bias != nullptr) {
+                        const size_t n = static_cast<size_t>(M) * L.sh_i_len;
+                        ds41_rt_pdl(e->stream, dim3(static_cast<unsigned>((n + 255ULL) / 256ULL)), dim3(256u), 0u, k_ds41_add_bias_bf16,
+                            d_sh_gate_bf16, L.shared_gate.d_bias, static_cast<int>(M), static_cast<int>(L.sh_i_len));
+                        e->cur_launches++;
+                    }
+                    if (L.shared_up.d_bias != nullptr) {
+                        const size_t n = static_cast<size_t>(M) * L.sh_i_len;
+                        ds41_rt_pdl(e->stream, dim3(static_cast<unsigned>((n + 255ULL) / 256ULL)), dim3(256u), 0u, k_ds41_add_bias_bf16,
+                            d_sh_up_bf16, L.shared_up.d_bias, static_cast<int>(M), static_cast<int>(L.sh_i_len));
+                        e->cur_launches++;
+                    }
+                    const int sh_kb16   = static_cast<int>(L.sh_i_len >> 4u);
+                    const int sh_kb16_p = (sh_kb16 + 3) & ~3;
+                    const unsigned gq   = static_cast<unsigned>((static_cast<size_t>(m_pad128) * sh_kb16_p * 2ULL + 255ULL) / 256ULL);
+                    ds41_rt_pdl(e->stream, dim3(gq), dim3(256u), 0u, k_ds41_swiglu_clamp10_quant_nvfp4_128x4,
+                        d_sh_gate_bf16, d_sh_up_bf16, d_x_fp8, d_x_sc_swz,
+                        static_cast<int>(M), static_cast<int>(L.sh_i_len), static_cast<int>(m_pad128),
+                        sh_kb16, sh_kb16_p, kSwiGluClamp);
+                    e->cur_launches++;
+                    if (ds41_cublaslt_nvfp4(
+                            e->lt_handle, d_lt_mxfp8_ws, lt_mxfp8_ws_bytes,
+                            d_x_fp8, d_x_sc_swz, L.nv4_sh_d.w, L.nv4_sh_d.sc, d_branch_bf16,
+                            kDs41Nvfp4ActGScale * L.nv4_sh_d.gscale,
+                            static_cast<int>(M), static_cast<int>(D), static_cast<int>(L.sh_i_len),
+                            static_cast<int>(L.sh_i_len), static_cast<int>(D), e->stream)) {
+                        e->cur_launches++;
+                        if (L.shared_down.d_bias != nullptr) {
+                            ds41_rt_pdl(e->stream, dim3(grid_md), dim3(256u), 0u, k_ds41_add_bias_bf16,
+                                d_branch_bf16, L.shared_down.d_bias, static_cast<int>(M), static_cast<int>(D));
+                            e->cur_launches++;
+                        }
+                        sh_done = true;
+                    }
+                }
+            }
             if (!sh_done && M >= 17u && fast_sh_mx && e->lt_handle &&
                 L.d_sh_g_sc_swz != nullptr && L.d_sh_u_sc_swz != nullptr && L.d_sh_d_sc_swz != nullptr)
             {
@@ -7661,9 +8747,28 @@ struct Ds41Runtime {
 
         /* C2. Router [M, E] + Routed MoE (Doorbell-First wait path, Strata sync, MXFP4/NVFP4, JANGHT, or EXL3!) */
         if (!use_strata_doorbell_first) {
-            emit_ctrl_proj(e, L.moe_router, L.d_router_sc_swz,
-                           d_x_norm_bf16, nullptr, nullptr,
-                           nullptr, e->d_moe_grp_logits, /*out_is_f32=*/true, M, /*add_bias=*/false);
+            if (M <= 16u && L.d_router_i8 != nullptr && L.d_router_i8_sc != nullptr &&
+                D == static_cast<uint32_t>(kHiddenSize) && !e->exact_prefill_parity) {
+                const unsigned rg = (num_experts + 3u) >> 2u;
+                if (M == 1u) {
+                    ds41_rt_pdl(e->stream, dim3(rg), dim3(128u), 0u, k_ds41_moe_router_i8_fused_mr<1>,
+                        d_x_norm_bf16, L.d_router_i8, L.d_router_i8_sc, e->d_moe_grp_logits, 1, static_cast<int>(num_experts));
+                    e->cur_launches++;
+                } else {
+                    for (uint32_t m0 = 0u; m0 < M; m0 += 8u) {
+                        const uint32_t mc = std::min<uint32_t>(8u, M - m0);
+                        ds41_rt_pdl(e->stream, dim3(rg), dim3(128u), 0u, k_ds41_moe_router_i8_fused_mr<8>,
+                            d_x_norm_bf16 + static_cast<size_t>(m0) * D, L.d_router_i8, L.d_router_i8_sc,
+                            e->d_moe_grp_logits + static_cast<size_t>(m0) * num_experts,
+                            static_cast<int>(mc), static_cast<int>(num_experts));
+                        e->cur_launches++;
+                    }
+                }
+            } else {
+                emit_ctrl_proj(e, L.moe_router, L.d_router_sc_swz,
+                               d_x_norm_bf16, nullptr, nullptr,
+                               nullptr, e->d_moe_grp_logits, /*out_is_f32=*/true, M, /*add_bias=*/false);
+            }
         }
 
         const bool run_fast_fp4  = (L.fast_mxfp4_moe || L.fast_nvfp4_moe) && (d_jmoe_mid_bf16 != nullptr) &&
@@ -7689,17 +8794,9 @@ struct Ds41Runtime {
             if (!run_exl3_moe_prefill_gpu(e, L, M, use_vl_router, d_is_img_eff)) return false;
         } else if (run_fast_fp4) {
             /* Wave 20A Native OCP MXFP4 (E2M1+UE8M0 g32) & NVIDIA NVFP4 (E2M1+UE4M3 g16) Fast MoE:
-             *   - M <= 16: Zero-Spill LDG128NA Strict-PDL Law-7 0-ULP Grouped Decode (>= 245 GB/s!)
-             *   - M >= 17: 3-Bucket Blackwell OMMA.SF (`m16n8k64`) Grouped TC Prefill! */
-            launch_ds41_moe_router_topk(
-                e->d_moe_grp_logits, L.d_router_bias,
-                use_vl_router ? L.d_router_bias_vl : nullptr,
-                use_vl_router ? d_is_img_eff : nullptr,
-                moe_sc.d_top_ids, moe_sc.d_top_w,
-                static_cast<int>(M), static_cast<int>(num_experts), static_cast<int>(top_k),
-                routed_scale, e->stream);
-            e->cur_launches++;
-
+             *   - M == 1:  BN=8 Zero-Tail-Wave QMMA.SF Pair+SwiGLU + DownCombine (432 CTAs = 9.0/SM!)
+             *   - M=2..16: Fused Router+TopK+Group + QMMA.SF Pair+SwiGLU + L1-Direct K=576 Down (~245 GB/s!)
+             *   - M >= 17: 4-Bucket Blackwell OMMA.SF (`m16n8k64`) Grouped TC Prefill! */
             const int sms    = ds41_device_sm_count();
             const int routes = static_cast<int>(M * top_k);
             const bool is_nv = L.fast_nvfp4_moe;
@@ -7718,50 +8815,243 @@ struct Ds41Runtime {
             const int dn_N = static_cast<int>(use_fp4_struct ? L.fp4_down.N : L.exp_down.N);
             const int dn_K = static_cast<int>(use_fp4_struct ? L.fp4_down.K : L.exp_down.K);
 
+            const bool fuse_rt_grp = (M >= 2u && M <= 16u &&
+                                      (ep_end - ep_start) <= static_cast<uint32_t>(kNumRoutedExperts) &&
+                                      routes <= 16 * kMoeTopK);
+            if (fuse_rt_grp) {
+                ds41_rt_pdl(e->stream, dim3(1u), dim3(256u), 0u, k_ds41_moe_router_topk_group_m16,
+                    e->d_moe_grp_logits, L.d_router_bias,
+                    use_vl_router ? L.d_router_bias_vl : nullptr,
+                    use_vl_router ? d_is_img_eff : nullptr,
+                    moe_sc.d_top_ids, moe_sc.d_top_w,
+                    d_jmoe_grp_exp, d_jmoe_grp_cnt, d_jmoe_grp_slots,
+                    d_jmoe_num_grps, d_jmoe_tile_ctr,
+                    static_cast<int>(M), static_cast<int>(num_experts), static_cast<int>(top_k),
+                    routed_scale, static_cast<int>(ep_start), static_cast<int>(ep_end));
+                e->cur_launches++;
+            } else {
+                launch_ds41_moe_router_topk(
+                    e->d_moe_grp_logits, L.d_router_bias,
+                    use_vl_router ? L.d_router_bias_vl : nullptr,
+                    use_vl_router ? d_is_img_eff : nullptr,
+                    moe_sc.d_top_ids, moe_sc.d_top_w,
+                    static_cast<int>(M), static_cast<int>(num_experts), static_cast<int>(top_k),
+                    routed_scale, e->stream);
+                e->cur_launches++;
+            }
+
             if (M <= 16u) {
-                ds41_rt_pdl(e->stream, dim3(1u), dim3(256u), 0u, k_ds41_moe_group_m16,
-                    moe_sc.d_top_ids, d_jmoe_grp_exp, d_jmoe_grp_cnt, d_jmoe_grp_slots,
-                    d_jmoe_num_grps, d_jmoe_tile_ctr, routes,
-                    static_cast<int>(ep_start), static_cast<int>(ep_end));
-                const int fp4_grid = sms * 8;
-                int32_t* ctr_gu = (M == 1u) ? static_cast<int32_t*>(nullptr) : (d_jmoe_tile_ctr + 0);
-                int32_t* ctr_dn = (M == 1u) ? static_cast<int32_t*>(nullptr) : (d_jmoe_tile_ctr + 1);
-                if (!is_nv) {
-                    ds41_rt_pdl(e->stream, dim3(static_cast<unsigned>(fp4_grid)), dim3(128u), 0u,
-                        k_ds41_mxfp4_pair_swiglu_grouped,
-                        d_x_norm_bf16, d_jmoe_grp_exp, d_jmoe_grp_cnt, d_jmoe_grp_slots,
-                        d_jmoe_num_grps, ctr_gu,
-                        g_pk, g_sc, u_pk, u_sc, d_jmoe_mid_bf16,
+                static const bool qmma_mxfp4_on = ds41_parse_bool_env("BE_DS41_QMMA_MXFP4", true);
+                static const bool m1_bn8_on     = ds41_parse_bool_env("BE_DS41_M1_BN8", false);
+                static const bool down_l1_on    = ds41_parse_bool_env("BE_DS41_DOWN_L1", false);
+                const bool use_qmma_m1 = (!is_nv && qmma_mxfp4_on && ds41_sm_major() >= 12 &&
+                                          (gu_N & 31) == 0 && (gu_K & 31) == 0 &&
+                                          (dn_N & 15) == 0 && (dn_K & 31) == 0 &&
+                                          d_jmoe_m16_x_fp8 != nullptr && d_jmoe_m16_mid_fp8 != nullptr);
+                const bool use_qmma_grp = use_qmma_m1 && ((dn_N & 63) == 0);
+                if (M == 1u && use_qmma_m1) {
+                    const unsigned g_q = static_cast<unsigned>((((gu_K >> 5) * 4) + 255) / 256);
+                    ds41_rt_pdl(e->stream, dim3(g_q), dim3(256u), 0u,
+                        k_ds41_mxfp4_quant_bf16_to_e4m3_ue8m0,
+                        d_x_norm_bf16, d_jmoe_m16_x_fp8, d_jmoe_m16_x_sc, 1, gu_K);
+                    if (m1_bn8_on && d_jmoe_mid_bf16 != nullptr) {
+                        ds41_rt_pdl(e->stream, dim3(static_cast<unsigned>(gu_N / 8), top_k), dim3(64u), 0u,
+                            k_ds41_mxfp4_pair_swiglu_m1_bn8,
+                            d_jmoe_m16_x_fp8, d_jmoe_m16_x_sc, moe_sc.d_top_ids,
+                            g_pk, g_sc, u_pk, u_sc, d_jmoe_mid_bf16,
+                            gu_N, gu_K, routes, static_cast<int>(ep_start), static_cast<int>(ep_end), kSwiGluClamp);
+                        const unsigned g_qm = static_cast<unsigned>(((static_cast<size_t>(routes) * static_cast<size_t>(gu_N >> 5) * 4ULL) + 255ULL) / 256ULL);
+                        ds41_rt_pdl(e->stream, dim3(g_qm), dim3(256u), 0u,
+                            k_ds41_mxfp4_quant_bf16_to_e4m3_ue8m0,
+                            d_jmoe_mid_bf16, d_jmoe_m16_mid_fp8, d_jmoe_m16_mid_sc, routes, gu_N);
+                        e->cur_launches += 2u;
+                    } else {
+                        ds41_rt_pdl(e->stream, dim3(static_cast<unsigned>(gu_N / 32), top_k), dim3(256u), 0u,
+                            k_ds41_mxfp4_pair_swiglu_qfp8_m1,
+                            d_jmoe_m16_x_fp8, d_jmoe_m16_x_sc, moe_sc.d_top_ids,
+                            g_pk, g_sc, u_pk, u_sc, d_jmoe_m16_mid_fp8, d_jmoe_m16_mid_sc,
+                            gu_N, gu_K, routes, static_cast<int>(ep_start), static_cast<int>(ep_end), kSwiGluClamp);
+                        e->cur_launches++;
+                    }
+                    ds41_rt_pdl(e->stream, dim3(static_cast<unsigned>(dn_N / 16)), dim3(64u), 0u,
+                        k_ds41_mxfp4_down_combine_m1,
+                        d_jmoe_m16_mid_fp8, d_jmoe_m16_mid_sc, moe_sc.d_top_ids, moe_sc.d_top_w,
+                        d_pk, d_sc, d_branch_bf16,
+                        dn_N, dn_K, static_cast<int>(top_k),
+                        static_cast<int>(ep_start), static_cast<int>(ep_end), L.has_shared_expert);
+                    e->cur_launches += 2u;
+                } else if (M >= 2u && use_qmma_grp) {
+                    if (!fuse_rt_grp) {
+                        ds41_rt_pdl(e->stream, dim3(1u), dim3(256u), 0u, k_ds41_moe_group_m16,
+                            moe_sc.d_top_ids, d_jmoe_grp_exp, d_jmoe_grp_cnt, d_jmoe_grp_slots,
+                            d_jmoe_num_grps, d_jmoe_tile_ctr, routes,
+                            static_cast<int>(ep_start), static_cast<int>(ep_end));
+                        e->cur_launches++;
+                    }
+                    const unsigned g_q = static_cast<unsigned>(((static_cast<size_t>(M) * static_cast<size_t>(gu_K >> 5) * 4ULL) + 255ULL) / 256ULL);
+                    ds41_rt_pdl(e->stream, dim3(g_q), dim3(256u), 0u,
+                        k_ds41_mxfp4_quant_bf16_to_e4m3_ue8m0,
+                        d_x_norm_bf16, d_jmoe_m16_x_fp8, d_jmoe_m16_x_sc, static_cast<int>(M), gu_K);
+                    ds41_rt_pdl(e->stream, dim3(static_cast<unsigned>(gu_N / 32), static_cast<unsigned>(routes)), dim3(256u), 0u,
+                        k_ds41_mxfp4_pair_swiglu_qfp8_grp,
+                        d_jmoe_m16_x_fp8, d_jmoe_m16_x_sc,
+                        d_jmoe_grp_exp, d_jmoe_grp_cnt, d_jmoe_grp_slots, d_jmoe_num_grps,
+                        g_pk, g_sc, u_pk, u_sc, d_jmoe_m16_mid_fp8, d_jmoe_m16_mid_sc,
                         gu_N, gu_K, static_cast<int>(top_k), kSwiGluClamp);
-                    ds41_rt_pdl(e->stream, dim3(static_cast<unsigned>(fp4_grid)), dim3(128u), 0u,
-                        k_ds41_mxfp4_down_grouped,
-                        d_jmoe_mid_bf16, d_jmoe_grp_exp, d_jmoe_grp_cnt, d_jmoe_grp_slots,
-                        d_jmoe_num_grps, ctr_dn,
-                        d_pk, d_sc, d_jmoe_down_slot_bf16, dn_N, dn_K);
+                    if (down_l1_on && dn_K == 576) {
+                        ds41_rt_pdl(e->stream, dim3(static_cast<unsigned>(dn_N / 64), static_cast<unsigned>(routes)), dim3(256u), 0u,
+                            k_ds41_mxfp4_down_k576_l1,
+                            d_jmoe_m16_mid_fp8, d_jmoe_m16_mid_sc,
+                            d_jmoe_grp_exp, d_jmoe_grp_cnt, d_jmoe_grp_slots, d_jmoe_num_grps,
+                            d_pk, d_sc, d_jmoe_down_slot_bf16, dn_N);
+                    } else {
+                        ds41_rt_pdl(e->stream, dim3(static_cast<unsigned>(dn_N / 64), static_cast<unsigned>(routes)), dim3(256u), 0u,
+                            k_ds41_mxfp4_down_qfp8_grp,
+                            d_jmoe_m16_mid_fp8, d_jmoe_m16_mid_sc,
+                            d_jmoe_grp_exp, d_jmoe_grp_cnt, d_jmoe_grp_slots, d_jmoe_num_grps,
+                            d_pk, d_sc, d_jmoe_down_slot_bf16, dn_N, dn_K);
+                    }
+                    const dim3 cgrid(((D >> 3u) + 255u) / 256u, M);
+                    ds41_rt_pdl(e->stream, cgrid, dim3(256u), 0u, k_ds41_moe_combine_bf16,
+                        d_jmoe_down_slot_bf16, static_cast<const int32_t*>(nullptr),
+                        moe_sc.d_top_ids, moe_sc.d_top_w, d_branch_bf16,
+                        static_cast<int>(M), static_cast<int>(D), static_cast<int>(top_k),
+                        static_cast<int>(ep_start), static_cast<int>(ep_end), L.has_shared_expert);
+                    e->cur_launches += 4u;
                 } else {
-                    ds41_rt_pdl(e->stream, dim3(static_cast<unsigned>(fp4_grid)), dim3(128u), 0u,
-                        k_ds41_nvfp4_pair_swiglu_grouped,
-                        d_x_norm_bf16, d_jmoe_grp_exp, d_jmoe_grp_cnt, d_jmoe_grp_slots,
-                        d_jmoe_num_grps, ctr_gu,
-                        g_pk, g_sc, g_gm, u_pk, u_sc, u_gm, d_jmoe_mid_bf16,
-                        gu_N, gu_K, static_cast<int>(top_k), kSwiGluClamp);
-                    ds41_rt_pdl(e->stream, dim3(static_cast<unsigned>(fp4_grid)), dim3(128u), 0u,
-                        k_ds41_nvfp4_down_grouped,
-                        d_jmoe_mid_bf16, d_jmoe_grp_exp, d_jmoe_grp_cnt, d_jmoe_grp_slots,
-                        d_jmoe_num_grps, ctr_dn,
-                        d_pk, d_sc, d_gm, d_jmoe_down_slot_bf16, dn_N, dn_K);
+                    if (!fuse_rt_grp) {
+                        ds41_rt_pdl(e->stream, dim3(1u), dim3(256u), 0u, k_ds41_moe_group_m16,
+                            moe_sc.d_top_ids, d_jmoe_grp_exp, d_jmoe_grp_cnt, d_jmoe_grp_slots,
+                            d_jmoe_num_grps, d_jmoe_tile_ctr, routes,
+                            static_cast<int>(ep_start), static_cast<int>(ep_end));
+                        e->cur_launches++;
+                    }
+                    const int fp4_grid = sms * 8;
+                    int32_t* ctr_gu = (M == 1u) ? static_cast<int32_t*>(nullptr) : (d_jmoe_tile_ctr + 0);
+                    int32_t* ctr_dn = (M == 1u) ? static_cast<int32_t*>(nullptr) : (d_jmoe_tile_ctr + 1);
+                    if (!is_nv) {
+                        ds41_rt_pdl(e->stream, dim3(static_cast<unsigned>(fp4_grid)), dim3(128u), 0u,
+                            k_ds41_mxfp4_pair_swiglu_grouped,
+                            d_x_norm_bf16, d_jmoe_grp_exp, d_jmoe_grp_cnt, d_jmoe_grp_slots,
+                            d_jmoe_num_grps, ctr_gu,
+                            g_pk, g_sc, u_pk, u_sc, d_jmoe_mid_bf16,
+                            gu_N, gu_K, static_cast<int>(top_k), kSwiGluClamp);
+                        ds41_rt_pdl(e->stream, dim3(static_cast<unsigned>(fp4_grid)), dim3(128u), 0u,
+                            k_ds41_mxfp4_down_grouped,
+                            d_jmoe_mid_bf16, d_jmoe_grp_exp, d_jmoe_grp_cnt, d_jmoe_grp_slots,
+                            d_jmoe_num_grps, ctr_dn,
+                            d_pk, d_sc, d_jmoe_down_slot_bf16, dn_N, dn_K);
+                    } else {
+                        ds41_rt_pdl(e->stream, dim3(static_cast<unsigned>(fp4_grid)), dim3(128u), 0u,
+                            k_ds41_nvfp4_pair_swiglu_grouped,
+                            d_x_norm_bf16, d_jmoe_grp_exp, d_jmoe_grp_cnt, d_jmoe_grp_slots,
+                            d_jmoe_num_grps, ctr_gu,
+                            g_pk, g_sc, g_gm, u_pk, u_sc, u_gm, d_jmoe_mid_bf16,
+                            gu_N, gu_K, static_cast<int>(top_k), kSwiGluClamp);
+                        ds41_rt_pdl(e->stream, dim3(static_cast<unsigned>(fp4_grid)), dim3(128u), 0u,
+                            k_ds41_nvfp4_down_grouped,
+                            d_jmoe_mid_bf16, d_jmoe_grp_exp, d_jmoe_grp_cnt, d_jmoe_grp_slots,
+                            d_jmoe_num_grps, ctr_dn,
+                            d_pk, d_sc, d_gm, d_jmoe_down_slot_bf16, dn_N, dn_K);
+                    }
+                    const dim3 cgrid(((D >> 3u) + 255u) / 256u, M);
+                    ds41_rt_pdl(e->stream, cgrid, dim3(256u), 0u, k_ds41_moe_combine_bf16,
+                        d_jmoe_down_slot_bf16, static_cast<const int32_t*>(nullptr),
+                        moe_sc.d_top_ids, moe_sc.d_top_w, d_branch_bf16,
+                        static_cast<int>(M), static_cast<int>(D), static_cast<int>(top_k),
+                        static_cast<int>(ep_start), static_cast<int>(ep_end), L.has_shared_expert);
+                    e->cur_launches += 4u;
                 }
-                const dim3 cgrid(((D >> 3u) + 255u) / 256u, M);
-                ds41_rt_pdl(e->stream, cgrid, dim3(256u), 0u, k_ds41_moe_combine_bf16,
-                    d_jmoe_down_slot_bf16, static_cast<const int32_t*>(nullptr),
-                    moe_sc.d_top_ids, moe_sc.d_top_w, d_branch_bf16,
-                    static_cast<int>(M), static_cast<int>(D), static_cast<int>(top_k),
-                    static_cast<int>(ep_start), static_cast<int>(ep_end), L.has_shared_expert);
-                e->cur_launches += 4u;
             } else {
                 const int e_loc   = static_cast<int>(ep_end - ep_start);
                 const int gu_Kpad = (gu_K + 127) & ~127;
                 const int dn_Kpad = (dn_K + 127) & ~127;
+                static const bool pf_mxfp4_v2_on = ds41_parse_bool_env("BE_DS41_PF_MXFP4_V2", true);
+                const bool use_pf_v2 = (!is_nv && pf_mxfp4_v2_on && ds41_sm_major() >= 12 &&
+                                        (gu_N & 63) == 0 && (gu_K & 31) == 0 &&
+                                        (dn_N & 63) == 0 && (dn_K & 31) == 0);
+                if (use_pf_v2) {
+                    const int gu_nb = (gu_N + 63) / 64;
+                    const int dn_nb = (dn_N + 127) / 128;
+                    const int pf_b0 = sms * 4;
+                    const int pf_b1 = sms * 3;
+                    const int pf_b2 = sms * 2;
+                    const int pf_b3 = sms;
+                    ds41_rt_pdl(e->stream, dim3(1u), dim3(256u), 0u, k_ds41_pf_sort_and_tile_b4,
+                        moe_sc.d_top_ids, d_jmoe_exp_offs, d_jmoe_sorted_slots, d_jmoe_inv_sorted_pos,
+                        d_jmoe_tile_meta, d_jmoe_num_tiles, d_jmoe_tile_ctr,
+                        routes, static_cast<int>(ep_start), static_cast<int>(ep_end), gu_nb, gu_nb, gu_nb, gu_nb);
+                    const size_t x_blks = static_cast<size_t>(M) * static_cast<size_t>(gu_Kpad >> 5);
+                    ds41_rt_pdl(e->stream, dim3(static_cast<unsigned>((x_blks + 7ULL) / 8ULL)), dim3(256u), 0u,
+                        k_ds41_pf_prep_bf16_to_mxfp4,
+                        d_x_norm_bf16, d_jmoe_pf_x_fp8, d_jmoe_pf_x_sc_u8, static_cast<int>(M), gu_K, gu_Kpad);
+                    ds41_rt_pdl(e->stream, dim3(static_cast<unsigned>(pf_b0)), dim3(256u), 0u,
+                        k_ds41_mxfp4_pf_k64_v2<32, true>,
+                        d_jmoe_pf_x_fp8, d_jmoe_pf_x_sc_u8, d_jmoe_sorted_slots, d_jmoe_tile_meta,
+                        d_jmoe_num_tiles, d_jmoe_tile_ctr, g_pk, g_sc, u_pk, u_sc,
+                        static_cast<__nv_bfloat16*>(nullptr), d_jmoe_pf_mid_fp8, d_jmoe_pf_mid_sc_u8,
+                        gu_N, dn_Kpad, gu_K, gu_Kpad, static_cast<int>(top_k), kSwiGluClamp, 0);
+                    ds41_rt_pdl(e->stream, dim3(static_cast<unsigned>(pf_b1)), dim3(256u), 0u,
+                        k_ds41_mxfp4_pf_k64_v2<64, true>,
+                        d_jmoe_pf_x_fp8, d_jmoe_pf_x_sc_u8, d_jmoe_sorted_slots, d_jmoe_tile_meta,
+                        d_jmoe_num_tiles, d_jmoe_tile_ctr, g_pk, g_sc, u_pk, u_sc,
+                        static_cast<__nv_bfloat16*>(nullptr), d_jmoe_pf_mid_fp8, d_jmoe_pf_mid_sc_u8,
+                        gu_N, dn_Kpad, gu_K, gu_Kpad, static_cast<int>(top_k), kSwiGluClamp, 1);
+                    ds41_rt_pdl(e->stream, dim3(static_cast<unsigned>(pf_b2)), dim3(256u), 0u,
+                        k_ds41_mxfp4_pf_k64_v2<128, true>,
+                        d_jmoe_pf_x_fp8, d_jmoe_pf_x_sc_u8, d_jmoe_sorted_slots, d_jmoe_tile_meta,
+                        d_jmoe_num_tiles, d_jmoe_tile_ctr, g_pk, g_sc, u_pk, u_sc,
+                        static_cast<__nv_bfloat16*>(nullptr), d_jmoe_pf_mid_fp8, d_jmoe_pf_mid_sc_u8,
+                        gu_N, dn_Kpad, gu_K, gu_Kpad, static_cast<int>(top_k), kSwiGluClamp, 2);
+                    ds41_rt_pdl(e->stream, dim3(static_cast<unsigned>(pf_b3)), dim3(512u), 0u,
+                        k_ds41_mxfp4_pf_k64_bm256_v2<true>,
+                        d_jmoe_pf_x_fp8, d_jmoe_pf_x_sc_u8, d_jmoe_sorted_slots, d_jmoe_tile_meta,
+                        d_jmoe_num_tiles, d_jmoe_tile_ctr, g_pk, g_sc, u_pk, u_sc,
+                        static_cast<__nv_bfloat16*>(nullptr), d_jmoe_pf_mid_fp8, d_jmoe_pf_mid_sc_u8,
+                        gu_N, dn_Kpad, gu_K, gu_Kpad, static_cast<int>(top_k), kSwiGluClamp, 3);
+
+                    ds41_rt_pdl(e->stream, dim3(1u), dim3(256u), 0u, k_ds41_pf_build_tiles_b4,
+                        d_jmoe_exp_offs, d_jmoe_tile_meta, d_jmoe_num_tiles, d_jmoe_tile_ctr,
+                        e_loc, dn_nb, dn_nb, dn_nb, dn_nb);
+                    /* Store Down outputs as MXFP8 (1.03125 B/elem vs 2 B/elem BF16 -> 2x less DRAM traffic!) */
+                    uint8_t* dn_fp8_out = reinterpret_cast<uint8_t*>(d_jmoe_down_slot_bf16);
+                    uint8_t* dn_sc_out  = dn_fp8_out + static_cast<size_t>(routes) * static_cast<size_t>(dn_N);
+                    ds41_rt_pdl(e->stream, dim3(static_cast<unsigned>(pf_b0)), dim3(256u), 0u,
+                        k_ds41_mxfp4_pf_k64_v2<32, false>,
+                        d_jmoe_pf_mid_fp8, d_jmoe_pf_mid_sc_u8, d_jmoe_sorted_slots, d_jmoe_tile_meta,
+                        d_jmoe_num_tiles, d_jmoe_tile_ctr, d_pk, d_sc,
+                        static_cast<const uint8_t*>(nullptr), static_cast<const uint8_t*>(nullptr),
+                        static_cast<__nv_bfloat16*>(nullptr), dn_fp8_out, dn_sc_out,
+                        dn_N, dn_N, dn_K, dn_Kpad, static_cast<int>(top_k), 0.0f, 0);
+                    ds41_rt_pdl(e->stream, dim3(static_cast<unsigned>(pf_b1)), dim3(256u), 0u,
+                        k_ds41_mxfp4_pf_k64_v2<64, false>,
+                        d_jmoe_pf_mid_fp8, d_jmoe_pf_mid_sc_u8, d_jmoe_sorted_slots, d_jmoe_tile_meta,
+                        d_jmoe_num_tiles, d_jmoe_tile_ctr, d_pk, d_sc,
+                        static_cast<const uint8_t*>(nullptr), static_cast<const uint8_t*>(nullptr),
+                        static_cast<__nv_bfloat16*>(nullptr), dn_fp8_out, dn_sc_out,
+                        dn_N, dn_N, dn_K, dn_Kpad, static_cast<int>(top_k), 0.0f, 1);
+                    ds41_rt_pdl(e->stream, dim3(static_cast<unsigned>(pf_b2)), dim3(256u), 0u,
+                        k_ds41_mxfp4_pf_k64_v2<128, false>,
+                        d_jmoe_pf_mid_fp8, d_jmoe_pf_mid_sc_u8, d_jmoe_sorted_slots, d_jmoe_tile_meta,
+                        d_jmoe_num_tiles, d_jmoe_tile_ctr, d_pk, d_sc,
+                        static_cast<const uint8_t*>(nullptr), static_cast<const uint8_t*>(nullptr),
+                        static_cast<__nv_bfloat16*>(nullptr), dn_fp8_out, dn_sc_out,
+                        dn_N, dn_N, dn_K, dn_Kpad, static_cast<int>(top_k), 0.0f, 2);
+                    ds41_rt_pdl(e->stream, dim3(static_cast<unsigned>(pf_b3)), dim3(512u), 0u,
+                        k_ds41_mxfp4_pf_k64_bm256_v2<false>,
+                        d_jmoe_pf_mid_fp8, d_jmoe_pf_mid_sc_u8, d_jmoe_sorted_slots, d_jmoe_tile_meta,
+                        d_jmoe_num_tiles, d_jmoe_tile_ctr, d_pk, d_sc,
+                        static_cast<const uint8_t*>(nullptr), static_cast<const uint8_t*>(nullptr),
+                        static_cast<__nv_bfloat16*>(nullptr), dn_fp8_out, dn_sc_out,
+                        dn_N, dn_N, dn_K, dn_Kpad, static_cast<int>(top_k), 0.0f, 3);
+                    const dim3 cgrid(((D >> 3u) + 255u) / 256u, M);
+                    ds41_rt_pdl(e->stream, cgrid, dim3(256u), 0u, k_ds41_moe_combine_mxfp8,
+                        dn_fp8_out, dn_sc_out, d_jmoe_inv_sorted_pos,
+                        moe_sc.d_top_ids, moe_sc.d_top_w, d_branch_bf16,
+                        static_cast<int>(M), static_cast<int>(D), static_cast<int>(top_k),
+                        static_cast<int>(ep_start), static_cast<int>(ep_end), L.has_shared_expert);
+                    e->cur_launches += 12u;
+                } else {
                 const int gu_nb0  = (gu_N + 63) / 64;
                 const int gu_nb1  = gu_nb0;
                 const int gu_nb2  = gu_nb0;
@@ -7878,6 +9168,7 @@ struct Ds41Runtime {
                     static_cast<int>(M), static_cast<int>(D), static_cast<int>(top_k),
                     static_cast<int>(ep_start), static_cast<int>(ep_end), L.has_shared_expert);
                 e->cur_launches += 11u;
+                }
             }
         } else if (run_fast_jmoe) {
             /* Wave 26A Roofline-Saturated Direct-Grid JANGT/JANGH2 MoE (ZERO F32 roundtrips, 0-ULP M=1..16!) */
@@ -8651,13 +9942,33 @@ struct Ds41Runtime {
         if (!run_allreduce_bf16(e, d_branch_bf16, MD, "ds41_moe_down")) return false;
 
         /* --------------------------------------------------------------------
-         * D. End-of-Layer mHC Post-Combine (+ Super-Fused next-layer Collapse unless Engram/Final!)
+         * D. End-of-Layer mHC Post-Combine (+ Super-Fused next-layer Collapse / Prefill TC Sinkhorn!)
          * -------------------------------------------------------------------- */
         e->prof_mark(be_engine::PB_NORM_HC);
         const bool next_is_eng = engram_active &&
                                  ((li + 1u == static_cast<uint32_t>(kEngramLayers[0])) ||
                                   (li + 1u == static_cast<uint32_t>(kEngramLayers[1])));
-        if (li + 1u < num_layers && !next_is_eng) {
+        if (li + 1u < num_layers && !next_is_eng && !next_will_shrink) {
+            if (use_swz && can_ext && D == static_cast<uint32_t>(kHiddenSize) && fused_mhc_pf_on) {
+                const Layer& Lnext = layers[li + 1u];
+                const bool next_nv4 = (M >= 64u) && pf_nvfp4_ready && !e->exact_prefill_parity &&
+                                      (Lnext.nv4_wq_a.w != nullptr && Lnext.nv4_wkv.w != nullptr && Lnext.nv4_wq_b.w != nullptr &&
+                                       (!Lnext.is_idx_src || Lnext.nv4_idx_wq_b.w != nullptr));
+                const unsigned g_mhc = (m_pad128 + 15u) >> 4u;
+                ds41_rt_pdl(e->stream, dim3(g_mhc), dim3(256u), 0u,
+                    k_ds41_mhc_post_combine_fn_sinkhorn_pf_tc,
+                    d_h4, d_branch_bf16, d_post, d_comb, d_h4,
+                    next_pre, Lnext.d_hc_attn_fn_bf16, Lnext.d_hc_attn_scale, Lnext.d_hc_attn_base, Lnext.d_attn_norm_bf16,
+                    cur_pre, d_post, d_comb, d_x_norm_bf16, d_x_fp8, d_x_sc_swz,
+                    static_cast<int>(M), rms_eps, next_nv4);
+                e->cur_launches++;
+                mhc_precomputed = true;
+            } else {
+                emit_mhc_post_combine_and_next_collapse(
+                    e, d_branch_bf16, next_pre, layers[li + 1u].d_attn_norm_bf16, M, use_swz);
+            }
+        } else if (li + 1u < num_layers && !next_is_eng && next_will_shrink && li + 1u == 20u) {
+            /* L19 -> L20 under Causal Decoder Pyramid: need full-M x_norm/x_fp8 for L20 KV compressor! */
             emit_mhc_post_combine_and_next_collapse(
                 e, d_branch_bf16, next_pre, layers[li + 1u].d_attn_norm_bf16, M, use_swz);
         } else {
@@ -8668,6 +9979,934 @@ struct Ds41Runtime {
         }
         std::swap(cur_pre, next_pre);
         return true;
+    }
+
+    /* Data-Parallel Encoder Engram (M -> ReduceScatter -> M_loc rows -> 4x faster wkv & gate!) */
+    bool emit_dp_engram_gpu(be_engine* e, int eidx, uint32_t M, uint32_t M_loc, const uint8_t* d_is_img_loc) {
+        using namespace bloodengine::spark::ds41;
+        using namespace bloodengine::spark::ds41_rt;
+        if (!engram_active || eidx < 0 || eidx >= kNumEngramLayers || M_loc == 0u) return true;
+        e->prof_mark(be_engine::PB_ENGRAM_PLE);
+        EngramLayer& el = engram_layers[eidx];
+        const size_t in_elems     = static_cast<size_t>(M) * kEngramInDim;
+        const size_t in_loc_elems = static_cast<size_t>(M_loc) * kEngramInDim;
+        const uint32_t m_loc_p128 = (M_loc + 127u) & ~127u;
+        const bool is_packed_fmt  = (el.fmt == ENGRAM_FMT_SAFETENSORS_FP8 || el.fmt == ENGRAM_FMT_PACKED4K_SHARD);
+        const bool do_engram_rs   = (el.fmt == ENGRAM_FMT_PACKED4K_SHARD) ? el.need_allreduce
+                                  : ((el.fmt == ENGRAM_FMT_SAFETENSORS_FP8) && (tp_ws > 1u));
+        const __nv_bfloat16* eng_in_loc = nullptr;
+        if (is_packed_fmt && do_engram_rs) {
+            ds41_rt_pdl(e->stream, dim3(static_cast<unsigned>((in_elems + 255ULL) / 256ULL)), dim3(256u), 0u,
+                k_ds41_engram_packed_to_bf16, d_eng_packed, d_eng_in_bf16, static_cast<int>(M));
+            e->cur_launches++;
+            const int32_t rc = (tp_ws == 4u)
+                ? be_roce_reducescatter_bf16_mxfp8_4(e->roce, d_eng_in_bf16, d_branch_bf16, in_loc_elems, e->stream)
+                : be_roce_reduce_scatter_mxfp8(e->roce, d_eng_in_bf16, d_branch_bf16, in_elems, e->stream);
+            if (!check_roce_rc(e, rc, "ds41_dp_engram_rs")) return false;
+            e->cur_launches++;
+            eng_in_loc = d_branch_bf16;
+        } else if (is_packed_fmt) {
+            const size_t row_off_loc = static_cast<size_t>(tp_rank) * M_loc;
+            constexpr size_t kPackedTokStride = static_cast<size_t>(kEngramInDim) + static_cast<size_t>(kEngramInDim >> 5);
+            ds41_rt_pdl(e->stream, dim3(static_cast<unsigned>((in_loc_elems + 255ULL) / 256ULL)), dim3(256u), 0u,
+                k_ds41_engram_packed_to_bf16,
+                d_eng_packed + row_off_loc * kPackedTokStride, d_branch_bf16, static_cast<int>(M_loc));
+            e->cur_launches++;
+            eng_in_loc = d_branch_bf16;
+        } else {
+            return false;
+        }
+#ifdef BE_HAS_CUBLASLT
+        if (pf_nvfp4_ready && !e->exact_prefill_parity && el.nv4_wkv.w != nullptr && e->lt_handle) {
+            const int ek      = static_cast<int>(el.wkv.K);
+            const int ek_blk  = ek >> 4;
+            const int ek_pad  = (ek_blk + 3) & ~3;
+            const unsigned gq = static_cast<unsigned>((static_cast<size_t>(m_loc_p128) * ek_pad * 2ULL + 255ULL) / 256ULL);
+            ds41_rt_pdl(e->stream, dim3(gq), dim3(256u), 0u, k_ds41_quant_bf16_to_nvfp4_128x4,
+                eng_in_loc, d_x_fp8, d_x_sc_swz, static_cast<int>(M_loc), ek, static_cast<int>(m_loc_p128), ek_blk, ek_pad);
+            e->cur_launches++;
+            if (!ds41_cublaslt_nvfp4(
+                    e->lt_handle, d_lt_mxfp8_ws, lt_mxfp8_ws_bytes,
+                    d_x_fp8, d_x_sc_swz, el.nv4_wkv.w, el.nv4_wkv.sc, d_eng_kv_bf16,
+                    kDs41Nvfp4ActGScale * el.nv4_wkv.gscale,
+                    static_cast<int>(M_loc), static_cast<int>(el.wkv.N), ek,
+                    ek, static_cast<int>(el.wkv.N), e->stream)) {
+                return false;
+            }
+            e->cur_launches++;
+            if (el.wkv.d_bias != nullptr) {
+                const size_t tot = static_cast<size_t>(M_loc) * el.wkv.N;
+                ds41_rt_pdl(e->stream, dim3(static_cast<unsigned>((tot + 255ULL) / 256ULL)), dim3(256u), 0u,
+                    k_ds41_add_bias_bf16, d_eng_kv_bf16, el.wkv.d_bias, static_cast<int>(M_loc), static_cast<int>(el.wkv.N));
+                e->cur_launches++;
+            }
+        } else if (ds41_is_fast_mxfp8(el.wkv) && el.d_wkv_sc_swz != nullptr && e->lt_handle) {
+            const int ek     = static_cast<int>(el.wkv.K);
+            const int ek_blk = ek >> 5;
+            const int ek_pad = (ek_blk + 3) & ~3;
+            const unsigned gq = static_cast<unsigned>((static_cast<size_t>(m_loc_p128) * ek_pad * 4ULL + 255ULL) / 256ULL);
+            ds41_rt_pdl(e->stream, dim3(gq), dim3(256u), 0u, k_ds41_quant_bf16_to_mxfp8<true>,
+                eng_in_loc, d_x_fp8, d_x_sc_swz, static_cast<int>(M_loc), ek, static_cast<int>(m_loc_p128), ek_blk, ek_pad);
+            e->cur_launches++;
+            if (!ds41_cublaslt_mxfp8(
+                    e->lt_handle, d_lt_mxfp8_ws, lt_mxfp8_ws_bytes,
+                    d_x_fp8, d_x_sc_swz,
+                    reinterpret_cast<const uint8_t*>(el.wkv.d_w), el.d_wkv_sc_swz,
+                    d_eng_kv_bf16,
+                    static_cast<int>(M_loc), static_cast<int>(el.wkv.N), ek,
+                    ek, static_cast<int>(el.wkv.N), e->stream)) {
+                return false;
+            }
+            e->cur_launches++;
+            if (el.wkv.d_bias != nullptr) {
+                const size_t tot = static_cast<size_t>(M_loc) * el.wkv.N;
+                ds41_rt_pdl(e->stream, dim3(static_cast<unsigned>((tot + 255ULL) / 256ULL)), dim3(256u), 0u,
+                    k_ds41_add_bias_bf16, d_eng_kv_bf16, el.wkv.d_bias, static_cast<int>(M_loc), static_cast<int>(el.wkv.N));
+                e->cur_launches++;
+            }
+        } else
+#endif
+        {
+            return false;
+        }
+        if (bloodengine::cuda_math::be_launch_pdl(
+                e->stream, dim3(M_loc), dim3(bloodengine::spark::engram_fp8::kMergedBlockThreads),
+                0u, /*enable_pdl=*/true,
+                k_ds41_rt_engram_merged_4stream_gate_pdl,
+                d_eng_kv_bf16, d_h4, el.d_q_w_bf16, el.d_k_w_bf16,
+                d_is_img_loc, static_cast<int>(M_loc), static_cast<int>(hidden_size),
+                static_cast<const Ds41GraphStepMeta*>(nullptr)) != cudaSuccess) {
+            return false;
+        }
+        e->cur_launches++;
+        return true;
+    }
+
+    /* Data-Parallel Full-Head + Full-Shared Encoder Layer (li in 0..19):
+     *   - Attention, mHC, QKV, 64H BM=64 FlashMLA (fused wo_a!), wo_a/wo_b, Router, Shared ALL run on M_loc = M/tp_ws!
+     *   - Blackwell 345-TFLOPS NVFP4 dense GEMMs + Boundary-128 SWA KV Tail AG (128 KiB vs 4 MiB!) +
+     *     Async 2-Half RoCE Overlap on high-priority stream_comm (KV AG behind wq_b; FFN AG behind Shared H0;
+     *     RS4 H0 behind Combine H1 + Shared H1; RS4 H1 behind mHC H0)! */
+    bool emit_dp_encoder_layer(
+        be_engine* e, uint32_t li, uint32_t M, uint32_t M_loc, uint32_t row0, uint32_t eff_start_pos,
+        const bloodengine::spark::ds41::Ds41GraphStepMeta& meta_host,
+        const uint8_t* d_is_img_loc, bool any_img_tok,
+        float*& cur_pre, float*& next_pre, bool& mhc_precomputed)
+    {
+        using namespace bloodengine::spark::ds41;
+        using namespace bloodengine::spark::ds41_rt;
+#ifdef BE_HAS_CUBLASLT
+        const Layer& L       = layers[li];
+        const DpEncLayer& dp = dp_enc_layers[li];
+        const uint32_t D          = hidden_size;
+        const uint32_t m_loc_p128 = (M_loc + 127u) & ~127u;
+        const uint32_t pos_loc    = eff_start_pos + row0;
+        const float* layer_inv_f  = L.uses_yarn ? d_yarn_inv_freq : d_std_inv_freq;
+        const bool was_mhc_pre    = mhc_precomputed;
+        const bool use_nv4        = dp.is_nvfp4 && pf_nvfp4_ready &&
+                                    (L.nv4_wq_a.w != nullptr && L.nv4_wkv.w != nullptr &&
+                                     (!L.is_idx_src || L.nv4_idx_wq_b.w != nullptr));
+        static const bool dp_ov_env = ds41_parse_bool_env("BE_DS41_DP_OVERLAP", true);
+        const bool use_overlap    = dp_ov_env && dp_comm_ready && (stream_comm != nullptr) && (tp_ws == 4u);
+        const bool use_tail_ag    = (M_loc >= static_cast<uint32_t>(kSwaWindow)) && (d_dp_kv_tail != nullptr);
+
+        auto ag_rf_st = [&](const void* src, void* dst, size_t loc_b, cudaStream_t st, const char* tag) -> bool {
+            const int32_t rc = (tp_ws == 4u && (loc_b & 31ULL) == 0ULL &&
+                                (reinterpret_cast<uintptr_t>(src) & 15ULL) == 0ULL &&
+                                (reinterpret_cast<uintptr_t>(dst) & 15ULL) == 0ULL)
+                ? be_roce_allgather_bytes_relayfree_4(e->roce, src, dst, loc_b, st)
+                : be_roce_allgather_fp8(e->roce, src, dst, loc_b, st);
+            e->cur_launches++;
+            return check_roce_rc(e, rc, tag);
+        };
+
+        /* A. Attention Pre-mHC + QKV (M_loc rows!) */
+        e->prof_mark(be_engine::PB_NORM_HC);
+        if (!mhc_precomputed) {
+            emit_mhc_sinkhorn20_fast(
+                e, d_h4, L.d_hc_attn_fn_bf16, L.d_hc_attn_scale, L.d_hc_attn_base,
+                next_pre, d_post, d_comb, M_loc, true);
+        } else {
+            mhc_precomputed = false;
+        }
+
+        e->prof_mark(be_engine::PB_QKV);
+        if (use_nv4 && !was_mhc_pre) {
+            const int d_kb16   = static_cast<int>(D >> 4u);
+            const int d_kb16_p = (d_kb16 + 3) & ~3;
+            const unsigned gq  = static_cast<unsigned>((static_cast<size_t>(m_loc_p128) * d_kb16_p * 2ULL + 255ULL) / 256ULL);
+            ds41_rt_pdl(e->stream, dim3(gq), dim3(256u), 0u, k_ds41_quant_bf16_to_nvfp4_128x4,
+                d_x_norm_bf16, d_x_fp8, d_x_sc_swz,
+                static_cast<int>(M_loc), static_cast<int>(D), static_cast<int>(m_loc_p128), d_kb16, d_kb16_p);
+            e->cur_launches++;
+        }
+        if (L.is_kv_src && L.kv_src >= 0 && L.kv_src < kNumKvSources) {
+            KvPool& kp = kv_pools[L.kv_src];
+            emit_ctrl_proj(e, kp.comp_wkv, kp.d_comp_wkv_sc_swz,
+                           d_x_norm_bf16, use_nv4 ? nullptr : d_x_fp8, use_nv4 ? nullptr : d_x_sc_swz,
+                           d_dp_ckv_loc, nullptr, false, M_loc, true);
+            if (kp.ratio == 2) {
+                emit_ctrl_proj(e, kp.comp_wgate, kp.d_comp_wgate_sc_swz,
+                               d_x_norm_bf16, use_nv4 ? nullptr : d_x_fp8, use_nv4 ? nullptr : d_x_sc_swz,
+                               d_dp_cgate_loc, nullptr, false, M_loc, true);
+            }
+        }
+        if (L.is_idx_src) {
+            emit_ctrl_proj(e, L.idx_weights_proj, L.d_idx_wp_sc_swz,
+                           d_x_norm_bf16, use_nv4 ? nullptr : d_x_fp8, use_nv4 ? nullptr : d_x_sc_swz,
+                           d_iw_bf16, nullptr, false, M_loc, true);
+        }
+
+        if (use_nv4) {
+            if (!ds41_cublaslt_nvfp4(
+                    e->lt_handle, d_lt_mxfp8_ws, lt_mxfp8_ws_bytes,
+                    d_x_fp8, d_x_sc_swz, L.nv4_wq_a.w, L.nv4_wq_a.sc, d_q_lora_bf16,
+                    kDs41Nvfp4ActGScale * L.nv4_wq_a.gscale,
+                    static_cast<int>(M_loc), static_cast<int>(q_lora), static_cast<int>(D),
+                    static_cast<int>(D), static_cast<int>(q_lora), e->stream)) return false;
+            if (!ds41_cublaslt_nvfp4(
+                    e->lt_handle, d_lt_mxfp8_ws, lt_mxfp8_ws_bytes,
+                    d_x_fp8, d_x_sc_swz, L.nv4_wkv.w, L.nv4_wkv.sc, d_dp_kv_loc,
+                    kDs41Nvfp4ActGScale * L.nv4_wkv.gscale,
+                    static_cast<int>(M_loc), static_cast<int>(head_dim), static_cast<int>(D),
+                    static_cast<int>(D), static_cast<int>(head_dim), e->stream)) return false;
+        } else {
+            if (!ds41_cublaslt_mxfp8(
+                    e->lt_handle, d_lt_mxfp8_ws, lt_mxfp8_ws_bytes,
+                    d_x_fp8, d_x_sc_swz,
+                    reinterpret_cast<const uint8_t*>(L.wq_a.d_w), L.d_wq_a_sc_swz,
+                    d_q_lora_bf16,
+                    static_cast<int>(M_loc), static_cast<int>(q_lora), static_cast<int>(D),
+                    static_cast<int>(D), static_cast<int>(q_lora), e->stream)) return false;
+            if (!ds41_cublaslt_mxfp8(
+                    e->lt_handle, d_lt_mxfp8_ws, lt_mxfp8_ws_bytes,
+                    d_x_fp8, d_x_sc_swz,
+                    reinterpret_cast<const uint8_t*>(L.wkv.d_w), L.d_wkv_sc_swz,
+                    d_dp_kv_loc,
+                    static_cast<int>(M_loc), static_cast<int>(head_dim), static_cast<int>(D),
+                    static_cast<int>(D), static_cast<int>(head_dim), e->stream)) return false;
+        }
+        e->cur_launches += 2u;
+
+        ds41_rt_pdl(e->stream, dim3(m_loc_p128, 2u), dim3(256u), 0u, k_ds41_qkv_norm_quant_prefill,
+            d_q_lora_bf16, L.wq_a.d_bias, L.d_q_norm, d_qlora_fp8, d_qlora_sc,
+            d_dp_kv_loc,   L.wkv.d_bias,  L.d_kv_norm, layer_inv_f,
+            static_cast<int>(pos_loc), static_cast<int>(M_loc), rms_eps, use_nv4);
+        e->cur_launches++;
+
+        /* Kick Boundary-128 SWA KV Tail AG (128 KiB vs 4 MiB!) + L2/8/14 ckv/cgate AG on stream_comm
+         * right NOW so RoCE runs 100% concurrently behind 64H wq_b + idx_wq_b + RoPE! */
+        const size_t kv_loc_b  = static_cast<size_t>(M_loc) * head_dim * sizeof(__nv_bfloat16);
+        const size_t kv_tail_b = static_cast<size_t>(kSwaWindow) * head_dim * sizeof(__nv_bfloat16);
+        if (use_overlap) {
+            cudaEventRecord(ev_kv_ready, e->stream);
+            cudaStreamWaitEvent(stream_comm, ev_kv_ready, 0);
+            if (use_tail_ag) {
+                if (!ag_rf_st(d_dp_kv_loc + static_cast<size_t>(M_loc - kSwaWindow) * head_dim,
+                              d_dp_kv_tail, kv_tail_b, stream_comm, "ds41_dp_kv_tail_ag")) return false;
+            } else {
+                if (!ag_rf_st(d_dp_kv_loc, d_kv_bf16, kv_loc_b, stream_comm, "ds41_dp_kv_ag")) return false;
+            }
+            if (L.is_kv_src && L.kv_src >= 0 && L.kv_src < kNumKvSources) {
+                if (!ag_rf_st(d_dp_ckv_loc, d_ckv_bf16, kv_loc_b, stream_comm, "ds41_dp_ckv_ag")) return false;
+                if (kv_pools[L.kv_src].ratio == 2) {
+                    if (!ag_rf_st(d_dp_cgate_loc, d_cgate_bf16, kv_loc_b, stream_comm, "ds41_dp_cgate_ag")) return false;
+                }
+            }
+            cudaEventRecord(ev_kv_ag_done, stream_comm);
+        }
+
+        /* Full 64-Head wq_b on M_loc rows! */
+        const int full_q_dim = static_cast<int>(num_heads * head_dim);
+        if (use_nv4) {
+            if (!ds41_cublaslt_nvfp4(
+                    e->lt_handle, d_lt_mxfp8_ws, lt_mxfp8_ws_bytes,
+                    d_qlora_fp8, d_qlora_sc, dp.wq_b_w, dp.wq_b_sc, d_q_bf16,
+                    kDs41Nvfp4ActGScale * dp.wq_b_gs,
+                    static_cast<int>(M_loc), full_q_dim, static_cast<int>(q_lora),
+                    static_cast<int>(q_lora), full_q_dim, e->stream)) return false;
+        } else {
+            if (!ds41_cublaslt_mxfp8(
+                    e->lt_handle, d_lt_mxfp8_ws, lt_mxfp8_ws_bytes,
+                    d_qlora_fp8, d_qlora_sc, dp.wq_b_w, dp.wq_b_sc, d_q_bf16,
+                    static_cast<int>(M_loc), full_q_dim, static_cast<int>(q_lora),
+                    static_cast<int>(q_lora), full_q_dim, e->stream)) return false;
+        }
+        e->cur_launches++;
+        if (L.is_idx_src) {
+            if (use_nv4) {
+                if (!ds41_cublaslt_nvfp4(
+                        e->lt_handle, d_lt_mxfp8_ws, lt_mxfp8_ws_bytes,
+                        d_qlora_fp8, d_qlora_sc, L.nv4_idx_wq_b.w, L.nv4_idx_wq_b.sc, d_iq_bf16,
+                        kDs41Nvfp4ActGScale * L.nv4_idx_wq_b.gscale,
+                        static_cast<int>(M_loc), static_cast<int>(L.idx_wq_b.N), static_cast<int>(q_lora),
+                        static_cast<int>(q_lora), static_cast<int>(L.idx_wq_b.N), e->stream)) return false;
+            } else {
+                if (!ds41_cublaslt_mxfp8(
+                        e->lt_handle, d_lt_mxfp8_ws, lt_mxfp8_ws_bytes,
+                        d_qlora_fp8, d_qlora_sc,
+                        reinterpret_cast<const uint8_t*>(L.idx_wq_b.d_w), L.d_idx_wq_b_sc_swz, d_iq_bf16,
+                        static_cast<int>(M_loc), static_cast<int>(L.idx_wq_b.N), static_cast<int>(q_lora),
+                        static_cast<int>(q_lora), static_cast<int>(L.idx_wq_b.N), e->stream)) return false;
+            }
+            e->cur_launches++;
+            if (L.idx_wq_b.d_bias != nullptr) {
+                const size_t n = static_cast<size_t>(M_loc) * L.idx_wq_b.N;
+                ds41_rt_pdl(e->stream, dim3(static_cast<unsigned>((n + 255ULL) / 256ULL)), dim3(256u), 0u,
+                    k_ds41_add_bias_bf16, d_iq_bf16, L.idx_wq_b.d_bias, static_cast<int>(M_loc), static_cast<int>(L.idx_wq_b.N));
+                e->cur_launches++;
+            }
+            ds41_rt_pdl(e->stream, dim3(M_loc, (kIndexHeads + 7u) / 8u), dim3(256u), 0u, k_ds41_rope_tail64,
+                d_iq_bf16, d_yarn_inv_freq, nullptr, static_cast<int>(pos_loc), static_cast<int>(M_loc),
+                kIndexHeads, kIndexHeadDim, 0, static_cast<const Ds41GraphStepMeta*>(nullptr));
+            e->cur_launches++;
+        }
+        ds41_rt_pdl(e->stream, dim3(M_loc, (num_heads + 7u) / 8u), dim3(256u), 0u, k_ds41_rope_tail64,
+            d_q_bf16, layer_inv_f, nullptr, static_cast<int>(pos_loc), static_cast<int>(M_loc),
+            static_cast<int>(num_heads), static_cast<int>(head_dim), 0, static_cast<const Ds41GraphStepMeta*>(nullptr));
+        e->cur_launches++;
+
+        /* Synchronize KV Tail / ckv / cgate AG (or run inline when overlap disabled) */
+        e->prof_mark(be_engine::PB_ATTN_KV);
+        if (use_overlap) {
+            cudaStreamWaitEvent(e->stream, ev_kv_ag_done, 0);
+        } else {
+            if (use_tail_ag) {
+                if (!ag_rf_st(d_dp_kv_loc + static_cast<size_t>(M_loc - kSwaWindow) * head_dim,
+                              d_dp_kv_tail, kv_tail_b, e->stream, "ds41_dp_kv_tail_ag")) return false;
+            } else {
+                if (!ag_rf_st(d_dp_kv_loc, d_kv_bf16, kv_loc_b, e->stream, "ds41_dp_kv_ag")) return false;
+            }
+            if (L.is_kv_src && L.kv_src >= 0 && L.kv_src < kNumKvSources) {
+                if (!ag_rf_st(d_dp_ckv_loc, d_ckv_bf16, kv_loc_b, e->stream, "ds41_dp_ckv_ag")) return false;
+                if (kv_pools[L.kv_src].ratio == 2) {
+                    if (!ag_rf_st(d_dp_cgate_loc, d_cgate_bf16, kv_loc_b, e->stream, "ds41_dp_cgate_ag")) return false;
+                }
+            }
+        }
+
+        if (L.is_kv_src && L.kv_src >= 0 && L.kv_src < kNumKvSources) {
+            const int s = L.kv_src;
+            KvPool& kp = kv_pools[s];
+            const int comp_start   = meta_host.kv_comp_start[s];
+            const int in_has_carry = meta_host.kv_in_carry[s];
+            const int n_out        = meta_host.kv_n_out[s];
+            if (kp.ratio == 2) {
+                if (n_out > 0) {
+                    ds41_rt_pdl(e->stream, dim3(static_cast<unsigned>(n_out)), dim3(256u), 0u, k_ds41_kv_compress_ratio2,
+                        d_ckv_bf16, d_cgate_bf16, kp.d_carry_ckv, kp.d_carry_cgate,
+                        kp.d_comp_norm_bf16, kp.d_idx_wk_bf16, kp.d_idx_k_norm_bf16, d_yarn_inv_freq,
+                        kp.d_kv_bf16 ? (kp.d_kv_bf16 + static_cast<size_t>(comp_start) * kHeadDim) : nullptr,
+                        kp.d_kv_fp4  ? (kp.d_kv_fp4  + static_cast<size_t>(comp_start) * kKvEntryBytes) : nullptr,
+                        kp.d_ik_bf16 ? (kp.d_ik_bf16 + static_cast<size_t>(comp_start) * kIndexHeadDim) : nullptr,
+                        kp.d_ik_fp4  ? (kp.d_ik_fp4  + static_cast<size_t>(comp_start) * kIndexKeyBytes) : nullptr,
+                        comp_start, in_has_carry, n_out, static_cast<const Ds41GraphStepMeta*>(nullptr), -1);
+                    e->cur_launches++;
+                }
+                if (meta_host.kv_out_carry[s] != 0) {
+                    ds41_rt_pdl(e->stream, dim3(1u), dim3(256u), 0u, k_ds41_kv_save_ratio2_carry,
+                        d_ckv_bf16, d_cgate_bf16, kp.d_carry_ckv, kp.d_carry_cgate, kp.d_carry_pos,
+                        static_cast<int>(eff_start_pos), static_cast<int>(M),
+                        static_cast<const Ds41GraphStepMeta*>(nullptr), -1);
+                    e->cur_launches++;
+                }
+            } else if (n_out > 0) {
+                ds41_rt_pdl(e->stream, dim3(static_cast<unsigned>(n_out)), dim3(256u), 0u, k_ds41_kv_compress_ratio1,
+                    d_ckv_bf16, kp.d_comp_norm_bf16, kp.d_idx_wk_bf16, kp.d_idx_k_norm_bf16, d_yarn_inv_freq,
+                    kp.d_kv_bf16 ? (kp.d_kv_bf16 + static_cast<size_t>(comp_start) * kHeadDim) : nullptr,
+                    kp.d_kv_fp4  ? (kp.d_kv_fp4  + static_cast<size_t>(comp_start) * kKvEntryBytes) : nullptr,
+                    kp.d_ik_bf16 ? (kp.d_ik_bf16 + static_cast<size_t>(comp_start) * kIndexHeadDim) : nullptr,
+                    kp.d_ik_fp4  ? (kp.d_ik_fp4  + static_cast<size_t>(comp_start) * kIndexKeyBytes) : nullptr,
+                    comp_start, n_out, static_cast<const Ds41GraphStepMeta*>(nullptr), -1);
+                e->cur_launches++;
+            }
+        }
+
+        const KvPool* active_kp = (L.kv_src >= 0 && L.kv_src < kNumKvSources) ? &kv_pools[L.kv_src] : nullptr;
+        const int active_c_len  = (L.kv_src >= 0 && L.kv_src < kNumKvSources) ? meta_host.kv_c_len[L.kv_src] : 0;
+        if (L.is_idx_src && active_kp != nullptr) {
+            if (active_kp->d_ik_fp4 != nullptr && active_kp->d_ik_bf16 == nullptr) {
+                ds41_rt_pdl(e->stream, dim3(M_loc, 1u), dim3(128u), 0u, k_ds41_csa2_score_topk512_mxfp4,
+                    d_iq_bf16, d_iw_bf16, active_kp->d_ik_fp4,
+                    static_cast<const int32_t*>(nullptr), static_cast<const int32_t*>(nullptr),
+                    d_topk_idx, static_cast<int>(pos_loc), static_cast<int>(M_loc),
+                    L.ratio, active_c_len, kCandidateTopKBlocks,
+                    static_cast<const Ds41GraphStepMeta*>(nullptr), L.kv_src,
+                    1, static_cast<float*>(nullptr), static_cast<int32_t*>(nullptr));
+            } else {
+                ds41_rt_pdl(e->stream, dim3(M_loc), dim3(256u), 0u, k_ds41_csa2_score_topk512,
+                    d_iq_bf16, d_iw_bf16, active_kp->d_ik_bf16, active_kp->d_ik_fp4,
+                    static_cast<const int32_t*>(nullptr),
+                    static_cast<const int32_t*>(nullptr), static_cast<const int32_t*>(nullptr),
+                    d_topk_idx, static_cast<int>(pos_loc), static_cast<int>(M_loc),
+                    L.ratio, active_c_len, kCandidateTopKBlocks,
+                    static_cast<const Ds41GraphStepMeta*>(nullptr), L.kv_src);
+            }
+            e->cur_launches++;
+        }
+
+        /* 64-Head BM=64 FlashMLA (490-TFLOPS NVFP4 QK + FP8 PV when FP4 KV, else BF16 BM=64) with Fused wo_a Quant! */
+        static const bool attn_nvf4_env = ds41_parse_bool_env("BE_DS41_ATTN_NVF4", true);
+        const int swa_pos0 = (pos_loc > static_cast<uint32_t>(kSwaWindow - 1))
+            ? static_cast<int>(pos_loc - static_cast<uint32_t>(kSwaWindow - 1)) : 0;
+        const int n_swa = static_cast<int>(pos_loc + M_loc) - swa_pos0;
+        const size_t attn_out_cap_b = static_cast<size_t>(scratch_m_cap) * h_loc * head_dim * sizeof(__nv_bfloat16);
+        const bool use_attn_nvf4 = use_nv4 && mq64_nvf4_smem_set && attn_nvf4_env && !e->exact_prefill_parity &&
+            (d_attn_out_bf16 != nullptr) && (n_swa > 0) &&
+            (static_cast<size_t>(n_swa) * kDs41SwaNvf4Stride <= attn_out_cap_b) &&
+            (active_kp == nullptr || (active_kp->d_kv_fp4 != nullptr && active_kp->d_kv_bf16 == nullptr));
+        if (use_tail_ag) {
+            if (tp_rank > 0u) {
+                ds41_rt_pdl(e->stream, dim3(static_cast<unsigned>(kSwaWindow)), dim3(256u), 0u, k_ds41_kv_commit_swa_ring,
+                    d_dp_kv_tail + static_cast<size_t>(tp_rank - 1u) * kSwaWindow * head_dim, L.d_swa_ring,
+                    static_cast<const int32_t*>(nullptr),
+                    static_cast<int>(pos_loc - kSwaWindow), kSwaWindow,
+                    static_cast<const Ds41GraphStepMeta*>(nullptr));
+                e->cur_launches++;
+            }
+            if (use_attn_nvf4) {
+                uint8_t* d_swa_nvf4 = reinterpret_cast<uint8_t*>(d_attn_out_bf16);
+                ds41_rt_pdl(e->stream, dim3(static_cast<unsigned>((n_swa + 7) / 8)), dim3(256u), 0u,
+                    k_ds41_prequant_swa_nvfp4,
+                    L.d_swa_ring, d_dp_kv_loc, d_swa_nvf4,
+                    static_cast<int>(pos_loc), static_cast<int>(M_loc), swa_pos0, n_swa);
+                ds41_rt_pdl(e->stream, dim3(m_loc_p128), dim3(512u), kDs41Mq64Nvf4SmemBytes,
+                    k_ds41_kv_joint_swa_comp_sdpa_mq64_nvf4,
+                    d_q_bf16, d_swa_nvf4,
+                    active_kp ? active_kp->d_kv_fp4 : nullptr,
+                    (active_kp != nullptr) ? d_topk_idx : nullptr,
+                    dp.attn_sink, layer_inv_f,
+                    d_x_fp8, d_x_sc_swz,
+                    static_cast<int>(pos_loc), static_cast<int>(M_loc),
+                    L.ratio, active_c_len, swa_pos0);
+                e->cur_launches += 2u;
+            } else {
+                auto launch_bm64_tail = [&](auto kernel) {
+                    ds41_rt_pdl(e->stream, dim3(m_loc_p128), dim3(512u), kDs41Mq64Bm64SmemBytes, kernel,
+                        d_q_bf16, L.d_swa_ring,
+                        active_kp ? active_kp->d_kv_bf16 : nullptr,
+                        active_kp ? active_kp->d_kv_fp4  : nullptr,
+                        (active_kp != nullptr) ? d_topk_idx : nullptr,
+                        dp.attn_sink, layer_inv_f,
+                        static_cast<__nv_bfloat16*>(nullptr), d_x_fp8, d_x_sc_swz,
+                        static_cast<int>(pos_loc), static_cast<int>(M_loc),
+                        L.ratio, active_c_len, /*swa_is_ring=*/1, d_dp_kv_loc);
+                };
+                if (use_nv4) launch_bm64_tail(k_ds41_kv_joint_swa_comp_sdpa_mq64_bm64<true>);
+                else         launch_bm64_tail(k_ds41_kv_joint_swa_comp_sdpa_mq64_bm64<false>);
+                e->cur_launches++;
+            }
+            ds41_rt_pdl(e->stream, dim3(static_cast<unsigned>(kSwaWindow)), dim3(256u), 0u, k_ds41_kv_commit_swa_ring,
+                d_dp_kv_tail + static_cast<size_t>(tp_ws - 1u) * kSwaWindow * head_dim, L.d_swa_ring,
+                static_cast<const int32_t*>(nullptr),
+                static_cast<int>(eff_start_pos + M - kSwaWindow), kSwaWindow,
+                static_cast<const Ds41GraphStepMeta*>(nullptr));
+            e->cur_launches++;
+        } else {
+            const uint32_t back = std::min<uint32_t>(row0, static_cast<uint32_t>(kSwaWindow));
+            if (back > 0u) {
+                ds41_rt_pdl(e->stream, dim3(back), dim3(256u), 0u, k_ds41_kv_commit_swa_ring,
+                    d_kv_bf16 + static_cast<size_t>(row0 - back) * head_dim, L.d_swa_ring,
+                    static_cast<const int32_t*>(nullptr),
+                    static_cast<int>(pos_loc - back), static_cast<int>(back),
+                    static_cast<const Ds41GraphStepMeta*>(nullptr));
+                e->cur_launches++;
+            }
+            if (use_attn_nvf4) {
+                uint8_t* d_swa_nvf4 = reinterpret_cast<uint8_t*>(d_attn_out_bf16);
+                ds41_rt_pdl(e->stream, dim3(static_cast<unsigned>((n_swa + 7) / 8)), dim3(256u), 0u,
+                    k_ds41_prequant_swa_nvfp4,
+                    L.d_swa_ring, d_kv_bf16 + static_cast<size_t>(row0) * head_dim, d_swa_nvf4,
+                    static_cast<int>(pos_loc), static_cast<int>(M_loc), swa_pos0, n_swa);
+                ds41_rt_pdl(e->stream, dim3(m_loc_p128), dim3(512u), kDs41Mq64Nvf4SmemBytes,
+                    k_ds41_kv_joint_swa_comp_sdpa_mq64_nvf4,
+                    d_q_bf16, d_swa_nvf4,
+                    active_kp ? active_kp->d_kv_fp4 : nullptr,
+                    (active_kp != nullptr) ? d_topk_idx : nullptr,
+                    dp.attn_sink, layer_inv_f,
+                    d_x_fp8, d_x_sc_swz,
+                    static_cast<int>(pos_loc), static_cast<int>(M_loc),
+                    L.ratio, active_c_len, swa_pos0);
+                e->cur_launches += 2u;
+            } else {
+                auto launch_bm64_full = [&](auto kernel) {
+                    ds41_rt_pdl(e->stream, dim3(m_loc_p128), dim3(512u), kDs41Mq64Bm64SmemBytes, kernel,
+                        d_q_bf16, L.d_swa_ring,
+                        active_kp ? active_kp->d_kv_bf16 : nullptr,
+                        active_kp ? active_kp->d_kv_fp4  : nullptr,
+                        (active_kp != nullptr) ? d_topk_idx : nullptr,
+                        dp.attn_sink, layer_inv_f,
+                        static_cast<__nv_bfloat16*>(nullptr), d_x_fp8, d_x_sc_swz,
+                        static_cast<int>(pos_loc), static_cast<int>(M_loc),
+                        L.ratio, active_c_len, /*swa_is_ring=*/1,
+                        d_kv_bf16 + static_cast<size_t>(row0) * head_dim);
+                };
+                if (use_nv4) launch_bm64_full(k_ds41_kv_joint_swa_comp_sdpa_mq64_bm64<true>);
+                else         launch_bm64_full(k_ds41_kv_joint_swa_comp_sdpa_mq64_bm64<false>);
+                e->cur_launches++;
+            }
+            const uint32_t tail_c = std::min<uint32_t>(M, static_cast<uint32_t>(kSwaWindow));
+            ds41_rt_pdl(e->stream, dim3(tail_c), dim3(256u), 0u, k_ds41_kv_commit_swa_ring,
+                d_kv_bf16 + static_cast<size_t>(M - tail_c) * head_dim, L.d_swa_ring,
+                static_cast<const int32_t*>(nullptr),
+                static_cast<int>(eff_start_pos + M - tail_c), static_cast<int>(tail_c),
+                static_cast<const Ds41GraphStepMeta*>(nullptr));
+            e->cur_launches++;
+        }
+
+        /* Full 8-Group wo_a + Full wo_b on M_loc rows -> ZERO Attention AllReduce! */
+        const int full_o_mid = static_cast<int>(o_groups * o_lora);
+        if (use_nv4) {
+            for (uint32_t g = 0u; g < o_groups; ++g) {
+                const uint8_t* x_g  = d_x_fp8    + static_cast<size_t>(g) * M_loc * (kOGroupInDim >> 1);
+                const uint8_t* xs_g = d_x_sc_swz + static_cast<size_t>(g) * m_loc_p128 * 256u;
+                const uint8_t* w_g  = dp.wo_a_w  + static_cast<size_t>(g) * o_lora * (kOGroupInDim >> 1);
+                const uint8_t* ws_g = dp.wo_a_sc + static_cast<size_t>(g) * o_lora * 256u;
+                __nv_bfloat16* y_g  = d_o_mid_bf16 + static_cast<size_t>(g) * o_lora;
+                if (!ds41_cublaslt_nvfp4(
+                        e->lt_handle, d_lt_mxfp8_ws, lt_mxfp8_ws_bytes,
+                        x_g, xs_g, w_g, ws_g, y_g, kDs41Nvfp4ActGScale * dp.wo_a_gs,
+                        static_cast<int>(M_loc), static_cast<int>(o_lora), kOGroupInDim,
+                        kOGroupInDim, full_o_mid, e->stream)) return false;
+                e->cur_launches++;
+            }
+            const int mid_kb16   = full_o_mid >> 4;
+            const int mid_kb16_p = (mid_kb16 + 3) & ~3;
+            const unsigned gq    = static_cast<unsigned>((static_cast<size_t>(m_loc_p128) * mid_kb16_p * 2ULL + 255ULL) / 256ULL);
+            ds41_rt_pdl(e->stream, dim3(gq), dim3(256u), 0u, k_ds41_quant_bf16_to_nvfp4_128x4,
+                d_o_mid_bf16, d_x_fp8, d_x_sc_swz,
+                static_cast<int>(M_loc), full_o_mid, static_cast<int>(m_loc_p128), mid_kb16, mid_kb16_p);
+            e->cur_launches++;
+            if (!ds41_cublaslt_nvfp4(
+                    e->lt_handle, d_lt_mxfp8_ws, lt_mxfp8_ws_bytes,
+                    d_x_fp8, d_x_sc_swz, dp.wo_b_w, dp.wo_b_sc, d_branch_bf16,
+                    kDs41Nvfp4ActGScale * dp.wo_b_gs,
+                    static_cast<int>(M_loc), static_cast<int>(D), full_o_mid,
+                    full_o_mid, static_cast<int>(D), e->stream)) return false;
+            e->cur_launches++;
+        } else {
+            for (uint32_t g = 0u; g < o_groups; ++g) {
+                const uint8_t* x_g  = d_x_fp8    + static_cast<size_t>(g) * M_loc * kOGroupInDim;
+                const uint8_t* xs_g = d_x_sc_swz + static_cast<size_t>(g) * m_loc_p128 * 128u;
+                const uint8_t* w_g  = dp.wo_a_w  + static_cast<size_t>(g) * o_lora * kOGroupInDim;
+                const uint8_t* ws_g = dp.wo_a_sc + static_cast<size_t>(g) * o_lora * 128u;
+                __nv_bfloat16* y_g  = d_o_mid_bf16 + static_cast<size_t>(g) * o_lora;
+                if (!ds41_cublaslt_mxfp8(
+                        e->lt_handle, d_lt_mxfp8_ws, lt_mxfp8_ws_bytes,
+                        x_g, xs_g, w_g, ws_g, y_g,
+                        static_cast<int>(M_loc), static_cast<int>(o_lora), kOGroupInDim,
+                        kOGroupInDim, full_o_mid, e->stream)) return false;
+                e->cur_launches++;
+            }
+            const int mid_kb     = full_o_mid >> 5;
+            const int mid_kb_pad = (mid_kb + 3) & ~3;
+            const unsigned gq    = static_cast<unsigned>((static_cast<size_t>(m_loc_p128) * mid_kb_pad * 4ULL + 255ULL) / 256ULL);
+            ds41_rt_pdl(e->stream, dim3(gq), dim3(256u), 0u, k_ds41_quant_bf16_to_mxfp8<true>,
+                d_o_mid_bf16, d_x_fp8, d_x_sc_swz,
+                static_cast<int>(M_loc), full_o_mid, static_cast<int>(m_loc_p128), mid_kb, mid_kb_pad);
+            e->cur_launches++;
+            if (!ds41_cublaslt_mxfp8(
+                    e->lt_handle, d_lt_mxfp8_ws, lt_mxfp8_ws_bytes,
+                    d_x_fp8, d_x_sc_swz, dp.wo_b_w, dp.wo_b_sc, d_branch_bf16,
+                    static_cast<int>(M_loc), static_cast<int>(D), full_o_mid,
+                    full_o_mid, static_cast<int>(D), e->stream)) return false;
+            e->cur_launches++;
+        }
+
+        /* B. Single-Pass Fused Post-Attn mHC + FFN Sinkhorn + Collapse + Norm + NVFP4/MXFP8 on M_loc rows! */
+        e->prof_mark(be_engine::PB_NORM_HC);
+        if (D == static_cast<uint32_t>(kHiddenSize)) {
+            const unsigned g_mhc = (m_loc_p128 + 15u) >> 4u;
+            ds41_rt_pdl(e->stream, dim3(g_mhc), dim3(256u), 0u,
+                k_ds41_mhc_post_combine_fn_sinkhorn_pf_tc,
+                d_h4, d_branch_bf16, d_post, d_comb, d_h4,
+                next_pre, L.d_hc_ffn_fn_bf16, L.d_hc_ffn_scale, L.d_hc_ffn_base, L.d_ffn_norm_bf16,
+                cur_pre, d_post, d_comb, d_x_norm_bf16, d_x_fp8, d_x_sc_swz,
+                static_cast<int>(M_loc), rms_eps, use_nv4);
+            e->cur_launches++;
+            std::swap(cur_pre, next_pre);
+        } else {
+            emit_mhc_post_combine_and_next_collapse(e, d_branch_bf16, next_pre, L.d_ffn_norm_bf16, M_loc, true);
+            std::swap(cur_pre, next_pre);
+            emit_mhc_sinkhorn20_fast(
+                e, d_h4, L.d_hc_ffn_fn_bf16, L.d_hc_ffn_scale, L.d_hc_ffn_base,
+                next_pre, d_post, d_comb, M_loc, true);
+        }
+
+        /* C. DP Router + Packed FFN AG + DP Shared + Full-M MXFP4 MoE + 2-Half Async RS4! */
+        e->prof_mark(be_engine::PB_MOE_MLP);
+        const bool use_vl_router = (L.d_router_bias_vl != nullptr) && any_img_tok && (d_is_img_loc != nullptr);
+        emit_ctrl_proj(e, L.moe_router, L.d_router_sc_swz,
+                       d_x_norm_bf16, nullptr, nullptr, nullptr, e->d_moe_grp_logits, true, M_loc, false);
+        launch_ds41_moe_router_topk(
+            e->d_moe_grp_logits, L.d_router_bias,
+            use_vl_router ? L.d_router_bias_vl : nullptr,
+            use_vl_router ? d_is_img_loc : nullptr,
+            moe_sc.d_top_ids, moe_sc.d_top_w,
+            static_cast<int>(M_loc), static_cast<int>(num_experts), static_cast<int>(top_k),
+            routed_scale, e->stream);
+        e->cur_launches++;
+
+        /* Helper: Run DP Full Shared Expert on contiguous slice [r_off .. r_off + r_cnt), where r_off & 127 == 0!
+         * Uses idle d_x_norm_f32 for SwiGLU quantized activation so d_x_fp8/d_x_sc_swz stays intact for Half 1! */
+        auto run_dp_shared_slice = [&](uint32_t r_off, uint32_t r_cnt) -> bool {
+            const int full_sh_i = static_cast<int>(kMoeInterSize);
+            const uint32_t rc_p128 = (r_cnt + 127u) & ~127u;
+            uint8_t* act_q  = reinterpret_cast<uint8_t*>(d_x_norm_f32);
+            uint8_t* act_sc = act_q + ((static_cast<size_t>(r_cnt) * full_sh_i + 255ULL) & ~255ULL);
+            __nv_bfloat16* sh_out = d_dp_sh_out + static_cast<size_t>(r_off) * D;
+            if (use_nv4) {
+                const uint8_t* x_q  = d_x_fp8    + static_cast<size_t>(r_off) * (D >> 1u);
+                const uint8_t* x_sc = d_x_sc_swz + static_cast<size_t>(r_off) * (D >> 4u);
+                if (!ds41_cublaslt_nvfp4(
+                        e->lt_handle, d_lt_mxfp8_ws, lt_mxfp8_ws_bytes,
+                        x_q, x_sc, dp.sh_g_w, dp.sh_g_sc, d_sh_gate_bf16,
+                        kDs41Nvfp4ActGScale * dp.sh_g_gs,
+                        static_cast<int>(r_cnt), full_sh_i, static_cast<int>(D),
+                        static_cast<int>(D), full_sh_i, e->stream)) return false;
+                if (!ds41_cublaslt_nvfp4(
+                        e->lt_handle, d_lt_mxfp8_ws, lt_mxfp8_ws_bytes,
+                        x_q, x_sc, dp.sh_u_w, dp.sh_u_sc, d_sh_up_bf16,
+                        kDs41Nvfp4ActGScale * dp.sh_u_gs,
+                        static_cast<int>(r_cnt), full_sh_i, static_cast<int>(D),
+                        static_cast<int>(D), full_sh_i, e->stream)) return false;
+                const int sh_kb16   = full_sh_i >> 4;
+                const int sh_kb16_p = (sh_kb16 + 3) & ~3;
+                const unsigned gq   = static_cast<unsigned>((static_cast<size_t>(rc_p128) * sh_kb16_p * 2ULL + 255ULL) / 256ULL);
+                ds41_rt_pdl(e->stream, dim3(gq), dim3(256u), 0u, k_ds41_swiglu_clamp10_quant_nvfp4_128x4,
+                    d_sh_gate_bf16, d_sh_up_bf16, act_q, act_sc,
+                    static_cast<int>(r_cnt), full_sh_i, static_cast<int>(rc_p128), sh_kb16, sh_kb16_p, kSwiGluClamp);
+                if (!ds41_cublaslt_nvfp4(
+                        e->lt_handle, d_lt_mxfp8_ws, lt_mxfp8_ws_bytes,
+                        act_q, act_sc, dp.sh_d_w, dp.sh_d_sc, sh_out,
+                        kDs41Nvfp4ActGScale * dp.sh_d_gs,
+                        static_cast<int>(r_cnt), static_cast<int>(D), full_sh_i,
+                        full_sh_i, static_cast<int>(D), e->stream)) return false;
+            } else {
+                const uint8_t* x_q  = d_x_fp8    + static_cast<size_t>(r_off) * D;
+                const uint8_t* x_sc = d_x_sc_swz + static_cast<size_t>(r_off) * (D >> 5u);
+                if (!ds41_cublaslt_mxfp8(
+                        e->lt_handle, d_lt_mxfp8_ws, lt_mxfp8_ws_bytes,
+                        x_q, x_sc, dp.sh_g_w, dp.sh_g_sc, d_sh_gate_bf16,
+                        static_cast<int>(r_cnt), full_sh_i, static_cast<int>(D),
+                        static_cast<int>(D), full_sh_i, e->stream)) return false;
+                if (!ds41_cublaslt_mxfp8(
+                        e->lt_handle, d_lt_mxfp8_ws, lt_mxfp8_ws_bytes,
+                        x_q, x_sc, dp.sh_u_w, dp.sh_u_sc, d_sh_up_bf16,
+                        static_cast<int>(r_cnt), full_sh_i, static_cast<int>(D),
+                        static_cast<int>(D), full_sh_i, e->stream)) return false;
+                const int sh_kb     = full_sh_i >> 5;
+                const int sh_kb_pad = (sh_kb + 3) & ~3;
+                const unsigned gq   = static_cast<unsigned>((static_cast<size_t>(rc_p128) * sh_kb_pad * 4ULL + 255ULL) / 256ULL);
+                ds41_rt_pdl(e->stream, dim3(gq), dim3(256u), 0u, k_ds41_swiglu_clamp10_quant_128x4,
+                    d_sh_gate_bf16, d_sh_up_bf16, act_q, act_sc,
+                    static_cast<int>(r_cnt), full_sh_i, static_cast<int>(rc_p128), sh_kb, sh_kb_pad, kSwiGluClamp);
+                if (!ds41_cublaslt_mxfp8(
+                        e->lt_handle, d_lt_mxfp8_ws, lt_mxfp8_ws_bytes,
+                        act_q, act_sc, dp.sh_d_w, dp.sh_d_sc, sh_out,
+                        static_cast<int>(r_cnt), static_cast<int>(D), full_sh_i,
+                        full_sh_i, static_cast<int>(D), e->stream)) return false;
+            }
+            e->cur_launches += 4u;
+            return true;
+        };
+
+        const int gu_N    = static_cast<int>(L.fp4_gate.N);
+        const int gu_K    = static_cast<int>(L.fp4_gate.K);
+        const int dn_N    = static_cast<int>(L.fp4_down.N);
+        const int dn_K    = static_cast<int>(L.fp4_down.K);
+        const int gu_Kpad = (gu_K + 127) & ~127;
+        const int dn_Kpad = (dn_K + 127) & ~127;
+        const int x_half  = gu_Kpad >> 1;
+        const int x_blk   = gu_Kpad >> 5;
+        const int ids_off = (x_half + x_blk + 15) & ~15;
+        const int wts_off = (ids_off + static_cast<int>(top_k) * 4 + 15) & ~15;
+        const int pkt_b   = (wts_off + static_cast<int>(top_k) * 4 + 31) & ~31;
+
+        const bool use_2half = use_overlap && dp.has_shared && (D == static_cast<uint32_t>(kHiddenSize)) &&
+                               (M_loc >= 256u) && ((M_loc & 255u) == 0u);
+
+        /* Quantize M_loc rows to MXFP4 -> Pack [x_fp4 | x_sc | top_ids | top_w] -> Async FFN AG! */
+        const size_t x_blks_loc = static_cast<size_t>(M_loc) * static_cast<size_t>(x_blk);
+        ds41_rt_pdl(e->stream, dim3(static_cast<unsigned>((x_blks_loc + 7ULL) / 8ULL)), dim3(256u), 0u,
+            k_ds41_pf_prep_bf16_to_mxfp4,
+            d_x_norm_bf16, d_jmoe_pf_x_fp8, d_jmoe_pf_x_sc_u8, static_cast<int>(M_loc), gu_K, gu_Kpad);
+        ds41_rt_pdl(e->stream, dim3(M_loc), dim3(256u), 0u, k_ds41_pack_ffn_ag_mxfp4,
+            d_jmoe_pf_x_fp8, d_jmoe_pf_x_sc_u8, moe_sc.d_top_ids, moe_sc.d_top_w,
+            d_dp_ffn_pkt_loc, static_cast<int>(M_loc), x_half, x_blk, static_cast<int>(top_k), pkt_b);
+        e->cur_launches += 2u;
+
+        if (use_2half) {
+            const uint32_t M_h_loc = M_loc >> 1u;
+            cudaEventRecord(ev_ffn_prep_done, e->stream);
+            cudaStreamWaitEvent(stream_comm, ev_ffn_prep_done, 0);
+            if (!ag_rf_st(d_dp_ffn_pkt_loc, d_dp_ffn_pkt_all, static_cast<size_t>(M_loc) * pkt_b,
+                          stream_comm, "ds41_dp_ffn_ag")) return false;
+            cudaEventRecord(ev_ffn_ag_done, stream_comm);
+            /* Hide Packed FFN AG behind DP Shared Half 0! */
+            if (!run_dp_shared_slice(0u, M_h_loc)) return false;
+            cudaStreamWaitEvent(e->stream, ev_ffn_ag_done, 0);
+        } else {
+            if (dp.has_shared && !run_dp_shared_slice(0u, M_loc)) return false;
+            if (!ag_rf_st(d_dp_ffn_pkt_loc, d_dp_ffn_pkt_all, static_cast<size_t>(M_loc) * pkt_b,
+                          e->stream, "ds41_dp_ffn_ag")) return false;
+        }
+        ds41_rt_pdl(e->stream, dim3(M), dim3(256u), 0u, k_ds41_unpack_ffn_ag_mxfp4,
+            d_dp_ffn_pkt_all, d_jmoe_pf_x_fp8, d_jmoe_pf_x_sc_u8, moe_sc.d_top_ids, moe_sc.d_top_w,
+            static_cast<int>(M), x_half, x_blk, static_cast<int>(top_k), pkt_b);
+        e->cur_launches++;
+
+        /* Full-M 384E Routed MXFP4 MoE (BM=32/64/128/256 register-prefetched OMMA.SF + FP8 Down!) */
+        const int sms    = ds41_device_sm_count();
+        const int routes = static_cast<int>(M * top_k);
+        const int e_loc  = static_cast<int>(ep_end - ep_start);
+        const int gu_nb  = (gu_N + 63) / 64;
+        const int dn_nb  = (dn_N + 127) / 128;
+        const int pf_b0  = sms * 4, pf_b1 = sms * 3, pf_b2 = sms * 2, pf_b3 = sms;
+        const uint8_t* g_pk = L.fp4_gate.d_w, *g_sc = L.fp4_gate.d_s;
+        const uint8_t* u_pk = L.fp4_up.d_w,   *u_sc = L.fp4_up.d_s;
+        const uint8_t* d_pk = L.fp4_down.d_w, *d_sc = L.fp4_down.d_s;
+        ds41_rt_pdl(e->stream, dim3(1u), dim3(256u), 0u, k_ds41_pf_sort_and_tile_b4,
+            moe_sc.d_top_ids, d_jmoe_exp_offs, d_jmoe_sorted_slots, d_jmoe_inv_sorted_pos,
+            d_jmoe_tile_meta, d_jmoe_num_tiles, d_jmoe_tile_ctr,
+            routes, static_cast<int>(ep_start), static_cast<int>(ep_end), gu_nb, gu_nb, gu_nb, gu_nb);
+        ds41_rt_pdl(e->stream, dim3(static_cast<unsigned>(pf_b0)), dim3(256u), 0u, k_ds41_mxfp4_pf_k64_v2<32, true>,
+            d_jmoe_pf_x_fp8, d_jmoe_pf_x_sc_u8, d_jmoe_sorted_slots, d_jmoe_tile_meta,
+            d_jmoe_num_tiles, d_jmoe_tile_ctr, g_pk, g_sc, u_pk, u_sc,
+            static_cast<__nv_bfloat16*>(nullptr), d_jmoe_pf_mid_fp8, d_jmoe_pf_mid_sc_u8,
+            gu_N, dn_Kpad, gu_K, gu_Kpad, static_cast<int>(top_k), kSwiGluClamp, 0);
+        ds41_rt_pdl(e->stream, dim3(static_cast<unsigned>(pf_b1)), dim3(256u), 0u, k_ds41_mxfp4_pf_k64_v2<64, true>,
+            d_jmoe_pf_x_fp8, d_jmoe_pf_x_sc_u8, d_jmoe_sorted_slots, d_jmoe_tile_meta,
+            d_jmoe_num_tiles, d_jmoe_tile_ctr, g_pk, g_sc, u_pk, u_sc,
+            static_cast<__nv_bfloat16*>(nullptr), d_jmoe_pf_mid_fp8, d_jmoe_pf_mid_sc_u8,
+            gu_N, dn_Kpad, gu_K, gu_Kpad, static_cast<int>(top_k), kSwiGluClamp, 1);
+        ds41_rt_pdl(e->stream, dim3(static_cast<unsigned>(pf_b2)), dim3(256u), 0u, k_ds41_mxfp4_pf_k64_v2<128, true>,
+            d_jmoe_pf_x_fp8, d_jmoe_pf_x_sc_u8, d_jmoe_sorted_slots, d_jmoe_tile_meta,
+            d_jmoe_num_tiles, d_jmoe_tile_ctr, g_pk, g_sc, u_pk, u_sc,
+            static_cast<__nv_bfloat16*>(nullptr), d_jmoe_pf_mid_fp8, d_jmoe_pf_mid_sc_u8,
+            gu_N, dn_Kpad, gu_K, gu_Kpad, static_cast<int>(top_k), kSwiGluClamp, 2);
+        ds41_rt_pdl(e->stream, dim3(static_cast<unsigned>(pf_b3)), dim3(512u), 0u, k_ds41_mxfp4_pf_k64_bm256_v2<true>,
+            d_jmoe_pf_x_fp8, d_jmoe_pf_x_sc_u8, d_jmoe_sorted_slots, d_jmoe_tile_meta,
+            d_jmoe_num_tiles, d_jmoe_tile_ctr, g_pk, g_sc, u_pk, u_sc,
+            static_cast<__nv_bfloat16*>(nullptr), d_jmoe_pf_mid_fp8, d_jmoe_pf_mid_sc_u8,
+            gu_N, dn_Kpad, gu_K, gu_Kpad, static_cast<int>(top_k), kSwiGluClamp, 3);
+        ds41_rt_pdl(e->stream, dim3(1u), dim3(256u), 0u, k_ds41_pf_build_tiles_b4,
+            d_jmoe_exp_offs, d_jmoe_tile_meta, d_jmoe_num_tiles, d_jmoe_tile_ctr,
+            e_loc, dn_nb, dn_nb, dn_nb, dn_nb);
+        uint8_t* dn_fp8_out = reinterpret_cast<uint8_t*>(d_jmoe_down_slot_bf16);
+        uint8_t* dn_sc_out  = dn_fp8_out + static_cast<size_t>(routes) * static_cast<size_t>(dn_N);
+        ds41_rt_pdl(e->stream, dim3(static_cast<unsigned>(pf_b0)), dim3(256u), 0u, k_ds41_mxfp4_pf_k64_v2<32, false>,
+            d_jmoe_pf_mid_fp8, d_jmoe_pf_mid_sc_u8, d_jmoe_sorted_slots, d_jmoe_tile_meta,
+            d_jmoe_num_tiles, d_jmoe_tile_ctr, d_pk, d_sc,
+            static_cast<const uint8_t*>(nullptr), static_cast<const uint8_t*>(nullptr),
+            static_cast<__nv_bfloat16*>(nullptr), dn_fp8_out, dn_sc_out,
+            dn_N, dn_N, dn_K, dn_Kpad, static_cast<int>(top_k), 0.0f, 0);
+        ds41_rt_pdl(e->stream, dim3(static_cast<unsigned>(pf_b1)), dim3(256u), 0u, k_ds41_mxfp4_pf_k64_v2<64, false>,
+            d_jmoe_pf_mid_fp8, d_jmoe_pf_mid_sc_u8, d_jmoe_sorted_slots, d_jmoe_tile_meta,
+            d_jmoe_num_tiles, d_jmoe_tile_ctr, d_pk, d_sc,
+            static_cast<const uint8_t*>(nullptr), static_cast<const uint8_t*>(nullptr),
+            static_cast<__nv_bfloat16*>(nullptr), dn_fp8_out, dn_sc_out,
+            dn_N, dn_N, dn_K, dn_Kpad, static_cast<int>(top_k), 0.0f, 1);
+        ds41_rt_pdl(e->stream, dim3(static_cast<unsigned>(pf_b2)), dim3(256u), 0u, k_ds41_mxfp4_pf_k64_v2<128, false>,
+            d_jmoe_pf_mid_fp8, d_jmoe_pf_mid_sc_u8, d_jmoe_sorted_slots, d_jmoe_tile_meta,
+            d_jmoe_num_tiles, d_jmoe_tile_ctr, d_pk, d_sc,
+            static_cast<const uint8_t*>(nullptr), static_cast<const uint8_t*>(nullptr),
+            static_cast<__nv_bfloat16*>(nullptr), dn_fp8_out, dn_sc_out,
+            dn_N, dn_N, dn_K, dn_Kpad, static_cast<int>(top_k), 0.0f, 2);
+        ds41_rt_pdl(e->stream, dim3(static_cast<unsigned>(pf_b3)), dim3(512u), 0u, k_ds41_mxfp4_pf_k64_bm256_v2<false>,
+            d_jmoe_pf_mid_fp8, d_jmoe_pf_mid_sc_u8, d_jmoe_sorted_slots, d_jmoe_tile_meta,
+            d_jmoe_num_tiles, d_jmoe_tile_ctr, d_pk, d_sc,
+            static_cast<const uint8_t*>(nullptr), static_cast<const uint8_t*>(nullptr),
+            static_cast<__nv_bfloat16*>(nullptr), dn_fp8_out, dn_sc_out,
+            dn_N, dn_N, dn_K, dn_Kpad, static_cast<int>(top_k), 0.0f, 3);
+        e->cur_launches += 10u;
+
+        const bool next_is_eng = engram_active &&
+                                 ((li + 1u == static_cast<uint32_t>(kEngramLayers[0])) ||
+                                  (li + 1u == static_cast<uint32_t>(kEngramLayers[1])));
+        const bool next_fused  = (li + 1u < kNumEncoderLayers && !next_is_eng && D == static_cast<uint32_t>(kHiddenSize));
+        const bool next_nv4    = next_fused && dp_enc_layers[li + 1u].is_nvfp4 && pf_nvfp4_ready &&
+                                 (layers[li + 1u].nv4_wq_a.w != nullptr && layers[li + 1u].nv4_wkv.w != nullptr &&
+                                  (!layers[li + 1u].is_idx_src || layers[li + 1u].nv4_idx_wq_b.w != nullptr));
+
+        if (use_2half) {
+            /* 2-Half Pipelined Direct-to-NIC Combine+RS4 + DP Shared Half 1 + End-of-Layer mHC! */
+            static const bool direct_rs4_env = ds41_parse_bool_env("BE_DS41_DIRECT_RS4", true);
+            const uint32_t M_h_loc   = M_loc >> 1u;
+            const uint32_t M_h       = M >> 1u;
+            const size_t   h_elems   = static_cast<size_t>(M_h_loc) * D;
+            const dim3     cgrid_h(((D >> 4u) + 159u) / 160u, M_h);
+
+            if (direct_rs4_env && tp_ws == 4u && ev_xchg_h0_done != nullptr &&
+                be_roce_rs4_mxfp8_try_combine_pack_half(
+                    e->roce, dn_fp8_out, dn_sc_out, d_jmoe_inv_sorted_pos,
+                    moe_sc.d_top_ids, moe_sc.d_top_w, d_branch_bf16,
+                    static_cast<int>(M_loc), static_cast<int>(M_h_loc), 0,
+                    static_cast<int>(D), static_cast<int>(top_k),
+                    static_cast<int>(ep_start), static_cast<int>(ep_end), e->stream)) {
+                e->cur_launches++;
+                cudaEventRecord(ev_moe_comb_h0, e->stream);
+                cudaStreamWaitEvent(stream_comm, ev_moe_comb_h0, 0);
+                if (!check_roce_rc(e, be_roce_rs4_mxfp8_finish_prepacked_add(
+                        e->roce, d_branch_bf16, d_x_norm_bf16, d_dp_sh_out, h_elems,
+                        ev_xchg_h0_done, stream_comm), "ds41_dp_moe_rs_h0")) return false;
+                cudaEventRecord(ev_rs_h0_done, stream_comm);
+                e->cur_launches++;
+
+                /* Overlap DP Shared(Half 1) behind xchg(Half 0); wait for xchg(Half 0) slot advance before direct-packing Half 1! */
+                if (!run_dp_shared_slice(M_h_loc, M_h_loc)) return false;
+                cudaStreamWaitEvent(e->stream, ev_xchg_h0_done, 0);
+                if (!be_roce_rs4_mxfp8_try_combine_pack_half(
+                        e->roce, dn_fp8_out, dn_sc_out, d_jmoe_inv_sorted_pos,
+                        moe_sc.d_top_ids, moe_sc.d_top_w, d_branch_bf16 + h_elems,
+                        static_cast<int>(M_loc), static_cast<int>(M_h_loc), 1,
+                        static_cast<int>(D), static_cast<int>(top_k),
+                        static_cast<int>(ep_start), static_cast<int>(ep_end), e->stream)) return false;
+                e->cur_launches++;
+                cudaEventRecord(ev_moe_comb_h1, e->stream);
+                cudaStreamWaitEvent(stream_comm, ev_moe_comb_h1, 0);
+                if (!check_roce_rc(e, be_roce_rs4_mxfp8_finish_prepacked_add(
+                        e->roce, d_branch_bf16 + h_elems, d_x_norm_bf16 + h_elems, d_dp_sh_out + h_elems, h_elems,
+                        nullptr, stream_comm), "ds41_dp_moe_rs_h1")) return false;
+                cudaEventRecord(ev_rs_h1_done, stream_comm);
+                e->cur_launches++;
+            } else {
+                /* Combine Half 0 -> kick RS4(Half 0) + Fused Shared Add on stream_comm! */
+                ds41_rt_pdl(e->stream, cgrid_h, dim3(160u), 0u, k_ds41_moe_combine_mxfp8_half,
+                    dn_fp8_out, dn_sc_out, d_jmoe_inv_sorted_pos,
+                    moe_sc.d_top_ids, moe_sc.d_top_w, d_branch_bf16,
+                    static_cast<int>(M_loc), static_cast<int>(M_h_loc), static_cast<int>(tp_ws), 0,
+                    static_cast<int>(D), static_cast<int>(top_k),
+                    static_cast<int>(ep_start), static_cast<int>(ep_end));
+                e->cur_launches++;
+                cudaEventRecord(ev_moe_comb_h0, e->stream);
+                cudaStreamWaitEvent(stream_comm, ev_moe_comb_h0, 0);
+                if (!check_roce_rc(e, be_roce_reducescatter_bf16_mxfp8_4_add(
+                        e->roce, d_branch_bf16, d_x_norm_bf16, d_dp_sh_out, h_elems, stream_comm), "ds41_dp_moe_rs_h0")) return false;
+                cudaEventRecord(ev_rs_h0_done, stream_comm);
+                e->cur_launches++;
+
+                /* Hide RS4(Half 0) behind Combine(Half 1) + DP Shared(Half 1)! */
+                ds41_rt_pdl(e->stream, cgrid_h, dim3(160u), 0u, k_ds41_moe_combine_mxfp8_half,
+                    dn_fp8_out, dn_sc_out, d_jmoe_inv_sorted_pos,
+                    moe_sc.d_top_ids, moe_sc.d_top_w, d_branch_bf16 + static_cast<size_t>(M_h) * D,
+                    static_cast<int>(M_loc), static_cast<int>(M_h_loc), static_cast<int>(tp_ws), 1,
+                    static_cast<int>(D), static_cast<int>(top_k),
+                    static_cast<int>(ep_start), static_cast<int>(ep_end));
+                e->cur_launches++;
+                if (!run_dp_shared_slice(M_h_loc, M_h_loc)) return false;
+                cudaEventRecord(ev_moe_comb_h1, e->stream);
+                cudaStreamWaitEvent(stream_comm, ev_moe_comb_h1, 0);
+                if (!check_roce_rc(e, be_roce_reducescatter_bf16_mxfp8_4_add(
+                        e->roce, d_branch_bf16 + static_cast<size_t>(M_h) * D,
+                        d_x_norm_bf16 + h_elems, d_dp_sh_out + h_elems, h_elems, stream_comm), "ds41_dp_moe_rs_h1")) return false;
+                cudaEventRecord(ev_rs_h1_done, stream_comm);
+                e->cur_launches++;
+            }
+
+            /* Hide RS4(Half 1) behind End-of-Layer mHC(Half 0)! */
+            e->prof_mark(be_engine::PB_NORM_HC);
+            const unsigned g_mhc_h = (M_h_loc + 15u) >> 4u;
+            cudaStreamWaitEvent(e->stream, ev_rs_h0_done, 0);
+            if (next_fused) {
+                const Layer& Lnext = layers[li + 1u];
+                ds41_rt_pdl(e->stream, dim3(g_mhc_h), dim3(256u), 0u,
+                    k_ds41_mhc_post_combine_fn_sinkhorn_pf_tc,
+                    d_h4, d_x_norm_bf16, d_post, d_comb, d_h4,
+                    next_pre, Lnext.d_hc_attn_fn_bf16, Lnext.d_hc_attn_scale, Lnext.d_hc_attn_base, Lnext.d_attn_norm_bf16,
+                    cur_pre, d_post, d_comb, d_x_norm_bf16, d_x_fp8, d_x_sc_swz,
+                    static_cast<int>(M_h_loc), rms_eps, next_nv4);
+            } else {
+                launch_ds41_mhc_post_combine(
+                    d_h4, d_x_norm_bf16, d_post, d_comb, d_h4,
+                    static_cast<int>(M_h_loc), static_cast<int>(D), nullptr, e->stream);
+            }
+            e->cur_launches++;
+
+            /* Finish End-of-Layer mHC(Half 1)! */
+            cudaStreamWaitEvent(e->stream, ev_rs_h1_done, 0);
+            if (next_fused) {
+                const Layer& Lnext = layers[li + 1u];
+                const size_t xq_h_off = next_nv4 ? (static_cast<size_t>(M_h_loc) * (D >> 1u)) : (static_cast<size_t>(M_h_loc) * D);
+                const size_t xs_h_off = next_nv4 ? (static_cast<size_t>(M_h_loc) * (D >> 4u)) : (static_cast<size_t>(M_h_loc) * (D >> 5u));
+                ds41_rt_pdl(e->stream, dim3(g_mhc_h), dim3(256u), 0u,
+                    k_ds41_mhc_post_combine_fn_sinkhorn_pf_tc,
+                    d_h4 + static_cast<size_t>(M_h_loc) * kHcMult * D,
+                    d_x_norm_bf16 + h_elems,
+                    d_post + static_cast<size_t>(M_h_loc) * 4u,
+                    d_comb + static_cast<size_t>(M_h_loc) * 16u,
+                    d_h4 + static_cast<size_t>(M_h_loc) * kHcMult * D,
+                    next_pre + static_cast<size_t>(M_h_loc) * 4u,
+                    Lnext.d_hc_attn_fn_bf16, Lnext.d_hc_attn_scale, Lnext.d_hc_attn_base, Lnext.d_attn_norm_bf16,
+                    cur_pre + static_cast<size_t>(M_h_loc) * 4u,
+                    d_post + static_cast<size_t>(M_h_loc) * 4u,
+                    d_comb + static_cast<size_t>(M_h_loc) * 16u,
+                    d_x_norm_bf16 + h_elems,
+                    d_x_fp8 + xq_h_off,
+                    d_x_sc_swz + xs_h_off,
+                    static_cast<int>(M_h_loc), rms_eps, next_nv4);
+                mhc_precomputed = true;
+            } else {
+                launch_ds41_mhc_post_combine(
+                    d_h4 + static_cast<size_t>(M_h_loc) * kHcMult * D,
+                    d_x_norm_bf16 + h_elems,
+                    d_post + static_cast<size_t>(M_h_loc) * 4u,
+                    d_comb + static_cast<size_t>(M_h_loc) * 16u,
+                    d_h4 + static_cast<size_t>(M_h_loc) * kHcMult * D,
+                    static_cast<int>(M_h_loc), static_cast<int>(D), nullptr, e->stream);
+            }
+            e->cur_launches++;
+        } else {
+            const dim3 cgrid(((D >> 3u) + 255u) / 256u, M);
+            ds41_rt_pdl(e->stream, cgrid, dim3(256u), 0u, k_ds41_moe_combine_mxfp8,
+                dn_fp8_out, dn_sc_out, d_jmoe_inv_sorted_pos,
+                moe_sc.d_top_ids, moe_sc.d_top_w, d_branch_bf16,
+                static_cast<int>(M), static_cast<int>(D), static_cast<int>(top_k),
+                static_cast<int>(ep_start), static_cast<int>(ep_end), /*add_to_y=*/false);
+            e->cur_launches++;
+
+            const size_t loc_elems = static_cast<size_t>(M_loc) * D;
+            const int32_t rs_rc = (tp_ws == 4u)
+                ? be_roce_reducescatter_bf16_mxfp8_4_add(e->roce, d_branch_bf16, d_x_norm_bf16,
+                    dp.has_shared ? d_dp_sh_out : nullptr, loc_elems, e->stream)
+                : be_roce_reduce_scatter_mxfp8(e->roce, d_branch_bf16, d_x_norm_bf16, static_cast<size_t>(M) * D, e->stream);
+            if (!check_roce_rc(e, rs_rc, "ds41_dp_moe_rs")) return false;
+            e->cur_launches++;
+            if (dp.has_shared && tp_ws != 4u) {
+                const size_t n8 = loc_elems >> 3u;
+                ds41_rt_pdl(e->stream, dim3(static_cast<unsigned>((n8 + 255ULL) / 256ULL)), dim3(256u), 0u,
+                    k_ds41_bf16_add_inplace, d_x_norm_bf16, d_dp_sh_out, loc_elems);
+                e->cur_launches++;
+            }
+
+            e->prof_mark(be_engine::PB_NORM_HC);
+            if (next_fused) {
+                const Layer& Lnext = layers[li + 1u];
+                const unsigned g_mhc = (m_loc_p128 + 15u) >> 4u;
+                ds41_rt_pdl(e->stream, dim3(g_mhc), dim3(256u), 0u,
+                    k_ds41_mhc_post_combine_fn_sinkhorn_pf_tc,
+                    d_h4, d_x_norm_bf16, d_post, d_comb, d_h4,
+                    next_pre, Lnext.d_hc_attn_fn_bf16, Lnext.d_hc_attn_scale, Lnext.d_hc_attn_base, Lnext.d_attn_norm_bf16,
+                    cur_pre, d_post, d_comb, d_x_norm_bf16, d_x_fp8, d_x_sc_swz,
+                    static_cast<int>(M_loc), rms_eps, next_nv4);
+                e->cur_launches++;
+                mhc_precomputed = true;
+            } else if (li + 1u < kNumEncoderLayers && !next_is_eng) {
+                emit_mhc_post_combine_and_next_collapse(e, d_x_norm_bf16, next_pre, layers[li + 1u].d_attn_norm_bf16, M_loc, true);
+            } else {
+                launch_ds41_mhc_post_combine(
+                    d_h4, d_x_norm_bf16, d_post, d_comb, d_h4,
+                    static_cast<int>(M_loc), static_cast<int>(D), nullptr, e->stream);
+                e->cur_launches++;
+            }
+        }
+        std::swap(cur_pre, next_pre);
+        return true;
+#else
+        (void)e; (void)li; (void)M; (void)M_loc; (void)row0; (void)eff_start_pos;
+        (void)meta_host; (void)d_is_img_loc; (void)any_img_tok; (void)cur_pre; (void)next_pre; (void)mhc_precomputed;
+        return false;
+#endif
     }
 
     /* Emit Segment `seg_idx` of `num_segs` (num_segs==3: L0 | L1..L13 | L14..L39+Head; num_segs==1: ALL).
@@ -8682,13 +10921,26 @@ struct Ds41Runtime {
         using namespace bloodengine::spark::ds41;
         using namespace bloodengine::spark::ds41_rt;
         const uint32_t D       = hidden_size;
-        const size_t   MD      = static_cast<size_t>(M) * D;
-        const unsigned grid_md = static_cast<unsigned>((MD + 255ULL) / 256ULL);
         const bool     use_swz = (M >= 17u);
 
         /* Because every layer swaps (cur_pre, next_pre) twice, every segment starts with (d_pre_a, d_pre_b)! */
         float* cur_pre  = d_pre_a;
         float* next_pre = d_pre_b;
+
+        /* RAII guard so zero-memcpy Causal Decoder Pyramid pointer shifts ALWAYS restore cleanly! */
+        struct PyramidPtrGuard {
+            Ds41Runtime* rt;
+            __nv_bfloat16* orig_h4;
+            int32_t* orig_topk;
+            int32_t* orig_l20_blk;
+            int32_t* orig_l20_cnt;
+            ~PyramidPtrGuard() {
+                rt->d_h4              = orig_h4;
+                rt->d_topk_idx        = orig_topk;
+                rt->d_l20_cand_blocks = orig_l20_blk;
+                rt->d_l20_cand_counts = orig_l20_cnt;
+            }
+        } ptr_guard{this, d_h4, d_topk_idx, d_l20_cand_blocks, d_l20_cand_counts};
 
         uint32_t l_begin = 0u, l_end = num_layers;
         if (num_segs == 3u) {
@@ -8697,75 +10949,341 @@ struct Ds41Runtime {
             else                    { l_begin = 14u; l_end = num_layers; }
         }
 
+        /* Wave 27A-B Data-Parallel Full-Head + Full-Shared Encoder (L0..L19, M_loc = M / tp_ws):
+         *   Active cleanly across ALL 1-seg and 3-seg SSD Engram runs when M >= 64 & M % tp_ws == 0! */
+        const bool use_dp_enc =
+            dp_enc_ready && (d_meta_eff == nullptr) && (M >= 64u) && ((M % tp_ws) == 0u) &&
+            !e->need_all_logits && !e->exact_prefill_parity && !use_int4_mla_kv &&
+            (num_layers == static_cast<uint32_t>(kNumLayers)) && (e->roce != nullptr) &&
+            (!engram_active || engram_layers[0].fmt != ENGRAM_FMT_RAW_BF16) &&
+            ensure_dp_enc_scratch(M);
+        const uint32_t M_loc = use_dp_enc ? (M / tp_ws) : M;
+        const uint32_t row0  = use_dp_enc ? (tp_rank * M_loc) : 0u;
+
         /* Segment 0: Embed -> Fused init_4stream_from_f32 -> L0 Collapse+Norm */
         if (seg_idx == 0u) {
             e->prof_mark(be_engine::PB_EMBED);
-            const dim3 emb_grid((D + 255u) / 256u, M);
+            const uint32_t emb_m       = use_dp_enc ? M_loc : M;
+            const int32_t* emb_ids_ptr = use_dp_enc ? (d_ids_eff + row0) : d_ids_eff;
+            const dim3 emb_grid((D + 255u) / 256u, emb_m);
             if (e->embed_tokens.kind == MAT_JANG_AFFINE) {
                 k_eng_embed_affine<<<emb_grid, 256, 0, e->stream>>>(
                     reinterpret_cast<const uint32_t*>(e->embed_tokens.d_w),
                     reinterpret_cast<const __nv_bfloat16*>(e->embed_tokens.d_s),
                     reinterpret_cast<const __nv_bfloat16*>(e->embed_tokens.d_b),
-                    d_ids_eff, d_x_norm_f32, M, D,
+                    emb_ids_ptr, d_x_norm_f32, emb_m, D,
                     e->embed_tokens.bits, e->embed_tokens.gs, e->embed_tokens.wpr, 1.0f);
             } else if (e->embed_tokens.kind == MAT_FP4_MICRO) {
                 k_eng_embed_fp4_micro<<<emb_grid, 256, 0, e->stream>>>(
                     reinterpret_cast<const uint32_t*>(e->embed_tokens.d_w),
                     reinterpret_cast<const uint8_t*>(e->embed_tokens.d_s),
-                    d_ids_eff, d_x_norm_f32, M, D,
+                    emb_ids_ptr, d_x_norm_f32, emb_m, D,
                     e->embed_tokens.bits, e->embed_tokens.global_mult, 1.0f);
             } else if (e->embed_tokens.kind == MAT_MXFP8) {
                 bloodengine::spark::ds41_rt::ds41_rt_pdl(e->stream, dim3(emb_grid), dim3(256), 0, k_ds41_rt_embed_mxfp8, 
                     reinterpret_cast<const uint8_t*>(e->embed_tokens.d_w),
                     reinterpret_cast<const uint8_t*>(e->embed_tokens.d_s),
-                    d_ids_eff, d_x_norm_f32, M, D, 1.0f);
+                    emb_ids_ptr, d_x_norm_f32, emb_m, D, 1.0f);
             } else {
                 const uint32_t dt = (e->embed_tokens.kind == MAT_F32) ? 0u
                                   : ((e->embed_tokens.kind == MAT_BF16) ? 1u : 2u);
                 k_eng_embed_dense<<<emb_grid, 256, 0, e->stream>>>(
-                    e->embed_tokens.d_w, d_ids_eff, d_x_norm_f32, M, D, dt, 1.0f);
+                    e->embed_tokens.d_w, emb_ids_ptr, d_x_norm_f32, emb_m, D, dt, 1.0f);
             }
             bloodengine::spark::ds41_rt::ds41_rt_pdl(e->stream, dim3(emb_grid), dim3(256), 0, k_ds41_init_4stream_from_f32, 
-                d_x_norm_f32, d_h4, cur_pre, static_cast<int>(M), static_cast<int>(D));
+                d_x_norm_f32, d_h4, cur_pre, static_cast<int>(emb_m), static_cast<int>(D));
             e->cur_launches += 2u;
 
             if (num_layers > 0u) {
                 e->prof_mark(be_engine::PB_NORM_HC);
-                emit_mhc_collapse_only(e, cur_pre, layers[0].d_attn_norm_bf16, M, use_swz);
+                emit_mhc_collapse_only(e, cur_pre, layers[0].d_attn_norm_bf16, emb_m, use_swz);
             }
         }
 
+        /* 0-ULP Exact Causal Decoder Pyramid (L20..L39):
+         * After L20 populates kv_pools[3] for all M tokens, layer l in 20..39 only affects final
+         * logits, 40 SWA-128 rings, and 128 DSpark taps through positions >= P - 129 - (39-l)*127! */
+        static const bool dec_pyramid_env = ds41_parse_bool_env("BE_DS41_DEC_PYRAMID", true);
+        const bool use_dec_pyramid =
+            dec_pyramid_env && (d_meta_eff == nullptr) && (M >= 32u) &&
+            (e->prefill_total_len > 0u) && !e->need_all_logits && !e->exact_prefill_parity &&
+            (num_layers == static_cast<uint32_t>(kNumLayers));
+
+        auto pyramid_row_off = [&](uint32_t layer_i) -> int32_t {
+            const int s_pos = std::max<int>(0, static_cast<int>(e->prefill_total_len) - 129 -
+                                               static_cast<int>(num_layers - 1u - layer_i) * 127);
+            if (s_pos >= static_cast<int>(eff_start_pos + M)) return -1;
+            uint32_t noff = (s_pos > static_cast<int>(eff_start_pos))
+                          ? static_cast<uint32_t>(s_pos - static_cast<int>(eff_start_pos)) : 0u;
+            const uint32_t max_off = (M > 32u) ? (M - 32u) : 0u;
+            if (noff > max_off) noff = max_off;
+            return static_cast<int32_t>(noff);
+        };
+
+        uint32_t row_off            = 0u;
+        uint32_t M_cur              = M;
+        uint32_t pos_cur            = eff_start_pos;
+        const uint8_t* d_is_img_cur = d_is_img_eff;
+        bool mhc_precomputed        = false;
+        bool l20_kv_precompressed   = false;
+        bool dec_skipped            = false;
+
         for (uint32_t li = l_begin; li < l_end; ++li) {
-            if (engram_active) {
-                if (li == static_cast<uint32_t>(kEngramLayers[0])) {
-                    if (!emit_engram_gpu(e, 0, M, d_is_img_eff, d_meta_eff)) return false;
+            if (use_dp_enc && li < kNumEncoderLayers) {
+                const uint8_t* d_img_loc = (d_is_img_eff != nullptr) ? (d_is_img_eff + row0) : nullptr;
+                if (engram_active) {
+                    if (li == static_cast<uint32_t>(kEngramLayers[0])) {
+                        if (!emit_dp_engram_gpu(e, 0, M, M_loc, d_img_loc)) return false;
+                        e->prof_mark(be_engine::PB_NORM_HC);
+                        emit_mhc_collapse_only(e, cur_pre, layers[li].d_attn_norm_bf16, M_loc, true);
+                        mhc_precomputed = false;
+                    } else if (li == static_cast<uint32_t>(kEngramLayers[1])) {
+                        if (!emit_dp_engram_gpu(e, 1, M, M_loc, d_img_loc)) return false;
+                        e->prof_mark(be_engine::PB_NORM_HC);
+                        emit_mhc_collapse_only(e, cur_pre, layers[li].d_attn_norm_bf16, M_loc, true);
+                        mhc_precomputed = false;
+                    }
+                }
+                if (!emit_dp_encoder_layer(e, li, M, M_loc, row0, eff_start_pos, meta_host,
+                                           d_img_loc, any_img_tok, cur_pre, next_pre, mhc_precomputed)) {
+                    return false;
+                }
+                continue;
+            }
+
+            /* Transition from DP-Encoder (L0..L19) -> TP4 Causal Decoder Pyramid (L20..L39)! */
+            if (use_dp_enc && li == kNumEncoderLayers) {
+                const size_t h4_row_b  = static_cast<size_t>(kHcMult) * D * sizeof(__nv_bfloat16);
+                const size_t pre_row_b = static_cast<size_t>(kHcMult) * sizeof(float);
+                if (use_dec_pyramid && layers[20].is_kv_src && layers[20].kv_src == 3) {
+                    /* 1. Collapse M_loc -> comp_wkv (M_loc) -> 4MB AG -> compress ALL M tokens into kv_pools[3]! */
+                    KvPool& kp = kv_pools[3];
                     e->prof_mark(be_engine::PB_NORM_HC);
-                    emit_mhc_collapse_only(e, cur_pre, layers[li].d_attn_norm_bf16, M, use_swz);
-                } else if (li == static_cast<uint32_t>(kEngramLayers[1])) {
-                    if (!emit_engram_gpu(e, 1, M, d_is_img_eff, d_meta_eff)) return false;
+                    emit_mhc_collapse_only(e, cur_pre, layers[20].d_attn_norm_bf16, M_loc, true);
+                    e->prof_mark(be_engine::PB_QKV);
+                    emit_ctrl_proj(e, kp.comp_wkv, kp.d_comp_wkv_sc_swz,
+                                   d_x_norm_bf16, d_x_fp8, d_x_sc_swz,
+                                   d_dp_ckv_loc, nullptr, false, M_loc, true);
+                    e->prof_mark(be_engine::PB_ATTN_KV);
+                    const size_t kv_loc_b = static_cast<size_t>(M_loc) * head_dim * sizeof(__nv_bfloat16);
+                    const int32_t rc = (tp_ws == 4u && (kv_loc_b & 31ULL) == 0ULL)
+                        ? be_roce_allgather_bytes_relayfree_4(e->roce, d_dp_ckv_loc, d_ckv_bf16, kv_loc_b, e->stream)
+                        : be_roce_allgather_fp8(e->roce, d_dp_ckv_loc, d_ckv_bf16, kv_loc_b, e->stream);
+                    if (!check_roce_rc(e, rc, "ds41_dp_l20_ckv_ag")) return false;
+                    e->cur_launches++;
+                    const int comp_start = meta_host.kv_comp_start[3];
+                    const int n_out      = meta_host.kv_n_out[3];
+                    if (n_out > 0) {
+                        ds41_rt_pdl(e->stream, dim3(static_cast<unsigned>(n_out)), dim3(256u), 0u,
+                            k_ds41_kv_compress_ratio1,
+                            d_ckv_bf16, kp.d_comp_norm_bf16, kp.d_idx_wk_bf16, kp.d_idx_k_norm_bf16, d_yarn_inv_freq,
+                            kp.d_kv_bf16 ? (kp.d_kv_bf16 + static_cast<size_t>(comp_start) * kHeadDim) : nullptr,
+                            kp.d_kv_fp4  ? (kp.d_kv_fp4  + static_cast<size_t>(comp_start) * kKvEntryBytes) : nullptr,
+                            kp.d_ik_bf16 ? (kp.d_ik_bf16 + static_cast<size_t>(comp_start) * kIndexHeadDim) : nullptr,
+                            kp.d_ik_fp4  ? (kp.d_ik_fp4  + static_cast<size_t>(comp_start) * kIndexKeyBytes) : nullptr,
+                            comp_start, n_out, static_cast<const Ds41GraphStepMeta*>(nullptr), -1);
+                        e->cur_launches++;
+                    }
+                    l20_kv_precompressed = true;
+
+                    /* 2. Check Causal Pyramid L20 cutoff: skip ALL of L20..L39 (and d_h4 gather!) on non-tail chunks! */
+                    const int32_t target_off = pyramid_row_off(20u);
+                    if (target_off < 0) {
+                        dec_skipped = true;
+                        break;
+                    }
+                    const uint32_t t_off = static_cast<uint32_t>(target_off);
+                    if (t_off >= (tp_ws - 1u) * M_loc) {
+                        /* Fast path (e.g. 16K/32K tail chunk!): ALL M_need rows live on rank (tp_ws-1)! 1 Bcast! */
+                        const uint32_t m_need = M - t_off;
+                        if (tp_rank == tp_ws - 1u) {
+                            const uint32_t loc_s = t_off - (tp_ws - 1u) * M_loc;
+                            cudaMemcpyAsync(d_h4 + static_cast<size_t>(t_off) * kHcMult * D,
+                                            d_h4 + static_cast<size_t>(loc_s) * kHcMult * D,
+                                            static_cast<size_t>(m_need) * h4_row_b,
+                                            cudaMemcpyDeviceToDevice, e->stream);
+                            cudaMemcpyAsync(cur_pre + static_cast<size_t>(t_off) * kHcMult,
+                                            cur_pre + static_cast<size_t>(loc_s) * kHcMult,
+                                            static_cast<size_t>(m_need) * pre_row_b,
+                                            cudaMemcpyDeviceToDevice, e->stream);
+                        }
+                        if (!check_roce_rc(e, be_roce_broadcast_bytes(
+                                e->roce, d_h4 + static_cast<size_t>(t_off) * kHcMult * D,
+                                static_cast<size_t>(m_need) * h4_row_b, tp_ws - 1u, e->stream), "ds41_dp_l20_h4_bcast") ||
+                            !check_roce_rc(e, be_roce_broadcast_bytes(
+                                e->roce, cur_pre + static_cast<size_t>(t_off) * kHcMult,
+                                static_cast<size_t>(m_need) * pre_row_b, tp_ws - 1u, e->stream), "ds41_dp_l20_pre_bcast")) {
+                            return false;
+                        }
+                        e->cur_launches += 2u;
+                    } else {
+                        /* General path: zero-alias in-place AllGather of d_h4 & cur_pre across all ranks */
+                        if (tp_rank > 0u) {
+                            cudaMemcpyAsync(d_h4 + static_cast<size_t>(row0) * kHcMult * D, d_h4,
+                                            static_cast<size_t>(M_loc) * h4_row_b, cudaMemcpyDeviceToDevice, e->stream);
+                            cudaMemcpyAsync(cur_pre + static_cast<size_t>(row0) * kHcMult, cur_pre,
+                                            static_cast<size_t>(M_loc) * pre_row_b, cudaMemcpyDeviceToDevice, e->stream);
+                        }
+                        const size_t h4_loc_b  = static_cast<size_t>(M_loc) * h4_row_b;
+                        const size_t pre_loc_b = static_cast<size_t>(M_loc) * pre_row_b;
+                        const int32_t rc1 = (tp_ws == 4u && (h4_loc_b & 31ULL) == 0ULL)
+                            ? be_roce_allgather_bytes_relayfree_4(e->roce, d_h4 + static_cast<size_t>(row0) * kHcMult * D, d_h4, h4_loc_b, e->stream)
+                            : be_roce_allgather_fp8(e->roce, d_h4 + static_cast<size_t>(row0) * kHcMult * D, d_h4, h4_loc_b, e->stream);
+                        const int32_t rc2 = (tp_ws == 4u && (pre_loc_b & 31ULL) == 0ULL)
+                            ? be_roce_allgather_bytes_relayfree_4(e->roce, cur_pre + static_cast<size_t>(row0) * kHcMult, cur_pre, pre_loc_b, e->stream)
+                            : be_roce_allgather_fp8(e->roce, cur_pre + static_cast<size_t>(row0) * kHcMult, cur_pre, pre_loc_b, e->stream);
+                        if (!check_roce_rc(e, rc1, "ds41_dp_l20_h4_ag") || !check_roce_rc(e, rc2, "ds41_dp_l20_pre_ag")) return false;
+                        e->cur_launches += 2u;
+                    }
+                    if (t_off == 0u) {
+                        e->prof_mark(be_engine::PB_NORM_HC);
+                        emit_mhc_collapse_only(e, cur_pre, layers[20].d_attn_norm_bf16, M, true);
+                        mhc_precomputed = false;
+                    }
+                } else {
+                    /* No pyramid: gather full d_h4 & cur_pre and collapse for L20 */
+                    if (tp_rank > 0u) {
+                        cudaMemcpyAsync(d_h4 + static_cast<size_t>(row0) * kHcMult * D, d_h4,
+                                        static_cast<size_t>(M_loc) * h4_row_b, cudaMemcpyDeviceToDevice, e->stream);
+                        cudaMemcpyAsync(cur_pre + static_cast<size_t>(row0) * kHcMult, cur_pre,
+                                        static_cast<size_t>(M_loc) * pre_row_b, cudaMemcpyDeviceToDevice, e->stream);
+                    }
+                    const size_t h4_loc_b  = static_cast<size_t>(M_loc) * h4_row_b;
+                    const size_t pre_loc_b = static_cast<size_t>(M_loc) * pre_row_b;
+                    const int32_t rc1 = (tp_ws == 4u && (h4_loc_b & 31ULL) == 0ULL)
+                        ? be_roce_allgather_bytes_relayfree_4(e->roce, d_h4 + static_cast<size_t>(row0) * kHcMult * D, d_h4, h4_loc_b, e->stream)
+                        : be_roce_allgather_fp8(e->roce, d_h4 + static_cast<size_t>(row0) * kHcMult * D, d_h4, h4_loc_b, e->stream);
+                    const int32_t rc2 = (tp_ws == 4u && (pre_loc_b & 31ULL) == 0ULL)
+                        ? be_roce_allgather_bytes_relayfree_4(e->roce, cur_pre + static_cast<size_t>(row0) * kHcMult, cur_pre, pre_loc_b, e->stream)
+                        : be_roce_allgather_fp8(e->roce, cur_pre + static_cast<size_t>(row0) * kHcMult, cur_pre, pre_loc_b, e->stream);
+                    if (!check_roce_rc(e, rc1, "ds41_dp_l20_h4_ag") || !check_roce_rc(e, rc2, "ds41_dp_l20_pre_ag")) return false;
+                    e->cur_launches += 2u;
                     e->prof_mark(be_engine::PB_NORM_HC);
-                    emit_mhc_collapse_only(e, cur_pre, layers[li].d_attn_norm_bf16, M, use_swz);
+                    emit_mhc_collapse_only(e, cur_pre, layers[20].d_attn_norm_bf16, M, true);
+                    mhc_precomputed = false;
                 }
             }
-            if (!emit_layer(e, li, M, eff_start_pos, d_meta_eff, meta_host,
-                            d_is_img_eff, any_img_tok, cur_pre, next_pre)) {
+
+            if (engram_active) {
+                if (li == static_cast<uint32_t>(kEngramLayers[0])) {
+                    if (!emit_engram_gpu(e, 0, M_cur, d_is_img_cur, d_meta_eff)) return false;
+                    e->prof_mark(be_engine::PB_NORM_HC);
+                    emit_mhc_collapse_only(e, cur_pre, layers[li].d_attn_norm_bf16, M_cur, M_cur >= 17u);
+                    mhc_precomputed = false;
+                } else if (li == static_cast<uint32_t>(kEngramLayers[1])) {
+                    if (!emit_engram_gpu(e, 1, M_cur, d_is_img_cur, d_meta_eff)) return false;
+                    e->prof_mark(be_engine::PB_NORM_HC);
+                    emit_mhc_collapse_only(e, cur_pre, layers[li].d_attn_norm_bf16, M_cur, M_cur >= 17u);
+                    mhc_precomputed = false;
+                }
+            }
+
+            if (use_dec_pyramid && !l20_kv_precompressed && li == 20u && layers[20].is_kv_src && layers[20].kv_src == 3) {
+                /* Pre-compress kv_pools[3] for ALL M tokens BEFORE shrinking decoder rows! */
+                KvPool& kp = kv_pools[3];
+                e->prof_mark(be_engine::PB_QKV);
+                emit_ctrl_proj(e, kp.comp_wkv, kp.d_comp_wkv_sc_swz,
+                               d_x_norm_bf16, d_x_fp8, d_x_sc_swz,
+                               d_ckv_bf16, nullptr, false, M, true);
+                e->prof_mark(be_engine::PB_ATTN_KV);
+                const int comp_start = meta_host.kv_comp_start[3];
+                const int n_out      = meta_host.kv_n_out[3];
+                if (n_out > 0) {
+                    if (use_int4_mla_kv && kp.d_kv_int4 != nullptr) {
+                        using namespace bloodengine::spark::int4_mla_kv;
+                        if (bloodengine::cuda_math::be_launch_pdl(
+                                e->stream, dim3(static_cast<unsigned>(n_out)), dim3(256u), 0u, /*enable_pdl=*/true,
+                                k_ds41_rt_kv_compress_stage_int4_f32<1>,
+                                d_ckv_bf16, static_cast<const __nv_bfloat16*>(nullptr),
+                                static_cast<const float*>(nullptr), static_cast<const float*>(nullptr),
+                                kp.d_comp_norm_bf16, kp.d_idx_wk_bf16, kp.d_idx_k_norm_bf16,
+                                d_yarn_inv_freq,
+                                d_int4_ckv_stage_f32, d_int4_slot_ids, kp.d_ik_fp4,
+                                comp_start, 0, n_out, n_out,
+                                static_cast<const Ds41GraphStepMeta*>(nullptr), -1) != cudaSuccess ||
+                            launch_mla_wht_mse_int4_kv_write(
+                                d_int4_ckv_stage_f32, nullptr, kp.d_kv_int4, nullptr, nullptr,
+                                d_int4_slot_ids, nullptr, static_cast<uint32_t>(n_out), 0u, nullptr, 0u,
+                                MlaWhtBlockSize::H128, MlaKpeFormat::BF16,
+                                static_cast<uint32_t>(kHeadDim), kMlaQkRopeDim,
+                                e->stream, /*enable_pdl=*/true) != cudaSuccess) {
+                            return false;
+                        }
+                        e->cur_launches += 2u;
+                    } else {
+                        ds41_rt_pdl(e->stream, dim3(static_cast<unsigned>(n_out)), dim3(256u), 0u,
+                            k_ds41_kv_compress_ratio1,
+                            d_ckv_bf16, kp.d_comp_norm_bf16,
+                            kp.d_idx_wk_bf16, kp.d_idx_k_norm_bf16,
+                            d_yarn_inv_freq,
+                            kp.d_kv_bf16 ? (kp.d_kv_bf16 + static_cast<size_t>(comp_start) * kHeadDim) : nullptr,
+                            kp.d_kv_fp4  ? (kp.d_kv_fp4  + static_cast<size_t>(comp_start) * kKvEntryBytes) : nullptr,
+                            kp.d_ik_bf16 ? (kp.d_ik_bf16 + static_cast<size_t>(comp_start) * kIndexHeadDim) : nullptr,
+                            kp.d_ik_fp4  ? (kp.d_ik_fp4  + static_cast<size_t>(comp_start) * kIndexKeyBytes) : nullptr,
+                            comp_start, n_out, static_cast<const Ds41GraphStepMeta*>(nullptr), -1);
+                        e->cur_launches++;
+                    }
+                }
+                l20_kv_precompressed = true;
+            }
+
+            if (use_dec_pyramid && li >= 20u) {
+                const int32_t target_off = pyramid_row_off(li);
+                if (target_off < 0) {
+                    dec_skipped = true;
+                    break;
+                }
+                if (static_cast<uint32_t>(target_off) > row_off) {
+                    const uint32_t delta = static_cast<uint32_t>(target_off) - row_off;
+                    d_h4     += static_cast<size_t>(delta) * kHcMult * D;
+                    cur_pre  += static_cast<size_t>(delta) * kHcMult;
+                    next_pre += static_cast<size_t>(delta) * kHcMult;
+                    if (!layers[li].is_idx_src && d_topk_idx != nullptr) {
+                        d_topk_idx += static_cast<size_t>(delta) * kIndexTopK;
+                    }
+                    if (meta_host.l20_use_cands != 0 && d_l20_cand_blocks != nullptr && d_l20_cand_counts != nullptr) {
+                        d_l20_cand_blocks += static_cast<size_t>(delta) * kCandidateTopKBlocks;
+                        d_l20_cand_counts += delta;
+                    }
+                    if (d_is_img_cur != nullptr) d_is_img_cur += delta;
+                    row_off = static_cast<uint32_t>(target_off);
+                    M_cur   = M - row_off;
+                    pos_cur = eff_start_pos + row_off;
+                    e->prof_mark(be_engine::PB_NORM_HC);
+                    emit_mhc_collapse_only(e, cur_pre, layers[li].d_attn_norm_bf16, M_cur, M_cur >= 17u);
+                    mhc_precomputed = false;
+                }
+            }
+
+            bool next_will_shrink = false;
+            if (use_dec_pyramid && li + 1u < l_end && li + 1u >= 20u) {
+                const int32_t nxt_off = pyramid_row_off(li + 1u);
+                next_will_shrink = (nxt_off < 0) || (static_cast<uint32_t>(nxt_off) > row_off);
+            }
+
+            if (!emit_layer(e, li, M_cur, pos_cur, d_meta_eff, meta_host,
+                            d_is_img_cur, any_img_tok, cur_pre, next_pre,
+                            mhc_precomputed, (li == 20u && l20_kv_precompressed), next_will_shrink)) {
                 return false;
             }
         }
 
         /* Final Segment: Final Collapse + norm.weight + optional LM Head Argmax */
-        if (seg_idx + 1u == num_segs) {
+        if (seg_idx + 1u == num_segs && !dec_skipped) {
+            const size_t MD_cur = static_cast<size_t>(M_cur) * D;
+            const unsigned grid_md_cur = static_cast<unsigned>((MD_cur + 255ULL) / 256ULL);
             e->prof_mark(be_engine::PB_NORM_HC);
             launch_ds41_mhc_collapse_norm(
                 d_h4, cur_pre, d_final_norm_bf16, d_x_norm_bf16, d_branch_bf16,
-                static_cast<int>(M), static_cast<int>(D), rms_eps, e->stream);
+                static_cast<int>(M_cur), static_cast<int>(D), rms_eps, e->stream);
             e->cur_launches++;
             if (e->d_x != nullptr) {
-                k_eng_bf16_to_f32<<<grid_md, 256, 0, e->stream>>>(d_branch_bf16, e->d_x, MD);
+                k_eng_bf16_to_f32<<<grid_md_cur, 256, 0, e->stream>>>(
+                    d_branch_bf16, e->d_x + static_cast<size_t>(row_off) * D, MD_cur);
                 e->cur_launches++;
             }
             if (compute_logits) {
-                const __nv_bfloat16* last_norm_bf16 = d_x_norm_bf16 + static_cast<size_t>(M - 1u) * D;
+                const __nv_bfloat16* last_norm_bf16 = d_x_norm_bf16 + static_cast<size_t>(M_cur - 1u) * D;
                 float* head_in = (e->d_norm != nullptr) ? e->d_norm : d_branch_f32;
                 k_eng_bf16_to_f32<<<static_cast<unsigned>((D + 255u) / 256u), 256, 0, e->stream>>>(
                     last_norm_bf16, head_in, D);
@@ -8790,6 +11308,25 @@ struct Ds41Runtime {
 
         free_gpu();
         if (!e || !cfg) return false;
+        if (!is_gguf) {
+            std::string ds41_pack_path;
+            if (bloodengine::spark::ds41_pack::be_ds41_pack_detect(
+                    mpath, e->opts.tp_rank, e->opts.tp_world_size, ds41_pack_path)) {
+                if (!load_ds41j(e, ds41_pack_path, cfg, root_cfg, mpath, tot_bytes, kv_tot)) return false;
+                /* Register packed rank file in ts.dio.fds so SSD prefix cache hashes file_version & enables! */
+                struct stat pst{};
+                const int pfd = ::open(ds41_pack_path.c_str(), O_RDONLY);
+                if (pfd >= 0) {
+                    if (::fstat(pfd, &pst) == 0) {
+                        ts.dio.fds[ds41_pack_path] = DioSliceCache::FdEnt{
+                            pfd, false, static_cast<size_t>(pst.st_size), DioSliceCache::file_version(pst), 4096u};
+                    } else {
+                        ::close(pfd);
+                    }
+                }
+                return true;
+            }
+        }
         if (is_gguf) {
             fprintf(stderr, "[ds41] GGUF input is not supported for DeepSeek-V4.1-1214 (use safetensors).\n");
             return false;
@@ -9698,9 +12235,17 @@ struct Ds41Runtime {
             cudaFuncAttributeMaxDynamicSharedMemorySize,
             static_cast<int>(kDs41Mq64SmemBytes)) == cudaSuccess);
         mq64_bm64_smem_set = (cudaFuncSetAttribute(
-            k_ds41_kv_joint_swa_comp_sdpa_mq64_bm64,
+            k_ds41_kv_joint_swa_comp_sdpa_mq64_bm64<false>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize,
+            static_cast<int>(kDs41Mq64Bm64SmemBytes)) == cudaSuccess) &&
+            (cudaFuncSetAttribute(
+            k_ds41_kv_joint_swa_comp_sdpa_mq64_bm64<true>,
             cudaFuncAttributeMaxDynamicSharedMemorySize,
             static_cast<int>(kDs41Mq64Bm64SmemBytes)) == cudaSuccess);
+        mq64_nvf4_smem_set = (cudaFuncSetAttribute(
+            k_ds41_kv_joint_swa_comp_sdpa_mq64_nvf4,
+            cudaFuncAttributeMaxDynamicSharedMemorySize,
+            static_cast<int>(kDs41Mq64Nvf4SmemBytes)) == cudaSuccess);
 
         if (cudaHostAlloc(&h_meta_pin,      sizeof(Ds41GraphStepMeta), cudaHostAllocDefault) != cudaSuccess ||
             cudaMalloc(&d_meta,             sizeof(Ds41GraphStepMeta)) != cudaSuccess ||
@@ -9899,6 +12444,1333 @@ struct Ds41Runtime {
     }
 
     /* ========================================================================
+     * Public API: load_ds41j() — Clean-Room O_DIRECT Pre-Packed DS41JHT1 Rank
+     * Loader (TP1/TP2/TP4, Balanced I_rank=576 MXFP4 + MXFP8 + DSpark + ViT +
+     * Auto-Attached Engram).
+     * ======================================================================== */
+    void try_load_engram_from_pack(be_engine* e, const std::string& mpath, uint64_t& tot_bytes) {
+        using namespace bloodengine::spark::ds41;
+        using namespace bloodengine::spark::ds41_rt;
+        using namespace bloodengine::spark::ds41_pack;
+
+        close_engram();
+        if (!e) return;
+        const char* env_mode = std::getenv("BE_ENGRAM_MODE");
+        if (env_mode && (strcmp(env_mode, "off") == 0 || strcmp(env_mode, "0") == 0 ||
+                         strcmp(env_mode, "false") == 0 || strcmp(env_mode, "none") == 0)) {
+            if (tp_rank == 0u) {
+                fprintf(stderr, "[ds41_pack] Engram disabled via --engram off; continuing without Engram.\n");
+            }
+            return;
+        }
+        engram_vram_mode = (env_mode && strcmp(env_mode, "vram") == 0);
+
+        std::vector<std::string> dirs;
+        auto push_dir = [&](const std::string& d) {
+            if (d.empty()) return;
+            std::string clean = trim_trailing_slash(d);
+            if (!is_directory(clean)) return;
+            for (const auto& prev : dirs) if (prev == clean) return;
+            dirs.push_back(clean);
+        };
+        if (e->opts.engram_dir && e->opts.engram_dir[0]) push_dir(e->opts.engram_dir);
+        const std::string m_clean = trim_trailing_slash(mpath);
+        const std::string m_par   = parent_dir(m_clean);
+        push_dir(m_clean + "/engram");
+        push_dir(m_clean);
+        push_dir(m_par + "/engram");
+        push_dir(m_par + "/cyberseek-1214-pack-tp4");
+
+        struct PackedSpec { std::string path; uint64_t srow, erow, fbytes; };
+        bool found_packed = false;
+        std::string found_dir;
+        uint64_t total_rows[2]{0, 0};
+        uint32_t page_bytes = 4096u, row_bytes = 264u, rows_per_page = 15u;
+        std::vector<PackedSpec> packed_specs[2];
+
+        for (const auto& d : dirs) {
+            std::string mtxt;
+            JVal mj;
+            if (!read_file_text(d + "/engram_manifest.json", mtxt) || !parse_json(mtxt, mj) ||
+                mj.get_str("format") != "ds41-engram-packed4k-v1") {
+                continue;
+            }
+            const uint32_t m_ws   = static_cast<uint32_t>(mj.get_i64("world_size", 0));
+            const uint32_t pbytes = static_cast<uint32_t>(mj.get_i64("page_bytes", 4096));
+            const uint32_t rbytes = static_cast<uint32_t>(mj.get_i64("row_bytes", 264));
+            const uint32_t rpp    = static_cast<uint32_t>(mj.get_i64("rows_per_page", 15));
+            const JVal* layers_j  = mj.get("layers");
+            if (m_ws < 1u || (m_ws % tp_ws) != 0u || pbytes != 4096u || rbytes != 264u || rpp == 0u ||
+                !layers_j || layers_j->kind != JVal::JObj) {
+                continue;
+            }
+            const uint32_t per_rank = m_ws / tp_ws;
+            const uint32_t r_begin  = tp_rank * per_rank;
+            const uint32_t r_end    = r_begin + per_rank;
+            std::vector<PackedSpec> cand_specs[2];
+            uint64_t cand_rows[2]{0, 0};
+            bool ok_all = true;
+            for (int i = 0; i < 2; ++i) {
+                const JVal* lj = layers_j->get(std::to_string(kEngramLayers[i]));
+                const JVal* rj = lj ? lj->get("ranks") : nullptr;
+                if (!lj || !rj || rj->kind != JVal::JArr) { ok_all = false; break; }
+                cand_rows[i] = static_cast<uint64_t>(lj->get_i64("total_rows", 0));
+                if (cand_rows[i] == 0ULL) { ok_all = false; break; }
+                for (uint32_t rr = r_begin; rr < r_end; ++rr) {
+                    bool found_r = false;
+                    for (const auto& entry : rj->arr) {
+                        if (static_cast<uint32_t>(entry.get_i64("rank", -1)) == rr) {
+                            const std::string fn = entry.get_str("filename");
+                            const std::string full = d + "/" + fn;
+                            uint64_t fsz = 0;
+                            if (!fn.empty() && is_regular_file(full, &fsz) && fsz >= 4096ULL) {
+                                cand_specs[i].push_back({
+                                    full,
+                                    static_cast<uint64_t>(entry.get_i64("start_row", 0)),
+                                    static_cast<uint64_t>(entry.get_i64("end_row", 0)),
+                                    fsz
+                                });
+                                found_r = true;
+                            }
+                            break;
+                        }
+                    }
+                    if (!found_r) { ok_all = false; break; }
+                }
+                if (!ok_all) break;
+            }
+            if (ok_all) {
+                found_packed  = true;
+                found_dir     = d;
+                page_bytes    = pbytes;
+                row_bytes     = rbytes;
+                rows_per_page = rpp;
+                total_rows[0] = cand_rows[0];
+                total_rows[1] = cand_rows[1];
+                packed_specs[0] = std::move(cand_specs[0]);
+                packed_specs[1] = std::move(cand_specs[1]);
+                break;
+            }
+        }
+
+        if (!found_packed) {
+            if (tp_rank == 0u) {
+                fprintf(stderr, "[ds41_pack] Engram packed4k shards not found; skipping Engram.\n");
+            }
+            return;
+        }
+
+        int64_t mults[2][4]{};
+        int64_t primes[2][kEngramRowsPerTok]{};
+        int64_t offsets[2][kEngramRowsPerTok]{};
+        bool parsed_meta = false;
+        if (pack_slab.engram_meta.valid && pack_slab.engram_meta.token_map.size() == vocab_size) {
+            engram_token_map = pack_slab.engram_meta.token_map;
+            engram_pad_id    = pack_slab.engram_meta.pad_id;
+            memcpy(mults,   pack_slab.engram_meta.multipliers, sizeof(mults));
+            memcpy(primes,  pack_slab.engram_meta.primes,      sizeof(primes));
+            memcpy(offsets, pack_slab.engram_meta.offsets,     sizeof(offsets));
+            parsed_meta = true;
+        } else {
+            const std::string meta_fp = found_dir + "/engram_hash_meta_1214.bin";
+            if (is_regular_file(meta_fp)) {
+                parsed_meta = parse_engram_hash_meta_bin(
+                    meta_fp, vocab_size, total_rows, engram_token_map, engram_pad_id, mults, primes, offsets);
+            }
+        }
+        if (!parsed_meta || !engram_pool.init()) {
+            close_engram();
+            return;
+        }
+
+        const bool want_dio = (e->opts.use_direct_io != 0u);
+        for (int i = 0; i < 2; ++i) {
+            auto& el = engram_layers[i];
+            el.layer_id       = kEngramLayers[i];
+            el.fmt            = ENGRAM_FMT_PACKED4K_SHARD;
+            el.total_rows     = total_rows[i];
+            el.page_bytes     = page_bytes;
+            el.row_bytes      = row_bytes;
+            el.rows_per_page  = rows_per_page;
+            el.need_allreduce = (tp_ws > 1u);
+            memcpy(el.mults,   mults[i],   sizeof(el.mults));
+            memcpy(el.primes,  primes[i],  sizeof(el.primes));
+            memcpy(el.offsets, offsets[i], sizeof(el.offsets));
+
+            const std::string ep = "layers." + std::to_string(el.layer_id) + ".engram";
+            const BeDs41PackEntry* ek = nullptr;
+            const BeDs41PackEntry* eq = nullptr;
+            const BeDs41PackEntry* ew = nullptr;
+            const BeDs41PackEntry* es = nullptr;
+            el.d_k_w_bf16 = reinterpret_cast<__nv_bfloat16*>(pack_slab.ptr_of(ep + ".k_weight", &ek));
+            el.d_q_w_bf16 = reinterpret_cast<__nv_bfloat16*>(pack_slab.ptr_of(ep + ".q_weight", &eq));
+            uint8_t* pw   = pack_slab.ptr_of(ep + ".wkv.weight", &ew);
+            uint8_t* ps   = pack_slab.ptr_of(ep + ".wkv.scales", &es);
+            if (!el.d_k_w_bf16 || !el.d_q_w_bf16 || !pw || !ew) {
+                if (tp_rank == 0u) fprintf(stderr, "[ds41_pack] Missing Engram proj weights for L%d\n", el.layer_id);
+                close_engram();
+                return;
+            }
+            el.wkv = BeMatrix{};
+            if (ew->dtype == static_cast<uint32_t>(BeDs41PackDType::U8) && ps && es) {
+                el.wkv.kind  = MAT_MXFP8;
+                el.wkv.N     = static_cast<uint32_t>(ew->shape[0]);
+                el.wkv.K     = static_cast<uint32_t>(ew->shape[1]);
+                el.wkv.gs    = 32u;
+                el.wkv.d_w   = pw;
+                el.wkv.d_s   = ps;
+                el.wkv.bytes = ew->nbytes + es->nbytes;
+            } else if (ew->dtype == static_cast<uint32_t>(BeDs41PackDType::BF16)) {
+                el.wkv.kind  = MAT_BF16;
+                el.wkv.N     = static_cast<uint32_t>(ew->shape[0]);
+                el.wkv.K     = static_cast<uint32_t>(ew->shape[1]);
+                el.wkv.d_w   = pw;
+                el.wkv.bytes = ew->nbytes;
+            } else {
+                close_engram();
+                return;
+            }
+            (void)ds41_swizzle_mxfp8_scales(el.wkv, &el.d_wkv_sc_swz, tot_bytes, e->stream);
+
+            el.packed_descs.clear();
+            for (const auto& sp : packed_specs[i]) {
+                EngramPackedShard psh{};
+                psh.fd         = open_engram_shard_fd(sp.path, want_dio, psh.direct_io);
+                psh.dio_align  = psh.direct_io ? ds41_probe_dio_align(psh.fd) : 4096u;
+                psh.start_row  = sp.srow;
+                psh.end_row    = sp.erow;
+                psh.file_bytes = sp.fbytes;
+                if (psh.fd < 0) {
+                    if (tp_rank == 0u) fprintf(stderr, "[ds41_pack] Cannot open Engram shard %s\n", sp.path.c_str());
+                    close_engram();
+                    return;
+                }
+                el.packed_shards.push_back(psh);
+                el.packed_descs.push_back(Ds41EngramShardDesc{psh.fd, psh.start_row, psh.end_row, psh.dio_align});
+            }
+        }
+
+        engram_active = true;
+        size_t cache_mb_per_layer = 1024u;
+        if (const char* mb_s = std::getenv("BE_ENGRAM_FP8_CACHE_MB")) {
+            char* endp = nullptr;
+            const long long parsed = std::strtoll(mb_s, &endp, 10);
+            if (endp != mb_s && parsed >= 0) cache_mb_per_layer = static_cast<size_t>(parsed);
+        }
+        const bool prefault_cache = ds41_parse_bool_env("BE_ENGRAM_FP8_CACHE_PREFAULT", false);
+        const bool want_keepalive = ds41_parse_bool_env("BE_ENGRAM_NVME_KEEPALIVE", true);
+        const bool any_dio = !engram_layers[0].packed_shards.empty() && engram_layers[0].packed_shards[0].direct_io;
+        const uint32_t eff_align = !engram_layers[0].packed_shards.empty() ? engram_layers[0].packed_shards[0].dio_align : 4096u;
+
+        if (cache_mb_per_layer > 0u) {
+            using bloodengine::spark::engram_fp8::BeEngramFp8CacheConfig;
+            using bloodengine::spark::engram_fp8::BeEngramScaleKind;
+            for (int i = 0; i < kNumEngramLayers; ++i) {
+                BeEngramFp8CacheConfig ccfg{};
+                ccfg.max_bytes     = cache_mb_per_layer << 20u;
+                ccfg.dio_align     = eff_align;
+                ccfg.prefault_slab = prefault_cache;
+                ccfg.row_dim       = static_cast<uint32_t>(kEngramHeadDim) + 8u;
+                ccfg.scale_kind    = BeEngramScaleKind::BF16;
+                (void)engram_layers[i].fp8_cache.init(ccfg);
+            }
+        }
+        if (want_keepalive && !engram_layers[0].packed_shards.empty() && engram_layers[0].packed_shards[0].fd >= 0) {
+            (void)engram_keepalive.start_fd(
+                engram_layers[0].packed_shards[0].fd, any_dio, 0u,
+                std::max<uint32_t>(eff_align, bloodengine::spark::engram_fp8::kDefaultKeepaliveReadBytes));
+        }
+        const bool fp8_cache_active =
+            (engram_layers[0].fp8_cache.capacity() > 0u || engram_layers[1].fp8_cache.capacity() > 0u);
+        engram_fused_fp8 = ds41_parse_bool_env("BE_ENGRAM_FUSED_FP8", fp8_cache_active);
+
+        if (tp_rank == 0u) {
+            const double cache_mb_tot = static_cast<double>(
+                engram_layers[0].fp8_cache.total_slab_bytes() + engram_layers[1].fp8_cache.total_slab_bytes()) /
+                (1024.0 * 1024.0);
+            fprintf(stderr,
+                    "[ds41_pack] Engram ACTIVE (L1/L14) fmt=packed4k_tp dir=%s rows=(%llu,%llu) dio=%u(align=%uB) "
+                    "fp8_cache=%.1fMB keepalive=%u fused_fp8=%u\n",
+                    found_dir.c_str(),
+                    static_cast<unsigned long long>(engram_layers[0].total_rows),
+                    static_cast<unsigned long long>(engram_layers[1].total_rows),
+                    any_dio ? 1u : 0u, eff_align, cache_mb_tot,
+                    engram_keepalive.is_running() ? 1u : 0u, engram_fused_fp8 ? 1u : 0u);
+        }
+    }
+
+    void try_load_dspark_from_pack(
+        be_engine* e, const JVal* cfg, const JVal& root_cfg, uint64_t& tot_bytes, uint64_t& kv_tot)
+    {
+        using namespace bloodengine::spark::ds41;
+        using namespace bloodengine::spark::ds41_rt;
+        using namespace bloodengine::spark::ds41_pack;
+
+        free_dspark_gpu();
+        if (!e || !cfg || pack_slab.hdr.has_dspark == 0u) return;
+        const char* no_dsp = std::getenv("BE_NO_DSPARK");
+        if (no_dsp && std::atoi(no_dsp) != 0) return;
+
+        auto bind_mat = [&](const std::string& pfx, BeMatrix& out, bool allow_bias) -> bool {
+            out = BeMatrix{};
+            const BeDs41PackEntry* ew = nullptr;
+            uint8_t* pw = pack_slab.ptr_of(pfx + ".weight", &ew);
+            if (!pw || !ew || ew->ndim != 2u) return false;
+            if (ew->dtype == static_cast<uint32_t>(BeDs41PackDType::BF16)) {
+                out.kind  = MAT_BF16;
+                out.N     = static_cast<uint32_t>(ew->shape[0]);
+                out.K     = static_cast<uint32_t>(ew->shape[1]);
+                out.d_w   = pw;
+                out.bytes = ew->nbytes;
+            } else if (ew->dtype == static_cast<uint32_t>(BeDs41PackDType::U8)) {
+                const BeDs41PackEntry* es = nullptr;
+                uint8_t* ps = pack_slab.ptr_of(pfx + ".scales", &es);
+                if (!ps || !es) return false;
+                out.kind  = MAT_MXFP8;
+                out.N     = static_cast<uint32_t>(ew->shape[0]);
+                out.K     = static_cast<uint32_t>(ew->shape[1]);
+                out.gs    = 32u;
+                out.d_w   = pw;
+                out.d_s   = ps;
+                out.bytes = ew->nbytes + es->nbytes;
+            } else {
+                return false;
+            }
+            if (allow_bias) {
+                const BeDs41PackEntry* eb = nullptr;
+                uint8_t* pb = pack_slab.ptr_of(pfx + ".bias", &eb);
+                if (pb && eb && eb->dtype == static_cast<uint32_t>(BeDs41PackDType::F32)) {
+                    out.d_bias = reinterpret_cast<float*>(pb);
+                }
+            }
+            return true;
+        };
+
+        auto cfg_i64 = [&](const char* k, int64_t def) -> int64_t {
+            if (cfg->get(k)) return cfg->get_i64(k, def);
+            if (root_cfg.get(k)) return root_cfg.get_i64(k, def);
+            return def;
+        };
+        dsp_num_layers  = static_cast<uint32_t>(cfg_i64("num_nextn_predict_layers", kDsparkLayers));
+        if (dsp_num_layers == 0u || dsp_num_layers > static_cast<uint32_t>(kDsparkLayers)) dsp_num_layers = kDsparkLayers;
+        dsp_block_size  = static_cast<uint32_t>(cfg_i64("dspark_block_size", kDsparkBlockSize));
+        if (dsp_block_size < 2u || dsp_block_size > kDsparkMaxBlk) dsp_block_size = kDsparkBlockSize;
+        dsp_noise_tok   = (pack_slab.hdr.dspark_noise_id != 0u)
+                        ? static_cast<int32_t>(pack_slab.hdr.dspark_noise_id)
+                        : static_cast<int32_t>(cfg_i64("dspark_noise_token_id", kDsparkNoiseTokenId));
+        dsp_markov_rank = static_cast<uint32_t>(cfg_i64("dspark_markov_rank", kDsparkMarkovRank));
+        dsp_num_experts = static_cast<uint32_t>(cfg_i64("dspark_n_routed_experts", kDsparkExperts));
+        dsp_top_k       = static_cast<uint32_t>(cfg_i64("dspark_num_experts_per_tok", kDsparkTopK));
+
+        dsp_tap_layers[0] = (num_layers >= 3u) ? (num_layers - 3u) : 0u;
+        dsp_tap_layers[1] = (num_layers >= 2u) ? (num_layers - 2u) : 0u;
+        dsp_tap_layers[2] = (num_layers >= 1u) ? (num_layers - 1u) : 0u;
+        const JVal* tids = cfg->get("dspark_target_layer_ids");
+        if (!tids) tids = root_cfg.get("dspark_target_layer_ids");
+        if (tids && tids->kind == JVal::JArr && tids->arr.size() == 3u) {
+            for (int i = 0; i < 3; ++i) {
+                const int64_t lid = static_cast<int64_t>(tids->arr[i].num);
+                if (lid >= 0 && lid < static_cast<int64_t>(num_layers)) {
+                    dsp_tap_layers[i] = static_cast<uint32_t>(lid);
+                }
+            }
+        }
+
+        ds41_compute_group_slice(o_groups, tp_rank, tp_ws, dsp_g_start, dsp_g_loc);
+        const uint32_t heads_per_g = num_heads / o_groups;
+        dsp_h_start     = dsp_g_start * heads_per_g;
+        dsp_h_loc       = dsp_g_loc   * heads_per_g;
+        dsp_ep_start    = 0u;
+        dsp_ep_end      = dsp_num_experts;
+        dsp_moe_i_start = moe_i_start;
+        dsp_moe_i_len   = moe_i_len;
+        const BeMatrix& head_ref = e->tie_embeddings ? e->embed_tokens : e->lm_head;
+        dsp_vocab_loc   = head_ref.N;
+
+        uint64_t dsp_bytes = 0ULL;
+        uint64_t dsp_kv_b  = 0ULL;
+
+        d_dsp_main_norm_bf16 = reinterpret_cast<__nv_bfloat16*>(pack_slab.ptr_of("mtp.0.main_norm.weight"));
+        if (!bind_mat("mtp.0.main_proj", dsp_main_proj, true) || !d_dsp_main_norm_bf16) {
+            free_dspark_gpu();
+            return;
+        }
+
+        auto bf16_vec_to_f32_gpu = [&](const std::string& key, uint32_t len, float** out_f32) -> bool {
+            const BeDs41PackEntry* ent = nullptr;
+            uint8_t* p = pack_slab.ptr_of(key, &ent);
+            if (!p || !ent) return false;
+            if (ent->dtype == static_cast<uint32_t>(BeDs41PackDType::F32)) {
+                *out_f32 = reinterpret_cast<float*>(p);
+                return true;
+            }
+            if (ent->dtype != static_cast<uint32_t>(BeDs41PackDType::BF16)) return false;
+            if (cudaMalloc(out_f32, static_cast<size_t>(len) * sizeof(float)) != cudaSuccess) return false;
+            k_eng_bf16_to_f32<<<(len + 255u) / 256u, 256, 0, e->stream>>>(
+                reinterpret_cast<const __nv_bfloat16*>(p), *out_f32, len);
+            dsp_bytes += static_cast<size_t>(len) * sizeof(float);
+            return true;
+        };
+
+        dsp_layers.resize(dsp_num_layers);
+        for (uint32_t m = 0u; m < dsp_num_layers; ++m) {
+            DsparkLayer& dl = dsp_layers[m];
+            const std::string lp = "mtp." + std::to_string(m);
+            const std::string ap = lp + ".attn";
+            const std::string mp = lp + ".ffn";
+
+            dl.d_attn_norm_bf16 = reinterpret_cast<__nv_bfloat16*>(pack_slab.ptr_of(lp + ".attn_norm.weight"));
+            dl.d_ffn_norm_bf16  = reinterpret_cast<__nv_bfloat16*>(pack_slab.ptr_of(lp + ".ffn_norm.weight"));
+            dl.d_hc_attn_scale  = reinterpret_cast<float*>(pack_slab.ptr_of(lp + ".hc_attn_scale"));
+            dl.d_hc_attn_base   = reinterpret_cast<float*>(pack_slab.ptr_of(lp + ".hc_attn_base"));
+            dl.d_hc_ffn_scale   = reinterpret_cast<float*>(pack_slab.ptr_of(lp + ".hc_ffn_scale"));
+            dl.d_hc_ffn_base    = reinterpret_cast<float*>(pack_slab.ptr_of(lp + ".hc_ffn_base"));
+            const float* hc_a_f32 = reinterpret_cast<const float*>(pack_slab.ptr_of(lp + ".hc_attn_fn"));
+            const float* hc_f_f32 = reinterpret_cast<const float*>(pack_slab.ptr_of(lp + ".hc_ffn_fn"));
+            if (!dl.d_attn_norm_bf16 || !dl.d_ffn_norm_bf16 || !dl.d_hc_attn_scale || !dl.d_hc_attn_base ||
+                !dl.d_hc_ffn_scale || !dl.d_hc_ffn_base || !hc_a_f32 || !hc_f_f32) {
+                free_dspark_gpu();
+                return;
+            }
+            const size_t hc_elems = static_cast<size_t>(kHcFnRows) * kHcMult * hidden_size;
+            const size_t hc_bf_b  = hc_elems * sizeof(__nv_bfloat16);
+            if (cudaMalloc(&dl.d_hc_attn_fn_bf16, hc_bf_b) != cudaSuccess ||
+                cudaMalloc(&dl.d_hc_ffn_fn_bf16,  hc_bf_b) != cudaSuccess) {
+                free_dspark_gpu();
+                return;
+            }
+            const unsigned g_hc = static_cast<unsigned>((hc_elems + 255ULL) / 256ULL);
+            k_eng_f32_to_bf16<<<g_hc, 256, 0, e->stream>>>(hc_a_f32, dl.d_hc_attn_fn_bf16, hc_elems);
+            k_eng_f32_to_bf16<<<g_hc, 256, 0, e->stream>>>(hc_f_f32, dl.d_hc_ffn_fn_bf16,  hc_elems);
+            dsp_bytes += 2ULL * hc_bf_b;
+
+            dl.d_kv_norm_bf16 = reinterpret_cast<__nv_bfloat16*>(pack_slab.ptr_of(ap + ".kv_norm.weight"));
+            dl.d_attn_sink    = reinterpret_cast<float*>(pack_slab.ptr_of(ap + ".attn_sink"));
+            if (!bind_mat(ap + ".wq_a", dl.wq_a, true) ||
+                !bind_mat(ap + ".wq_b", dl.wq_b, true) ||
+                !bind_mat(ap + ".wkv",  dl.wkv,  true) ||
+                !bind_mat(ap + ".wo_a", dl.wo_a, true) ||
+                !bind_mat(ap + ".wo_b", dl.wo_b, tp_rank == 0u) ||
+                !bf16_vec_to_f32_gpu(ap + ".q_norm.weight", q_lora, &dl.d_q_norm) ||
+                !bf16_vec_to_f32_gpu(ap + ".kv_norm.weight", head_dim, &dl.d_kv_norm) ||
+                !dl.d_kv_norm_bf16 || !dl.d_attn_sink) {
+                free_dspark_gpu();
+                return;
+            }
+
+            if (!bind_mat(mp + ".gate", dl.moe_router, false)) {
+                free_dspark_gpu();
+                return;
+            }
+            dl.d_router_bias    = reinterpret_cast<float*>(pack_slab.ptr_of(mp + ".gate.bias"));
+            dl.d_router_bias_vl = reinterpret_cast<float*>(pack_slab.ptr_of(mp + ".gate.bias_vl"));
+
+            auto bind_fp4_exp = [&](const std::string& proj, Ds41Fp4MoeProj& dst, uint32_t exp_n, uint32_t exp_k) -> bool {
+                const BeDs41PackEntry* ew = nullptr;
+                const BeDs41PackEntry* es = nullptr;
+                uint8_t* pw = pack_slab.ptr_of(mp + ".experts." + proj + ".mxfp4_weight", &ew);
+                uint8_t* ps = pack_slab.ptr_of(mp + ".experts." + proj + ".mxfp4_scales", &es);
+                if (!pw || !ps || !ew || !es || ew->ndim != 3u) return false;
+                dst.d_w      = pw;
+                dst.d_s      = ps;
+                dst.d_gmult  = nullptr;
+                dst.E        = static_cast<uint32_t>(ew->shape[0]);
+                dst.N        = exp_n;
+                dst.K        = exp_k;
+                dst.is_nvfp4 = false;
+                dst.w_pooled = true;
+                dst.s_pooled = true;
+                return (dst.E == dsp_num_experts && ew->shape[1] == exp_n && ew->shape[2] == (exp_k >> 1u));
+            };
+            if (!bind_fp4_exp("gate_proj", dl.fp4_gate, dsp_moe_i_len, hidden_size) ||
+                !bind_fp4_exp("up_proj",   dl.fp4_up,   dsp_moe_i_len, hidden_size) ||
+                !bind_fp4_exp("down_proj", dl.fp4_down, hidden_size,   dsp_moe_i_len)) {
+                free_dspark_gpu();
+                return;
+            }
+            dl.fast_mxfp4_moe = true;
+
+            if (bind_mat(mp + ".shared_experts.w1", dl.shared_gate, true) &&
+                bind_mat(mp + ".shared_experts.w3", dl.shared_up,   true) &&
+                bind_mat(mp + ".shared_experts.w2", dl.shared_down, tp_rank == 0u)) {
+                dl.has_shared_expert = true;
+                dl.sh_i_len          = dl.shared_gate.N;
+                if (dl.sh_i_len > max_sh_i_len) max_sh_i_len = dl.sh_i_len;
+            }
+        }
+
+        const std::string last_lp = "mtp." + std::to_string(dsp_num_layers - 1u);
+        d_dsp_final_norm_bf16 = reinterpret_cast<__nv_bfloat16*>(pack_slab.ptr_of(last_lp + ".norm.weight"));
+        if (!d_dsp_final_norm_bf16) {
+            free_dspark_gpu();
+            return;
+        }
+        d_dsp_conf_proj = reinterpret_cast<__nv_bfloat16*>(pack_slab.ptr_of(last_lp + ".confidence_head.proj.weight"));
+        dsp_has_conf    = (d_dsp_conf_proj != nullptr);
+
+        /* Replicate Markov-256 embed & repack Block-16 cyclic Markov-256 head across TP ranks */
+        const BeDs41PackEntry* eme = nullptr;
+        const BeDs41PackEntry* emh = nullptr;
+        uint8_t* pme = pack_slab.ptr_of(last_lp + ".markov_head.embed.weight", &eme);
+        uint8_t* pmh = pack_slab.ptr_of(last_lp + ".markov_head.head.weight",  &emh);
+        if (pme && pmh && eme && emh && dsp_markov_rank == static_cast<uint32_t>(kDsparkMarkovRank)) {
+            const size_t full_me_bytes = static_cast<size_t>(vocab_size) * dsp_markov_rank * sizeof(__nv_bfloat16);
+            const size_t loc_mh_bytes  = static_cast<size_t>(dsp_vocab_loc) * dsp_markov_rank * sizeof(__nv_bfloat16);
+            const size_t l2_b          = static_cast<size_t>(dsp_vocab_loc) * sizeof(float);
+            bool ok_mk = (cudaMalloc(&d_dsp_mh_embed, full_me_bytes) == cudaSuccess &&
+                          cudaMalloc(&d_dsp_mh_head,  loc_mh_bytes)  == cudaSuccess &&
+                          cudaMalloc(&d_dsp_mh_l2,    l2_b)          == cudaSuccess);
+            if (ok_mk) {
+                if (tp_ws > 1u && e->roce != nullptr && eme->shape[0] == dsp_vocab_loc) {
+                    __nv_bfloat16* d_tmp_mh = nullptr;
+                    ok_mk = (be_roce_allgather_fp8(e->roce, pme, d_dsp_mh_embed, eme->nbytes, e->stream) == BE_OK) &&
+                            (cudaMalloc(&d_tmp_mh, full_me_bytes) == cudaSuccess) &&
+                            (be_roce_allgather_fp8(e->roce, pmh, d_tmp_mh, emh->nbytes, e->stream) == BE_OK);
+                    if (ok_mk) {
+                        const dim3 rg(((dsp_markov_rank >> 3u) + 255u) / 256u, dsp_vocab_loc);
+                        ds41_rt_pdl(e->stream, rg, dim3(256u), 0u, k_ds41_repack_contig_to_b16_bf16,
+                                    d_tmp_mh, d_dsp_mh_head, dsp_vocab_loc, dsp_markov_rank, tp_rank, tp_ws);
+                        cudaStreamSynchronize(e->stream);
+                    }
+                    if (d_tmp_mh) cudaFree(d_tmp_mh);
+                } else {
+                    cudaMemcpyAsync(d_dsp_mh_embed, pme, full_me_bytes, cudaMemcpyDeviceToDevice, e->stream);
+                    cudaMemcpyAsync(d_dsp_mh_head,  pmh, loc_mh_bytes,  cudaMemcpyDeviceToDevice, e->stream);
+                }
+                if (ok_mk) {
+                    const unsigned g_l2 = (dsp_vocab_loc + 7u) / 8u;
+                    ds41_rt_pdl(e->stream, dim3(g_l2), dim3(256), 0, k_ds41_dspark_mh_l2_norms,
+                                d_dsp_mh_head, d_dsp_mh_l2, static_cast<int>(dsp_vocab_loc));
+                    dsp_bytes += full_me_bytes + loc_mh_bytes + l2_b;
+                    dsp_has_markov = true;
+                }
+            }
+        }
+
+        auto alloc_d = [&](auto** p, size_t nbytes, bool is_kv) -> bool {
+            if (cudaMalloc(p, nbytes) != cudaSuccess || *p == nullptr) return false;
+            cudaMemset(*p, 0, nbytes);
+            if (is_kv) dsp_kv_b += nbytes;
+            else       dsp_bytes += nbytes;
+            return true;
+        };
+        auto alloc_h = [&](auto** p, size_t nbytes) -> bool {
+            if (cudaHostAlloc(p, nbytes, cudaHostAllocDefault) != cudaSuccess || *p == nullptr) return false;
+            memset(*p, 0, nbytes);
+            return true;
+        };
+        const size_t D = hidden_size;
+        bool ok_buf =
+            alloc_d(&d_dsp_taps,        static_cast<size_t>(kSwaWindow) * 3ULL * D * sizeof(__nv_bfloat16), true) &&
+            alloc_d(&d_dsp_taps_lin,    static_cast<size_t>(kDsparkCommitCap) * 3ULL * D * sizeof(__nv_bfloat16), false) &&
+            alloc_d(&d_dsp_main_x,      static_cast<size_t>(kDsparkCommitCap) * D * sizeof(__nv_bfloat16), false) &&
+            alloc_d(&d_dsp_kv_seed,     static_cast<size_t>(dsp_num_layers) * kDsparkCommitCap * head_dim * sizeof(__nv_bfloat16), false) &&
+            alloc_d(&d_dsp_win,         static_cast<size_t>(dsp_num_layers) * kSwaWindow * head_dim * sizeof(__nv_bfloat16), true) &&
+            alloc_d(&d_dsp_l0_h4,       2ULL * kHcMult * D * sizeof(__nv_bfloat16), false) &&
+            alloc_d(&d_dsp_l0_q,        2ULL * dsp_h_loc * head_dim * sizeof(__nv_bfloat16), false) &&
+            alloc_d(&d_dsp_l0_kv,       2ULL * head_dim * sizeof(__nv_bfloat16), false) &&
+            alloc_d(&d_dsp_ids,         static_cast<size_t>(kDsparkMaxBlk) * sizeof(int32_t), false) &&
+            alloc_d(&d_dsp_prev_tok,    sizeof(int32_t), false) &&
+            alloc_d(&d_dsp_out_ids,     static_cast<size_t>(kDsparkMaxBlk) * sizeof(int32_t), false) &&
+            alloc_d(&d_dsp_out_confs,   static_cast<size_t>(kDsparkMaxBlk) * sizeof(float), false) &&
+            alloc_d(&d_dsp_mk_part_val, static_cast<size_t>(kDsparkMkParts + 2) * sizeof(float), false) &&
+            alloc_d(&d_dsp_mk_part_id,  static_cast<size_t>(kDsparkMkParts) * sizeof(int32_t), false) &&
+            alloc_d(&d_dsp_meta,        sizeof(Ds41DsparkMeta), false) &&
+            alloc_d(&d_dsp_step_meta,   sizeof(Ds41GraphStepMeta), false) &&
+            alloc_d(&d_swa_snap,        static_cast<size_t>(num_layers) * kVerifyMaxRows * head_dim * sizeof(__nv_bfloat16), true) &&
+            alloc_h(&h_dsp_meta_pin,      sizeof(Ds41DsparkMeta)) &&
+            alloc_h(&h_dsp_step_meta_pin, sizeof(Ds41GraphStepMeta)) &&
+            alloc_h(&h_dsp_ids_pin,       static_cast<size_t>(kDsparkMaxBlk) * sizeof(int32_t)) &&
+            alloc_h(&h_dsp_out_ids_pin,   static_cast<size_t>(kDsparkMaxBlk) * sizeof(int32_t)) &&
+            alloc_h(&h_dsp_out_confs_pin, static_cast<size_t>(kDsparkMaxBlk) * sizeof(float));
+        for (int s = 0; ok_buf && s < 3; ++s) {
+            const size_t sb = static_cast<size_t>(kVerifyMaxRows) * head_dim * sizeof(__nv_bfloat16);
+            ok_buf = alloc_d(&d_verify_ckv_save[s], sb, true) && alloc_d(&d_verify_cgate_save[s], sb, true);
+        }
+        if (!ok_buf) {
+            free_dspark_gpu();
+            return;
+        }
+
+        const char* dg_env = std::getenv("BE_DS41_DSPARK_GRAPH");
+        dsp_use_graphs = (!dg_env || std::atoi(dg_env) != 0);
+        const char* cf_env = std::getenv("BE_DS41_DSPARK_CONF");
+        dsp_conf_explicit  = (cf_env != nullptr);
+        const char* cp_env = std::getenv("BE_DS41_COPY_ROWS");
+        const int   cp     = cp_env ? std::atoi(cp_env) : 16;
+        copy_rows = (cp <= 0) ? 0u : std::min<uint32_t>(std::max<uint32_t>(static_cast<uint32_t>(cp), 8u), kVerifyMaxRows);
+        copy_draft.reset();
+        dsp_conf_thresh    = cf_env ? static_cast<float>(std::atof(cf_env)) : 0.25f;
+
+        tot_bytes += dsp_bytes;
+        kv_tot    += dsp_kv_b;
+        dsp_win_last_pos = -1;
+        dsp_win_valid    = 0;
+        dsp_reset_adaptive();
+        dspark_loaded    = true;
+
+        if (tp_rank == 0u) {
+            fprintf(stderr,
+                    "[ds41_pack] Native MXFP4 DSpark ACTIVE (%uL %uE top-%u B=%u noise=%d taps={%u,%u,%u} "
+                    "Markov=%u Conf=%u)\n",
+                    dsp_num_layers, dsp_num_experts, dsp_top_k, dsp_block_size, dsp_noise_tok,
+                    dsp_tap_layers[0], dsp_tap_layers[1], dsp_tap_layers[2],
+                    dsp_has_markov ? dsp_markov_rank : 0u, dsp_has_conf ? 1u : 0u);
+        }
+    }
+
+    bool load_ds41j(be_engine* e, const std::string& pack_path, const JVal* cfg, const JVal& root_cfg,
+                    const std::string& mpath, uint64_t& tot_bytes, uint64_t& kv_tot)
+    {
+        using namespace bloodengine::spark::ds41;
+        using namespace bloodengine::spark::ds41_rt;
+        using namespace bloodengine::spark::ds41_pack;
+
+        free_gpu();
+        if (!e || !cfg) return false;
+
+        tp_ws   = e->opts.tp_world_size;
+        tp_rank = e->opts.tp_rank;
+        if ((tp_ws < 1u || tp_ws > 4u) || tp_rank >= tp_ws) return false;
+
+        /* 1. Geometry from config.json */
+        num_layers   = static_cast<uint32_t>(cfg->get_i64("num_hidden_layers", kNumLayers));
+        hidden_size  = static_cast<uint32_t>(cfg->get_i64("hidden_size", kHiddenSize));
+        vocab_size   = static_cast<uint32_t>(cfg->get_i64("vocab_size", kVocabSize));
+        num_heads    = static_cast<uint32_t>(cfg->get_i64("num_attention_heads", kNumHeads));
+        head_dim     = static_cast<uint32_t>(cfg->get_i64("head_dim", kHeadDim));
+        q_lora       = static_cast<uint32_t>(cfg->get_i64("q_lora_rank", kQLoraRank));
+        o_lora       = static_cast<uint32_t>(cfg->get_i64("o_lora_rank", kOLoraRank));
+        o_groups     = static_cast<uint32_t>(cfg->get_i64("o_groups", kOGroups));
+        num_experts  = static_cast<uint32_t>(cfg->get_i64("n_routed_experts",
+                                             cfg->get_i64("num_experts", kNumRoutedExperts)));
+        top_k        = static_cast<uint32_t>(cfg->get_i64("num_experts_per_tok", kMoeTopK));
+        moe_inter    = static_cast<uint32_t>(cfg->get_i64("moe_intermediate_size",
+                                             cfg->get_i64("intermediate_size", kMoeInterSize)));
+        rms_eps      = static_cast<float>(cfg->get_f64("rms_norm_eps", cfg->get_f64("norm_eps", kRmsEps)));
+        routed_scale = static_cast<float>(cfg->get_f64("routed_scaling_factor", kRoutedScale));
+        max_seq_len  = std::max<uint32_t>(e->opts.max_seq_len, 256u);
+        {
+            const char* int4_kv_env = std::getenv("BE_MLA_KV_INT4");
+            use_int4_mla_kv = (int4_kv_env && int4_kv_env[0])
+                ? ds41_parse_bool_env("BE_MLA_KV_INT4", false)
+                : (e->opts.kv_mode == BE_KV_TQ4);
+        }
+        use_bf16_kv = (!use_int4_mla_kv) && (e->opts.kv_mode == BE_KV_BF16);
+
+        int g0_i = 0, g_loc_i = 0, h0_i = 0, h_loc_i = 0;
+        if (num_layers == 0u || head_dim != static_cast<uint32_t>(kHeadDim) ||
+            !ds41_head_group_slice(static_cast<int>(num_heads), static_cast<int>(o_groups),
+                                   static_cast<int>(tp_rank), static_cast<int>(tp_ws),
+                                   g0_i, g_loc_i, h0_i, h_loc_i)) {
+            return false;
+        }
+        g_start    = static_cast<uint32_t>(g0_i);
+        g_loc      = static_cast<uint32_t>(g_loc_i);
+        h_start    = static_cast<uint32_t>(h0_i);
+        h_loc      = static_cast<uint32_t>(h_loc_i);
+        o_group_in = (num_heads / o_groups) * head_dim;
+
+        /* 2. Stream rank{r}.ds41j via 8-thread O_DIRECT into single 256B-aligned GPU slab */
+        std::string pack_err;
+        if (!pack_slab.load(pack_path, moe_inter, e->opts.use_direct_io != 0u, &pack_err)) {
+            fprintf(stderr, "[ds41_pack] Failed to load %s: %s\n", pack_path.c_str(), pack_err.c_str());
+            free_gpu();
+            return false;
+        }
+        tot_bytes += pack_slab.d_slab_bytes;
+
+        ep_mode     = false;
+        ep_start    = 0u;
+        ep_end      = num_experts;
+        moe_i_start = pack_slab.i_start;
+        moe_i_len   = pack_slab.i_rank;
+
+        /* Prefill chunk size: default 16384 on 4x DS41JHT1 so all 384 MXFP4 experts saturate OMMA.SF */
+        {
+            uint32_t pf_chunk = e->max_m;
+            if (const char* env_pf = std::getenv("BE_DS41_PF_CHUNK")) {
+                const long v = std::strtol(env_pf, nullptr, 10);
+                if (v >= 256 && v <= 32768) pf_chunk = static_cast<uint32_t>((v + 15) & ~15);
+            } else if (!std::getenv("BE_PREFILL_CHUNK") && tp_ws >= 4u) {
+                pf_chunk = 16384u;
+            }
+            e->max_m = std::min<uint32_t>(pf_chunk, std::max<uint32_t>(e->opts.max_seq_len, 256u));
+        }
+
+        pack_slab.bind_vision(vision);
+
+        /* 3. Populate be_engine metadata */
+        snprintf(e->info.arch_name, sizeof(e->info.arch_name), "%s", "deepseek_v41");
+        e->info.num_layers        = num_layers;
+        e->info.hidden_size       = hidden_size;
+        e->info.intermediate_size = moe_inter;
+        e->info.num_q_heads       = num_heads;
+        e->info.num_kv_heads      = 1u;
+        e->info.head_dim          = head_dim;
+        e->info.vocab_size        = vocab_size;
+        e->info.num_experts       = num_experts;
+        e->info.top_k             = top_k;
+        e->q_heads_loc            = h_loc;
+        e->kv_heads_loc           = 1u;
+        e->inter_loc              = moe_i_len;
+        e->rms_eps                = rms_eps;
+        e->post_norm_eps          = rms_eps;
+        e->routed_scaling_factor  = routed_scale;
+        e->can_graph_decode       = false;
+        e->tie_embeddings         = false;
+        e->embed_scale            = 1.0f;
+        e->output_mult            = 1.0f;
+        e->final_softcap          = 0.0f;
+
+        if (e->eos_ids.empty()) {
+            std::string gen_txt;
+            JVal gen_cfg;
+            if (read_file_text(mpath + "/generation_config.json", gen_txt) && parse_json(gen_txt, gen_cfg)) {
+                e->eos_ids = read_eos_ids(gen_cfg, vocab_size);
+            }
+            if (e->eos_ids.empty()) e->eos_ids = read_eos_ids(*cfg, vocab_size);
+            if (e->eos_ids.empty() && cfg != &root_cfg) e->eos_ids = read_eos_ids(root_cfg, vocab_size);
+        }
+
+        /* 4. Top-level Embed (replicated BF16 [V, D]), Norm (slab BF16 + owned F32), Head (Block-16 BF16 [V/W, D]) */
+        {
+            const BeDs41PackEntry* emb_ent = nullptr;
+            uint8_t* emb_src = pack_slab.ptr_of("embed.weight", &emb_ent);
+            if (!emb_src || !emb_ent || emb_ent->dtype != static_cast<uint32_t>(BeDs41PackDType::BF16)) {
+                fprintf(stderr, "[ds41_pack] Missing BF16 embed.weight in rank pack\n");
+                free_gpu();
+                return false;
+            }
+            const size_t full_emb_b = static_cast<size_t>(vocab_size) * hidden_size * sizeof(__nv_bfloat16);
+            if (cudaMalloc(&e->embed_tokens.d_w, full_emb_b) != cudaSuccess) {
+                free_gpu();
+                return false;
+            }
+            e->embed_tokens.kind  = MAT_BF16;
+            e->embed_tokens.N     = vocab_size;
+            e->embed_tokens.K     = hidden_size;
+            e->embed_tokens.bytes = full_emb_b;
+            if (tp_ws > 1u && emb_ent->shape[0] * tp_ws == vocab_size) {
+                if (!e->roce || be_roce_allgather_fp8(e->roce, emb_src, e->embed_tokens.d_w, emb_ent->nbytes, e->stream) != BE_OK) {
+                    fprintf(stderr, "[ds41_pack] RoCE AllGather failed for embed.weight\n");
+                    free_gpu();
+                    return false;
+                }
+            } else {
+                cudaMemcpyAsync(e->embed_tokens.d_w, emb_src, full_emb_b, cudaMemcpyDeviceToDevice, e->stream);
+            }
+            tot_bytes += full_emb_b;
+
+            const BeDs41PackEntry* norm_ent = nullptr;
+            d_final_norm_bf16 = reinterpret_cast<__nv_bfloat16*>(pack_slab.ptr_of("norm.weight", &norm_ent));
+            if (!d_final_norm_bf16 || !norm_ent || norm_ent->dtype != static_cast<uint32_t>(BeDs41PackDType::BF16)) {
+                fprintf(stderr, "[ds41_pack] Missing BF16 norm.weight in rank pack\n");
+                free_gpu();
+                return false;
+            }
+            const size_t norm_f32_b = static_cast<size_t>(hidden_size) * sizeof(float);
+            if (cudaMalloc(&e->d_final_norm, norm_f32_b) != cudaSuccess) {
+                free_gpu();
+                return false;
+            }
+            k_eng_bf16_to_f32<<<(hidden_size + 255u) / 256u, 256, 0, e->stream>>>(
+                d_final_norm_bf16, e->d_final_norm, hidden_size);
+            tot_bytes += norm_f32_b;
+
+            const BeDs41PackEntry* head_ent = nullptr;
+            uint8_t* head_src = pack_slab.ptr_of("head.weight", &head_ent);
+            if (!head_src || !head_ent || head_ent->dtype != static_cast<uint32_t>(BeDs41PackDType::BF16)) {
+                fprintf(stderr, "[ds41_pack] Missing BF16 head.weight in rank pack\n");
+                free_gpu();
+                return false;
+            }
+            const bool shard_lm = (tp_ws > 1u) && ((vocab_size % (16u * tp_ws)) == 0u) &&
+                                  (head_ent->shape[0] * tp_ws == vocab_size);
+            const uint32_t head_n = shard_lm ? static_cast<uint32_t>(head_ent->shape[0]) : vocab_size;
+            const size_t head_b   = static_cast<size_t>(head_n) * hidden_size * sizeof(__nv_bfloat16);
+            if (cudaMalloc(&e->lm_head.d_w, head_b) != cudaSuccess) {
+                free_gpu();
+                return false;
+            }
+            e->lm_head.kind       = MAT_BF16;
+            e->lm_head.N          = head_n;
+            e->lm_head.K          = hidden_size;
+            e->lm_head.bytes      = head_b;
+            e->lm_head_sharded_b16 = shard_lm;
+            if (shard_lm) {
+                __nv_bfloat16* d_head_full = nullptr;
+                if (cudaMalloc(&d_head_full, full_emb_b) != cudaSuccess ||
+                    !e->roce ||
+                    be_roce_allgather_fp8(e->roce, head_src, d_head_full, head_ent->nbytes, e->stream) != BE_OK) {
+                    if (d_head_full) cudaFree(d_head_full);
+                    fprintf(stderr, "[ds41_pack] RoCE AllGather failed for head.weight\n");
+                    free_gpu();
+                    return false;
+                }
+                const dim3 rg(((hidden_size >> 3u) + 255u) / 256u, head_n);
+                ds41_rt_pdl(e->stream, rg, dim3(256u), 0u, k_ds41_repack_contig_to_b16_bf16,
+                            d_head_full, reinterpret_cast<__nv_bfloat16*>(e->lm_head.d_w),
+                            head_n, hidden_size, tp_rank, tp_ws);
+                cudaStreamSynchronize(e->stream);
+                cudaFree(d_head_full);
+            } else {
+                cudaMemcpyAsync(e->lm_head.d_w, head_src, head_b, cudaMemcpyDeviceToDevice, e->stream);
+            }
+            tot_bytes += head_b;
+        }
+
+        /* 5. RoPE inv freqs & 4 Shared KV Pools */
+        {
+            float h_std[kRopeHalfDim]{};
+            float h_yarn[kRopeHalfDim]{};
+            ds41_build_std_inv_freq(h_std);
+            ds41_build_yarn_inv_freq(h_yarn);
+            const size_t rb = sizeof(float) * kRopeHalfDim;
+            if (cudaMalloc(&d_std_inv_freq, rb) != cudaSuccess ||
+                cudaMalloc(&d_yarn_inv_freq, rb) != cudaSuccess) {
+                free_gpu();
+                return false;
+            }
+            cudaMemcpy(d_std_inv_freq,  h_std,  rb, cudaMemcpyHostToDevice);
+            cudaMemcpy(d_yarn_inv_freq, h_yarn, rb, cudaMemcpyHostToDevice);
+            tot_bytes += 2ULL * rb;
+        }
+        for (int s = 0; s < kNumKvSources; ++s) {
+            KvPool& kp = kv_pools[s];
+            kp.source_layer = kKvSourceLayers[s];
+            kp.ratio        = kKvCompressRatios[s];
+            kp.cap          = (kp.ratio == 2) ? ((max_seq_len + 1u) / 2u + 1u) : max_seq_len;
+            kp.comp_len     = 0u;
+            kp.has_carry    = 0u;
+            if (kp.source_layer >= static_cast<int>(num_layers)) continue;
+            if (use_int4_mla_kv) {
+                const size_t kv_b = static_cast<size_t>(kp.cap) * sizeof(bloodengine::spark::int4_mla_kv::MlaInt4CkvRow);
+                const size_t ik_b = static_cast<size_t>(kp.cap) * kIndexKeyBytes;
+                if (cudaMalloc(&kp.d_kv_int4, kv_b) != cudaSuccess || cudaMalloc(&kp.d_ik_fp4, ik_b) != cudaSuccess) {
+                    free_gpu(); return false;
+                }
+                cudaMemset(kp.d_kv_int4, 0, kv_b);
+                cudaMemset(kp.d_ik_fp4,  0, ik_b);
+                kv_tot += kv_b + ik_b;
+            } else if (use_bf16_kv) {
+                const size_t kv_b = static_cast<size_t>(kp.cap) * kHeadDim * sizeof(__nv_bfloat16);
+                const size_t ik_b = static_cast<size_t>(kp.cap) * kIndexHeadDim * sizeof(__nv_bfloat16);
+                if (cudaMalloc(&kp.d_kv_bf16, kv_b) != cudaSuccess || cudaMalloc(&kp.d_ik_bf16, ik_b) != cudaSuccess) {
+                    free_gpu(); return false;
+                }
+                cudaMemset(kp.d_kv_bf16, 0, kv_b);
+                cudaMemset(kp.d_ik_bf16, 0, ik_b);
+                kv_tot += kv_b + ik_b;
+            } else {
+                const size_t kv_b = static_cast<size_t>(kp.cap) * kKvEntryBytes;
+                const size_t ik_b = static_cast<size_t>(kp.cap) * kIndexKeyBytes;
+                if (cudaMalloc(&kp.d_kv_fp4, kv_b) != cudaSuccess || cudaMalloc(&kp.d_ik_fp4, ik_b) != cudaSuccess) {
+                    free_gpu(); return false;
+                }
+                cudaMemset(kp.d_kv_fp4, 0, kv_b);
+                cudaMemset(kp.d_ik_fp4, 0, ik_b);
+                kv_tot += kv_b + ik_b;
+            }
+            if (kp.ratio == 2) {
+                const size_t cb = static_cast<size_t>(kHeadDim) * sizeof(float);
+                if (cudaMalloc(&kp.d_carry_ckv, cb) != cudaSuccess ||
+                    cudaMalloc(&kp.d_carry_cgate, cb) != cudaSuccess ||
+                    cudaMalloc(&kp.d_carry_pos, sizeof(int32_t)) != cudaSuccess) {
+                    free_gpu(); return false;
+                }
+                cudaMemset(kp.d_carry_ckv,   0, cb);
+                cudaMemset(kp.d_carry_cgate, 0, cb);
+                cudaMemset(kp.d_carry_pos,   0, sizeof(int32_t));
+                kv_tot += 2ULL * cb + sizeof(int32_t);
+            }
+        }
+
+        /* 6. Relay-Free RoCE scratch & EditCopy */
+        edit_copy_enabled = ds41_parse_bool_env("BE_EDIT_COPY", false);
+        if (edit_copy_enabled) {
+            edit_copy_drafter = std::make_unique<bloodengine::spark::edit_copy::BeEditCopyDrafter>();
+            edit_copy_drafter->reset();
+        }
+        if (tp_ws == 4u && ds41_roce_relayfree_enabled()) {
+            const size_t f32_cap  = 1024ULL * 1024ULL;
+            const size_t bf16_cap = 256ULL * 1024ULL;
+            if (cudaMalloc(&d_roce_rf_f32, f32_cap * sizeof(float)) == cudaSuccess &&
+                cudaMalloc(&d_roce_rf_bf16, bf16_cap * sizeof(__nv_bfloat16)) == cudaSuccess) {
+                roce_rf_f32_cap  = f32_cap;
+                roce_rf_bf16_cap = bf16_cap;
+            } else {
+                if (d_roce_rf_f32)  { cudaFree(d_roce_rf_f32);  d_roce_rf_f32  = nullptr; }
+                if (d_roce_rf_bf16) { cudaFree(d_roce_rf_bf16); d_roce_rf_bf16 = nullptr; }
+            }
+        }
+
+        /* 7. Bind all 40 Layers directly from pack_slab (zero copy for MXFP4/MXFP8/BF16!) */
+        auto bind_mat = [&](const std::string& pfx, BeMatrix& out, bool allow_bias) -> bool {
+            out = BeMatrix{};
+            const BeDs41PackEntry* ew = nullptr;
+            uint8_t* pw = pack_slab.ptr_of(pfx + ".weight", &ew);
+            if (!pw || !ew || ew->ndim != 2u) return false;
+            if (ew->dtype == static_cast<uint32_t>(BeDs41PackDType::BF16)) {
+                out.kind  = MAT_BF16;
+                out.N     = static_cast<uint32_t>(ew->shape[0]);
+                out.K     = static_cast<uint32_t>(ew->shape[1]);
+                out.d_w   = pw;
+                out.bytes = ew->nbytes;
+            } else if (ew->dtype == static_cast<uint32_t>(BeDs41PackDType::U8)) {
+                const BeDs41PackEntry* es = nullptr;
+                uint8_t* ps = pack_slab.ptr_of(pfx + ".scales", &es);
+                if (!ps || !es) return false;
+                out.kind  = MAT_MXFP8;
+                out.N     = static_cast<uint32_t>(ew->shape[0]);
+                out.K     = static_cast<uint32_t>(ew->shape[1]);
+                out.gs    = 32u;
+                out.d_w   = pw;
+                out.d_s   = ps;
+                out.bytes = ew->nbytes + es->nbytes;
+            } else {
+                return false;
+            }
+            if (allow_bias) {
+                const BeDs41PackEntry* eb = nullptr;
+                uint8_t* pb = pack_slab.ptr_of(pfx + ".bias", &eb);
+                if (pb && eb && eb->dtype == static_cast<uint32_t>(BeDs41PackDType::F32)) {
+                    out.d_bias = reinterpret_cast<float*>(pb);
+                }
+            }
+            return true;
+        };
+        auto bf16_vec_to_f32_gpu = [&](const std::string& key, uint32_t len, float** out_f32) -> bool {
+            const BeDs41PackEntry* ent = nullptr;
+            uint8_t* p = pack_slab.ptr_of(key, &ent);
+            if (!p || !ent) return false;
+            if (ent->dtype == static_cast<uint32_t>(BeDs41PackDType::F32)) {
+                *out_f32 = reinterpret_cast<float*>(p);
+                return true;
+            }
+            if (ent->dtype != static_cast<uint32_t>(BeDs41PackDType::BF16)) return false;
+            if (cudaMalloc(out_f32, static_cast<size_t>(len) * sizeof(float)) != cudaSuccess) return false;
+            k_eng_bf16_to_f32<<<(len + 255u) / 256u, 256, 0, e->stream>>>(
+                reinterpret_cast<const __nv_bfloat16*>(p), *out_f32, len);
+            tot_bytes += static_cast<size_t>(len) * sizeof(float);
+            return true;
+        };
+
+        layers.resize(num_layers);
+        max_sh_i_len = 0u;
+        for (uint32_t li = 0u; li < num_layers; ++li) {
+            Layer& L = layers[li];
+            const int ili = static_cast<int>(li);
+            L.kv_src     = ds41_kv_source_idx(ili);
+            L.ratio      = (ili < kNumLayers) ? kLayerCompressRatio[ili] : ((ili >= 20) ? 1 : 0);
+            L.is_kv_src  = ds41_is_kv_source(ili);
+            L.is_idx_src = ds41_is_index_source(ili);
+            L.uses_yarn  = ds41_layer_uses_yarn(ili);
+
+            const std::string lp = "layers." + std::to_string(li);
+            const std::string ap = lp + ".attn";
+            const std::string mp = lp + ".ffn";
+
+            L.d_attn_norm_bf16 = reinterpret_cast<__nv_bfloat16*>(pack_slab.ptr_of(lp + ".attn_norm.weight"));
+            L.d_ffn_norm_bf16  = reinterpret_cast<__nv_bfloat16*>(pack_slab.ptr_of(lp + ".ffn_norm.weight"));
+            L.d_hc_attn_scale  = reinterpret_cast<float*>(pack_slab.ptr_of(lp + ".hc_attn_scale"));
+            L.d_hc_attn_base   = reinterpret_cast<float*>(pack_slab.ptr_of(lp + ".hc_attn_base"));
+            L.d_hc_ffn_scale   = reinterpret_cast<float*>(pack_slab.ptr_of(lp + ".hc_ffn_scale"));
+            L.d_hc_ffn_base    = reinterpret_cast<float*>(pack_slab.ptr_of(lp + ".hc_ffn_base"));
+            const float* hc_a_f32 = reinterpret_cast<const float*>(pack_slab.ptr_of(lp + ".hc_attn_fn"));
+            const float* hc_f_f32 = reinterpret_cast<const float*>(pack_slab.ptr_of(lp + ".hc_ffn_fn"));
+            if (!L.d_attn_norm_bf16 || !L.d_ffn_norm_bf16 || !L.d_hc_attn_scale || !L.d_hc_attn_base ||
+                !L.d_hc_ffn_scale || !L.d_hc_ffn_base || !hc_a_f32 || !hc_f_f32) {
+                fprintf(stderr, "[ds41_pack] Missing norms/mHC on %s\n", lp.c_str());
+                free_gpu();
+                return false;
+            }
+            const size_t hc_elems = static_cast<size_t>(kHcFnRows) * kHcMult * hidden_size;
+            const size_t hc_bf_b  = hc_elems * sizeof(__nv_bfloat16);
+            if (cudaMalloc(&L.d_hc_attn_fn_bf16, hc_bf_b) != cudaSuccess ||
+                cudaMalloc(&L.d_hc_ffn_fn_bf16,  hc_bf_b) != cudaSuccess) {
+                free_gpu();
+                return false;
+            }
+            const unsigned g_hc = static_cast<unsigned>((hc_elems + 255ULL) / 256ULL);
+            k_eng_f32_to_bf16<<<g_hc, 256, 0, e->stream>>>(hc_a_f32, L.d_hc_attn_fn_bf16, hc_elems);
+            k_eng_f32_to_bf16<<<g_hc, 256, 0, e->stream>>>(hc_f_f32, L.d_hc_ffn_fn_bf16,  hc_elems);
+            tot_bytes += 2ULL * hc_bf_b;
+
+            L.d_attn_sink = reinterpret_cast<float*>(pack_slab.ptr_of(ap + ".attn_sink"));
+            if (!bind_mat(ap + ".wq_a", L.wq_a, true) ||
+                !bind_mat(ap + ".wq_b", L.wq_b, true) ||
+                !bind_mat(ap + ".wkv",  L.wkv,  true) ||
+                !bind_mat(ap + ".wo_a", L.wo_a, true) ||
+                !bind_mat(ap + ".wo_b", L.wo_b, tp_rank == 0u) ||
+                !bf16_vec_to_f32_gpu(ap + ".q_norm.weight", q_lora, &L.d_q_norm) ||
+                !bf16_vec_to_f32_gpu(ap + ".kv_norm.weight", head_dim, &L.d_kv_norm) ||
+                !L.d_attn_sink) {
+                fprintf(stderr, "[ds41_pack] Missing MLA weights on %s\n", ap.c_str());
+                free_gpu();
+                return false;
+            }
+            (void)ds41_swizzle_mxfp8_scales(L.wq_a, &L.d_wq_a_sc_swz, tot_bytes, e->stream);
+            (void)ds41_swizzle_mxfp8_scales(L.wq_b, &L.d_wq_b_sc_swz, tot_bytes, e->stream);
+            (void)ds41_swizzle_mxfp8_scales(L.wkv,  &L.d_wkv_sc_swz,  tot_bytes, e->stream);
+            (void)ds41_swizzle_mxfp8_scales(L.wo_a, &L.d_wo_a_sc_swz, tot_bytes, e->stream);
+            (void)ds41_swizzle_mxfp8_scales(L.wo_b, &L.d_wo_b_sc_swz, tot_bytes, e->stream);
+
+            const size_t swa_bytes = static_cast<size_t>(kSwaWindow) * head_dim * sizeof(__nv_bfloat16);
+            if (cudaMalloc(&L.d_swa_ring, swa_bytes) != cudaSuccess) { free_gpu(); return false; }
+            cudaMemset(L.d_swa_ring, 0, swa_bytes);
+            kv_tot += swa_bytes;
+
+            if (L.is_kv_src && L.kv_src >= 0 && L.kv_src < kNumKvSources) {
+                KvPool& kp = kv_pools[L.kv_src];
+                const std::string cp = ap + ".compressor";
+                const std::string ip = ap + ".indexer";
+                kp.d_comp_norm_bf16  = reinterpret_cast<__nv_bfloat16*>(pack_slab.ptr_of(cp + ".norm.weight"));
+                kp.d_idx_wk_bf16     = reinterpret_cast<__nv_bfloat16*>(pack_slab.ptr_of(ip + ".wk.weight"));
+                kp.d_idx_k_norm_bf16 = reinterpret_cast<__nv_bfloat16*>(pack_slab.ptr_of(ip + ".k_norm.weight"));
+                if (!kp.d_comp_norm_bf16 || !bind_mat(cp + ".wkv", kp.comp_wkv, true) ||
+                    (kp.ratio == 2 && !bind_mat(cp + ".wgate", kp.comp_wgate, true)) ||
+                    !kp.d_idx_wk_bf16 || !kp.d_idx_k_norm_bf16) {
+                    fprintf(stderr, "[ds41_pack] Missing KV compressor/indexer key weights on %s\n", lp.c_str());
+                    free_gpu();
+                    return false;
+                }
+                (void)ds41_swizzle_mxfp8_scales(kp.comp_wkv,   &kp.d_comp_wkv_sc_swz,   tot_bytes, e->stream);
+                if (kp.ratio == 2) {
+                    (void)ds41_swizzle_mxfp8_scales(kp.comp_wgate, &kp.d_comp_wgate_sc_swz, tot_bytes, e->stream);
+                }
+            }
+
+            if (L.is_idx_src) {
+                const std::string ip = ap + ".indexer";
+                if (!bind_mat(ip + ".wq_b", L.idx_wq_b, true) ||
+                    !bind_mat(ip + ".weights_proj", L.idx_weights_proj, true)) {
+                    fprintf(stderr, "[ds41_pack] Missing indexer query weights on %s\n", ip.c_str());
+                    free_gpu();
+                    return false;
+                }
+                (void)ds41_swizzle_mxfp8_scales(L.idx_wq_b,         &L.d_idx_wq_b_sc_swz, tot_bytes, e->stream);
+                (void)ds41_swizzle_mxfp8_scales(L.idx_weights_proj, &L.d_idx_wp_sc_swz,   tot_bytes, e->stream);
+            }
+
+            if (!bind_mat(mp + ".gate", L.moe_router, false)) {
+                fprintf(stderr, "[ds41_pack] Missing MoE router on %s\n", mp.c_str());
+                free_gpu();
+                return false;
+            }
+            (void)ds41_swizzle_mxfp8_scales(L.moe_router, &L.d_router_sc_swz, tot_bytes, e->stream);
+            L.d_router_bias    = reinterpret_cast<float*>(pack_slab.ptr_of(mp + ".gate.bias"));
+            L.d_router_bias_vl = reinterpret_cast<float*>(pack_slab.ptr_of(mp + ".gate.bias_vl"));
+
+            auto bind_fp4_exp = [&](const std::string& proj, Ds41Fp4MoeProj& dst, uint32_t exp_n, uint32_t exp_k) -> bool {
+                const BeDs41PackEntry* ew = nullptr;
+                const BeDs41PackEntry* es = nullptr;
+                uint8_t* pw = pack_slab.ptr_of(mp + ".experts." + proj + ".mxfp4_weight", &ew);
+                uint8_t* ps = pack_slab.ptr_of(mp + ".experts." + proj + ".mxfp4_scales", &es);
+                if (!pw || !ps || !ew || !es || ew->ndim != 3u) return false;
+                dst.d_w      = pw;
+                dst.d_s      = ps;
+                dst.d_gmult  = nullptr;
+                dst.E        = static_cast<uint32_t>(ew->shape[0]);
+                dst.N        = exp_n;
+                dst.K        = exp_k;
+                dst.is_nvfp4 = false;
+                dst.w_pooled = true;
+                dst.s_pooled = true;
+                return (dst.E == num_experts && ew->shape[1] == exp_n && ew->shape[2] == (exp_k >> 1u));
+            };
+            if (!bind_fp4_exp("gate_proj", L.fp4_gate, moe_i_len,   hidden_size) ||
+                !bind_fp4_exp("up_proj",   L.fp4_up,   moe_i_len,   hidden_size) ||
+                !bind_fp4_exp("down_proj", L.fp4_down, hidden_size, moe_i_len)) {
+                fprintf(stderr, "[ds41_pack] Missing 384E MXFP4 experts on %s (I_rank=%u)\n", mp.c_str(), moe_i_len);
+                free_gpu();
+                return false;
+            }
+            L.fast_mxfp4_moe = true;
+
+            if (bind_mat(mp + ".shared_experts.w1", L.shared_gate, true) &&
+                bind_mat(mp + ".shared_experts.w3", L.shared_up,   true) &&
+                bind_mat(mp + ".shared_experts.w2", L.shared_down, tp_rank == 0u)) {
+                (void)ds41_swizzle_mxfp8_scales(L.shared_gate, &L.d_sh_g_sc_swz, tot_bytes, e->stream);
+                (void)ds41_swizzle_mxfp8_scales(L.shared_up,   &L.d_sh_u_sc_swz, tot_bytes, e->stream);
+                (void)ds41_swizzle_mxfp8_scales(L.shared_down, &L.d_sh_d_sc_swz, tot_bytes, e->stream);
+                L.has_shared_expert = true;
+                L.sh_i_len          = L.shared_gate.N;
+                if (L.sh_i_len > max_sh_i_len) max_sh_i_len = L.sh_i_len;
+            }
+        }
+        cudaStreamSynchronize(e->stream);
+
+        /* 8. Engram (auto-attached packed4k) & Native 3L MXFP4 DSpark */
+        try_load_engram_from_pack(e, mpath, tot_bytes);
+        try_load_dspark_from_pack(e, cfg, root_cfg, tot_bytes, kv_tot);
+
+        /* 9. cuBLASLt workspace, SMEM opt-in, Graph staging, autotune & Certified LM Head */
+        lt_mxfp8_ws_bytes = 28ULL * 1024ULL * 1024ULL;
+        if (cudaMalloc(&d_lt_mxfp8_ws, lt_mxfp8_ws_bytes) != cudaSuccess) {
+            d_lt_mxfp8_ws = nullptr;
+            lt_mxfp8_ws_bytes = 0;
+        }
+        mq64_smem_set = (cudaFuncSetAttribute(
+            k_ds41_kv_joint_swa_comp_sdpa_mq64,
+            cudaFuncAttributeMaxDynamicSharedMemorySize,
+            static_cast<int>(kDs41Mq64SmemBytes)) == cudaSuccess);
+        mq64_bm64_smem_set = (cudaFuncSetAttribute(
+            k_ds41_kv_joint_swa_comp_sdpa_mq64_bm64<false>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize,
+            static_cast<int>(kDs41Mq64Bm64SmemBytes)) == cudaSuccess) &&
+            (cudaFuncSetAttribute(
+            k_ds41_kv_joint_swa_comp_sdpa_mq64_bm64<true>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize,
+            static_cast<int>(kDs41Mq64Bm64SmemBytes)) == cudaSuccess);
+        mq64_nvf4_smem_set = (cudaFuncSetAttribute(
+            k_ds41_kv_joint_swa_comp_sdpa_mq64_nvf4,
+            cudaFuncAttributeMaxDynamicSharedMemorySize,
+            static_cast<int>(kDs41Mq64Nvf4SmemBytes)) == cudaSuccess);
+
+        if (cudaHostAlloc(&h_meta_pin,      sizeof(Ds41GraphStepMeta), cudaHostAllocDefault) != cudaSuccess ||
+            cudaMalloc(&d_meta,             sizeof(Ds41GraphStepMeta)) != cudaSuccess ||
+            cudaHostAlloc(&h_graph_ids_pin, 16u * sizeof(int32_t),     cudaHostAllocDefault) != cudaSuccess ||
+            cudaMalloc(&d_graph_ids,        16u * sizeof(int32_t))     != cudaSuccess ||
+            cudaHostAlloc(&h_is_img_pin,    16u * sizeof(uint8_t),     cudaHostAllocDefault) != cudaSuccess) {
+            free_gpu();
+            return false;
+        }
+        memset(h_meta_pin,      0, sizeof(Ds41GraphStepMeta));
+        memset(h_graph_ids_pin, 0, 16u * sizeof(int32_t));
+        memset(h_is_img_pin,    0, 16u * sizeof(uint8_t));
+        cudaMemset(d_meta,      0, sizeof(Ds41GraphStepMeta));
+        cudaMemset(d_graph_ids, 0, 16u * sizeof(int32_t));
+
+        const char* g_env = std::getenv("BE_DS41_GRAPH");
+        use_ds41_graphs = (!g_env || std::atoi(g_env) != 0);
+        const char* gp_env = std::getenv("BE_DS41_GRAPH_IN_PROF");
+        graph_in_prof = (gp_env && std::atoi(gp_env) != 0);
+        const char* pf8_env = std::getenv("BE_DS41_PF_FP8");
+        use_pf_fp4 = !(pf8_env && std::atoi(pf8_env) != 0);
+
+        if (engram_active && tp_ws > 1u && d_eng_kv_ag_tmp == nullptr) {
+            const size_t ag_tmp_b = 16ULL * static_cast<size_t>(5u * hidden_size) * sizeof(__nv_bfloat16);
+            if (cudaMalloc(&d_eng_kv_ag_tmp, ag_tmp_b) == cudaSuccess) {
+                tot_bytes += ag_tmp_b;
+            } else {
+                d_eng_kv_ag_tmp = nullptr;
+            }
+        }
+        build_dp_encoder(e, tot_bytes);
+        build_pf_nvfp4_shadows(e, tot_bytes);
+        if (ds41_parse_bool_env("BE_DS41_DENSE_W4", true)) {
+            build_dense_w4(e);
+        }
+        build_ctrl_i8_shadows(e, tot_bytes);
+        ensure_ds41_cert_head(e);
+
+#ifdef BE_HAS_CUBLASLT
+        {
+            const char* at_env = std::getenv("BE_DS41_AUTOTUNE");
+            const bool do_at   = (!at_env || std::atoi(at_env) != 0);
+            if (do_at && e->lt_handle && d_lt_mxfp8_ws && !layers.empty()) {
+                constexpr int kTuneM = 4096;
+                const size_t max_k   = std::max<size_t>(
+                    std::max<size_t>(static_cast<size_t>(kHcMult) * hidden_size, static_cast<size_t>(kEngramInDim)),
+                    static_cast<size_t>(std::max<uint32_t>(g_loc, o_groups)) * o_lora);
+                const size_t max_n   = std::max<size_t>(
+                    std::max<size_t>(static_cast<size_t>(std::max<uint32_t>(h_loc, num_heads)) * head_dim, static_cast<size_t>(kEngramKvOutDim)),
+                    static_cast<size_t>(hidden_size));
+                const size_t x_bytes  = static_cast<size_t>(kTuneM) * max_k * sizeof(__nv_bfloat16);
+                const size_t xs_bytes = static_cast<size_t>(kTuneM) * (((max_k >> 4u) + 3ULL) & ~3ULL);
+                const size_t y_bytes  = static_cast<size_t>(kTuneM) * max_n * sizeof(float);
+                void* d_tx = nullptr;
+                uint8_t* d_txs = nullptr;
+                void* d_ty = nullptr;
+                if (cudaMalloc(&d_tx, x_bytes) == cudaSuccess &&
+                    cudaMalloc(&d_txs, xs_bytes) == cudaSuccess &&
+                    cudaMalloc(&d_ty, y_bytes) == cudaSuccess) {
+                    cudaMemsetAsync(d_tx, 0, x_bytes, e->stream);
+                    cudaMemsetAsync(d_txs, 0x38, xs_bytes, e->stream); /* 1.0 in FP8 E4M3 */
+                    int n_bf = 0, n_mx = 0, n_nv4 = 0;
+                    const Layer& L0 = layers[0];
+                    if (L0.d_hc_attn_fn_bf16 && ds41_autotune_cublaslt_bf16(
+                            e->lt_handle, d_lt_mxfp8_ws, lt_mxfp8_ws_bytes,
+                            reinterpret_cast<const __nv_bfloat16*>(d_tx), L0.d_hc_attn_fn_bf16,
+                            d_ty, true, kTuneM, kHcFnRows, static_cast<int>(kHcMult * hidden_size), e->stream)) ++n_bf;
+                    if (L0.moe_router.kind == MAT_BF16 && L0.moe_router.d_w && ds41_autotune_cublaslt_bf16(
+                            e->lt_handle, d_lt_mxfp8_ws, lt_mxfp8_ws_bytes,
+                            reinterpret_cast<const __nv_bfloat16*>(d_tx),
+                            reinterpret_cast<const __nv_bfloat16*>(L0.moe_router.d_w),
+                            d_ty, true, kTuneM, static_cast<int>(L0.moe_router.N), static_cast<int>(L0.moe_router.K), e->stream)) ++n_bf;
+                    if (kv_pools[0].comp_wkv.kind == MAT_BF16 && kv_pools[0].comp_wkv.d_w && ds41_autotune_cublaslt_bf16(
+                            e->lt_handle, d_lt_mxfp8_ws, lt_mxfp8_ws_bytes,
+                            reinterpret_cast<const __nv_bfloat16*>(d_tx),
+                            reinterpret_cast<const __nv_bfloat16*>(kv_pools[0].comp_wkv.d_w),
+                            d_ty, false, kTuneM, static_cast<int>(kv_pools[0].comp_wkv.N), static_cast<int>(kv_pools[0].comp_wkv.K), e->stream)) ++n_bf;
+                    if (layers.size() > 2u && layers[2].idx_weights_proj.kind == MAT_BF16 && layers[2].idx_weights_proj.d_w &&
+                        ds41_autotune_cublaslt_bf16(
+                            e->lt_handle, d_lt_mxfp8_ws, lt_mxfp8_ws_bytes,
+                            reinterpret_cast<const __nv_bfloat16*>(d_tx),
+                            reinterpret_cast<const __nv_bfloat16*>(layers[2].idx_weights_proj.d_w),
+                            d_ty, false, kTuneM, static_cast<int>(layers[2].idx_weights_proj.N), static_cast<int>(layers[2].idx_weights_proj.K), e->stream)) ++n_bf;
+
+                    auto tune_nv4 = [&](const uint8_t* w, const uint8_t* sc, int N_eff, int K_eff, int lda_s, int ldc_s) {
+                        if (w != nullptr && sc != nullptr &&
+                            ds41_autotune_cublaslt_nvfp4(
+                                e->lt_handle, d_lt_mxfp8_ws, lt_mxfp8_ws_bytes,
+                                reinterpret_cast<const uint8_t*>(d_tx), d_txs, w, sc,
+                                reinterpret_cast<__nv_bfloat16*>(d_ty),
+                                kTuneM, N_eff, K_eff, lda_s, ldc_s, e->stream)) {
+                            ++n_nv4;
+                        }
+                    };
+                    if (pf_nvfp4_ready) {
+                        tune_nv4(L0.nv4_wq_a.w, L0.nv4_wq_a.sc, static_cast<int>(q_lora), static_cast<int>(hidden_size), static_cast<int>(hidden_size), static_cast<int>(q_lora));
+                        tune_nv4(L0.nv4_wkv.w,  L0.nv4_wkv.sc,  static_cast<int>(head_dim), static_cast<int>(hidden_size), static_cast<int>(hidden_size), static_cast<int>(head_dim));
+                        if (layers.size() > 2u) {
+                            tune_nv4(layers[2].nv4_idx_wq_b.w, layers[2].nv4_idx_wq_b.sc,
+                                     static_cast<int>(layers[2].idx_wq_b.N), static_cast<int>(q_lora),
+                                     static_cast<int>(q_lora), static_cast<int>(layers[2].idx_wq_b.N));
+                        }
+                        if (dp_enc_ready && !dp_enc_layers.empty() && dp_enc_layers[0].is_nvfp4) {
+                            const DpEncLayer& dp0 = dp_enc_layers[0];
+                            const int full_q  = static_cast<int>(num_heads * head_dim);
+                            const int full_om = static_cast<int>(o_groups * o_lora);
+                            tune_nv4(dp0.wq_b_w, dp0.wq_b_sc, full_q, static_cast<int>(q_lora), static_cast<int>(q_lora), full_q);
+                            tune_nv4(dp0.wo_a_w, dp0.wo_a_sc, static_cast<int>(o_lora), kOGroupInDim, kOGroupInDim, full_om);
+                            tune_nv4(dp0.wo_b_w, dp0.wo_b_sc, static_cast<int>(hidden_size), full_om, full_om, static_cast<int>(hidden_size));
+                            if (dp0.has_shared) {
+                                tune_nv4(dp0.sh_g_w, dp0.sh_g_sc, kMoeInterSize, static_cast<int>(hidden_size), static_cast<int>(hidden_size), kMoeInterSize);
+                                tune_nv4(dp0.sh_d_w, dp0.sh_d_sc, static_cast<int>(hidden_size), kMoeInterSize, kMoeInterSize, static_cast<int>(hidden_size));
+                            }
+                        }
+                        const Layer& Ld = (layers.size() > 20u) ? layers[20] : L0;
+                        tune_nv4(Ld.nv4_wq_b.w, Ld.nv4_wq_b.sc, static_cast<int>(Ld.wq_b.N), static_cast<int>(q_lora), static_cast<int>(q_lora), static_cast<int>(Ld.wq_b.N));
+                        tune_nv4(Ld.nv4_wo_a.w, Ld.nv4_wo_a.sc, static_cast<int>(o_lora), kOGroupInDim, kOGroupInDim, static_cast<int>(g_loc * o_lora));
+                        tune_nv4(Ld.nv4_wo_b.w, Ld.nv4_wo_b.sc, static_cast<int>(hidden_size), static_cast<int>(g_loc * o_lora), static_cast<int>(g_loc * o_lora), static_cast<int>(hidden_size));
+                        if (Ld.has_shared_expert) {
+                            tune_nv4(Ld.nv4_sh_g.w, Ld.nv4_sh_g.sc, static_cast<int>(Ld.sh_i_len), static_cast<int>(hidden_size), static_cast<int>(hidden_size), static_cast<int>(Ld.sh_i_len));
+                            tune_nv4(Ld.nv4_sh_d.w, Ld.nv4_sh_d.sc, static_cast<int>(hidden_size), static_cast<int>(Ld.sh_i_len), static_cast<int>(Ld.sh_i_len), static_cast<int>(hidden_size));
+                        }
+                        if (engram_active && engram_layers[0].nv4_wkv.w != nullptr) {
+                            tune_nv4(engram_layers[0].nv4_wkv.w, engram_layers[0].nv4_wkv.sc,
+                                     static_cast<int>(engram_layers[0].wkv.N), static_cast<int>(engram_layers[0].wkv.K),
+                                     static_cast<int>(engram_layers[0].wkv.K), static_cast<int>(engram_layers[0].wkv.N));
+                        }
+                    }
+
+                    cudaMemsetAsync(d_txs, 127, xs_bytes, e->stream); /* 1.0 in UE8M0 */
+                    auto tune_mx = [&](const BeMatrix& m, const uint8_t* swz, int N_eff, int K_eff, int lda_s, int ldc_s) {
+                        if (ds41_is_fast_mxfp8(m) && swz != nullptr &&
+                            ds41_autotune_cublaslt_mxfp8(
+                                e->lt_handle, d_lt_mxfp8_ws, lt_mxfp8_ws_bytes,
+                                reinterpret_cast<const uint8_t*>(d_tx), d_txs,
+                                reinterpret_cast<const uint8_t*>(m.d_w), swz,
+                                reinterpret_cast<__nv_bfloat16*>(d_ty),
+                                kTuneM, N_eff, K_eff, lda_s, ldc_s, e->stream)) {
+                            ++n_mx;
+                        }
+                    };
+                    if (!pf_nvfp4_ready) {
+                        tune_mx(L0.wq_a, L0.d_wq_a_sc_swz, static_cast<int>(q_lora), static_cast<int>(hidden_size), static_cast<int>(hidden_size), static_cast<int>(q_lora));
+                        tune_mx(L0.wkv,  L0.d_wkv_sc_swz,  static_cast<int>(head_dim), static_cast<int>(hidden_size), static_cast<int>(hidden_size), static_cast<int>(head_dim));
+                        tune_mx(L0.wq_b, L0.d_wq_b_sc_swz, static_cast<int>(L0.wq_b.N), static_cast<int>(q_lora), static_cast<int>(q_lora), static_cast<int>(L0.wq_b.N));
+                        if (layers.size() > 2u) {
+                            tune_mx(layers[2].idx_wq_b, layers[2].d_idx_wq_b_sc_swz,
+                                    static_cast<int>(layers[2].idx_wq_b.N), static_cast<int>(q_lora),
+                                    static_cast<int>(q_lora), static_cast<int>(layers[2].idx_wq_b.N));
+                        }
+                        if (o_group_in == static_cast<uint32_t>(kOGroupInDim) && o_lora == static_cast<uint32_t>(kOLoraRank)) {
+                            tune_mx(L0.wo_a, L0.d_wo_a_sc_swz, static_cast<int>(o_lora), kOGroupInDim, kOGroupInDim, static_cast<int>(g_loc * o_lora));
+                        }
+                        tune_mx(L0.wo_b, L0.d_wo_b_sc_swz, static_cast<int>(hidden_size), static_cast<int>(g_loc * o_lora), static_cast<int>(g_loc * o_lora), static_cast<int>(hidden_size));
+                        if (L0.has_shared_expert) {
+                            tune_mx(L0.shared_gate, L0.d_sh_g_sc_swz, static_cast<int>(L0.sh_i_len), static_cast<int>(hidden_size), static_cast<int>(hidden_size), static_cast<int>(L0.sh_i_len));
+                            tune_mx(L0.shared_down, L0.d_sh_d_sc_swz, static_cast<int>(hidden_size), static_cast<int>(L0.sh_i_len), static_cast<int>(L0.sh_i_len), static_cast<int>(hidden_size));
+                        }
+                        if (engram_active) {
+                            tune_mx(engram_layers[0].wkv, engram_layers[0].d_wkv_sc_swz,
+                                    static_cast<int>(engram_layers[0].wkv.N), static_cast<int>(engram_layers[0].wkv.K),
+                                    static_cast<int>(engram_layers[0].wkv.K), static_cast<int>(engram_layers[0].wkv.N));
+                        }
+                    }
+                    cudaStreamSynchronize(e->stream);
+                    if (tp_rank == 0u) {
+                        fprintf(stderr, "[ds41_pack] cuBLASLt GB10 autotune (M=%d): bf16=%d nvfp4=%d mx=%d\n",
+                                kTuneM, n_bf, n_nv4, n_mx);
+                    }
+                }
+                if (d_tx)  cudaFree(d_tx);
+                if (d_txs) cudaFree(d_txs);
+                if (d_ty)  cudaFree(d_ty);
+            }
+        }
+#endif
+
+        /* Pre-allocate ALL prefill + decode scratch during load so cold TTFT has ZERO cudaMalloc latency! */
+        {
+            const uint64_t avail_sc = ds41_host_avail_bytes();
+            if (avail_sc == 0ULL || avail_sc >= (5ULL << 30)) {
+                const uint32_t pre_m = std::max<uint32_t>(e->max_m, 16u);
+                (void)ensure_scratch(pre_m);
+                (void)ensure_jmoe_scratch(pre_m);
+                (void)ensure_l20_cand_scratch(pre_m);
+                if ((h_loc & 15u) == 0u) (void)ensure_splitk_scratch(16u);
+                if (dp_enc_ready && tp_ws > 1u && (pre_m % tp_ws) == 0u) (void)ensure_dp_enc_scratch(pre_m);
+                if (engram_active) (void)ensure_engram_scratch(pre_m);
+                if (engram_active) (void)ensure_is_img_scratch(pre_m);
+                /* Pre-touch large UMA prefill slabs during load to eliminate Chunk-1 demand-zero page faults! */
+                if (d_h4)          cudaMemsetAsync(d_h4,          0, static_cast<size_t>(scratch_m_cap) * kHcMult * hidden_size * sizeof(__nv_bfloat16), e->stream);
+                if (d_branch_bf16) cudaMemsetAsync(d_branch_bf16, 0, static_cast<size_t>(scratch_m_cap) * hidden_size * sizeof(__nv_bfloat16), e->stream);
+                if (d_q_bf16)      cudaMemsetAsync(d_q_bf16,      0, static_cast<size_t>(scratch_m_cap) * h_loc * head_dim * sizeof(__nv_bfloat16), e->stream);
+                if (d_x_norm_bf16) cudaMemsetAsync(d_x_norm_bf16, 0, static_cast<size_t>(scratch_m_cap) * hidden_size * sizeof(__nv_bfloat16), e->stream);
+                if (d_jmoe_down_slot_bf16) cudaMemsetAsync(d_jmoe_down_slot_bf16, 0, static_cast<size_t>(pre_m) * top_k * hidden_size * sizeof(__nv_bfloat16), e->stream);
+                const size_t need_lg = static_cast<size_t>(std::max<uint32_t>(pre_m, e->alloc_m_rows)) * num_experts;
+                if (need_lg > e->moe_grp_logits_cap) {
+                    if (e->d_moe_grp_logits) cudaFree(e->d_moe_grp_logits);
+                    if (cudaMalloc(&e->d_moe_grp_logits, need_lg * sizeof(float)) == cudaSuccess) {
+                        e->moe_grp_logits_cap = need_lg;
+                    } else {
+                        e->d_moe_grp_logits = nullptr;
+                        e->moe_grp_logits_cap = 0u;
+                    }
+                }
+                const size_t need_mk = static_cast<size_t>(pre_m) * top_k;
+                if (need_mk > moe_cap_ids) {
+                    if (moe_sc.d_top_ids) cudaFree(moe_sc.d_top_ids);
+                    if (moe_sc.d_top_w)   cudaFree(moe_sc.d_top_w);
+                    if (cudaMalloc(&moe_sc.d_top_ids, need_mk * sizeof(int32_t)) == cudaSuccess &&
+                        cudaMalloc(&moe_sc.d_top_w,   need_mk * sizeof(float))   == cudaSuccess) {
+                        moe_cap_ids = need_mk;
+                    } else {
+                        if (moe_sc.d_top_ids) { cudaFree(moe_sc.d_top_ids); moe_sc.d_top_ids = nullptr; }
+                        if (moe_sc.d_top_w)   { cudaFree(moe_sc.d_top_w);   moe_sc.d_top_w   = nullptr; }
+                        moe_cap_ids = 0u;
+                    }
+                }
+                if (pre_m > graph_scratch_rows) graph_scratch_rows = pre_m;
+            }
+        }
+        snprintf(e->info.quant_summary, sizeof(e->info.quant_summary),
+                 "DS4.1-MXFP4+MXFP8%s%s%s",
+                 engram_active ? "+Engram" : "",
+                 dspark_loaded ? "+DSpark" : "",
+                 use_int4_mla_kv ? "+INT4_WHT" : "");
+        if (tp_rank == 0u) {
+            const char* kv_tag = use_int4_mla_kv ? "INT4_WHT" : (use_bf16_kv ? "BF16" : "FP4");
+            fprintf(stderr,
+                    "[ds41_pack] LOADED L=%u H=%u/%u I_rank=%u pf_chunk=%u kv=%s kv_mb=%.1f max_seq=%u "
+                    "engram=%u dspark=%u vision=%u cert_head=%u pdl=%u\n",
+                    num_layers, h_loc, num_heads, moe_i_len, e->max_m, kv_tag,
+                    static_cast<double>(kv_tot) / (1024.0 * 1024.0), max_seq_len,
+                    engram_active ? 1u : 0u, dspark_loaded ? 1u : 0u,
+                    vision.valid ? 1u : 0u, (proxy2_head.ready() || e->cert_head_ready) ? 1u : 0u,
+                    ds41_pdl_enabled() ? 1u : 0u);
+        }
+
+        cudaStreamSynchronize(e->stream);
+        loaded = true;
+        return true;
+    }
+
+    /* ========================================================================
      * Public API: reset_state()
      * ======================================================================== */
     void reset_state(be_engine* e) {
@@ -9946,7 +13818,7 @@ struct Ds41Runtime {
     /* ========================================================================
      * Public API: free_gpu()
      * ======================================================================== */
-    /* Copies the attention and shared-expert weights to 4 bits. Prompts go on reading the weights as stored. */
+    /* Copies the attention, shared-expert, and Engram dense weights to 4 bits (decode M<=16 only). */
     void build_dense_w4(be_engine* e) {
         using namespace bloodengine::spark::ds41;
         using namespace bloodengine::spark::ds41_rt;
@@ -9960,6 +13832,26 @@ struct Ds41Runtime {
             add(L.idx_wq_b, L.w4_idx, L.is_idx_src); add(L.wo_a, L.w4_o_a, true);    add(L.wo_b, L.w4_o_b, true);
             add(L.shared_gate, L.w4_sh_g, sh);    add(L.shared_up, L.w4_sh_u, sh);   add(L.shared_down, L.w4_sh_d, L.has_shared_expert);
         }
+        if (engram_active) {
+            for (int i = 0; i < kNumEngramLayers; ++i) {
+                if (ds41_is_fast_mxfp8(engram_layers[i].wkv)) {
+                    items.push_back({&engram_layers[i].wkv, &engram_layers[i].w4_wkv});
+                }
+            }
+        }
+        if (dspark_loaded && ds41_parse_bool_env("BE_DS41_DSPARK_W4", true)) {
+            if (ds41_is_fast_mxfp8(dsp_main_proj)) {
+                items.push_back({&dsp_main_proj, &dsp_w4_main_proj});
+            }
+            for (auto& dl : dsp_layers) {
+                const bool qkv = ds41_is_fast_mxfp8(dl.wq_a) && ds41_is_fast_mxfp8(dl.wkv);
+                const bool sh  = dl.has_shared_expert && ds41_is_fast_mxfp8(dl.shared_gate) && ds41_is_fast_mxfp8(dl.shared_up);
+                auto add_d = [&](const BeMatrix& m, Ds41DenseW4& c, bool ok) { if (ok && ds41_is_fast_mxfp8(m)) items.push_back({&m, &c}); };
+                add_d(dl.wq_a, dl.w4_q_a, qkv);         add_d(dl.wkv, dl.w4_kv, qkv);        add_d(dl.wq_b, dl.w4_q_b, true);
+                add_d(dl.wo_a, dl.w4_o_a, true);        add_d(dl.wo_b, dl.w4_o_b, true);
+                add_d(dl.shared_gate, dl.w4_sh_g, sh);  add_d(dl.shared_up, dl.w4_sh_u, sh); add_d(dl.shared_down, dl.w4_sh_d, dl.has_shared_expert);
+            }
+        }
         auto pad = [](size_t v) { return (v + 255u) & ~static_cast<size_t>(255u); };
         size_t total = 0, free_b = 0, all_b = 0;
         for (const Item& it : items) {
@@ -9967,10 +13859,25 @@ struct Ds41Runtime {
             total += pad(nk / 2u) + pad(nk / 32u);
         }
         constexpr size_t kLeaveFree = 4ull << 30;
-        if (!total || cudaMemGetInfo(&free_b, &all_b) != cudaSuccess || free_b < total + kLeaveFree ||
-            cudaMalloc(&d_dense_w4, total) != cudaSuccess) {
-            d_dense_w4 = nullptr;
+        bool local_ok = (total > 0u) && (cudaMemGetInfo(&free_b, &all_b) == cudaSuccess) && (free_b >= total + kLeaveFree);
+        if (tp_ws > 1u && e->roce != nullptr) {
+            uint8_t msg[64]{};
+            msg[0] = local_ok ? 1u : 0u;
+            int agree = 0;
+            if (be_roce_agree_ctrl_64b(e->roce, msg, &agree) != BE_OK || !agree || !local_ok) {
+                if (tp_rank == 0u) {
+                    fprintf(stderr, "[ds41] skipping 4-bit dense shadow (rank consensus: local_ok=%d agree=%d, %.2f GB needed, %.2f GB free)\n",
+                            local_ok ? 1 : 0, agree, total / 1e9, free_b / 1e9);
+                }
+                return;
+            }
+        } else if (!local_ok) {
             fprintf(stderr, "[ds41] no 4-bit copy of the dense weights: %.2f GB needed, %.2f GB free\n", total / 1e9, free_b / 1e9);
+            return;
+        }
+        if (cudaMalloc(&d_dense_w4, total) != cudaSuccess) {
+            d_dense_w4 = nullptr;
+            fprintf(stderr, "[ds41] cudaMalloc failed for 4-bit dense copy (%.2f GB)\n", total / 1e9);
             return;
         }
         uint8_t* p = d_dense_w4;
@@ -9990,19 +13897,107 @@ struct Ds41Runtime {
             d_dense_w4 = nullptr;
             return;
         }
-        fprintf(stderr, "[ds41] 4-bit copy of %zu dense matrices for writing: %.2f GB\n", items.size(), total / 1e9);
+        if (tp_rank == 0u) {
+            fprintf(stderr, "[ds41] 4-bit copy of %zu dense matrices for decode: %.2f GB\n", items.size(), total / 1e9);
+        }
+    }
+
+    void build_ctrl_i8_shadows(be_engine* e, size_t& tot_bytes) {
+        using namespace bloodengine::spark::ds41;
+        using namespace bloodengine::spark::ds41_rt;
+        if (d_ctrl_i8_slab != nullptr || hidden_size != static_cast<uint32_t>(kHiddenSize)) return;
+        if (!ds41_parse_bool_env("BE_DS41_CTRL_I8", true) || e->exact_prefill_parity) return;
+        const auto align256 = [](size_t x) -> size_t { return (x + 255ULL) & ~255ULL; };
+        size_t total = 0ULL;
+        const size_t hc_i8_b = align256(static_cast<size_t>(kHcFnRows) * kHcFlatDim);
+        const size_t hc_sc_b = align256(static_cast<size_t>(kHcFnRows) * sizeof(float));
+        const size_t rt_i8_b = align256(static_cast<size_t>(num_experts) * kHiddenSize);
+        const size_t rt_sc_b = align256(static_cast<size_t>(num_experts) * sizeof(float));
+        for (const auto& L : layers) {
+            if (L.d_hc_attn_fn_bf16 != nullptr) total += hc_i8_b + hc_sc_b;
+            if (L.d_hc_ffn_fn_bf16  != nullptr) total += hc_i8_b + hc_sc_b;
+            if (L.moe_router.kind == MAT_BF16 && L.moe_router.d_w != nullptr &&
+                L.moe_router.N == num_experts && L.moe_router.K == kHiddenSize) {
+                total += rt_i8_b + rt_sc_b;
+            }
+        }
+        if (total == 0ULL) return;
+        if (cudaMalloc(&d_ctrl_i8_slab, total) != cudaSuccess || d_ctrl_i8_slab == nullptr) {
+            d_ctrl_i8_slab = nullptr;
+            return;
+        }
+        uint8_t* p = d_ctrl_i8_slab;
+        size_t n_mats = 0ULL;
+        for (auto& L : layers) {
+            if (L.d_hc_attn_fn_bf16 != nullptr) {
+                L.d_hc_attn_fn_i8 = reinterpret_cast<int8_t*>(p); p += hc_i8_b;
+                L.d_hc_attn_fn_sc = reinterpret_cast<float*>(p);  p += hc_sc_b;
+                ds41_rt_pdl(e->stream, dim3(static_cast<unsigned>(kHcFnRows)), dim3(256u), 0u,
+                    k_ds41_build_i8_row_shadow, L.d_hc_attn_fn_bf16, L.d_hc_attn_fn_i8, L.d_hc_attn_fn_sc,
+                    kHcFnRows, kHcFlatDim);
+                ++n_mats;
+            }
+            if (L.d_hc_ffn_fn_bf16 != nullptr) {
+                L.d_hc_ffn_fn_i8 = reinterpret_cast<int8_t*>(p); p += hc_i8_b;
+                L.d_hc_ffn_fn_sc = reinterpret_cast<float*>(p);  p += hc_sc_b;
+                ds41_rt_pdl(e->stream, dim3(static_cast<unsigned>(kHcFnRows)), dim3(256u), 0u,
+                    k_ds41_build_i8_row_shadow, L.d_hc_ffn_fn_bf16, L.d_hc_ffn_fn_i8, L.d_hc_ffn_fn_sc,
+                    kHcFnRows, kHcFlatDim);
+                ++n_mats;
+            }
+            if (L.moe_router.kind == MAT_BF16 && L.moe_router.d_w != nullptr &&
+                L.moe_router.N == num_experts && L.moe_router.K == kHiddenSize) {
+                L.d_router_i8    = reinterpret_cast<int8_t*>(p); p += rt_i8_b;
+                L.d_router_i8_sc = reinterpret_cast<float*>(p);  p += rt_sc_b;
+                ds41_rt_pdl(e->stream, dim3(num_experts), dim3(256u), 0u,
+                    k_ds41_build_i8_row_shadow,
+                    reinterpret_cast<const __nv_bfloat16*>(L.moe_router.d_w),
+                    L.d_router_i8, L.d_router_i8_sc, static_cast<int>(num_experts), kHiddenSize);
+                ++n_mats;
+            }
+        }
+        if (cudaStreamSynchronize(e->stream) != cudaSuccess) {
+            cudaFree(d_ctrl_i8_slab);
+            d_ctrl_i8_slab = nullptr;
+            for (auto& L : layers) {
+                L.d_hc_attn_fn_i8 = nullptr; L.d_hc_attn_fn_sc = nullptr;
+                L.d_hc_ffn_fn_i8  = nullptr; L.d_hc_ffn_fn_sc  = nullptr;
+                L.d_router_i8     = nullptr; L.d_router_i8_sc  = nullptr;
+            }
+            return;
+        }
+        tot_bytes += total;
+        if (tp_rank == 0u) {
+            fprintf(stderr, "[ds41] INT8 decode shadows (mHC+router, %zu mats): %.1f MB\n",
+                    n_mats, static_cast<double>(total) / (1024.0 * 1024.0));
+        }
     }
 
     void free_gpu() {
+        if (d_ctrl_i8_slab) {
+            cudaFree(d_ctrl_i8_slab);
+            d_ctrl_i8_slab = nullptr;
+            for (auto& L : layers) {
+                L.d_hc_attn_fn_i8 = nullptr; L.d_hc_attn_fn_sc = nullptr;
+                L.d_hc_ffn_fn_i8  = nullptr; L.d_hc_ffn_fn_sc  = nullptr;
+                L.d_router_i8     = nullptr; L.d_router_i8_sc  = nullptr;
+            }
+        }
         if (d_dense_w4) {
             cudaFree(d_dense_w4);
             d_dense_w4 = nullptr;
             for (auto& L : layers) L.w4_q_a = L.w4_q_b = L.w4_kv = L.w4_o_a = L.w4_o_b = L.w4_idx = L.w4_sh_g = L.w4_sh_u = L.w4_sh_d = {};
+            for (auto& el : engram_layers) el.w4_wkv = {};
+            dsp_w4_main_proj = {};
+            for (auto& dl : dsp_layers) dl.w4_q_a = dl.w4_q_b = dl.w4_kv = dl.w4_o_a = dl.w4_o_b = dl.w4_sh_g = dl.w4_sh_u = dl.w4_sh_d = {};
         }
         using namespace bloodengine::spark::ds41;
 
         destroy_graphs();
         free_dspark_gpu();
+        free_dp_enc();
+        free_pf_nvfp4();
+        if (d_eng_kv_ag_tmp) { cudaFree(d_eng_kv_ag_tmp); d_eng_kv_ag_tmp = nullptr; }
         strata_pool.reclaim_loaned_workspace(nullptr);
         strata_pool.close();
         strata_enabled       = false;
@@ -10041,19 +14036,29 @@ struct Ds41Runtime {
         if (d_graph_ids)       { cudaFree(d_graph_ids);       d_graph_ids       = nullptr; }
         if (h_is_img_pin)      { cudaFreeHost(h_is_img_pin);  h_is_img_pin      = nullptr; }
 
-        if (d_final_norm_bf16) { cudaFree(d_final_norm_bf16); d_final_norm_bf16 = nullptr; }
+        if (d_final_norm_bf16) { if (!in_pack_slab(d_final_norm_bf16)) cudaFree(d_final_norm_bf16); d_final_norm_bf16 = nullptr; }
         if (d_std_inv_freq)    { cudaFree(d_std_inv_freq);    d_std_inv_freq    = nullptr; }
         if (d_yarn_inv_freq)   { cudaFree(d_yarn_inv_freq);   d_yarn_inv_freq   = nullptr; }
 
+        auto free_mat_safe = [&](BeMatrix& m) {
+            if (in_pack_slab(m.d_w)) m.d_w = nullptr;
+            if (in_pack_slab(m.d_s)) m.d_s = nullptr;
+            if (in_pack_slab(m.d_b)) m.d_b = nullptr;
+            m.free_gpu();
+        };
+        auto cf_safe = [&](auto*& p) {
+            if (p) { if (!in_pack_slab(p)) cudaFree(p); p = nullptr; }
+        };
+
         for (int s = 0; s < kNumKvSources; ++s) {
             KvPool& kp = kv_pools[s];
-            if (kp.d_comp_norm_bf16)    { cudaFree(kp.d_comp_norm_bf16);    kp.d_comp_norm_bf16    = nullptr; }
-            if (kp.d_comp_wkv_sc_swz)   { cudaFree(kp.d_comp_wkv_sc_swz);   kp.d_comp_wkv_sc_swz   = nullptr; }
-            if (kp.d_comp_wgate_sc_swz) { cudaFree(kp.d_comp_wgate_sc_swz); kp.d_comp_wgate_sc_swz = nullptr; }
-            if (kp.d_idx_wk_bf16)       { cudaFree(kp.d_idx_wk_bf16);       kp.d_idx_wk_bf16       = nullptr; }
-            if (kp.d_idx_k_norm_bf16)   { cudaFree(kp.d_idx_k_norm_bf16);   kp.d_idx_k_norm_bf16   = nullptr; }
-            kp.comp_wkv.free_gpu();
-            kp.comp_wgate.free_gpu();
+            cf_safe(kp.d_comp_norm_bf16);
+            cf_safe(kp.d_comp_wkv_sc_swz);
+            cf_safe(kp.d_comp_wgate_sc_swz);
+            cf_safe(kp.d_idx_wk_bf16);
+            cf_safe(kp.d_idx_k_norm_bf16);
+            free_mat_safe(kp.comp_wkv);
+            free_mat_safe(kp.comp_wgate);
             if (kp.d_kv_bf16)     { cudaFree(kp.d_kv_bf16);     kp.d_kv_bf16     = nullptr; }
             if (kp.d_kv_fp4)      { cudaFree(kp.d_kv_fp4);      kp.d_kv_fp4      = nullptr; }
             if (kp.d_kv_int4)     { cudaFree(kp.d_kv_int4);     kp.d_kv_int4     = nullptr; }
@@ -10066,37 +14071,37 @@ struct Ds41Runtime {
         }
 
         for (auto& L : layers) {
-            if (L.d_attn_norm_bf16)  { cudaFree(L.d_attn_norm_bf16);  L.d_attn_norm_bf16  = nullptr; }
-            if (L.d_ffn_norm_bf16)   { cudaFree(L.d_ffn_norm_bf16);   L.d_ffn_norm_bf16   = nullptr; }
-            if (L.d_hc_attn_fn_bf16) { cudaFree(L.d_hc_attn_fn_bf16); L.d_hc_attn_fn_bf16 = nullptr; }
-            if (L.d_hc_attn_scale)   { cudaFree(L.d_hc_attn_scale);   L.d_hc_attn_scale   = nullptr; }
-            if (L.d_hc_attn_base)    { cudaFree(L.d_hc_attn_base);    L.d_hc_attn_base    = nullptr; }
-            if (L.d_hc_ffn_fn_bf16)  { cudaFree(L.d_hc_ffn_fn_bf16);  L.d_hc_ffn_fn_bf16  = nullptr; }
-            if (L.d_hc_ffn_scale)    { cudaFree(L.d_hc_ffn_scale);    L.d_hc_ffn_scale    = nullptr; }
-            if (L.d_hc_ffn_base)     { cudaFree(L.d_hc_ffn_base);     L.d_hc_ffn_base     = nullptr; }
-            if (L.d_wq_a_sc_swz)     { cudaFree(L.d_wq_a_sc_swz);     L.d_wq_a_sc_swz     = nullptr; }
-            if (L.d_wq_b_sc_swz)     { cudaFree(L.d_wq_b_sc_swz);     L.d_wq_b_sc_swz     = nullptr; }
-            if (L.d_wkv_sc_swz)      { cudaFree(L.d_wkv_sc_swz);      L.d_wkv_sc_swz      = nullptr; }
-            if (L.d_wo_a_sc_swz)     { cudaFree(L.d_wo_a_sc_swz);     L.d_wo_a_sc_swz     = nullptr; }
-            if (L.d_wo_b_sc_swz)     { cudaFree(L.d_wo_b_sc_swz);     L.d_wo_b_sc_swz     = nullptr; }
-            if (L.d_idx_wq_b_sc_swz) { cudaFree(L.d_idx_wq_b_sc_swz); L.d_idx_wq_b_sc_swz = nullptr; }
-            if (L.d_idx_wp_sc_swz)   { cudaFree(L.d_idx_wp_sc_swz);   L.d_idx_wp_sc_swz   = nullptr; }
-            if (L.d_router_sc_swz)   { cudaFree(L.d_router_sc_swz);   L.d_router_sc_swz   = nullptr; }
-            if (L.d_sh_g_sc_swz)     { cudaFree(L.d_sh_g_sc_swz);     L.d_sh_g_sc_swz     = nullptr; }
-            if (L.d_sh_u_sc_swz)     { cudaFree(L.d_sh_u_sc_swz);     L.d_sh_u_sc_swz     = nullptr; }
-            if (L.d_sh_d_sc_swz)     { cudaFree(L.d_sh_d_sc_swz);     L.d_sh_d_sc_swz     = nullptr; }
-            L.wq_a.free_gpu(); L.wq_b.free_gpu(); L.wkv.free_gpu(); L.wo_a.free_gpu(); L.wo_b.free_gpu();
-            for (auto& wg : L.wo_a_grp) wg.free_gpu();
+            cf_safe(L.d_attn_norm_bf16);
+            cf_safe(L.d_ffn_norm_bf16);
+            cf_safe(L.d_hc_attn_fn_bf16);
+            cf_safe(L.d_hc_attn_scale);
+            cf_safe(L.d_hc_attn_base);
+            cf_safe(L.d_hc_ffn_fn_bf16);
+            cf_safe(L.d_hc_ffn_scale);
+            cf_safe(L.d_hc_ffn_base);
+            cf_safe(L.d_wq_a_sc_swz);
+            cf_safe(L.d_wq_b_sc_swz);
+            cf_safe(L.d_wkv_sc_swz);
+            cf_safe(L.d_wo_a_sc_swz);
+            cf_safe(L.d_wo_b_sc_swz);
+            cf_safe(L.d_idx_wq_b_sc_swz);
+            cf_safe(L.d_idx_wp_sc_swz);
+            cf_safe(L.d_router_sc_swz);
+            cf_safe(L.d_sh_g_sc_swz);
+            cf_safe(L.d_sh_u_sc_swz);
+            cf_safe(L.d_sh_d_sc_swz);
+            free_mat_safe(L.wq_a); free_mat_safe(L.wq_b); free_mat_safe(L.wkv); free_mat_safe(L.wo_a); free_mat_safe(L.wo_b);
+            for (auto& wg : L.wo_a_grp) free_mat_safe(wg);
             L.wo_a_grp.clear();
-            if (L.d_q_norm)         { cudaFree(L.d_q_norm);         L.d_q_norm         = nullptr; }
-            if (L.d_kv_norm)        { cudaFree(L.d_kv_norm);        L.d_kv_norm        = nullptr; }
-            if (L.d_attn_sink)      { cudaFree(L.d_attn_sink);      L.d_attn_sink      = nullptr; }
-            if (L.d_swa_ring)       { cudaFree(L.d_swa_ring);       L.d_swa_ring       = nullptr; }
-            L.idx_wq_b.free_gpu();
-            L.idx_weights_proj.free_gpu();
-            L.moe_router.free_gpu();
-            if (L.d_router_bias)    { cudaFree(L.d_router_bias);    L.d_router_bias    = nullptr; }
-            if (L.d_router_bias_vl) { cudaFree(L.d_router_bias_vl); L.d_router_bias_vl = nullptr; }
+            cf_safe(L.d_q_norm);
+            cf_safe(L.d_kv_norm);
+            cf_safe(L.d_attn_sink);
+            cf_safe(L.d_swa_ring);
+            free_mat_safe(L.idx_wq_b);
+            free_mat_safe(L.idx_weights_proj);
+            free_mat_safe(L.moe_router);
+            cf_safe(L.d_router_bias);
+            cf_safe(L.d_router_bias_vl);
             if (L.exp_gate_w_pooled) L.exp_gate.d_w = nullptr;
             if (L.exp_up_w_pooled)   L.exp_up.d_w   = nullptr;
             if (L.exp_down_w_pooled) L.exp_down.d_w = nullptr;
@@ -10108,19 +14113,21 @@ struct Ds41Runtime {
             L.fp4_gate.free_gpu();
             L.fp4_up.free_gpu();
             L.fp4_down.free_gpu();
-            if (L.d_strata_su_gu)  { cudaFree(L.d_strata_su_gu);  L.d_strata_su_gu  = nullptr; }
-            if (L.d_strata_su_dn)  { cudaFree(L.d_strata_su_dn);  L.d_strata_su_dn  = nullptr; }
-            if (L.d_strata_cs_gu)  { cudaFree(L.d_strata_cs_gu);  L.d_strata_cs_gu  = nullptr; }
-            if (L.d_strata_cs_dn)  { cudaFree(L.d_strata_cs_dn);  L.d_strata_cs_dn  = nullptr; }
-            if (L.d_strata_ocol_g) { cudaFree(L.d_strata_ocol_g); L.d_strata_ocol_g = nullptr; }
-            if (L.d_strata_ocol_u) { cudaFree(L.d_strata_ocol_u); L.d_strata_ocol_u = nullptr; }
-            if (L.d_strata_ocol_d) { cudaFree(L.d_strata_ocol_d); L.d_strata_ocol_d = nullptr; }
-            L.shared_gate.free_gpu();
-            L.shared_up.free_gpu();
-            L.shared_down.free_gpu();
+            cf_safe(L.d_strata_su_gu);
+            cf_safe(L.d_strata_su_dn);
+            cf_safe(L.d_strata_cs_gu);
+            cf_safe(L.d_strata_cs_dn);
+            cf_safe(L.d_strata_ocol_g);
+            cf_safe(L.d_strata_ocol_u);
+            cf_safe(L.d_strata_ocol_d);
+            free_mat_safe(L.shared_gate);
+            free_mat_safe(L.shared_up);
+            free_mat_safe(L.shared_down);
         }
         layers.clear();
         weight_pool.free_all();
+        vision = bloodengine::spark::ds41_pack::BeDs41VisionWeights{};
+        pack_slab.destroy();
         loaded = false;
     }
 
@@ -10227,7 +14234,7 @@ struct Ds41Runtime {
         meta.l20_use_cands = (meta.kv_c_len[3] > kCandidateThreshold) ? 1 : 0;
 
         /* 3. Pre-allocate ALL dynamic scratch BEFORE any CUDA Graph capture! */
-        const uint32_t alloc_m = (M <= 8u) ? std::max<uint32_t>(M, 8u) : M;
+        const uint32_t alloc_m = (M <= 16u) ? std::max<uint32_t>(M, 16u) : M;
         if (!ensure_scratch(alloc_m)) return false;
         if (M <= 16u && (h_loc & 15u) == 0u) {
             if (!ensure_splitk_scratch(alloc_m)) return false;
@@ -10241,7 +14248,7 @@ struct Ds41Runtime {
         if (engram_active || any_vl_bias || any_img_tok) {
             if (!ensure_is_img_scratch(alloc_m)) return false;
         }
-        if ((M <= 8u && max_seq_len > static_cast<uint32_t>(kCandidateThreshold)) || meta.l20_use_cands != 0) {
+        if ((M <= 16u && max_seq_len > static_cast<uint32_t>(kCandidateThreshold)) || meta.l20_use_cands != 0) {
             if (!ensure_l20_cand_scratch(alloc_m)) return false;
         }
         /* Pre-allocate router logits + 3D MoE scratch so ZERO cudaMalloc happens during graph capture! */
@@ -10254,7 +14261,7 @@ struct Ds41Runtime {
                 e->moe_grp_logits_cap = need_lg;
             }
             if (M <= 16u) {
-                const uint32_t moe_m = std::max<uint32_t>(M, 8u);
+                const uint32_t moe_m = std::max<uint32_t>(M, 16u);
                 if (!ensure_jmoe_scratch(moe_m)) return false;
                 const bool need_rg = (!layers.empty()) &&
                     (layers[0].exp_gate.kind == bloodengine::spark::moe3d::MOE3D_JANGT ||
@@ -10327,7 +14334,7 @@ struct Ds41Runtime {
                                          (strata_doorbell_enabled && strata_pool.doorbell_enabled() &&
                                           !strata_prefill_dirty && !strata_has_jangt_layers &&
                                           (M * top_k) <= bloodengine::spark::strata_gpu::kStrataDoorbellMaxReqs);
-        const bool     use_meta_path = (M <= 8u);
+        const bool     use_meta_path = (M <= 16u);
         const bool     want_graph    = use_meta_path && use_ds41_graphs && strata_graph_ok &&
                                        (e->opts.use_cuda_graph != 0) &&
                                        (!e->prof_enabled || graph_in_prof);
@@ -10399,6 +14406,9 @@ struct Ds41Runtime {
                 }
                 graph_replayed = true;
                 ran_graph = true;
+            } else if (M != 1u && M != 6u && (++graph_seen_cnt[gkey] < 2u)) {
+                /* 1st hit of a rare verify width: run eagerly so 1-shot widths never waste ~45ms capturing! */
+                ran_graph = false;
             } else {
                 /* Capture + Immediate Single Replay per Segment (zero duplicate KV writes!) */
                 Ds41GraphBundle gb{};
@@ -10489,17 +14499,28 @@ struct Ds41Runtime {
      * ======================================================================== */
 
     void dsp_reset_adaptive() noexcept {
-        dsp_q_ema[0] = 1.0f;
-        dsp_q_ema[1] = 0.80f;
-        dsp_q_ema[2] = 0.72f;
-        dsp_q_ema[3] = 0.65f;
-        dsp_q_ema[4] = 0.58f;
-        dsp_q_ema[5] = 0.50f;
-        dsp_q_ema[6] = 0.32f;
-        dsp_q_ema[7] = 0.24f;
-        dsp_draft_ms_ema = 4.5f;
-        dsp_ver_base_ms  = 46.5f;
-        dsp_ver_slope_ms = 9.0f;
+        static constexpr float kSeedQ[16] = {
+            1.0f, 0.82f, 0.74f, 0.67f, 0.60f, 0.52f, 0.45f, 0.39f,
+            0.34f, 0.30f, 0.26f, 0.23f, 0.20f, 0.18f, 0.16f, 0.14f
+        };
+        for (int i = 0; i < 16; ++i) dsp_q_ema[i] = kSeedQ[i];
+        dsp_conf_bias = 0.0f;
+        dsp_last_k    = 0u;
+        for (int i = 0; i < 16; ++i) dsp_last_confs[i] = 0.5f;
+        /* Rank-deterministic per-tp_ws hardware timing constants (prevents wall-clock divergence on TP>1!). */
+        if (tp_ws >= 4u) {
+            dsp_draft_ms_ema = 2.6f;
+            dsp_ver_base_ms  = 15.5f;
+            dsp_ver_slope_ms = 2.2f;
+        } else if (tp_ws == 2u) {
+            dsp_draft_ms_ema = 3.5f;
+            dsp_ver_base_ms  = 26.0f;
+            dsp_ver_slope_ms = 4.5f;
+        } else {
+            dsp_draft_ms_ema = 4.5f;
+            dsp_ver_base_ms  = 46.5f;
+            dsp_ver_slope_ms = 9.0f;
+        }
         dsp_cur_k        = dsp_block_size;
         dsp_zero_steps   = 0u;
     }
@@ -10513,10 +14534,17 @@ struct Ds41Runtime {
         }
         dsp_graphs.clear();
 
-        auto cf = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+        auto cf = [&](auto*& p) { if (p) { if (!in_pack_slab(p)) cudaFree(p); p = nullptr; } };
         auto ch = [](auto*& p) { if (p) { cudaFreeHost(p); p = nullptr; } };
+        auto fm = [&](BeMatrix& m) {
+            if (in_pack_slab(m.d_w)) m.d_w = nullptr;
+            if (in_pack_slab(m.d_s)) m.d_s = nullptr;
+            if (in_pack_slab(m.d_b)) m.d_b = nullptr;
+            m.free_gpu();
+        };
 
-        dsp_main_proj.free_gpu();
+        fm(dsp_main_proj);
+        dsp_w4_main_proj = {};
         cf(d_dsp_main_norm_bf16);
         cf(d_dsp_final_norm_bf16);
         cf(d_dsp_mh_embed);
@@ -10533,27 +14561,30 @@ struct Ds41Runtime {
             cf(dl.d_hc_ffn_fn_bf16);
             cf(dl.d_hc_ffn_scale);
             cf(dl.d_hc_ffn_base);
-            dl.wq_a.free_gpu();
-            dl.wq_b.free_gpu();
-            dl.wkv.free_gpu();
-            dl.wo_a.free_gpu();
-            dl.wo_b.free_gpu();
-            for (auto& wg : dl.wo_a_grp) wg.free_gpu();
+            fm(dl.wq_a);
+            fm(dl.wq_b);
+            fm(dl.wkv);
+            fm(dl.wo_a);
+            fm(dl.wo_b);
+            for (auto& wg : dl.wo_a_grp) fm(wg);
             dl.wo_a_grp.clear();
             cf(dl.d_q_norm);
             cf(dl.d_kv_norm);
             cf(dl.d_kv_norm_bf16);
             cf(dl.d_attn_sink);
-            dl.moe_router.free_gpu();
+            fm(dl.moe_router);
             cf(dl.d_router_bias);
             cf(dl.d_router_bias_vl);
             dl.exp_gate.free_gpu();
             if (!dl.shared_gu_alloc) dl.exp_up.free_gpu();
             dl.exp_up = Moe3DProj{};
             dl.exp_down.free_gpu();
-            dl.shared_gate.free_gpu();
-            dl.shared_up.free_gpu();
-            dl.shared_down.free_gpu();
+            dl.fp4_gate.free_gpu();
+            dl.fp4_up.free_gpu();
+            dl.fp4_down.free_gpu();
+            fm(dl.shared_gate);
+            fm(dl.shared_up);
+            fm(dl.shared_down);
         }
         dsp_layers.clear();
 
@@ -11027,10 +15058,10 @@ struct Ds41Runtime {
         const char* cf_env = std::getenv("BE_DS41_DSPARK_CONF");
         dsp_conf_explicit  = (cf_env != nullptr);
         const char* cp_env = std::getenv("BE_DS41_COPY_ROWS");
-        const int   cp     = cp_env ? std::atoi(cp_env) : 0;
+        const int   cp     = cp_env ? std::atoi(cp_env) : 16;
         copy_rows = (cp <= 0) ? 0u : std::min<uint32_t>(std::max<uint32_t>(static_cast<uint32_t>(cp), 8u), kVerifyMaxRows);
         copy_draft.reset();
-        dsp_conf_thresh    = cf_env ? static_cast<float>(std::atof(cf_env)) : 0.30f;
+        dsp_conf_thresh    = cf_env ? static_cast<float>(std::atof(cf_env)) : 0.25f;
 
         tot_bytes += dsp_bytes;
         kv_tot    += dsp_kv_b;
@@ -11074,23 +15105,8 @@ struct Ds41Runtime {
             e->cur_launches++;
 
             if (fast_mp) {
-                if (c == 1u) {
-                    bloodengine::spark::ds41_rt::ds41_rt_pdl(e->stream, dim3((D + 3u) / 4u), dim3(128), 0, k_ds41_mxfp8_stream_gemv_bf16<1, false, false>, 
-                        d_dsp_taps_lin,
-                        reinterpret_cast<const uint8_t*>(dsp_main_proj.d_w),
-                        reinterpret_cast<const uint8_t*>(dsp_main_proj.d_s),
-                        dsp_main_proj.d_bias, d_dsp_main_x,
-                        nullptr, nullptr, 0, 0,
-                        1, static_cast<int>(D), static_cast<int>(D3), 1);
-                } else {
-                    bloodengine::spark::ds41_rt::ds41_rt_pdl(e->stream, dim3((D + 3u) / 4u), dim3(128), 0, k_ds41_mxfp8_stream_gemv_bf16<8, false, false>, 
-                        d_dsp_taps_lin,
-                        reinterpret_cast<const uint8_t*>(dsp_main_proj.d_w),
-                        reinterpret_cast<const uint8_t*>(dsp_main_proj.d_s),
-                        dsp_main_proj.d_bias, d_dsp_main_x,
-                        nullptr, nullptr, 0, 0,
-                        static_cast<int>(c), static_cast<int>(D), static_cast<int>(D3), 1);
-                }
+                ds41_launch_dense<false, false>(e->stream, dsp_main_proj, dsp_w4_main_proj, d_dsp_taps_lin, d_dsp_main_x,
+                                                nullptr, nullptr, 0u, 0, c, static_cast<int>(D), static_cast<int>(D3), 1);
                 e->cur_launches++;
             } else {
                 /* Non-MXFP8 fallback using d_q_f32 [>= 8 * 15360] as F32 input staging */
@@ -11113,23 +15129,8 @@ struct Ds41Runtime {
                 const DsparkLayer& dl = dsp_layers[m];
                 __nv_bfloat16* kv_dst = d_dsp_kv_seed + static_cast<size_t>(m) * kDsparkCommitCap * head_dim;
                 if (ds41_is_fast_mxfp8(dl.wkv)) {
-                    if (c == 1u) {
-                        bloodengine::spark::ds41_rt::ds41_rt_pdl(e->stream, dim3((head_dim + 3u) / 4u), dim3(128), 0, k_ds41_mxfp8_stream_gemv_bf16<1, false, false>, 
-                            d_dsp_main_x,
-                            reinterpret_cast<const uint8_t*>(dl.wkv.d_w),
-                            reinterpret_cast<const uint8_t*>(dl.wkv.d_s),
-                            dl.wkv.d_bias, kv_dst,
-                            nullptr, nullptr, 0, 0,
-                            1, static_cast<int>(head_dim), static_cast<int>(D), 1);
-                    } else {
-                        bloodengine::spark::ds41_rt::ds41_rt_pdl(e->stream, dim3((head_dim + 3u) / 4u), dim3(128), 0, k_ds41_mxfp8_stream_gemv_bf16<8, false, false>, 
-                            d_dsp_main_x,
-                            reinterpret_cast<const uint8_t*>(dl.wkv.d_w),
-                            reinterpret_cast<const uint8_t*>(dl.wkv.d_s),
-                            dl.wkv.d_bias, kv_dst,
-                            nullptr, nullptr, 0, 0,
-                            static_cast<int>(c), static_cast<int>(head_dim), static_cast<int>(D), 1);
-                    }
+                    ds41_launch_dense<false, false>(e->stream, dl.wkv, dl.w4_kv, d_dsp_main_x, kv_dst,
+                                                    nullptr, nullptr, 0u, 0, c, static_cast<int>(head_dim), static_cast<int>(D), 1);
                     e->cur_launches++;
                 } else {
                     const size_t cd = static_cast<size_t>(c) * D;
@@ -11176,14 +15177,15 @@ struct Ds41Runtime {
         }
     }
 
-    /* Emit 100% Graph-safe 3-layer DSpark propose body (Layer-0 noise dedup + TC bidir SWA + 128E JANGT + Pruned Markov). */
-    bool dspark_propose_body(be_engine* e, uint32_t blk, uint32_t n_slots) {
+    /* Emit 100% Graph-safe 3-layer DSpark propose body (Layer-0 noise dedup + TC bidir SWA + 128E MXFP4/JANGT + Pruned Markov).
+     * Supports head_off = 0, 5, 10 (blk up to 16) for Iterative Multi-Block DSpark (zero noise bleed!). */
+    bool dspark_propose_body(be_engine* e, uint32_t blk, uint32_t n_slots, uint32_t head_off = 0u) {
         using namespace bloodengine::spark::ds41;
         using namespace bloodengine::spark::ds41_rt;
 
         const uint32_t D = hidden_size;
         const DsparkLayer& dl0 = dsp_layers[0];
-        const bool do_l0_dedup = (blk >= 3u) &&
+        const bool do_l0_dedup = (head_off == 0u) && (blk >= 3u) &&
                                  ds41_is_fast_mxfp8(dl0.wq_a) &&
                                  ds41_is_fast_mxfp8(dl0.wkv) &&
                                  ds41_is_fast_mxfp8(dl0.wq_b);
@@ -11230,7 +15232,7 @@ struct Ds41Runtime {
             const DsparkLayer& dl = dsp_layers[m];
             const bool is_last = (m + 1u == dsp_num_layers);
             const bool l0_d    = (m == 0u) && do_l0_dedup;
-            const uint32_t mq  = is_last ? n_slots : blk;
+            const uint32_t mq  = is_last ? std::min<uint32_t>(blk, head_off + n_slots) : blk;
             const size_t mqD   = static_cast<size_t>(mq) * D;
             const unsigned grid_mqd = static_cast<unsigned>((mqD + 255ULL) / 256ULL);
 
@@ -11247,20 +15249,20 @@ struct Ds41Runtime {
 
                 const int ctas0 = static_cast<int>((q_lora + 3u) / 4u);
                 const int ctas1 = static_cast<int>((head_dim + 3u) / 4u);
-                bloodengine::spark::ds41_rt::ds41_rt_pdl(e->stream, dim3(static_cast<unsigned>(ctas0 + ctas1)), dim3(128), 0, k_ds41_mxfp8_dual_gemv_bf16<8>, 
-                    d_x_norm_bf16,
-                    reinterpret_cast<const uint8_t*>(dl.wq_a.d_w), reinterpret_cast<const uint8_t*>(dl.wq_a.d_s),
-                    dl.wq_a.d_bias, d_q_lora_bf16, static_cast<int>(q_lora), ctas0,
-                    reinterpret_cast<const uint8_t*>(dl.wkv.d_w),  reinterpret_cast<const uint8_t*>(dl.wkv.d_s),
-                    dl.wkv.d_bias,  d_dsp_l0_kv,   static_cast<int>(head_dim), 2, static_cast<int>(D));
+                auto qa_kv_l0 = [&](auto kernel) {
+                    ds41_rt_pdl(e->stream, dim3(static_cast<unsigned>(ctas0 + ctas1)), dim3(128u), 0u, kernel,
+                        d_x_norm_bf16,
+                        ds41_dense_w(dl.wq_a, dl.w4_q_a), ds41_dense_s(dl.wq_a, dl.w4_q_a),
+                        dl.wq_a.d_bias, d_q_lora_bf16, static_cast<int>(q_lora), ctas0,
+                        ds41_dense_w(dl.wkv, dl.w4_kv), ds41_dense_s(dl.wkv, dl.w4_kv),
+                        dl.wkv.d_bias, d_dsp_l0_kv, static_cast<int>(head_dim), 2, static_cast<int>(D));
+                };
+                if (dl.w4_q_a.w) qa_kv_l0(k_ds41_mxfp8_dual_gemv_bf16<8, true>);
+                else             qa_kv_l0(k_ds41_mxfp8_dual_gemv_bf16<8, false>);
                 bloodengine::spark::ds41_rt::ds41_rt_pdl(e->stream, dim3(2u, 2u), dim3(256), 0, k_ds41_dspark_qkv_norm_only_bf16, 
                     d_q_lora_bf16, dl.d_q_norm, d_dsp_l0_kv, dl.d_kv_norm, 2, rms_eps);
-                bloodengine::spark::ds41_rt::ds41_rt_pdl(e->stream, dim3((dl.wq_b.N + 3u) / 4u), dim3(128), 0, k_ds41_mxfp8_stream_gemv_bf16<8, false, false>, 
-                    d_q_lora_bf16,
-                    reinterpret_cast<const uint8_t*>(dl.wq_b.d_w), reinterpret_cast<const uint8_t*>(dl.wq_b.d_s),
-                    dl.wq_b.d_bias, d_dsp_l0_q,
-                    nullptr, nullptr, 0, 0,
-                    2, static_cast<int>(dl.wq_b.N), static_cast<int>(q_lora), 1);
+                ds41_launch_dense<false, false>(e->stream, dl.wq_b, dl.w4_q_b, d_q_lora_bf16, d_dsp_l0_q,
+                                                nullptr, nullptr, 0u, 0, 2u, static_cast<int>(dl.wq_b.N), static_cast<int>(q_lora), 1);
 
                 const int q_dim  = static_cast<int>(dsp_h_loc * head_dim);
                 const int tot_u4 = (static_cast<int>(kHcMult * D) + q_dim + static_cast<int>(head_dim)) >> 3;
@@ -11286,22 +15288,26 @@ struct Ds41Runtime {
                 if (ds41_is_fast_mxfp8(dl.wq_a) && ds41_is_fast_mxfp8(dl.wkv) && ds41_is_fast_mxfp8(dl.wq_b)) {
                     const int ctas0 = static_cast<int>((q_lora + 3u) / 4u);
                     const int ctas1 = static_cast<int>((head_dim + 3u) / 4u);
-                    bloodengine::spark::ds41_rt::ds41_rt_pdl(e->stream, dim3(static_cast<unsigned>(ctas0 + ctas1)), dim3(128), 0, k_ds41_mxfp8_dual_gemv_bf16<8>, 
-                        d_x_norm_bf16,
-                        reinterpret_cast<const uint8_t*>(dl.wq_a.d_w), reinterpret_cast<const uint8_t*>(dl.wq_a.d_s),
-                        dl.wq_a.d_bias, d_q_lora_bf16, static_cast<int>(q_lora), ctas0,
-                        reinterpret_cast<const uint8_t*>(dl.wkv.d_w),  reinterpret_cast<const uint8_t*>(dl.wkv.d_s),
-                        dl.wkv.d_bias,  d_kv_bf16,     static_cast<int>(head_dim), static_cast<int>(blk), static_cast<int>(D));
+                    auto qa_kv_d = [&](auto kernel, uint32_t m0, uint32_t mc) {
+                        ds41_rt_pdl(e->stream, dim3(static_cast<unsigned>(ctas0 + ctas1)), dim3(128u), 0u, kernel,
+                            d_x_norm_bf16 + static_cast<size_t>(m0) * D,
+                            ds41_dense_w(dl.wq_a, dl.w4_q_a), ds41_dense_s(dl.wq_a, dl.w4_q_a),
+                            dl.wq_a.d_bias, d_q_lora_bf16 + static_cast<size_t>(m0) * q_lora, static_cast<int>(q_lora), ctas0,
+                            ds41_dense_w(dl.wkv, dl.w4_kv), ds41_dense_s(dl.wkv, dl.w4_kv),
+                            dl.wkv.d_bias, d_kv_bf16 + static_cast<size_t>(m0) * head_dim, static_cast<int>(head_dim), static_cast<int>(mc), static_cast<int>(D));
+                    };
+                    for (uint32_t m0 = 0u; m0 < blk; m0 += 8u) {
+                        const uint32_t mc = std::min<uint32_t>(8u, blk - m0);
+                        if (dl.w4_q_a.w) qa_kv_d(k_ds41_mxfp8_dual_gemv_bf16<8, true>,  m0, mc);
+                        else             qa_kv_d(k_ds41_mxfp8_dual_gemv_bf16<8, false>, m0, mc);
+                    }
                     bloodengine::spark::ds41_rt::ds41_rt_pdl(e->stream, dim3(blk, 2u), dim3(256), 0, k_ds41_qkv_post_norm_rope_bf16, 
                         d_q_lora_bf16, dl.d_q_norm, d_kv_bf16, dl.d_kv_norm,
                         d_std_inv_freq, d_dsp_step_meta, 0, static_cast<int>(blk), rms_eps);
-                    bloodengine::spark::ds41_rt::ds41_rt_pdl(e->stream, dim3((dl.wq_b.N + 3u) / 4u), dim3(128), 0, k_ds41_mxfp8_stream_gemv_bf16<8, true, false>, 
-                        d_q_lora_bf16,
-                        reinterpret_cast<const uint8_t*>(dl.wq_b.d_w), reinterpret_cast<const uint8_t*>(dl.wq_b.d_s),
-                        dl.wq_b.d_bias, d_q_bf16,
-                        d_std_inv_freq, d_dsp_step_meta, 0, static_cast<int>(head_dim),
-                        static_cast<int>(mq), static_cast<int>(dl.wq_b.N), static_cast<int>(q_lora), 1);
-                    e->cur_launches += 3u;
+                    ds41_launch_dense<true, false>(e->stream, dl.wq_b, dl.w4_q_b, d_q_lora_bf16, d_q_bf16,
+                                                   d_std_inv_freq, d_dsp_step_meta, 0u, static_cast<int>(head_dim),
+                                                   mq, static_cast<int>(dl.wq_b.N), static_cast<int>(q_lora), 1);
+                    e->cur_launches += 1u + ((blk + 7u) >> 3u) + ((mq + 7u) >> 3u);
                 } else {
                     const size_t blkD = static_cast<size_t>(blk) * D;
                     k_eng_bf16_to_f32<<<static_cast<unsigned>((blkD + 255ULL) / 256ULL), 256, 0, e->stream>>>(
@@ -11337,19 +15343,11 @@ struct Ds41Runtime {
             const int n_mid = static_cast<int>(dsp_g_loc * o_lora);
             if (ds41_is_fast_mxfp8(dl.wo_a) && ds41_is_fast_mxfp8(dl.wo_b) &&
                 o_group_in == static_cast<uint32_t>(kOGroupInDim) && o_lora == static_cast<uint32_t>(kOLoraRank)) {
-                bloodengine::spark::ds41_rt::ds41_rt_pdl(e->stream, dim3(static_cast<unsigned>(n_mid / 4)), dim3(128), 0, k_ds41_mxfp8_stream_gemv_bf16<8, false, true>, 
-                    d_attn_out_bf16,
-                    reinterpret_cast<const uint8_t*>(dl.wo_a.d_w), reinterpret_cast<const uint8_t*>(dl.wo_a.d_s),
-                    dl.wo_a.d_bias, d_o_mid_bf16,
-                    nullptr, nullptr, 0, 0,
-                    static_cast<int>(mq), n_mid, kOGroupInDim, static_cast<int>(dsp_g_loc));
-                bloodengine::spark::ds41_rt::ds41_rt_pdl(e->stream, dim3((D + 3u) / 4u), dim3(128), 0, k_ds41_mxfp8_stream_gemv_bf16<8, false, false>, 
-                    d_o_mid_bf16,
-                    reinterpret_cast<const uint8_t*>(dl.wo_b.d_w), reinterpret_cast<const uint8_t*>(dl.wo_b.d_s),
-                    dl.wo_b.d_bias, d_branch_bf16,
-                    nullptr, nullptr, 0, 0,
-                    static_cast<int>(mq), static_cast<int>(D), n_mid, 1);
-                e->cur_launches += 2u;
+                ds41_launch_dense<false, true>(e->stream, dl.wo_a, dl.w4_o_a, d_attn_out_bf16, d_o_mid_bf16,
+                                               nullptr, nullptr, 0u, 0, mq, n_mid, kOGroupInDim, static_cast<int>(dsp_g_loc));
+                ds41_launch_dense<false, false>(e->stream, dl.wo_b, dl.w4_o_b, d_o_mid_bf16, d_branch_bf16,
+                                                nullptr, nullptr, 0u, 0, mq, static_cast<int>(D), n_mid, 1);
+                e->cur_launches += 2u * ((mq + 7u) >> 3u);
             } else {
                 const bool native_woa = (dl.wo_a.kind == MAT_BF16 || dl.wo_a.kind == MAT_MXFP8);
                 if (native_woa) {
@@ -11394,20 +15392,22 @@ struct Ds41Runtime {
             if (dl.has_shared_expert) {
                 if (ds41_is_fast_mxfp8(dl.shared_gate) && ds41_is_fast_mxfp8(dl.shared_up) &&
                     ds41_is_fast_mxfp8(dl.shared_down) && (dl.sh_i_len & 31u) == 0u) {
-                    bloodengine::spark::ds41_rt::ds41_rt_pdl(e->stream, dim3((dl.sh_i_len + 3u) / 4u), dim3(128), 0, k_ds41_mxfp8_dual_swiglu_gemv_bf16<8>, 
-                        d_x_norm_bf16,
-                        reinterpret_cast<const uint8_t*>(dl.shared_gate.d_w), reinterpret_cast<const uint8_t*>(dl.shared_gate.d_s),
-                        dl.shared_gate.d_bias,
-                        reinterpret_cast<const uint8_t*>(dl.shared_up.d_w),   reinterpret_cast<const uint8_t*>(dl.shared_up.d_s),
-                        dl.shared_up.d_bias,
-                        d_sh_gate_bf16, static_cast<int>(mq), static_cast<int>(dl.sh_i_len), static_cast<int>(D), kSwiGluClamp);
-                    bloodengine::spark::ds41_rt::ds41_rt_pdl(e->stream, dim3((D + 3u) / 4u), dim3(128), 0, k_ds41_mxfp8_stream_gemv_bf16<8, false, false>, 
-                        d_sh_gate_bf16,
-                        reinterpret_cast<const uint8_t*>(dl.shared_down.d_w), reinterpret_cast<const uint8_t*>(dl.shared_down.d_s),
-                        dl.shared_down.d_bias, d_branch_bf16,
-                        nullptr, nullptr, 0, 0,
-                        static_cast<int>(mq), static_cast<int>(D), static_cast<int>(dl.sh_i_len), 1);
-                    e->cur_launches += 2u;
+                    auto sh_gu_d = [&](auto kernel, uint32_t m0, uint32_t mc) {
+                        ds41_rt_pdl(e->stream, dim3((dl.sh_i_len + 3u) / 4u), dim3(128u), 0u, kernel,
+                            d_x_norm_bf16 + static_cast<size_t>(m0) * D,
+                            ds41_dense_w(dl.shared_gate, dl.w4_sh_g), ds41_dense_s(dl.shared_gate, dl.w4_sh_g), dl.shared_gate.d_bias,
+                            ds41_dense_w(dl.shared_up, dl.w4_sh_u), ds41_dense_s(dl.shared_up, dl.w4_sh_u), dl.shared_up.d_bias,
+                            d_sh_gate_bf16 + static_cast<size_t>(m0) * dl.sh_i_len,
+                            static_cast<int>(mc), static_cast<int>(dl.sh_i_len), static_cast<int>(D), kSwiGluClamp);
+                    };
+                    for (uint32_t m0 = 0u; m0 < mq; m0 += 8u) {
+                        const uint32_t mc = std::min<uint32_t>(8u, mq - m0);
+                        if (dl.w4_sh_g.w) sh_gu_d(k_ds41_mxfp8_dual_swiglu_gemv_bf16<8, true>,  m0, mc);
+                        else              sh_gu_d(k_ds41_mxfp8_dual_swiglu_gemv_bf16<8, false>, m0, mc);
+                    }
+                    ds41_launch_dense<false, false>(e->stream, dl.shared_down, dl.w4_sh_d, d_sh_gate_bf16, d_branch_bf16,
+                                                    nullptr, nullptr, 0u, 0, mq, static_cast<int>(D), static_cast<int>(dl.sh_i_len), 1);
+                    e->cur_launches += 2u * ((mq + 7u) >> 3u);
                 } else {
                     k_eng_bf16_to_f32<<<grid_mqd, 256, 0, e->stream>>>(d_x_norm_bf16, d_x_norm_f32, mqD);
                     invalidate_fp8_x_cache(e);
@@ -11428,10 +15428,102 @@ struct Ds41Runtime {
                            d_x_norm_bf16, nullptr, nullptr,
                            nullptr, e->d_moe_grp_logits, /*out_is_f32=*/true, mq, /*add_bias=*/false);
 
+            const bool use_fast_fp4  = dl.fast_mxfp4_moe && (dl.fp4_gate.d_w != nullptr) &&
+                                       (dsp_moe_i_len <= moe_i_len) && (dsp_top_k <= top_k) &&
+                                       (d_jmoe_grp_exp != nullptr) && (d_jmoe_mid_bf16 != nullptr);
             const bool use_fast_jmoe = dl.fast_janght_moe && (dsp_moe_i_len <= moe_i_len) &&
                                        (dsp_top_k <= top_k) && (d_jmoe_grp_exp != nullptr) &&
                                        (d_jmoe_mid_bf16 != nullptr);
-            if (use_fast_jmoe) {
+            if (use_fast_fp4) {
+                const int sms    = ds41_device_sm_count();
+                const int routes = static_cast<int>(mq * dsp_top_k);
+                if ((dsp_ep_end - dsp_ep_start) <= static_cast<uint32_t>(kNumRoutedExperts) && routes <= 16 * kMoeTopK) {
+                    bloodengine::spark::ds41_rt::ds41_rt_pdl(e->stream, dim3(1), dim3(256), 0, k_ds41_moe_router_topk_group_m16,
+                        e->d_moe_grp_logits, dl.d_router_bias, nullptr, nullptr,
+                        moe_sc.d_top_ids, moe_sc.d_top_w,
+                        d_jmoe_grp_exp, d_jmoe_grp_cnt, d_jmoe_grp_slots,
+                        d_jmoe_num_grps, d_jmoe_tile_ctr,
+                        static_cast<int>(mq), static_cast<int>(dsp_num_experts), static_cast<int>(dsp_top_k),
+                        routed_scale, static_cast<int>(dsp_ep_start), static_cast<int>(dsp_ep_end));
+                    e->cur_launches++;
+                } else {
+                    launch_ds41_moe_router_topk(
+                        e->d_moe_grp_logits, dl.d_router_bias, nullptr, nullptr,
+                        moe_sc.d_top_ids, moe_sc.d_top_w,
+                        static_cast<int>(mq), static_cast<int>(dsp_num_experts), static_cast<int>(dsp_top_k),
+                        routed_scale, e->stream);
+                    bloodengine::spark::ds41_rt::ds41_rt_pdl(e->stream, dim3(1), dim3(256), 0, k_ds41_moe_group_m16,
+                        moe_sc.d_top_ids, d_jmoe_grp_exp, d_jmoe_grp_cnt, d_jmoe_grp_slots,
+                        d_jmoe_num_grps, d_jmoe_tile_ctr, routes,
+                        static_cast<int>(dsp_ep_start), static_cast<int>(dsp_ep_end));
+                    e->cur_launches += 2u;
+                }
+                static const bool dsp_qmma_on = ds41_parse_bool_env("BE_DS41_QMMA_MXFP4", true);
+                const bool use_dsp_qmma = dsp_qmma_on && ds41_sm_major() >= 12 &&
+                                          (dl.fp4_gate.N & 31u) == 0u && (dl.fp4_gate.K & 31u) == 0u &&
+                                          (dl.fp4_down.N & 63u) == 0u && (dl.fp4_down.K & 31u) == 0u &&
+                                          d_jmoe_m16_x_fp8 != nullptr && d_jmoe_m16_mid_fp8 != nullptr;
+                if (use_dsp_qmma) {
+                    const int gu_N = static_cast<int>(dl.fp4_gate.N);
+                    const int gu_K = static_cast<int>(dl.fp4_gate.K);
+                    const int dn_N = static_cast<int>(dl.fp4_down.N);
+                    const int dn_K = static_cast<int>(dl.fp4_down.K);
+                    const unsigned g_q = static_cast<unsigned>(((static_cast<size_t>(mq) * static_cast<size_t>(gu_K >> 5) * 4ULL) + 255ULL) / 256ULL);
+                    ds41_rt_pdl(e->stream, dim3(g_q), dim3(256u), 0u,
+                        k_ds41_mxfp4_quant_bf16_to_e4m3_ue8m0,
+                        d_x_norm_bf16, d_jmoe_m16_x_fp8, d_jmoe_m16_x_sc, static_cast<int>(mq), gu_K);
+                    ds41_rt_pdl(e->stream, dim3(static_cast<unsigned>(gu_N / 32), static_cast<unsigned>(routes)), dim3(256u), 0u,
+                        k_ds41_mxfp4_pair_swiglu_qfp8_grp,
+                        d_jmoe_m16_x_fp8, d_jmoe_m16_x_sc,
+                        d_jmoe_grp_exp, d_jmoe_grp_cnt, d_jmoe_grp_slots, d_jmoe_num_grps,
+                        dl.fp4_gate.d_w, dl.fp4_gate.d_s, dl.fp4_up.d_w, dl.fp4_up.d_s,
+                        d_jmoe_m16_mid_fp8, d_jmoe_m16_mid_sc,
+                        gu_N, gu_K, static_cast<int>(dsp_top_k), kSwiGluClamp);
+                    static const bool dsp_down_l1_on = ds41_parse_bool_env("BE_DS41_DOWN_L1", false);
+                    if (dsp_down_l1_on && dn_K == 576) {
+                        ds41_rt_pdl(e->stream, dim3(static_cast<unsigned>(dn_N / 64), static_cast<unsigned>(routes)), dim3(256u), 0u,
+                            k_ds41_mxfp4_down_k576_l1,
+                            d_jmoe_m16_mid_fp8, d_jmoe_m16_mid_sc,
+                            d_jmoe_grp_exp, d_jmoe_grp_cnt, d_jmoe_grp_slots, d_jmoe_num_grps,
+                            dl.fp4_down.d_w, dl.fp4_down.d_s, d_jmoe_down_slot_bf16, dn_N);
+                    } else {
+                        ds41_rt_pdl(e->stream, dim3(static_cast<unsigned>(dn_N / 64), static_cast<unsigned>(routes)), dim3(256u), 0u,
+                            k_ds41_mxfp4_down_qfp8_grp,
+                            d_jmoe_m16_mid_fp8, d_jmoe_m16_mid_sc,
+                            d_jmoe_grp_exp, d_jmoe_grp_cnt, d_jmoe_grp_slots, d_jmoe_num_grps,
+                            dl.fp4_down.d_w, dl.fp4_down.d_s, d_jmoe_down_slot_bf16, dn_N, dn_K);
+                    }
+                    const dim3 cgrid(((D >> 3u) + 255u) / 256u, mq);
+                    ds41_rt_pdl(e->stream, cgrid, dim3(256u), 0u, k_ds41_moe_combine_bf16,
+                        d_jmoe_down_slot_bf16, static_cast<const int32_t*>(nullptr),
+                        moe_sc.d_top_ids, moe_sc.d_top_w, d_branch_bf16,
+                        static_cast<int>(mq), static_cast<int>(D), static_cast<int>(dsp_top_k),
+                        static_cast<int>(dsp_ep_start), static_cast<int>(dsp_ep_end), dl.has_shared_expert);
+                    e->cur_launches += 4u;
+                } else {
+                    const int fp4_grid = sms * 8;
+                    ds41_rt_pdl(e->stream, dim3(static_cast<unsigned>(fp4_grid)), dim3(128u), 0u,
+                        k_ds41_mxfp4_pair_swiglu_grouped,
+                        d_x_norm_bf16, d_jmoe_grp_exp, d_jmoe_grp_cnt, d_jmoe_grp_slots,
+                        d_jmoe_num_grps, d_jmoe_tile_ctr + 0,
+                        dl.fp4_gate.d_w, dl.fp4_gate.d_s, dl.fp4_up.d_w, dl.fp4_up.d_s, d_jmoe_mid_bf16,
+                        static_cast<int>(dl.fp4_gate.N), static_cast<int>(dl.fp4_gate.K),
+                        static_cast<int>(dsp_top_k), kSwiGluClamp);
+                    ds41_rt_pdl(e->stream, dim3(static_cast<unsigned>(fp4_grid)), dim3(128u), 0u,
+                        k_ds41_mxfp4_down_grouped,
+                        d_jmoe_mid_bf16, d_jmoe_grp_exp, d_jmoe_grp_cnt, d_jmoe_grp_slots,
+                        d_jmoe_num_grps, d_jmoe_tile_ctr + 1,
+                        dl.fp4_down.d_w, dl.fp4_down.d_s, d_jmoe_down_slot_bf16,
+                        static_cast<int>(dl.fp4_down.N), static_cast<int>(dl.fp4_down.K));
+                    const dim3 cgrid(((D >> 3u) + 255u) / 256u, mq);
+                    ds41_rt_pdl(e->stream, cgrid, dim3(256u), 0u, k_ds41_moe_combine_bf16,
+                        d_jmoe_down_slot_bf16, static_cast<const int32_t*>(nullptr),
+                        moe_sc.d_top_ids, moe_sc.d_top_w, d_branch_bf16,
+                        static_cast<int>(mq), static_cast<int>(D), static_cast<int>(dsp_top_k),
+                        static_cast<int>(dsp_ep_start), static_cast<int>(dsp_ep_end), dl.has_shared_expert);
+                    e->cur_launches += 3u;
+                }
+            } else if (use_fast_jmoe) {
                 const int routes = static_cast<int>(mq * dsp_top_k);
                 const auto& gp   = dl.exp_gate;
                 const auto& up   = dl.exp_up;
@@ -11670,7 +15762,9 @@ struct Ds41Runtime {
         /* 3. Final Collapse + mtp.2.norm -> Shared Target LM Head (e->d_logits [n_slots, dsp_vocab_loc])
          *    d_x_norm_bf16 = POST-norm (feeds LM head), d_branch_bf16 = PRE-norm (feeds confidence_head)! */
         launch_ds41_mhc_collapse_norm(
-            d_h4, cur_pre, d_dsp_final_norm_bf16, d_x_norm_bf16, d_branch_bf16,
+            d_h4    + static_cast<size_t>(head_off) * kHcMult * D,
+            cur_pre + static_cast<size_t>(head_off) * kHcMult,
+            d_dsp_final_norm_bf16, d_x_norm_bf16, d_branch_bf16,
             static_cast<int>(n_slots), static_cast<int>(D), rms_eps, e->stream);
         const size_t nD = static_cast<size_t>(n_slots) * D;
         k_eng_bf16_to_f32<<<static_cast<unsigned>((nD + 255ULL) / 256ULL), 256, 0, e->stream>>>(
@@ -11679,7 +15773,28 @@ struct Ds41Runtime {
 
         invalidate_fp8_x_cache(e);
         const BeMatrix& head = e->tie_embeddings ? e->embed_tokens : e->lm_head;
-        run_linear(e, head, d_x_norm_f32, e->d_logits, n_slots, false);
+        if (e->cert_head_ready && e->cert_head.d_w_q4 != nullptr && head.kind == MAT_BF16 &&
+            n_slots <= 16u && e->cert_head.V == dsp_vocab_loc && e->cert_head.K == D) {
+            /* 4.5x faster INT4-g32 DP4A proposal logits (~0.40 ms vs ~1.85 ms BF16!) — 100% Graph-safe! */
+            using namespace bloodengine::cuda_math;
+            using namespace bloodengine::spark::fast;
+            const auto& ch = e->cert_head;
+            const bool pdl = ds41_pdl_enabled();
+            be_launch_pdl(e->stream, dim3(n_slots), dim3(256u), 0u, pdl,
+                k_cert_quant_x, d_x_norm_f32, ch.d_x_q8, ch.d_x_sc, ch.d_x_sum, ch.d_x_l2, ch.d_dx_l2, n_slots, D);
+            if (n_slots <= 8u) {
+                be_launch_pdl(e->stream, dim3(ch.scan_blks), dim3(256u), 0u, pdl,
+                    k_cert_dp4a_scan<8>, ch.d_w_q4, ch.d_w_sc, ch.d_x_q8, ch.d_x_sc, ch.d_x_sum,
+                    e->d_logits, ch.d_blk_val, ch.d_blk_id, n_slots, ch.V, D);
+            } else {
+                be_launch_pdl(e->stream, dim3(ch.scan_blks), dim3(256u), 0u, pdl,
+                    k_cert_dp4a_scan<16>, ch.d_w_q4, ch.d_w_sc, ch.d_x_q8, ch.d_x_sc, ch.d_x_sum,
+                    e->d_logits, ch.d_blk_val, ch.d_blk_id, n_slots, ch.V, D);
+            }
+            e->cur_launches += 2u;
+        } else {
+            run_linear(e, head, d_x_norm_f32, e->d_logits, n_slots, false);
+        }
 
         /* 4. Sequential Exact Cauchy-Schwarz Pruned Markov-256 + ConfidenceHead Walk (0 host syncs!) */
         const bool sharded_b16 = e->lm_head_sharded_b16 && (e->roce != nullptr) && (tp_ws > 1u);
@@ -11737,24 +15852,25 @@ struct Ds41Runtime {
         return true;
     }
 
-    /* Propose up to `K` speculative draft tokens (monolithic CUDA Graph captured per (blk, n_slots)!). */
-    bool dspark_propose(be_engine* e, int32_t anchor_tok, uint32_t pos, uint32_t K, std::vector<int32_t>& out_draft) {
+    /* Helper: single-round window proposal at `head_off` (captured CUDA Graph per (blk, n_slots, head_off)!).
+     * `prefix[0..head_off-1]` are already-drafted tokens placed at slots [1..head_off]; slot `head_off` anchors
+     * the new bidirectional draft block `[ids[head_off], noise, ..., noise]`, emitting `n_slots` tokens + confs! */
+    bool dspark_propose_window(
+        be_engine* e, int32_t anchor_tok, const int32_t* prefix, uint32_t head_off,
+        uint32_t pos, uint32_t n_slots, std::vector<int32_t>& out_toks, std::vector<float>& out_confs)
+    {
         using namespace bloodengine::spark::ds41;
         using namespace bloodengine::spark::ds41_rt;
-        out_draft.clear();
-        if (!e || !dspark_loaded || K == 0u) return false;
+        out_toks.clear();
+        out_confs.clear();
+        if (!e || !dspark_loaded || n_slots == 0u || head_off + n_slots > kDsparkMaxBlk) return false;
 
-        /* 1. Ensure all prior target taps [max(0, pos-128) .. pos-1] are committed into d_dsp_win */
-        dspark_sync_win_from_taps(e, pos);
+        const uint32_t sub_blk = std::min<uint32_t>(kDsparkMaxBlk - head_off, std::max<uint32_t>(n_slots, dsp_block_size));
+        const uint32_t blk     = head_off + sub_blk;
 
-        const uint32_t max_k   = std::min<uint32_t>(K, 7u); /* W = kd + 1 <= 8 matches Wave 10D verify CUDA Graphs! */
-        const uint32_t blk     = std::min<uint32_t>(7u, std::max<uint32_t>(max_k, dsp_block_size));
-        const uint32_t n_slots = std::min<uint32_t>(max_k, blk);
-
-        /* 2. Pre-allocate ALL scratch before any CUDA Graph capture! */
-        if (!ensure_scratch(8u) || !ensure_jmoe_scratch(8u)) return false;
+        if (!ensure_scratch(16u) || !ensure_jmoe_scratch(16u)) return false;
         {
-            const size_t need_lg = static_cast<size_t>(std::max<uint32_t>(8u, e->alloc_m_rows)) * num_experts;
+            const size_t need_lg = static_cast<size_t>(std::max<uint32_t>(16u, e->alloc_m_rows)) * num_experts;
             if (need_lg > e->moe_grp_logits_cap) {
                 destroy_graphs();
                 if (e->d_moe_grp_logits) cudaFree(e->d_moe_grp_logits);
@@ -11763,31 +15879,30 @@ struct Ds41Runtime {
             }
             frontier_ensure_moe3d_scratch(
                 e, moe_sc, moe_cap_rg, moe_cap_ru, moe_cap_act, moe_cap_ar, moe_cap_ut, moe_cap_ids,
-                8u, top_k, hidden_size, moe_i_len, true, true, true, false);
-            bloodengine::spark::moe3d::moe3d_ensure_coop_scratch(moe_sc, 8u, top_k, hidden_size, moe_i_len, hidden_size);
+                16u, top_k, hidden_size, moe_i_len, true, true, true, false);
+            bloodengine::spark::moe3d::moe3d_ensure_coop_scratch(moe_sc, 16u, top_k, hidden_size, moe_i_len, hidden_size);
         }
 
-        /* 3. Stage per-step dynamic metadata & tokens to fixed device addresses */
         h_dsp_ids_pin[0] = anchor_tok;
-        for (uint32_t r = 1u; r < blk; ++r) h_dsp_ids_pin[r] = dsp_noise_tok;
+        for (uint32_t r = 0u; r < head_off; ++r) h_dsp_ids_pin[1u + r] = prefix[r];
+        for (uint32_t r = head_off + 1u; r < blk; ++r) h_dsp_ids_pin[r] = dsp_noise_tok;
         h_dsp_meta_pin->start_pos = static_cast<int32_t>(pos);
         h_dsp_meta_pin->win_valid = std::min<int32_t>(dsp_win_valid, static_cast<int32_t>(pos));
         h_dsp_meta_pin->blk_len   = static_cast<int32_t>(blk);
         h_dsp_meta_pin->n_slots   = static_cast<int32_t>(n_slots);
+        h_dsp_meta_pin->head_off  = static_cast<int32_t>(head_off);
         h_dsp_step_meta_pin->start_pos = static_cast<int32_t>(pos);
         h_dsp_step_meta_pin->m_rows    = static_cast<int32_t>(blk);
 
-        cudaMemcpyAsync(d_dsp_ids,       h_dsp_ids_pin,       static_cast<size_t>(blk) * sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
-        cudaMemcpyAsync(d_dsp_prev_tok,  h_dsp_ids_pin,       sizeof(int32_t),                            cudaMemcpyHostToDevice, e->stream);
-        cudaMemcpyAsync(d_dsp_meta,      h_dsp_meta_pin,      sizeof(Ds41DsparkMeta),                     cudaMemcpyHostToDevice, e->stream);
-        cudaMemcpyAsync(d_dsp_step_meta, h_dsp_step_meta_pin, sizeof(Ds41GraphStepMeta),                  cudaMemcpyHostToDevice, e->stream);
+        cudaMemcpyAsync(d_dsp_ids,       h_dsp_ids_pin,            static_cast<size_t>(blk) * sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
+        cudaMemcpyAsync(d_dsp_prev_tok,  h_dsp_ids_pin + head_off, sizeof(int32_t),                            cudaMemcpyHostToDevice, e->stream);
+        cudaMemcpyAsync(d_dsp_meta,      h_dsp_meta_pin,           sizeof(Ds41DsparkMeta),                     cudaMemcpyHostToDevice, e->stream);
+        cudaMemcpyAsync(d_dsp_step_meta, h_dsp_step_meta_pin,      sizeof(Ds41GraphStepMeta),                  cudaMemcpyHostToDevice, e->stream);
 
-        /* 4. Execute monolithic CUDA Graph (or eager fallback) */
         const bool want_graph = dsp_use_graphs && (e->opts.use_cuda_graph != 0) && (!e->prof_enabled || graph_in_prof);
         bool ran_graph = false;
-        dsp_last_cap_draft = false;
         if (want_graph) {
-            const DsparkGraphKey gkey{blk, n_slots};
+            const DsparkGraphKey gkey{blk, n_slots, head_off};
             auto it = dsp_graphs.find(gkey);
             if (it != dsp_graphs.end() && it->second != nullptr) {
                 if (cudaGraphLaunch(it->second, e->stream) != cudaSuccess) return false;
@@ -11797,7 +15912,7 @@ struct Ds41Runtime {
                 dsp_last_cap_draft = true;
                 cudaStreamSynchronize(e->stream);
                 if (cudaStreamBeginCapture(e->stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
-                    const bool body_ok = dspark_propose_body(e, blk, n_slots);
+                    const bool body_ok = dspark_propose_body(e, blk, n_slots, head_off);
                     cudaGraph_t g = nullptr;
                     const cudaError_t end_st = cudaStreamEndCapture(e->stream, &g);
                     cudaGraphExec_t exec = nullptr;
@@ -11816,9 +15931,29 @@ struct Ds41Runtime {
             }
         }
         if (!ran_graph) {
-            if (!dspark_propose_body(e, blk, n_slots)) return false;
+            if (!dspark_propose_body(e, blk, n_slots, head_off)) return false;
         }
 
+        cudaMemcpyAsync(h_dsp_out_ids_pin, d_dsp_out_ids, static_cast<size_t>(n_slots) * sizeof(int32_t),
+                        cudaMemcpyDeviceToHost, e->stream);
+        if (dsp_has_conf) {
+            cudaMemcpyAsync(h_dsp_out_confs_pin, d_dsp_out_confs, static_cast<size_t>(n_slots) * sizeof(float),
+                            cudaMemcpyDeviceToHost, e->stream);
+        }
+        cudaStreamSynchronize(e->stream);
+        if (!check_roce_synced(e, "ds41_dspark_propose_sync")) return false;
+
+        out_toks.assign(h_dsp_out_ids_pin, h_dsp_out_ids_pin + n_slots);
+        out_confs.resize(n_slots);
+        for (uint32_t s = 0u; s < n_slots; ++s) {
+            out_confs[s] = dsp_has_conf ? std::max(0.001f, std::min(0.999f, h_dsp_out_confs_pin[s])) : 0.65f;
+        }
+        return true;
+    }
+
+    /* Single-block readback helper (kept intact for lost-link host verification). */
+    bool dspark_propose_single_readback(be_engine* e, uint32_t n_slots, std::vector<int32_t>& out_draft) {
+        using namespace bloodengine::spark::ds41_rt;
         /* 5. Single D2H readback of draft tokens (+ calibrated ConfidenceHead tail trim on Rule-0 adaptive) */
         const float eff_conf_thresh = (dsp_conf_explicit || e->opts.draft_k == 0u) ? dsp_conf_thresh : 0.0f;
         cudaMemcpyAsync(h_dsp_out_ids_pin, d_dsp_out_ids, static_cast<size_t>(n_slots) * sizeof(int32_t),
@@ -11835,6 +15970,106 @@ struct Ds41Runtime {
             if (s > 0u && dsp_has_conf && eff_conf_thresh > 0.0f && h_dsp_out_confs_pin[s] < eff_conf_thresh) break;
             out_draft.push_back(h_dsp_out_ids_pin[s]);
         }
+        invalidate_fp8_x_cache(e);
+        return !out_draft.empty();
+    }
+
+    /* Propose up to `K` speculative draft tokens via Iterative Multi-Block DSpark (1..3 Rounds, K <= 15
+     * inside W=16 Verify CUDA Graph) + Online Logistic-Calibrated Dinkelbach Optimal Prefix Trimming! */
+    bool dspark_propose(be_engine* e, int32_t anchor_tok, uint32_t pos, uint32_t K, std::vector<int32_t>& out_draft) {
+        using namespace bloodengine::spark::ds41;
+        using namespace bloodengine::spark::ds41_rt;
+        out_draft.clear();
+        dsp_last_k = 0u;
+        if (!e || !dspark_loaded || K == 0u) return false;
+
+        /* 1. Ensure all prior target taps [max(0, pos-128) .. pos-1] are committed into d_dsp_win */
+        dspark_sync_win_from_taps(e, pos);
+
+        const uint32_t max_k  = std::min<uint32_t>(K, kVerifyMaxRows - 1u); /* up to 15 in W=16 Verify Graph! */
+        const uint32_t sub_sz = std::max<uint32_t>(1u, std::min<uint32_t>(dsp_block_size, 5u));
+        const bool fixed_k    = (e->opts.draft_k > 0u);
+        static const bool iter_rounds_on = ds41_parse_bool_env("BE_DS41_DSPARK_ITER", true);
+
+        auto cal_prob = [&](float raw_c) noexcept -> float {
+            const float c = std::max(0.002f, std::min(0.998f, raw_c));
+            const float z = logf(c / (1.0f - c)) + dsp_conf_bias;
+            return 1.0f / (1.0f + expf(-z));
+        };
+        auto eff_u = [](uint32_t rows) noexcept -> float {
+            if (rows <= 1u) return 0.0f;
+            return (64.0f * (1.0f - powf(378.0f / 384.0f, static_cast<float>(rows))) - 1.0f) * 0.78f;
+        };
+
+        dsp_last_cap_draft = false;
+        std::vector<int32_t> toks_r;
+        std::vector<float>   confs_r;
+        std::vector<int32_t> all_toks;
+        std::vector<float>   all_confs;
+        all_toks.reserve(max_k);
+        all_confs.reserve(max_k);
+
+        /* Round 1 (head_off = 0) */
+        const uint32_t n1 = std::min<uint32_t>(max_k, sub_sz);
+        if (!dspark_propose_window(e, anchor_tok, nullptr, 0u, pos, n1, toks_r, confs_r)) return false;
+        all_toks.insert(all_toks.end(), toks_r.begin(), toks_r.end());
+        all_confs.insert(all_confs.end(), confs_r.begin(), confs_r.end());
+        uint32_t n_rounds = 1u;
+
+        /* Optional Round 2 (head_off = 5) & Round 3 (head_off = 10) when cumulative survival is high!
+         * Strictly rank-deterministic (uses only tokens + dsp_conf_bias + fixed per-tp_ws hardware constants). */
+        if (iter_rounds_on && max_k > sub_sz && all_toks.size() == sub_sz) {
+            for (uint32_t rd = 2u; rd <= 3u && all_toks.size() < max_k; ++rd) {
+                const uint32_t hoff = static_cast<uint32_t>(all_toks.size());
+                if (hoff + 1u > kDsparkMaxBlk) break;
+                bool want_next = fixed_k;
+                if (!fixed_k && dsp_has_conf) {
+                    float surv = 1.0f;
+                    for (float rc : all_confs) surv *= cal_prob(rc);
+                    const float min_surv = (rd == 2u) ? 0.35f : 0.28f;
+                    const float last_p   = cal_prob(all_confs.back());
+                    want_next = (surv >= min_surv && last_p >= 0.65f);
+                }
+                if (!want_next) break;
+                const uint32_t nr = std::min<uint32_t>(max_k - hoff, sub_sz);
+                if (!dspark_propose_window(e, anchor_tok, all_toks.data(), hoff, pos, nr, toks_r, confs_r)) return false;
+                all_toks.insert(all_toks.end(), toks_r.begin(), toks_r.end());
+                all_confs.insert(all_confs.end(), confs_r.begin(), confs_r.end());
+                ++n_rounds;
+            }
+        }
+
+        const uint32_t n_tot = static_cast<uint32_t>(all_toks.size());
+        uint32_t keep_k = n_tot;
+        if (dsp_conf_explicit && dsp_has_conf && dsp_conf_thresh > 0.0f) {
+            keep_k = 1u;
+            for (uint32_t s = 1u; s < n_tot; ++s) {
+                if (all_confs[s] < dsp_conf_thresh) break;
+                keep_k = s + 1u;
+            }
+        } else if (!fixed_k && dsp_has_conf) {
+            /* Exact Calibrated Dinkelbach Optimal Prefix Trimming over m = 1..n_tot! */
+            const float t_draft_paid = static_cast<float>(n_rounds) * dsp_draft_ms_ema;
+            float best_rate = -1.0f;
+            uint32_t best_m = 1u;
+            float surv = 1.0f;
+            float exp_emit = 1.0f;
+            for (uint32_t m = 1u; m <= n_tot; ++m) {
+                surv *= cal_prob(all_confs[m - 1u]);
+                exp_emit += surv;
+                const float t_tot = t_draft_paid + dsp_ver_base_ms + dsp_ver_slope_ms * eff_u(1u + m);
+                const float rate  = exp_emit / std::max(0.1f, t_tot);
+                if (rate > best_rate) {
+                    best_rate = rate;
+                    best_m = m;
+                }
+            }
+            keep_k = best_m;
+        }
+
+        out_draft.assign(all_toks.begin(), all_toks.begin() + static_cast<std::ptrdiff_t>(keep_k));
+        dsp_last_k = std::min<uint32_t>(keep_k, 16u);
+        for (uint32_t i = 0u; i < dsp_last_k; ++i) dsp_last_confs[i] = all_confs[i];
         invalidate_fp8_x_cache(e);
         return !out_draft.empty();
     }
@@ -12019,19 +16254,20 @@ struct Ds41Runtime {
             out_emitted, max_emit, out_n_emit, out_acc, out_bonus);
     }
 
-    /* Rule-0 Adaptive Depth Controller (Dinkelbach fractional programming, NEVER hard-capped on adaptive!). */
+    /* Rule-0 Adaptive Depth Controller (Dinkelbach fractional programming, NEVER hard-capped on adaptive!).
+     * Strictly rank-deterministic across all TP ranks (no wall-clock drift on TP > 1!). */
     uint32_t dspark_choose_k(be_engine* e, uint32_t max_k) noexcept {
         if (max_k == 0u) return 0u;
-        const uint32_t k_lim = std::min<uint32_t>(max_k, 7u);
+        const uint32_t k_lim = std::min<uint32_t>(max_k, kVerifyMaxRows - 1u); /* up to 15 in W=16 Verify Graph! */
         if (e && e->opts.draft_k > 0u) {
             return std::min<uint32_t>(e->opts.draft_k, k_lim);
         }
         if (dsp_cur_k == 0u && dsp_zero_steps >= 6u) {
             dsp_zero_steps = 0u;
-            dsp_cur_k = std::min<uint32_t>(k_lim, 3u);
+            dsp_cur_k = std::min<uint32_t>(k_lim, 5u);
             return dsp_cur_k;
         }
-        auto eff_u = [](uint32_t rows) -> float {
+        auto eff_u = [](uint32_t rows) noexcept -> float {
             if (rows <= 1u) return 0.0f;
             return (64.0f * (1.0f - powf(378.0f / 384.0f, static_cast<float>(rows))) - 1.0f) * 0.78f;
         };
@@ -12042,14 +16278,19 @@ struct Ds41Runtime {
         for (uint32_t k = 1u; k <= k_lim; ++k) {
             surv *= dsp_q_ema[k];
             exp_emit += surv;
-            const float t_tot = dsp_draft_ms_ema + dsp_ver_base_ms + dsp_ver_slope_ms * eff_u(1u + k);
+            const uint32_t n_rds = (k + 4u) / 5u;
+            const float t_tot = static_cast<float>(n_rds) * dsp_draft_ms_ema +
+                                dsp_ver_base_ms + dsp_ver_slope_ms * eff_u(1u + k);
             const float rate  = exp_emit / std::max(0.1f, t_tot);
             if (rate > best_rate) {
                 best_rate = rate;
                 best_k = k;
             }
         }
-        if (best_k == 0u && dsp_q_ema[1] >= 0.30f && k_lim >= 3u) {
+        /* Always allow Round 2/3 iterative expansion when Round-1 confidence is strong (dspark_propose trims via Dinkelbach!) */
+        if (best_k > 0u && dsp_has_conf) {
+            best_k = std::max<uint32_t>(best_k, std::min<uint32_t>(k_lim, 15u));
+        } else if (best_k == 0u && dsp_q_ema[1] >= 0.25f && k_lim >= 3u) {
             best_k = std::min<uint32_t>(k_lim, dsp_block_size);
         }
         dsp_cur_k = best_k;
@@ -12060,29 +16301,46 @@ struct Ds41Runtime {
 
     void dsp_observe_step(uint32_t k_sent, uint32_t n_acc, float draft_ms, float ver_ms,
                           bool skip_draft_tm = false, bool skip_ver_tm = false) noexcept {
-        if (!skip_ver_tm && ver_ms > 0.05f && ver_ms < 500.0f) {
-            const uint32_t rows = 1u + k_sent;
-            if (rows <= 1u) {
-                dsp_ver_base_ms = 0.85f * dsp_ver_base_ms + 0.15f * ver_ms;
-            } else {
-                const float u = std::max(0.5f, (64.0f * (1.0f - powf(378.0f / 384.0f, static_cast<float>(rows))) - 1.0f) * 0.78f);
-                const float sl = std::max(0.05f, std::min(dsp_ver_base_ms * 0.35f, (ver_ms - dsp_ver_base_ms) / u));
-                dsp_ver_slope_ms = 0.85f * dsp_ver_slope_ms + 0.15f * sl;
+        /* Only update wall-clock latency EMAs on TP=1; TP>1 keeps exact rank-deterministic hardware timings! */
+        if (tp_ws <= 1u) {
+            if (!skip_ver_tm && ver_ms > 0.05f && ver_ms < 500.0f) {
+                const uint32_t rows = 1u + k_sent;
+                if (rows <= 1u) {
+                    dsp_ver_base_ms = 0.85f * dsp_ver_base_ms + 0.15f * ver_ms;
+                } else {
+                    const float u = std::max(0.5f, (64.0f * (1.0f - powf(378.0f / 384.0f, static_cast<float>(rows))) - 1.0f) * 0.78f);
+                    const float sl = std::max(0.05f, std::min(dsp_ver_base_ms * 0.35f, (ver_ms - dsp_ver_base_ms) / u));
+                    dsp_ver_slope_ms = 0.85f * dsp_ver_slope_ms + 0.15f * sl;
+                }
             }
-        }
-        if (!skip_draft_tm && k_sent > 0u && draft_ms > 0.05f && draft_ms < 200.0f) {
-            dsp_draft_ms_ema = 0.85f * dsp_draft_ms_ema + 0.15f * draft_ms;
+            if (!skip_draft_tm && k_sent > 0u && draft_ms > 0.05f && draft_ms < 200.0f) {
+                dsp_draft_ms_ema = 0.85f * dsp_draft_ms_ema + 0.15f * draft_ms;
+            }
         }
         if (k_sent == 0u) return;
         constexpr float kAlpha = 0.25f;
-        const uint32_t k_obs = std::min<uint32_t>(k_sent, 7u);
+        const uint32_t k_obs = std::min<uint32_t>(k_sent, 15u);
         for (uint32_t j = 1u; j <= std::min<uint32_t>(n_acc, k_obs); ++j) {
             dsp_q_ema[j] = (1.0f - kAlpha) * dsp_q_ema[j] + kAlpha * 1.0f;
         }
         if (n_acc < k_obs) {
             dsp_q_ema[n_acc + 1u] = (1.0f - kAlpha) * dsp_q_ema[n_acc + 1u] + kAlpha * 0.0f;
-        } else if (n_acc == k_obs && k_obs < 7u) {
-            dsp_q_ema[k_obs + 1u] = std::min(0.95f, dsp_q_ema[k_obs + 1u] + 0.12f);
+        } else if (n_acc == k_obs && k_obs < 15u) {
+            dsp_q_ema[k_obs + 1u] = std::min(0.95f, dsp_q_ema[k_obs + 1u] + 0.10f);
+        }
+        /* Online logistic confidence calibration (100% token-driven, rank-deterministic!):
+         * updates `dsp_conf_bias` on every observed accepted/first-rejected token via SGD on BCE loss! */
+        if (dsp_has_conf && dsp_last_k > 0u) {
+            const uint32_t n_cal = std::min<uint32_t>(dsp_last_k, std::min<uint32_t>(k_obs, n_acc + 1u));
+            float grad = 0.0f;
+            for (uint32_t i = 0u; i < n_cal; ++i) {
+                const float c = std::max(0.002f, std::min(0.998f, dsp_last_confs[i]));
+                const float z = logf(c / (1.0f - c)) + dsp_conf_bias;
+                const float p = 1.0f / (1.0f + expf(-z));
+                const float y = (i < n_acc) ? 1.0f : 0.0f;
+                grad += (y - p);
+            }
+            dsp_conf_bias = std::max(-2.5f, std::min(2.5f, dsp_conf_bias + 0.08f * grad));
         }
     }
 
@@ -12100,12 +16358,164 @@ struct Ds41Runtime {
 
         const uint32_t k_avail = (max_emit > 1u) ? (max_emit - 1u) : 0u;
 
+        /* Self-contained rank-deterministic SkeletonSam (4-gram/3-gram + Multi-Occurrence Diff-Stopping +
+         * Gap-Skeleton Diff-Stopping for Code/JSON/Multi-Turn, < 5 us host scan, 0 GPU cost, 0-ULP exact!) */
+        auto sam_probe = [](const std::vector<int32_t>& hist, const int32_t* extra, size_t extra_len,
+                            size_t max_k, std::vector<int32_t>& out, bool standalone) -> bool {
+            out.clear();
+            const size_t n = hist.size();
+            const size_t vlen = n + extra_len;
+            if (vlen < 8u || max_k == 0u) return false;
+            auto at_v = [&](size_t idx) noexcept -> int32_t {
+                return (idx < n) ? hist[idx] : extra[idx - n];
+            };
+            const size_t vtail    = vlen - 1u;
+            const size_t hist_end = (extra_len == 0u) ? (n - 1u) : n;
+            const size_t stop_p   = (extra_len == 0u) ? (n - 2u) : (n - 1u);
+            const size_t scan_lo  = (stop_p > 8192u) ? (stop_p - 8192u) : 3u;
+            const int32_t t0 = at_v(vtail), t1 = at_v(vtail - 1u), t2 = at_v(vtail - 2u), t3 = at_v(vtail - 3u);
+
+            /* 1. Exact 4-gram backwards scan with multi-occurrence diff-stopping */
+            size_t best_p = 0u, prev_p = 0u, best_len = 0u;
+            size_t cand_p[4]{}, cand_l[4]{};
+            int nc = 0;
+            for (size_t p = stop_p; p-- > scan_lo && nc < 4; ) {
+                if (hist[p] == t0 && hist[p - 1u] == t1 && hist[p - 2u] == t2 && hist[p - 3u] == t3) {
+                    size_t ml = 4u;
+                    while (ml < 64u && p >= ml && vtail >= ml && hist[p - ml] == at_v(vtail - ml)) ++ml;
+                    cand_p[nc] = p;
+                    cand_l[nc] = ml;
+                    ++nc;
+                }
+            }
+            if (nc > 0) {
+                for (int c = 0; c < nc; ++c) {
+                    if (cand_l[c] > best_len || (cand_l[c] == best_len && cand_p[c] > best_p)) {
+                        best_len = cand_l[c];
+                        best_p   = cand_p[c];
+                    }
+                }
+                if (nc >= 2) {
+                    size_t second_l = 0u;
+                    for (int c = 0; c < nc; ++c) {
+                        if (cand_p[c] == best_p) continue;
+                        if (cand_l[c] > second_l) second_l = cand_l[c];
+                        if (cand_p[c] > prev_p)   prev_p   = cand_p[c];
+                    }
+                    if (prev_p > 0u && !(best_len >= 16u && second_l * 2u < best_len)) {
+                        const size_t lim = std::min(max_k, hist_end - 1u - best_p);
+                        size_t dl = 0u;
+                        while (dl < lim && (prev_p + 1u + dl) < hist_end &&
+                               hist[best_p + 1u + dl] == hist[prev_p + 1u + dl]) ++dl;
+                        if (dl >= (standalone ? 3u : 1u)) {
+                            out.assign(hist.begin() + static_cast<std::ptrdiff_t>(best_p + 1u),
+                                       hist.begin() + static_cast<std::ptrdiff_t>(best_p + 1u + dl));
+                            return true;
+                        }
+                    }
+                }
+                const size_t min_req = 4u;
+                if (best_len >= min_req) {
+                    size_t cap = max_k;
+                    if (best_len <= 4u)      cap = std::min<size_t>(max_k, 2u);
+                    else if (best_len == 5u) cap = std::min<size_t>(max_k, 4u);
+                    else if (best_len <= 9u) cap = std::min<size_t>(max_k, best_len + 2u);
+                    const size_t avail = std::min(cap, hist_end - 1u - best_p);
+                    if (avail >= (standalone ? 3u : 1u)) {
+                        out.assign(hist.begin() + static_cast<std::ptrdiff_t>(best_p + 1u),
+                                   hist.begin() + static_cast<std::ptrdiff_t>(best_p + 1u + avail));
+                        return true;
+                    }
+                }
+            }
+
+            /* 2. Gap-Skeleton Diff-Stopping (2-token prefix + variable gap 1..16 + anchor: JSON keys & code!) */
+            if (vtail >= 20u) {
+                const size_t g_lo = (stop_p > 2048u) ? (stop_p - 2048u) : 20u;
+                size_t best_gp = 0u, best_gl = 0u;
+                for (size_t g = 1u; g <= 16u; ++g) {
+                    const int32_t p1 = at_v(vtail - g - 1u);
+                    const int32_t p2 = at_v(vtail - g - 2u);
+                    size_t r1 = 0u, r2 = 0u;
+                    for (size_t p = stop_p; p-- > g_lo; ) {
+                        if (hist[p] == t0 && p >= g + 2u && hist[p - g - 1u] == p1 && hist[p - g - 2u] == p2) {
+                            if (r1 == 0u) r1 = p;
+                            else { r2 = p; break; }
+                        }
+                    }
+                    if (r1 > 0u && r2 > 0u) {
+                        const size_t lim = std::min(max_k, hist_end - 1u - r1);
+                        size_t dl = 0u;
+                        while (dl < lim && (r2 + 1u + dl) < hist_end &&
+                               hist[r1 + 1u + dl] == hist[r2 + 1u + dl]) ++dl;
+                        if (dl > best_gl) { best_gl = dl; best_gp = r1; }
+                    }
+                }
+                if (best_gp > 0u && best_gl >= (standalone ? 3u : 1u)) {
+                    out.assign(hist.begin() + static_cast<std::ptrdiff_t>(best_gp + 1u),
+                               hist.begin() + static_cast<std::ptrdiff_t>(best_gp + 1u + best_gl));
+                    return true;
+                }
+            }
+
+            /* 3. Baker Parameterized Renaming (bijective alpha-renaming over last 8 tokens -> catches
+             *    repeated code/JSON blocks where variable/field identifiers change consistently!) */
+            if (vtail >= 16u) {
+                constexpr size_t kWin = 8u;
+                const size_t b_lo = (stop_p > 2048u) ? (stop_p - 2048u) : kWin;
+                for (size_t p = stop_p; p-- > b_lo; ) {
+                    if (hist[p] != t0) continue;
+                    int32_t m_src[kWin]{}, m_dst[kWin]{};
+                    size_t n_map = 0u;
+                    size_t n_exact = 0u;
+                    bool ok_p = true;
+                    for (size_t k = 0u; k < kWin; ++k) {
+                        const int32_t a = hist[p - k];
+                        const int32_t b = at_v(vtail - k);
+                        if (a == b) ++n_exact;
+                        bool found_a = false;
+                        for (size_t j = 0u; j < n_map; ++j) {
+                            if (m_src[j] == a) {
+                                if (m_dst[j] != b) ok_p = false;
+                                found_a = true;
+                                break;
+                            }
+                            if (m_dst[j] == b) { ok_p = false; break; }
+                        }
+                        if (!ok_p) break;
+                        if (!found_a) { m_src[n_map] = a; m_dst[n_map] = b; ++n_map; }
+                    }
+                    if (ok_p && n_exact >= 5u && n_exact < kWin) {
+                        const size_t lim = std::min<size_t>(max_k, std::min<size_t>(6u, hist_end - 1u - p));
+                        if (lim >= (standalone ? 3u : 1u)) {
+                            out.reserve(lim);
+                            for (size_t d = 0u; d < lim; ++d) {
+                                const int32_t src_t = hist[p + 1u + d];
+                                int32_t dst_t = src_t;
+                                for (size_t j = 0u; j < n_map; ++j) {
+                                    if (m_src[j] == src_t) { dst_t = m_dst[j]; break; }
+                                }
+                                out.push_back(dst_t);
+                            }
+                            return true;
+                        }
+                    }
+                }
+            }
+            return false;
+        };
+
         /* Text the chat already holds is checked as it stands, without running the drafter. The choice
          * depends on tokens alone, so all ranks agree. `history` must end with the anchor token. */
-        if (copy_rows > 0u && history != nullptr && history->size() == static_cast<size_t>(pos) + 1u &&
-            history->back() == anchor_tok) {
+        const bool has_valid_hist = (copy_rows > 0u && history != nullptr &&
+                                     history->size() == static_cast<size_t>(pos) + 1u &&
+                                     history->back() == anchor_tok);
+        if (has_valid_hist) {
             std::vector<int32_t> copied;
-            if (copy_draft.propose(*history, copy_rows, k_avail, copied)) {
+            const bool from_copy = copy_draft.propose(*history, copy_rows, k_avail, copied);
+            const size_t sam_lim = std::min<size_t>(k_avail, static_cast<size_t>(copy_rows) - 1u);
+            const bool from_sam  = !from_copy && sam_probe(*history, nullptr, 0u, sam_lim, copied, true);
+            if (from_copy || from_sam) {
                 /* The drafter reads its window of the last rows here; without it that window starts empty. */
                 dspark_sync_win_from_taps(e, pos);
                 e->prof_mark(be_engine::PB_VERIFY);
@@ -12115,7 +16525,7 @@ struct Ds41Runtime {
                 e->prof_mark(be_engine::PB_NONE);
                 if (!ok) return false;
                 out_drafted = static_cast<uint32_t>(copied.size());
-                copy_draft.observe(out_accepted);
+                if (from_copy) copy_draft.observe(out_accepted);
                 return true;
             }
         }
@@ -12127,6 +16537,15 @@ struct Ds41Runtime {
         e->prof_mark(be_engine::PB_DRAFT);
         auto t0 = std::chrono::steady_clock::now();
         if (K > 0u && dspark_propose(e, anchor_tok, pos, K, draft) && !draft.empty()) {
+            const uint32_t dsp_k = static_cast<uint32_t>(draft.size());
+            /* Chain SkeletonSam suffix onto DSpark's draft up to W=16 in the SAME verify CUDA Graph (0 GPU cost!) */
+            if (has_valid_hist && draft.size() < std::min<size_t>(k_avail, static_cast<size_t>(copy_rows) - 1u)) {
+                std::vector<int32_t> tail;
+                const size_t room = std::min<size_t>(k_avail, static_cast<size_t>(copy_rows) - 1u) - draft.size();
+                if (sam_probe(*history, draft.data(), draft.size(), room, tail, false) && !tail.empty()) {
+                    draft.insert(draft.end(), tail.begin(), tail.end());
+                }
+            }
             const float draft_ms = static_cast<float>(
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
             e->prof_mark(be_engine::PB_VERIFY);
@@ -12141,7 +16560,7 @@ struct Ds41Runtime {
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count());
             e->prof_mark(be_engine::PB_NONE);
             out_drafted = static_cast<uint32_t>(draft.size());
-            dsp_observe_step(out_drafted, out_accepted, draft_ms, ver_ms,
+            dsp_observe_step(dsp_k, std::min(out_accepted, dsp_k), draft_ms, ver_ms,
                              dsp_last_cap_draft || !had_synced_win, dsp_last_cap_verify);
             return true;
         }

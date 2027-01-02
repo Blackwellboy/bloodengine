@@ -161,6 +161,23 @@ void be_roce_launch_allgather_bf16_relayfree_4(
     BeRoceGpuCtx* ctx, const void* d_in_local, void* d_out_full, size_t shard_elems, cudaStream_t stream);
 void be_roce_launch_reducescatter_fp32_paired_4(
     BeRoceGpuCtx* ctx, const float* d_in_full, float* d_out_shard, size_t shard_elems, cudaStream_t stream);
+void be_roce_launch_allreduce_bf16_mxfp8_4(
+    BeRoceGpuCtx* ctx, void* d_buf, size_t elems, size_t q_elems, size_t half_wire, cudaStream_t stream);
+void be_roce_launch_reducescatter_bf16_mxfp8_4(
+    BeRoceGpuCtx* ctx, const void* d_in_full, void* d_out_shard, const void* d_add_opt,
+    size_t part_stride, size_t chunk_elems, size_t q_elems, size_t half_wire, cudaStream_t stream);
+void be_roce_launch_moe_combine_mxfp8_half_rs4_pack(
+    BeRoceGpuCtx* ctx,
+    const uint8_t* down_fp8, const uint8_t* down_sc, const int32_t* inv_sorted,
+    const int32_t* top_ids, const float* top_w, void* d_own_shard_bf16,
+    int32_t M_loc, int32_t M_h_loc, int32_t half_idx, int32_t D, int32_t topk,
+    int32_t ep_start, int32_t ep_end, size_t q_elems, size_t half_wire, cudaStream_t stream);
+void be_roce_launch_rs4_mxfp8_finish_prepacked(
+    BeRoceGpuCtx* ctx, const void* d_own_shard_bf16, void* d_out_shard, const void* d_add_opt,
+    size_t chunk_elems, size_t q_elems, size_t half_wire, cudaEvent_t ev_after_xchg, cudaStream_t stream);
+void be_roce_launch_allgather_bytes_relayfree_4_chunk(
+    BeRoceGpuCtx* ctx, const void* d_in_local, void* d_out_full,
+    size_t chunk_bytes, size_t dst_off, size_t rank_stride, cudaStream_t stream);
 void be_roce_launch_allreduce_bf16_triangle_3(
     BeRoceGpuCtx* ctx, void* d_buf, size_t elems, cudaStream_t stream);
 void be_roce_launch_allgather_bf16_triangle_3(
@@ -3325,6 +3342,222 @@ extern "C" int32_t be_roce_reducescatter_fp32_paired_4(
     return BE_OK;
 }
 
+extern "C" int32_t be_roce_allreduce_bf16_mxfp8_4(
+    be_roce_comm_t *c,
+    void           *d_buf_bf16,
+    size_t          elems,
+    void           *cuda_stream)
+{
+    if (!c || !d_buf_bf16) return BE_ERR_INVALID_ARG;
+    if (c->world_size <= 1u || elems == 0ULL) return BE_OK;
+    if (c->world_size != 4u || elems < 1024ULL || (elems & 7ULL) != 0ULL ||
+        (reinterpret_cast<uintptr_t>(d_buf_bf16) & 15ULL) != 0ULL) {
+        return be_roce_allreduce_bf16(c, d_buf_bf16, elems, cuda_stream);
+    }
+    if (__atomic_load_n(const_cast<const uint32_t*>(&c->h_ctx->fault), __ATOMIC_ACQUIRE) != 0u) {
+        return BE_ERR_COMM_FAILED;
+    }
+    /* Compute max q_elems (multiple of 256 so tot_tg is a multiple of 32 for full-warp shfl!) */
+    const size_t max_q_wire = (c->buf_bytes / 3ULL) & ~127ULL;
+    const size_t max_half_w = max_q_wire >> 1u;
+    if (max_half_w < 256ULL) {
+        return be_roce_allreduce_bf16(c, d_buf_bf16, elems, cuda_stream);
+    }
+    const size_t max_half_g = ((max_half_w - 64ULL) / 33ULL) & ~3ULL;
+    const size_t max_q_el   = (max_half_g << 6u);
+    const size_t max_chunk  = max_q_el << 2u;
+    if (max_chunk < 1024ULL) {
+        return be_roce_allreduce_bf16(c, d_buf_bf16, elems, cuda_stream);
+    }
+    uint16_t* p = static_cast<uint16_t*>(d_buf_bf16);
+    size_t off = 0ULL;
+    while (off < elems) {
+        const size_t cur = std::min(max_chunk, elems - off);
+        if (cur < 1024ULL) {
+            be_roce_launch_allreduce_bf16_zerosync(c->d_ctx, p + off, cur, static_cast<cudaStream_t>(cuda_stream));
+        } else {
+            const size_t q_el   = (((cur + 3ULL) >> 2u) + 255ULL) & ~255ULL;
+            const size_t h_el   = q_el >> 1u;
+            const size_t h_grp  = h_el >> 5u;
+            const size_t h_wire = (h_el + h_grp + 63ULL) & ~63ULL;
+            be_roce_launch_allreduce_bf16_mxfp8_4(
+                c->d_ctx, p + off, cur, q_el, h_wire, static_cast<cudaStream_t>(cuda_stream));
+        }
+        off += cur;
+    }
+    return BE_OK;
+}
+
+extern "C" int32_t be_roce_reducescatter_bf16_mxfp8_4_add(
+    be_roce_comm_t *c,
+    const void     *d_in_full_bf16,
+    void           *d_out_shard_bf16,
+    const void     *d_add_opt_bf16,
+    size_t          shard_elems,
+    void           *cuda_stream)
+{
+    if (!c || !d_in_full_bf16 || !d_out_shard_bf16) return BE_ERR_INVALID_ARG;
+    cudaStream_t st = static_cast<cudaStream_t>(cuda_stream);
+    if (shard_elems == 0ULL) return BE_OK;
+    if (c->world_size <= 1u) {
+        if (d_out_shard_bf16 != d_in_full_bf16) {
+            cudaMemcpyAsync(d_out_shard_bf16, d_in_full_bf16, shard_elems * sizeof(uint16_t), cudaMemcpyDeviceToDevice, st);
+        }
+        return BE_OK;
+    }
+    if (c->world_size != 4u || (shard_elems & 7ULL) != 0ULL ||
+        (reinterpret_cast<uintptr_t>(d_in_full_bf16) & 15ULL) != 0ULL ||
+        (reinterpret_cast<uintptr_t>(d_out_shard_bf16) & 15ULL) != 0ULL ||
+        (d_add_opt_bf16 != nullptr && (reinterpret_cast<uintptr_t>(d_add_opt_bf16) & 15ULL) != 0ULL)) {
+        if (d_add_opt_bf16 != nullptr) return BE_ERR_INVALID_ARG;
+        return be_roce_reduce_scatter_mxfp8(c, d_in_full_bf16, d_out_shard_bf16, shard_elems * c->world_size, cuda_stream);
+    }
+    if (__atomic_load_n(const_cast<const uint32_t*>(&c->h_ctx->fault), __ATOMIC_ACQUIRE) != 0u) {
+        return BE_ERR_COMM_FAILED;
+    }
+    const size_t max_q_wire = (c->buf_bytes / 3ULL) & ~127ULL;
+    const size_t max_half_w = max_q_wire >> 1u;
+    if (max_half_w < 256ULL) {
+        if (d_add_opt_bf16 != nullptr) return BE_ERR_INVALID_ARG;
+        return be_roce_reduce_scatter_mxfp8(c, d_in_full_bf16, d_out_shard_bf16, shard_elems * 4ULL, cuda_stream);
+    }
+    const size_t max_half_g = ((max_half_w - 64ULL) / 33ULL) & ~3ULL;
+    const size_t max_q_el   = (max_half_g << 6u);
+    if (max_q_el < 256ULL) {
+        if (d_add_opt_bf16 != nullptr) return BE_ERR_INVALID_ARG;
+        return be_roce_reduce_scatter_mxfp8(c, d_in_full_bf16, d_out_shard_bf16, shard_elems * 4ULL, cuda_stream);
+    }
+    const uint16_t* pin  = static_cast<const uint16_t*>(d_in_full_bf16);
+    uint16_t*       pout = static_cast<uint16_t*>(d_out_shard_bf16);
+    const uint16_t* padd = static_cast<const uint16_t*>(d_add_opt_bf16);
+    size_t off = 0ULL;
+    while (off < shard_elems) {
+        const size_t cur    = std::min(max_q_el, shard_elems - off);
+        const size_t q_el   = (cur + 255ULL) & ~255ULL;
+        const size_t h_el   = q_el >> 1u;
+        const size_t h_grp  = h_el >> 5u;
+        const size_t h_wire = (h_el + h_grp + 63ULL) & ~63ULL;
+        be_roce_launch_reducescatter_bf16_mxfp8_4(
+            c->d_ctx, pin + off, pout + off, padd ? (padd + off) : nullptr,
+            shard_elems, cur, q_el, h_wire, st);
+        off += cur;
+    }
+    return BE_OK;
+}
+
+extern "C" int32_t be_roce_reducescatter_bf16_mxfp8_4(
+    be_roce_comm_t *c,
+    const void     *d_in_full_bf16,
+    void           *d_out_shard_bf16,
+    size_t          shard_elems,
+    void           *cuda_stream)
+{
+    return be_roce_reducescatter_bf16_mxfp8_4_add(
+        c, d_in_full_bf16, d_out_shard_bf16, nullptr, shard_elems, cuda_stream);
+}
+
+extern "C" int32_t be_roce_rs4_mxfp8_try_combine_pack_half(
+    be_roce_comm_t *c,
+    const uint8_t  *down_fp8,
+    const uint8_t  *down_sc,
+    const int32_t  *inv_sorted,
+    const int32_t  *top_ids,
+    const float    *top_w,
+    void           *d_own_shard_bf16,
+    int32_t         M_loc,
+    int32_t         M_h_loc,
+    int32_t         half_idx,
+    int32_t         D,
+    int32_t         topk,
+    int32_t         ep_start,
+    int32_t         ep_end,
+    void           *cuda_stream)
+{
+    if (!c || c->world_size != 4u || !down_fp8 || !down_sc || !top_ids || !top_w || !d_own_shard_bf16) return 0;
+    if (M_h_loc <= 0 || D <= 0 || (D & 31) != 0 || (reinterpret_cast<uintptr_t>(d_own_shard_bf16) & 15ULL) != 0ULL) return 0;
+    const size_t shard_elems = static_cast<size_t>(M_h_loc) * static_cast<size_t>(D);
+    if ((shard_elems & 255ULL) != 0ULL) return 0;
+    if (__atomic_load_n(const_cast<const uint32_t*>(&c->h_ctx->fault), __ATOMIC_ACQUIRE) != 0u) return 0;
+    const size_t max_q_wire = (c->buf_bytes / 3ULL) & ~127ULL;
+    const size_t max_half_w = max_q_wire >> 1u;
+    if (max_half_w < 256ULL) return 0;
+    const size_t max_half_g = ((max_half_w - 64ULL) / 33ULL) & ~3ULL;
+    const size_t max_q_el   = (max_half_g << 6u);
+    if (shard_elems > max_q_el) return 0;
+    const size_t q_el   = shard_elems;
+    const size_t h_el   = q_el >> 1u;
+    const size_t h_grp  = h_el >> 5u;
+    const size_t h_wire = (h_el + h_grp + 63ULL) & ~63ULL;
+    be_roce_launch_moe_combine_mxfp8_half_rs4_pack(
+        c->d_ctx, down_fp8, down_sc, inv_sorted, top_ids, top_w, d_own_shard_bf16,
+        M_loc, M_h_loc, half_idx, D, topk, ep_start, ep_end, q_el, h_wire,
+        static_cast<cudaStream_t>(cuda_stream));
+    return 1;
+}
+
+extern "C" int32_t be_roce_rs4_mxfp8_finish_prepacked_add(
+    be_roce_comm_t *c,
+    const void     *d_own_shard_bf16,
+    void           *d_out_shard_bf16,
+    const void     *d_add_opt_bf16,
+    size_t          shard_elems,
+    void           *ev_after_xchg,
+    void           *cuda_stream)
+{
+    if (!c || c->world_size != 4u || !d_own_shard_bf16 || !d_out_shard_bf16 || (shard_elems & 255ULL) != 0ULL) {
+        return BE_ERR_INVALID_ARG;
+    }
+    if (__atomic_load_n(const_cast<const uint32_t*>(&c->h_ctx->fault), __ATOMIC_ACQUIRE) != 0u) {
+        return BE_ERR_COMM_FAILED;
+    }
+    const size_t q_el   = shard_elems;
+    const size_t h_el   = q_el >> 1u;
+    const size_t h_grp  = h_el >> 5u;
+    const size_t h_wire = (h_el + h_grp + 63ULL) & ~63ULL;
+    be_roce_launch_rs4_mxfp8_finish_prepacked(
+        c->d_ctx, d_own_shard_bf16, d_out_shard_bf16, d_add_opt_bf16,
+        shard_elems, q_el, h_wire, static_cast<cudaEvent_t>(ev_after_xchg),
+        static_cast<cudaStream_t>(cuda_stream));
+    return BE_OK;
+}
+
+extern "C" int32_t be_roce_allgather_bytes_relayfree_4(
+    be_roce_comm_t *c,
+    const void     *d_in_local,
+    void           *d_out_full,
+    size_t          local_bytes,
+    void           *cuda_stream)
+{
+    if (!c || !d_in_local || !d_out_full) return BE_ERR_INVALID_ARG;
+    cudaStream_t st = static_cast<cudaStream_t>(cuda_stream);
+    if (local_bytes == 0ULL) return BE_OK;
+    if (c->world_size <= 1u) {
+        if (d_out_full != d_in_local) {
+            cudaMemcpyAsync(d_out_full, d_in_local, local_bytes, cudaMemcpyDeviceToDevice, st);
+        }
+        return BE_OK;
+    }
+    if (c->world_size != 4u || (local_bytes & 31ULL) != 0ULL ||
+        (reinterpret_cast<uintptr_t>(d_in_local) & 15ULL) != 0ULL ||
+        (reinterpret_cast<uintptr_t>(d_out_full) & 15ULL) != 0ULL) {
+        return be_roce_allgather_fp8(c, d_in_local, d_out_full, local_bytes, cuda_stream);
+    }
+    if (__atomic_load_n(const_cast<const uint32_t*>(&c->h_ctx->fault), __ATOMIC_ACQUIRE) != 0u) {
+        return BE_ERR_COMM_FAILED;
+    }
+    const size_t max_chunk = c->buf_bytes & ~31ULL;
+    if (max_chunk < 32ULL) return BE_ERR_INVALID_ARG;
+    const uint8_t* pin = static_cast<const uint8_t*>(d_in_local);
+    size_t off = 0ULL;
+    while (off < local_bytes) {
+        const size_t chunk = std::min(max_chunk, local_bytes - off);
+        be_roce_launch_allgather_bytes_relayfree_4_chunk(
+            c->d_ctx, pin + off, d_out_full, chunk, off, local_bytes, st);
+        off += chunk;
+    }
+    return BE_OK;
+}
+
 extern "C" int32_t be_roce_allreduce_bf16_triangle_3(
     be_roce_comm_t *c,
     void           *d_buf_bf16,
@@ -4128,6 +4361,28 @@ extern "C" int32_t be_roce_allgather_bf16_relayfree_4(be_roce_comm_t *c, const v
     (void)c; (void)in; (void)out; (void)n; (void)st; return BE_ERR_UNAVAILABLE;
 }
 extern "C" int32_t be_roce_reducescatter_fp32_paired_4(be_roce_comm_t *c, const float *in, float *out, size_t n, void *st) {
+    (void)c; (void)in; (void)out; (void)n; (void)st; return BE_ERR_UNAVAILABLE;
+}
+extern "C" int32_t be_roce_allreduce_bf16_mxfp8_4(be_roce_comm_t *c, void *buf, size_t n, void *st) {
+    (void)c; (void)buf; (void)n; (void)st; return BE_ERR_UNAVAILABLE;
+}
+extern "C" int32_t be_roce_reducescatter_bf16_mxfp8_4(be_roce_comm_t *c, const void *in, void *out, size_t n, void *st) {
+    (void)c; (void)in; (void)out; (void)n; (void)st; return BE_ERR_UNAVAILABLE;
+}
+extern "C" int32_t be_roce_reducescatter_bf16_mxfp8_4_add(be_roce_comm_t *c, const void *in, void *out, const void *add, size_t n, void *st) {
+    (void)c; (void)in; (void)out; (void)add; (void)n; (void)st; return BE_ERR_UNAVAILABLE;
+}
+extern "C" int32_t be_roce_rs4_mxfp8_try_combine_pack_half(
+    be_roce_comm_t *c, const uint8_t *a, const uint8_t *b, const int32_t *d, const int32_t *e, const float *f,
+    void *g, int32_t h, int32_t i, int32_t j, int32_t k, int32_t l, int32_t m, int32_t n, void *st) {
+    (void)c; (void)a; (void)b; (void)d; (void)e; (void)f; (void)g;
+    (void)h; (void)i; (void)j; (void)k; (void)l; (void)m; (void)n; (void)st; return 0;
+}
+extern "C" int32_t be_roce_rs4_mxfp8_finish_prepacked_add(
+    be_roce_comm_t *c, const void *in, void *out, const void *add, size_t n, void *ev, void *st) {
+    (void)c; (void)in; (void)out; (void)add; (void)n; (void)ev; (void)st; return BE_ERR_UNAVAILABLE;
+}
+extern "C" int32_t be_roce_allgather_bytes_relayfree_4(be_roce_comm_t *c, const void *in, void *out, size_t n, void *st) {
     (void)c; (void)in; (void)out; (void)n; (void)st; return BE_ERR_UNAVAILABLE;
 }
 extern "C" int32_t be_roce_allreduce_bf16_triangle_3(be_roce_comm_t *c, void *buf, size_t n, void *st) {

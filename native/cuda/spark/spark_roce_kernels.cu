@@ -4781,6 +4781,946 @@ void be_roce_launch_bcast_bytes_zerosync(
     }
 }
 
+/* 1-Launch Zero-Sync 800Gbps 4-Rail MXFP8-Wire RS4 + Relay-Free 3S AG4 BF16 AllReduce (WS = 4):
+ *   - Layout per shard: two self-contained planar halves of size `half_wire` (64B-aligned),
+ *     each containing `half_elems` FP8 E4M3 bytes + `half_elems/32` UE8M0 scale bytes!
+ *   - Phase 1: Pack CW/CCW/OPP shards to MXFP8 -> 800Gbps 4-rail RS4 (`ring_op = 1u`, 1.94x less wire!)
+ *   - Phase 2: Canonical 0-ULP rank-ordered FP32 sum `((r0+r1)+(r2+r3))` -> pack own MXFP8 -> write
+ *              exact roundtripped BF16 to own shard (guarantees 0-ULP ALL_RANKS_EXACT=1!) -> AG4 R1 (`op = 2u`)
+ *   - Phase 3: Unpack CW & CCW MXFP8 shards to `d_buf` + stage split-half diagonal -> AG4 R2 (`op = 5u`, 0 CPU relay!)
+ *   - Phase 4: Unpack OPP lo/hi halves directly to `d_buf`!
+ *   Strict single-exit PDL, 0 spills, 0 stack across sm_100a/103a/120a/121a. */
+static __device__ __forceinline__ void roce_st_wt_u2(void* dst, uint2 v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    asm volatile("st.global.wt.v2.u32 [%0], {%1, %2};" :: "l"(dst), "r"(v.x), "r"(v.y));
+#else
+    *reinterpret_cast<uint2*>(dst) = v;
+#endif
+}
+
+static __device__ __forceinline__ void roce_st_wt_u8(uint8_t* dst, uint8_t v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    uint32_t v32 = v;
+    asm volatile("st.global.wt.u8 [%0], %1;" :: "l"(dst), "r"(v32));
+#else
+    *dst = v;
+#endif
+}
+
+static __device__ __forceinline__ void roce_unpack_mxfp8x8_to_f32(
+    const uint8_t* fp8_base, const uint8_t* sc_base, size_t off_el, size_t g_in_half, float out[8])
+{
+    const float sc = decode_ue8m0_f32(ld_cv_u8(sc_base + g_in_half));
+    const uint2 q  = __ldcv(reinterpret_cast<const uint2*>(fp8_base + off_el));
+    const float2 a0 = roce_e4m3x2_to_f32x2(q.x & 0xFFFFu);
+    const float2 a1 = roce_e4m3x2_to_f32x2(q.x >> 16u);
+    const float2 a2 = roce_e4m3x2_to_f32x2(q.y & 0xFFFFu);
+    const float2 a3 = roce_e4m3x2_to_f32x2(q.y >> 16u);
+    out[0] = a0.x * sc; out[1] = a0.y * sc; out[2] = a1.x * sc; out[3] = a1.y * sc;
+    out[4] = a2.x * sc; out[5] = a2.y * sc; out[6] = a3.x * sc; out[7] = a3.y * sc;
+}
+
+__global__ __launch_bounds__(256, 2) void k_spark_roce_allreduce_bf16_mxfp8_rs_ag(
+    BeRoceGpuCtx*  __restrict__ ctx,
+    __nv_bfloat16* __restrict__ d_buf,
+    size_t elems,
+    size_t q_elems,
+    size_t half_wire)
+{
+    BE_PDL_ENTRY();
+    __shared__ RoceCtaCtx s0;
+    __shared__ RoceCtaCtx s1;
+    __shared__ RoceCtaCtx s2;
+
+    if (elems > 0ULL && q_elems >= 64ULL) {
+        roce_cta_begin(ctx, s0);
+        const uint32_t rank       = s0.rank;
+        const uint32_t r_cw       = (rank + 1u) & 3u;
+        const uint32_t r_ccw      = (rank + 3u) & 3u;
+        const uint32_t r_opp      = (rank + 2u) & 3u;
+        const size_t   half_elems = q_elems >> 1u;
+        const size_t   half_grps  = half_elems >> 5u;
+        const size_t   q_grps     = q_elems >> 5u;
+        const size_t   q_wire     = half_wire << 1u;
+        const size_t   n_u4       = elems >> 3u;
+        const size_t   q_u4       = q_elems >> 3u;
+        const size_t   tid        = static_cast<size_t>(blockIdx.x) * 256ULL + threadIdx.x;
+        const size_t   stride     = static_cast<size_t>(gridDim.x) * 256ULL;
+        const uint4    zero4      = make_uint4(0u, 0u, 0u, 0u);
+        uint4*         buf4       = reinterpret_cast<uint4*>(d_buf);
+
+        auto pack_bf16_to_send = [&](uint8_t* dst_base, uint32_t target_r, size_t tg) {
+            const size_t g     = tg >> 2u;
+            const uint32_t sub = static_cast<uint32_t>(tg & 3ULL);
+            const size_t h     = (g < half_grps) ? 0ULL : 1ULL;
+            const size_t gh    = g - h * half_grps;
+            const size_t el_h  = gh * 32ULL + static_cast<size_t>(sub) * 8ULL;
+            const size_t v_idx = static_cast<size_t>(target_r) * q_u4 + (g * 4ULL + sub);
+            const uint4  xv    = (v_idx < n_u4) ? buf4[v_idx] : zero4;
+            float v[8];
+            unpack_bf16x8_u4(xv, v);
+            float amax = fmaxf(fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3]))),
+                               fmaxf(fmaxf(fabsf(v[4]), fabsf(v[5])), fmaxf(fabsf(v[6]), fabsf(v[7]))));
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+            const uint8_t sc  = roce_ceil_pow2_ue8m0_safe(fmaxf(amax, 1e-4f) * (1.0f / 448.0f));
+            const float inv_s = __uint_as_float(static_cast<uint32_t>(254u - sc) << 23u);
+            uint2 out8;
+            out8.x = pack4_fp8_e4m3(v[0] * inv_s, v[1] * inv_s, v[2] * inv_s, v[3] * inv_s);
+            out8.y = pack4_fp8_e4m3(v[4] * inv_s, v[5] * inv_s, v[6] * inv_s, v[7] * inv_s);
+            uint8_t* hp = dst_base + h * half_wire;
+            roce_st_wt_u2(hp + el_h, out8);
+            if (sub == 0u) roce_st_wt_u8(hp + half_elems + gh, sc);
+        };
+
+        /* Phase 1: Pack peer shards [CW, CCW, OPP] as MXFP8 into s0.d_send -> 800Gbps 4-Rail RS4 */
+        uint8_t* s0_send = reinterpret_cast<uint8_t*>(s0.d_send);
+        const size_t tot_tg = q_grps * 4ULL;
+        for (size_t tg = tid; tg < tot_tg; tg += stride) {
+            pack_bf16_to_send(s0_send,                r_cw,  tg);
+            pack_bf16_to_send(s0_send + q_wire,       r_ccw, tg);
+            pack_bf16_to_send(s0_send + 2ULL * q_wire, r_opp, tg);
+        }
+        __threadfence();
+        coop_barrier_and_roce_xchg(ctx, s0, gridDim.x, static_cast<uint32_t>(q_wire), 1u);
+
+        if (s0.fault == 0u) {
+            /* Phase 2: Canonical 0-ULP rank-ordered reduction of OWN shard -> pack MXFP8 -> AG4 R1 (op = 2u) */
+            roce_cta_begin(ctx, s1);
+            const uint8_t* rs_cw  = reinterpret_cast<const uint8_t*>(s0.d_recv[0]);
+            const uint8_t* rs_ccw = reinterpret_cast<const uint8_t*>(s0.d_recv[1]);
+            const uint8_t* rs_opp = reinterpret_cast<const uint8_t*>(s0.d_recv[2]);
+            uint8_t*       s1_snd = reinterpret_cast<uint8_t*>(s1.d_send);
+
+            for (size_t tg = tid; tg < tot_tg; tg += stride) {
+                const size_t g     = tg >> 2u;
+                const uint32_t sub = static_cast<uint32_t>(tg & 3ULL);
+                const size_t h     = (g < half_grps) ? 0ULL : 1ULL;
+                const size_t gh    = g - h * half_grps;
+                const size_t el_h  = gh * 32ULL + static_cast<size_t>(sub) * 8ULL;
+                const size_t v_own = static_cast<size_t>(rank) * q_u4 + (g * 4ULL + sub);
+                const uint4  lv    = (v_own < n_u4) ? buf4[v_own] : zero4;
+                float lf[8], cwf[8], ccwf[8], oppf[8], red[8];
+                unpack_bf16x8_u4(lv, lf);
+                roce_unpack_mxfp8x8_to_f32(rs_cw  + h * half_wire, rs_cw  + h * half_wire + half_elems, el_h, gh, cwf);
+                roce_unpack_mxfp8x8_to_f32(rs_ccw + h * half_wire, rs_ccw + h * half_wire + half_elems, el_h, gh, ccwf);
+                roce_unpack_mxfp8x8_to_f32(rs_opp + h * half_wire, rs_opp + h * half_wire + half_elems, el_h, gh, oppf);
+
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    const float r0 = (rank == 0u) ? lf[k]   : ((rank == 1u) ? ccwf[k] : ((rank == 2u) ? oppf[k] : cwf[k]));
+                    const float r1 = (rank == 0u) ? cwf[k]  : ((rank == 1u) ? lf[k]   : ((rank == 2u) ? ccwf[k] : oppf[k]));
+                    const float r2 = (rank == 0u) ? oppf[k] : ((rank == 1u) ? cwf[k]  : ((rank == 2u) ? lf[k]   : ccwf[k]));
+                    const float r3 = (rank == 0u) ? ccwf[k] : ((rank == 1u) ? oppf[k] : ((rank == 2u) ? cwf[k]  : lf[k]));
+                    red[k] = (r0 + r1) + (r2 + r3);
+                }
+                float amax = fmaxf(fmaxf(fmaxf(fabsf(red[0]), fabsf(red[1])), fmaxf(fabsf(red[2]), fabsf(red[3]))),
+                                   fmaxf(fmaxf(fabsf(red[4]), fabsf(red[5])), fmaxf(fabsf(red[6]), fabsf(red[7]))));
+                amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+                amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+                const uint8_t sc  = roce_ceil_pow2_ue8m0_safe(fmaxf(amax, 1e-4f) * (1.0f / 448.0f));
+                const float inv_s = __uint_as_float(static_cast<uint32_t>(254u - sc) << 23u);
+                const float dec_s = decode_ue8m0_f32(sc);
+                uint2 out8;
+                out8.x = pack4_fp8_e4m3(red[0] * inv_s, red[1] * inv_s, red[2] * inv_s, red[3] * inv_s);
+                out8.y = pack4_fp8_e4m3(red[4] * inv_s, red[5] * inv_s, red[6] * inv_s, red[7] * inv_s);
+                uint8_t* hp = s1_snd + h * half_wire;
+                roce_st_wt_u2(hp + el_h, out8);
+                if (sub == 0u) roce_st_wt_u8(hp + half_elems + gh, sc);
+
+                /* Write exact MXFP8-roundtripped BF16 to OWN shard so ALL 4 ranks are 0-ULP bit-identical! */
+                if (v_own < n_u4) {
+                    const float2 d0 = roce_e4m3x2_to_f32x2(out8.x & 0xFFFFu);
+                    const float2 d1 = roce_e4m3x2_to_f32x2(out8.x >> 16u);
+                    const float2 d2 = roce_e4m3x2_to_f32x2(out8.y & 0xFFFFu);
+                    const float2 d3 = roce_e4m3x2_to_f32x2(out8.y >> 16u);
+                    float rt[8] = {
+                        d0.x * dec_s, d0.y * dec_s, d1.x * dec_s, d1.y * dec_s,
+                        d2.x * dec_s, d2.y * dec_s, d3.x * dec_s, d3.y * dec_s
+                    };
+                    buf4[v_own] = pack_bf16x8_u4(rt);
+                }
+            }
+            __threadfence();
+            coop_barrier_and_roce_xchg(ctx, s1, gridDim.x, static_cast<uint32_t>(q_wire), kRoceOpDirectBidirSame);
+
+            if (s1.fault == 0u) {
+                /* Phase 3: Unpack CW & CCW MXFP8 shards + stage split-half diagonal -> AG4 R2 (op = 5u, 0 CPU relay!) */
+                roce_cta_begin(ctx, s2);
+                const uint8_t* ag_cw  = reinterpret_cast<const uint8_t*>(s1.d_recv[0]);
+                const uint8_t* ag_ccw = reinterpret_cast<const uint8_t*>(s1.d_recv[1]);
+                for (size_t tg = tid; tg < tot_tg; tg += stride) {
+                    const size_t g     = tg >> 2u;
+                    const uint32_t sub = static_cast<uint32_t>(tg & 3ULL);
+                    const size_t h     = (g < half_grps) ? 0ULL : 1ULL;
+                    const size_t gh    = g - h * half_grps;
+                    const size_t el_h  = gh * 32ULL + static_cast<size_t>(sub) * 8ULL;
+                    const size_t v_cw  = static_cast<size_t>(r_cw)  * q_u4 + (g * 4ULL + sub);
+                    const size_t v_ccw = static_cast<size_t>(r_ccw) * q_u4 + (g * 4ULL + sub);
+                    if (v_cw < n_u4) {
+                        float f[8];
+                        roce_unpack_mxfp8x8_to_f32(ag_cw + h * half_wire, ag_cw + h * half_wire + half_elems, el_h, gh, f);
+                        buf4[v_cw] = pack_bf16x8_u4(f);
+                    }
+                    if (v_ccw < n_u4) {
+                        float f[8];
+                        roce_unpack_mxfp8x8_to_f32(ag_ccw + h * half_wire, ag_ccw + h * half_wire + half_elems, el_h, gh, f);
+                        buf4[v_ccw] = pack_bf16x8_u4(f);
+                    }
+                }
+                const size_t hw_u4 = half_wire >> 4u;
+                const uint4* ccw_lo4 = reinterpret_cast<const uint4*>(ag_ccw);
+                const uint4* cw_hi4  = reinterpret_cast<const uint4*>(ag_cw + half_wire);
+                uint4*       s2_lo4  = reinterpret_cast<uint4*>(s2.d_send);
+                uint4*       s2_hi4  = reinterpret_cast<uint4*>(reinterpret_cast<uint8_t*>(s2.d_send) + half_wire);
+                for (size_t i = tid; i < hw_u4; i += stride) {
+                    store_u4_nic_coherent(s2_lo4 + i, ld_peer_u4(ccw_lo4 + i));
+                    store_u4_nic_coherent(s2_hi4 + i, ld_peer_u4(cw_hi4  + i));
+                }
+                __threadfence();
+                coop_barrier_and_roce_xchg(ctx, s2, gridDim.x, static_cast<uint32_t>(q_wire), kRoceOpDirectBidirSplit);
+
+                if (s2.fault == 0u) {
+                    /* Phase 4: Unpack OPP lo (from CCW: s2.d_recv[1]) and hi (from CW: s2.d_recv[0]) */
+                    const uint8_t* opp_lo = reinterpret_cast<const uint8_t*>(s2.d_recv[1]);
+                    const uint8_t* opp_hi = reinterpret_cast<const uint8_t*>(s2.d_recv[0]);
+                    for (size_t tg = tid; tg < tot_tg; tg += stride) {
+                        const size_t g     = tg >> 2u;
+                        const uint32_t sub = static_cast<uint32_t>(tg & 3ULL);
+                        const size_t v_opp = static_cast<size_t>(r_opp) * q_u4 + (g * 4ULL + sub);
+                        if (v_opp < n_u4) {
+                            const size_t h    = (g < half_grps) ? 0ULL : 1ULL;
+                            const size_t gh   = g - h * half_grps;
+                            const size_t el_h = gh * 32ULL + static_cast<size_t>(sub) * 8ULL;
+                            const uint8_t* src = (h == 0ULL) ? opp_lo : opp_hi;
+                            float f[8];
+                            roce_unpack_mxfp8x8_to_f32(src, src + half_elems, el_h, gh, f);
+                            buf4[v_opp] = pack_bf16x8_u4(f);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    BE_PDL_TAIL();
+}
+
+void be_roce_launch_allreduce_bf16_mxfp8_4(
+    BeRoceGpuCtx* ctx, void* d_buf, size_t elems, size_t q_elems, size_t half_wire, cudaStream_t stream)
+{
+    if (!ctx || !d_buf || elems == 0ULL || q_elems < 64ULL) return;
+    const uint32_t want = static_cast<uint32_t>((((q_elems >> 3u) + 255ULL) >> 8u));
+    const uint32_t grid = safe_coop_grid_for(k_spark_roce_allreduce_bf16_mxfp8_rs_ag, want);
+    be_launch_pdl(stream, dim3(grid), dim3(256u), 0u, true,
+                  k_spark_roce_allreduce_bf16_mxfp8_rs_ag,
+                  ctx, reinterpret_cast<__nv_bfloat16*>(d_buf), elems, q_elems, half_wire);
+}
+
+/* Zero-sync 800Gbps 4-rail MXFP8-wire ReduceScatter (4*part_stride -> chunk_elems BF16, 0 spills, strict PDL!) */
+__global__ __launch_bounds__(256, 2) void k_spark_roce_reducescatter_bf16_mxfp8_4(
+    BeRoceGpuCtx*        __restrict__ ctx,
+    const __nv_bfloat16* __restrict__ d_in_full,
+    __nv_bfloat16*       __restrict__ d_out_shard,
+    size_t part_stride,
+    size_t chunk_elems,
+    size_t q_elems,
+    size_t half_wire)
+{
+    BE_PDL_ENTRY();
+    __shared__ RoceCtaCtx s0;
+
+    if (chunk_elems > 0ULL && q_elems >= 64ULL) {
+        roce_cta_begin(ctx, s0);
+        const uint32_t rank       = s0.rank;
+        const uint32_t r_cw       = (rank + 1u) & 3u;
+        const uint32_t r_ccw      = (rank + 3u) & 3u;
+        const uint32_t r_opp      = (rank + 2u) & 3u;
+        const size_t   stride_u4  = part_stride >> 3u;
+        const size_t   chunk_u4   = chunk_elems >> 3u;
+        const size_t   q_grps     = q_elems >> 5u;
+        const size_t   half_grps  = q_grps >> 1u;
+        const size_t   half_elems = half_grps << 5u;
+        const size_t   q_wire     = half_wire << 1u;
+        const size_t   tid        = static_cast<size_t>(blockIdx.x) * 256ULL + threadIdx.x;
+        const size_t   stride     = static_cast<size_t>(gridDim.x) * 256ULL;
+        const uint4*   in4        = reinterpret_cast<const uint4*>(d_in_full);
+        uint4*         out4       = reinterpret_cast<uint4*>(d_out_shard);
+        const uint4    zero4      = make_uint4(0u, 0u, 0u, 0u);
+
+        auto pack_bf16_to_send = [&](uint8_t* dst_base, uint32_t dst_rank, size_t tg) {
+            const size_t g     = tg >> 2u;
+            const uint32_t sub = static_cast<uint32_t>(tg & 3ULL);
+            const size_t h     = (g < half_grps) ? 0ULL : 1ULL;
+            const size_t gh    = g - h * half_grps;
+            const size_t el_h  = gh * 32ULL + static_cast<size_t>(sub) * 8ULL;
+            const size_t loc_v = g * 4ULL + sub;
+            const uint4  xv    = (loc_v < chunk_u4) ? in4[static_cast<size_t>(dst_rank) * stride_u4 + loc_v] : zero4;
+            float v[8];
+            unpack_bf16x8_u4(xv, v);
+            float amax = fmaxf(fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3]))),
+                               fmaxf(fmaxf(fabsf(v[4]), fabsf(v[5])), fmaxf(fabsf(v[6]), fabsf(v[7]))));
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+            const uint8_t sc  = roce_ceil_pow2_ue8m0_safe(fmaxf(amax, 1e-4f) * (1.0f / 448.0f));
+            const float inv_s = __uint_as_float(static_cast<uint32_t>(254u - sc) << 23u);
+            uint2 out8;
+            out8.x = pack4_fp8_e4m3(v[0] * inv_s, v[1] * inv_s, v[2] * inv_s, v[3] * inv_s);
+            out8.y = pack4_fp8_e4m3(v[4] * inv_s, v[5] * inv_s, v[6] * inv_s, v[7] * inv_s);
+            uint8_t* hp = dst_base + h * half_wire;
+            roce_st_wt_u2(hp + el_h, out8);
+            if (sub == 0u) roce_st_wt_u8(hp + half_elems + gh, sc);
+        };
+
+        uint8_t* s0_send = reinterpret_cast<uint8_t*>(s0.d_send);
+        const size_t tot_tg = q_grps * 4ULL;
+        for (size_t tg = tid; tg < tot_tg; tg += stride) {
+            pack_bf16_to_send(s0_send,                 r_cw,  tg);
+            pack_bf16_to_send(s0_send + q_wire,        r_ccw, tg);
+            pack_bf16_to_send(s0_send + 2ULL * q_wire, r_opp, tg);
+        }
+        __threadfence();
+        coop_barrier_and_roce_xchg(ctx, s0, gridDim.x, static_cast<uint32_t>(q_wire), 1u);
+
+        if (s0.fault == 0u) {
+            const uint8_t* rs_cw  = reinterpret_cast<const uint8_t*>(s0.d_recv[0]);
+            const uint8_t* rs_ccw = reinterpret_cast<const uint8_t*>(s0.d_recv[1]);
+            const uint8_t* rs_opp = reinterpret_cast<const uint8_t*>(s0.d_recv[2]);
+            for (size_t tg = tid; tg < tot_tg; tg += stride) {
+                const size_t g     = tg >> 2u;
+                const uint32_t sub = static_cast<uint32_t>(tg & 3ULL);
+                const size_t loc_v = g * 4ULL + sub;
+                if (loc_v < chunk_u4) {
+                    const size_t h    = (g < half_grps) ? 0ULL : 1ULL;
+                    const size_t gh   = g - h * half_grps;
+                    const size_t el_h = gh * 32ULL + static_cast<size_t>(sub) * 8ULL;
+                    const uint4  lv   = in4[static_cast<size_t>(rank) * stride_u4 + loc_v];
+                    float lf[8], cwf[8], ccwf[8], oppf[8], red[8];
+                    unpack_bf16x8_u4(lv, lf);
+                    roce_unpack_mxfp8x8_to_f32(rs_cw  + h * half_wire, rs_cw  + h * half_wire + half_elems, el_h, gh, cwf);
+                    roce_unpack_mxfp8x8_to_f32(rs_ccw + h * half_wire, rs_ccw + h * half_wire + half_elems, el_h, gh, ccwf);
+                    roce_unpack_mxfp8x8_to_f32(rs_opp + h * half_wire, rs_opp + h * half_wire + half_elems, el_h, gh, oppf);
+                    #pragma unroll
+                    for (int k = 0; k < 8; ++k) {
+                        const float r0 = (rank == 0u) ? lf[k]   : ((rank == 1u) ? ccwf[k] : ((rank == 2u) ? oppf[k] : cwf[k]));
+                        const float r1 = (rank == 0u) ? cwf[k]  : ((rank == 1u) ? lf[k]   : ((rank == 2u) ? ccwf[k] : oppf[k]));
+                        const float r2 = (rank == 0u) ? oppf[k] : ((rank == 1u) ? cwf[k]  : ((rank == 2u) ? lf[k]   : ccwf[k]));
+                        const float r3 = (rank == 0u) ? ccwf[k] : ((rank == 1u) ? oppf[k] : ((rank == 2u) ? cwf[k]  : lf[k]));
+                        red[k] = (r0 + r1) + (r2 + r3);
+                    }
+                    out4[loc_v] = pack_bf16x8_u4(red);
+                }
+            }
+        }
+    }
+    BE_PDL_TAIL();
+}
+
+/* 1-Warp Non-Blocking RDMA Exchange (<<<1, 32>>>): occupies ONLY 1 SM (32 threads) during the RDMA
+ * wait so the other 47/48 SMs on GB10 execute overlapped compute streams at full speed! */
+__global__ __launch_bounds__(32, 1) void k_spark_roce_xchg_1warp(
+    BeRoceGpuCtx* __restrict__ ctx,
+    uint32_t nbytes,
+    uint32_t ring_op)
+{
+    BE_PDL_ENTRY();
+    if (threadIdx.x == 0u) {
+        if (ld_acq_sys_u32(&ctx->fault) != 0u) {
+            ctx->d_bar[4] = 1u;
+        } else {
+            const uint64_t prev_seq = roce_bar_load_seq_l2(ctx->d_bar);
+            const uint32_t slot     = static_cast<uint32_t>(prev_seq & 3ULL);
+            __threadfence_system();
+            const uint32_t flt = roce_signal_and_wait_thread0(ctx, prev_seq, slot, nbytes, ring_op);
+            ctx->d_bar[4] = flt;
+        }
+    }
+    BE_PDL_TAIL();
+}
+
+__global__ __launch_bounds__(256, 4) void k_spark_roce_rs4_mxfp8_pack(
+    BeRoceGpuCtx*        __restrict__ ctx,
+    const __nv_bfloat16* __restrict__ d_in_full,
+    size_t part_stride,
+    size_t chunk_elems,
+    size_t q_elems,
+    size_t half_wire)
+{
+    BE_PDL_ENTRY();
+    __shared__ RoceCtaCtx s0;
+    if (chunk_elems > 0ULL && q_elems >= 64ULL) {
+        roce_cta_begin(ctx, s0);
+        const uint32_t rank       = s0.rank;
+        const uint32_t r_cw       = (rank + 1u) & 3u;
+        const uint32_t r_ccw      = (rank + 3u) & 3u;
+        const uint32_t r_opp      = (rank + 2u) & 3u;
+        const size_t   stride_u4  = part_stride >> 3u;
+        const size_t   chunk_u4   = chunk_elems >> 3u;
+        const size_t   q_grps     = q_elems >> 5u;
+        const size_t   half_grps  = q_grps >> 1u;
+        const size_t   half_elems = half_grps << 5u;
+        const size_t   q_wire     = half_wire << 1u;
+        const size_t   tid        = static_cast<size_t>(blockIdx.x) * 256ULL + threadIdx.x;
+        const size_t   stride     = static_cast<size_t>(gridDim.x) * 256ULL;
+        const uint4*   in4        = reinterpret_cast<const uint4*>(d_in_full);
+        const uint4    zero4      = make_uint4(0u, 0u, 0u, 0u);
+
+        auto pack_bf16_to_send = [&](uint8_t* dst_base, uint32_t dst_rank, size_t tg) {
+            const size_t g     = tg >> 2u;
+            const uint32_t sub = static_cast<uint32_t>(tg & 3ULL);
+            const size_t h     = (g < half_grps) ? 0ULL : 1ULL;
+            const size_t gh    = g - h * half_grps;
+            const size_t el_h  = gh * 32ULL + static_cast<size_t>(sub) * 8ULL;
+            const size_t loc_v = g * 4ULL + sub;
+            const uint4  xv    = (loc_v < chunk_u4) ? in4[static_cast<size_t>(dst_rank) * stride_u4 + loc_v] : zero4;
+            float v[8];
+            unpack_bf16x8_u4(xv, v);
+            float amax = fmaxf(fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3]))),
+                               fmaxf(fmaxf(fabsf(v[4]), fabsf(v[5])), fmaxf(fabsf(v[6]), fabsf(v[7]))));
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+            const uint8_t sc  = roce_ceil_pow2_ue8m0_safe(fmaxf(amax, 1e-4f) * (1.0f / 448.0f));
+            const float inv_s = __uint_as_float(static_cast<uint32_t>(254u - sc) << 23u);
+            uint2 out8;
+            out8.x = pack4_fp8_e4m3(v[0] * inv_s, v[1] * inv_s, v[2] * inv_s, v[3] * inv_s);
+            out8.y = pack4_fp8_e4m3(v[4] * inv_s, v[5] * inv_s, v[6] * inv_s, v[7] * inv_s);
+            uint8_t* hp = dst_base + h * half_wire;
+            roce_st_wt_u2(hp + el_h, out8);
+            if (sub == 0u) roce_st_wt_u8(hp + half_elems + gh, sc);
+        };
+
+        uint8_t* s0_send = reinterpret_cast<uint8_t*>(s0.d_send);
+        const size_t tot_tg = q_grps * 4ULL;
+        for (size_t tg = tid; tg < tot_tg; tg += stride) {
+            pack_bf16_to_send(s0_send,                 r_cw,  tg);
+            pack_bf16_to_send(s0_send + q_wire,        r_ccw, tg);
+            pack_bf16_to_send(s0_send + 2ULL * q_wire, r_opp, tg);
+        }
+        __threadfence_system();
+    }
+    BE_PDL_TAIL();
+}
+
+__global__ __launch_bounds__(256, 3) void k_spark_roce_rs4_mxfp8_unpack(
+    BeRoceGpuCtx*        __restrict__ ctx,
+    const __nv_bfloat16* __restrict__ d_in_full,
+    __nv_bfloat16*       __restrict__ d_out_shard,
+    const __nv_bfloat16* __restrict__ d_add_opt,
+    size_t part_stride,
+    size_t chunk_elems,
+    size_t q_elems,
+    size_t half_wire)
+{
+    BE_PDL_ENTRY();
+    __shared__ uint32_t s_rank;
+    __shared__ uint32_t s_ok;
+    __shared__ const uint8_t* s_recv[3];
+    if (threadIdx.x == 0u) {
+        const uint64_t done_seq = roce_bar_load_seq_l2(ctx->d_bar);
+        const uint32_t flt      = ctx->d_bar[4];
+        s_ok   = (flt == 0u && done_seq > 0ULL) ? 1u : 0u;
+        s_rank = ctx->rank;
+        if (s_ok != 0u) {
+            const uint32_t slot = static_cast<uint32_t>((done_seq - 1ULL) & 3ULL);
+            s_recv[0] = reinterpret_cast<const uint8_t*>(ctx->d_recv[slot][0]);
+            s_recv[1] = reinterpret_cast<const uint8_t*>(ctx->d_recv[slot][1]);
+            s_recv[2] = reinterpret_cast<const uint8_t*>(ctx->d_recv[slot][2]);
+        }
+    }
+    __syncthreads();
+
+    if (s_ok != 0u && chunk_elems > 0ULL && q_elems >= 64ULL) {
+        const uint32_t rank       = s_rank;
+        const size_t   stride_u4  = part_stride >> 3u;
+        const size_t   chunk_u4   = chunk_elems >> 3u;
+        const size_t   q_grps     = q_elems >> 5u;
+        const size_t   half_grps  = q_grps >> 1u;
+        const size_t   half_elems = half_grps << 5u;
+        const size_t   tid        = static_cast<size_t>(blockIdx.x) * 256ULL + threadIdx.x;
+        const size_t   stride     = static_cast<size_t>(gridDim.x) * 256ULL;
+        const uint4*   in4        = reinterpret_cast<const uint4*>(d_in_full);
+        uint4*         out4       = reinterpret_cast<uint4*>(d_out_shard);
+        const uint4*   add4       = reinterpret_cast<const uint4*>(d_add_opt);
+        const uint8_t* rs_cw      = s_recv[0];
+        const uint8_t* rs_ccw     = s_recv[1];
+        const uint8_t* rs_opp     = s_recv[2];
+        const size_t   tot_tg     = q_grps * 4ULL;
+        for (size_t tg = tid; tg < tot_tg; tg += stride) {
+            const size_t g     = tg >> 2u;
+            const uint32_t sub = static_cast<uint32_t>(tg & 3ULL);
+            const size_t loc_v = g * 4ULL + sub;
+            if (loc_v < chunk_u4) {
+                const size_t h    = (g < half_grps) ? 0ULL : 1ULL;
+                const size_t gh   = g - h * half_grps;
+                const size_t el_h = gh * 32ULL + static_cast<size_t>(sub) * 8ULL;
+                const uint4  lv   = in4[static_cast<size_t>(rank) * stride_u4 + loc_v];
+                float lf[8], cwf[8], ccwf[8], oppf[8], red[8];
+                unpack_bf16x8_u4(lv, lf);
+                roce_unpack_mxfp8x8_to_f32(rs_cw  + h * half_wire, rs_cw  + h * half_wire + half_elems, el_h, gh, cwf);
+                roce_unpack_mxfp8x8_to_f32(rs_ccw + h * half_wire, rs_ccw + h * half_wire + half_elems, el_h, gh, ccwf);
+                roce_unpack_mxfp8x8_to_f32(rs_opp + h * half_wire, rs_opp + h * half_wire + half_elems, el_h, gh, oppf);
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    const float r0 = (rank == 0u) ? lf[k]   : ((rank == 1u) ? ccwf[k] : ((rank == 2u) ? oppf[k] : cwf[k]));
+                    const float r1 = (rank == 0u) ? cwf[k]  : ((rank == 1u) ? lf[k]   : ((rank == 2u) ? ccwf[k] : oppf[k]));
+                    const float r2 = (rank == 0u) ? oppf[k] : ((rank == 1u) ? cwf[k]  : ((rank == 2u) ? lf[k]   : ccwf[k]));
+                    const float r3 = (rank == 0u) ? ccwf[k] : ((rank == 1u) ? oppf[k] : ((rank == 2u) ? cwf[k]  : lf[k]));
+                    red[k] = (r0 + r1) + (r2 + r3);
+                }
+                if (add4 != nullptr) {
+                    const uint4 av = __ldg(add4 + loc_v);
+                    float af[8];
+                    unpack_bf16x8_u4(av, af);
+                    #pragma unroll
+                    for (int k = 0; k < 8; ++k) {
+                        red[k] = __bfloat162float(__float2bfloat16(red[k])) + af[k];
+                    }
+                }
+                out4[loc_v] = pack_bf16x8_u4(red);
+            }
+        }
+    }
+    BE_PDL_TAIL();
+}
+
+void be_roce_launch_reducescatter_bf16_mxfp8_4(
+    BeRoceGpuCtx* ctx, const void* d_in_full, void* d_out_shard, const void* d_add_opt,
+    size_t part_stride, size_t chunk_elems, size_t q_elems, size_t half_wire, cudaStream_t stream)
+{
+    if (!ctx || !d_in_full || !d_out_shard || chunk_elems == 0ULL || q_elems < 64ULL) return;
+    const uint32_t want = static_cast<uint32_t>((((q_elems >> 3u) + 255ULL) >> 8u));
+    if (chunk_elems >= 4096ULL || d_add_opt != nullptr) {
+        const uint32_t grid = (want > 192u) ? 192u : ((want < 1u) ? 1u : want);
+        const uint32_t q_wire = static_cast<uint32_t>(half_wire << 1u);
+        be_launch_pdl(stream, dim3(grid), dim3(256u), 0u, false,
+                      k_spark_roce_rs4_mxfp8_pack,
+                      ctx, reinterpret_cast<const __nv_bfloat16*>(d_in_full),
+                      part_stride, chunk_elems, q_elems, half_wire);
+        be_launch_pdl(stream, dim3(1u), dim3(32u), 0u, false,
+                      k_spark_roce_xchg_1warp, ctx, q_wire, 1u);
+        be_launch_pdl(stream, dim3(grid), dim3(256u), 0u, false,
+                      k_spark_roce_rs4_mxfp8_unpack,
+                      ctx, reinterpret_cast<const __nv_bfloat16*>(d_in_full),
+                      reinterpret_cast<__nv_bfloat16*>(d_out_shard),
+                      reinterpret_cast<const __nv_bfloat16*>(d_add_opt),
+                      part_stride, chunk_elems, q_elems, half_wire);
+        return;
+    }
+    const uint32_t grid = safe_coop_grid_for(k_spark_roce_reducescatter_bf16_mxfp8_4, want);
+    be_launch_pdl(stream, dim3(grid), dim3(256u), 0u, true,
+                  k_spark_roce_reducescatter_bf16_mxfp8_4,
+                  ctx, reinterpret_cast<const __nv_bfloat16*>(d_in_full),
+                  reinterpret_cast<__nv_bfloat16*>(d_out_shard),
+                  part_stride, chunk_elems, q_elems, half_wire);
+}
+
+__device__ __forceinline__ float2 roce_e4m3x2_to_f32x2(uint16_t raw) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    uint32_t h2_u;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2_u) : "h"(raw));
+    const __half2 h2 = *reinterpret_cast<const __half2*>(&h2_u);
+    return __half22float2(h2);
+#else
+    __nv_fp8x2_e4m3 q;
+    q.__x = raw;
+    return static_cast<float2>(q);
+#endif
+}
+
+__device__ __forceinline__ void roce_st_cs_u4(void* dst, uint4 v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
+                 :: "l"(dst), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
+#else
+    *reinterpret_cast<uint4*>(dst) = v;
+#endif
+}
+
+/* Direct-to-NIC Fused MoE MXFP8 Combine + 4-Rank MXFP8 RS4 Prepack:
+ * Own rank shard writes BF16 directly to `d_own_shard_bf16` via streaming st.global.cs.v4;
+ * Peer rank shards quantize directly in registers and write MXFP8 straight into NIC TX slot via st.global.wt.v4!
+ * Eliminates 75% of BF16 DRAM writes, 100% of BF16 DRAM reads, and all 80 k_spark_roce_rs4_mxfp8_pack launches! */
+__global__ __launch_bounds__(160, 4) void k_spark_roce_moe_combine_mxfp8_half_rs4_pack(
+    BeRoceGpuCtx*  __restrict__ ctx,
+    const uint8_t* __restrict__ down_fp8,
+    const uint8_t* __restrict__ down_sc,
+    const int32_t* __restrict__ inv_sorted,
+    const int32_t* __restrict__ top_ids,
+    const float*   __restrict__ top_w,
+    __nv_bfloat16* __restrict__ d_own_shard_bf16,
+    int M_loc, int M_h_loc, int half_idx, int D, int topk, int ep_start, int ep_end,
+    size_t q_elems, size_t half_wire)
+{
+    BE_PDL_ENTRY();
+    __shared__ RoceCtaCtx s0;
+    const int out_m = static_cast<int>(blockIdx.y);
+    const int M_h   = 4 * M_h_loc;
+    const int idx16 = static_cast<int>(blockIdx.x) * 160 + static_cast<int>(threadIdx.x);
+    const int col   = idx16 << 4;
+    roce_cta_begin(ctx, s0);
+
+    if (out_m < M_h && col + 15 < D) {
+        const uint32_t rank  = s0.rank;
+        const int r_id       = out_m / M_h_loc;
+        const int l_row      = out_m - r_id * M_h_loc;
+        const int m          = r_id * M_loc + half_idx * M_h_loc + l_row;
+        const int blk        = col >> 5;
+        const int D_blk      = D >> 5;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+        float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f, b4 = 0.0f, b5 = 0.0f, b6 = 0.0f, b7 = 0.0f;
+        #pragma unroll 1
+        for (int k = 0; k < topk; ++k) {
+            const int slot = m * topk + k;
+            const int e    = __ldg(top_ids + slot);
+            if (e >= ep_start && e < ep_end) {
+                const int row = (inv_sorted != nullptr) ? __ldg(inv_sorted + slot) : slot;
+                if (row >= 0) {
+                    const float w    = __ldg(top_w + slot);
+                    const uint8_t sb = __ldg(down_sc + static_cast<size_t>(row) * D_blk + blk);
+                    const float sc   = w * ((sb == 0u) ? 0.0f : __uint_as_float(static_cast<uint32_t>(sb) << 23u));
+                    const uint4 qv   = __ldg(reinterpret_cast<const uint4*>(down_fp8 + static_cast<size_t>(row) * D + col));
+                    const float2 f0  = roce_e4m3x2_to_f32x2(static_cast<uint16_t>(qv.x & 0xFFFFu));
+                    const float2 f1  = roce_e4m3x2_to_f32x2(static_cast<uint16_t>(qv.x >> 16));
+                    const float2 f2  = roce_e4m3x2_to_f32x2(static_cast<uint16_t>(qv.y & 0xFFFFu));
+                    const float2 f3  = roce_e4m3x2_to_f32x2(static_cast<uint16_t>(qv.y >> 16));
+                    const float2 f4  = roce_e4m3x2_to_f32x2(static_cast<uint16_t>(qv.z & 0xFFFFu));
+                    const float2 f5  = roce_e4m3x2_to_f32x2(static_cast<uint16_t>(qv.z >> 16));
+                    const float2 f6  = roce_e4m3x2_to_f32x2(static_cast<uint16_t>(qv.w & 0xFFFFu));
+                    const float2 f7  = roce_e4m3x2_to_f32x2(static_cast<uint16_t>(qv.w >> 16));
+                    a0 = fmaf(f0.x, sc, a0); a1 = fmaf(f0.y, sc, a1);
+                    a2 = fmaf(f1.x, sc, a2); a3 = fmaf(f1.y, sc, a3);
+                    a4 = fmaf(f2.x, sc, a4); a5 = fmaf(f2.y, sc, a5);
+                    a6 = fmaf(f3.x, sc, a6); a7 = fmaf(f3.y, sc, a7);
+                    b0 = fmaf(f4.x, sc, b0); b1 = fmaf(f4.y, sc, b1);
+                    b2 = fmaf(f5.x, sc, b2); b3 = fmaf(f5.y, sc, b3);
+                    b4 = fmaf(f6.x, sc, b4); b5 = fmaf(f6.y, sc, b5);
+                    b6 = fmaf(f7.x, sc, b6); b7 = fmaf(f7.y, sc, b7);
+                }
+            }
+        }
+        auto pk4 = [](float x0, float x1, float x2, float x3, float x4, float x5, float x6, float x7) -> uint4 {
+            const __nv_bfloat162 p0 = __floats2bfloat162_rn(x0, x1);
+            const __nv_bfloat162 p1 = __floats2bfloat162_rn(x2, x3);
+            const __nv_bfloat162 p2 = __floats2bfloat162_rn(x4, x5);
+            const __nv_bfloat162 p3 = __floats2bfloat162_rn(x6, x7);
+            return make_uint4(
+                *reinterpret_cast<const uint32_t*>(&p0),
+                *reinterpret_cast<const uint32_t*>(&p1),
+                *reinterpret_cast<const uint32_t*>(&p2),
+                *reinterpret_cast<const uint32_t*>(&p3));
+        };
+        const uint4 out0 = pk4(a0, a1, a2, a3, a4, a5, a6, a7);
+        const uint4 out1 = pk4(b0, b1, b2, b3, b4, b5, b6, b7);
+        if (static_cast<uint32_t>(r_id) == rank) {
+            __nv_bfloat16* dst = d_own_shard_bf16 + static_cast<size_t>(l_row) * D + col;
+            roce_st_cs_u4(dst,     out0);
+            roce_st_cs_u4(dst + 8, out1);
+        } else {
+            const uint32_t r_cw  = (rank + 1u) & 3u;
+            const uint32_t r_ccw = (rank + 3u) & 3u;
+            const size_t   p_idx = (static_cast<uint32_t>(r_id) == r_cw) ? 0ULL
+                                 : ((static_cast<uint32_t>(r_id) == r_ccw) ? 1ULL : 2ULL);
+            const size_t   q_grps     = q_elems >> 5u;
+            const size_t   half_grps  = q_grps >> 1u;
+            const size_t   half_elems = half_grps << 5u;
+            const size_t   q_wire     = half_wire << 1u;
+            const size_t   el_glob    = static_cast<size_t>(l_row) * D + col;
+            const size_t   g          = el_glob >> 5u;
+            const size_t   h          = (g < half_grps) ? 0ULL : 1ULL;
+            const size_t   gh         = g - h * half_grps;
+            const int      lane       = static_cast<int>(threadIdx.x) & 31;
+            const size_t   el_h       = gh * 32ULL + static_cast<size_t>(lane & 1) * 16ULL;
+
+            float v0[8], v1[8];
+            unpack_bf16x8_u4(out0, v0);
+            unpack_bf16x8_u4(out1, v1);
+            float amax = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) amax = fmaxf(amax, fmaxf(fabsf(v0[i]), fabsf(v1[i])));
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+            const uint8_t sc  = roce_ceil_pow2_ue8m0_safe(fmaxf(amax, 1e-4f) * (1.0f / 448.0f));
+            const float inv_s = __uint_as_float(static_cast<uint32_t>(254u - sc) << 23u);
+            const uint4 q4 = make_uint4(
+                pack4_fp8_e4m3(v0[0] * inv_s, v0[1] * inv_s, v0[2] * inv_s, v0[3] * inv_s),
+                pack4_fp8_e4m3(v0[4] * inv_s, v0[5] * inv_s, v0[6] * inv_s, v0[7] * inv_s),
+                pack4_fp8_e4m3(v1[0] * inv_s, v1[1] * inv_s, v1[2] * inv_s, v1[3] * inv_s),
+                pack4_fp8_e4m3(v1[4] * inv_s, v1[5] * inv_s, v1[6] * inv_s, v1[7] * inv_s));
+            uint8_t* hp = reinterpret_cast<uint8_t*>(s0.d_send) + p_idx * q_wire + h * half_wire;
+            store_u4_nic_coherent(reinterpret_cast<uint4*>(hp + el_h), q4);
+            if ((lane & 1) == 0) roce_st_wt_u8(hp + half_elems + gh, sc);
+            __threadfence_system();
+        }
+    }
+    BE_PDL_TAIL();
+}
+
+void be_roce_launch_moe_combine_mxfp8_half_rs4_pack(
+    BeRoceGpuCtx* ctx,
+    const uint8_t* down_fp8, const uint8_t* down_sc, const int32_t* inv_sorted,
+    const int32_t* top_ids, const float* top_w, void* d_own_shard_bf16,
+    int32_t M_loc, int32_t M_h_loc, int32_t half_idx, int32_t D, int32_t topk,
+    int32_t ep_start, int32_t ep_end, size_t q_elems, size_t half_wire, cudaStream_t stream)
+{
+    if (!ctx || M_h_loc <= 0 || D <= 0) return;
+    const dim3 grid(static_cast<unsigned>(((D >> 4) + 159) / 160), static_cast<unsigned>(4 * M_h_loc));
+    be_launch_pdl(stream, grid, dim3(160u), 0u, false,
+                  k_spark_roce_moe_combine_mxfp8_half_rs4_pack,
+                  ctx, down_fp8, down_sc, inv_sorted, top_ids, top_w,
+                  reinterpret_cast<__nv_bfloat16*>(d_own_shard_bf16),
+                  static_cast<int>(M_loc), static_cast<int>(M_h_loc), static_cast<int>(half_idx),
+                  static_cast<int>(D), static_cast<int>(topk), static_cast<int>(ep_start), static_cast<int>(ep_end),
+                  q_elems, half_wire);
+}
+
+void be_roce_launch_rs4_mxfp8_finish_prepacked(
+    BeRoceGpuCtx* ctx, const void* d_own_shard_bf16, void* d_out_shard, const void* d_add_opt,
+    size_t chunk_elems, size_t q_elems, size_t half_wire, cudaEvent_t ev_after_xchg, cudaStream_t stream)
+{
+    if (!ctx || !d_own_shard_bf16 || !d_out_shard || chunk_elems == 0ULL || q_elems < 64ULL) return;
+    const uint32_t want   = static_cast<uint32_t>((((q_elems >> 3u) + 255ULL) >> 8u));
+    const uint32_t grid   = (want > 192u) ? 192u : ((want < 1u) ? 1u : want);
+    const uint32_t q_wire = static_cast<uint32_t>(half_wire << 1u);
+    be_launch_pdl(stream, dim3(1u), dim3(32u), 0u, false,
+                  k_spark_roce_xchg_1warp, ctx, q_wire, 1u);
+    if (ev_after_xchg != nullptr) {
+        cudaEventRecord(ev_after_xchg, stream);
+    }
+    be_launch_pdl(stream, dim3(grid), dim3(256u), 0u, false,
+                  k_spark_roce_rs4_mxfp8_unpack,
+                  ctx, reinterpret_cast<const __nv_bfloat16*>(d_own_shard_bf16),
+                  reinterpret_cast<__nv_bfloat16*>(d_out_shard),
+                  reinterpret_cast<const __nv_bfloat16*>(d_add_opt),
+                  /*part_stride=*/0ULL, chunk_elems, q_elems, half_wire);
+}
+
+__global__ __launch_bounds__(256, 4) void k_spark_roce_ag4_rf_stage0(
+    BeRoceGpuCtx*  __restrict__ ctx,
+    const uint8_t* __restrict__ d_in_local,
+    uint8_t*       __restrict__ d_out_full,
+    size_t chunk_bytes,
+    size_t dst_off,
+    size_t rank_stride)
+{
+    BE_PDL_ENTRY();
+    __shared__ RoceCtaCtx s0;
+    if (chunk_bytes >= 32ULL) {
+        roce_cta_begin(ctx, s0);
+        const uint32_t rank   = s0.rank;
+        const size_t   n4     = chunk_bytes >> 4u;
+        const size_t   tid    = static_cast<size_t>(blockIdx.x) * 256ULL + threadIdx.x;
+        const size_t   stride = static_cast<size_t>(gridDim.x) * 256ULL;
+        const uint4*   src4   = reinterpret_cast<const uint4*>(d_in_local);
+        uint4*         send04 = reinterpret_cast<uint4*>(s0.d_send);
+        uint8_t*       self_p = d_out_full + static_cast<size_t>(rank) * rank_stride + dst_off;
+        const bool     do_self = (self_p != d_in_local);
+        uint4*         self4  = reinterpret_cast<uint4*>(self_p);
+        for (size_t i = tid; i < n4; i += stride) {
+            const uint4 v = src4[i];
+            store_u4_nic_coherent(send04 + i, v);
+            if (do_self) self4[i] = v;
+        }
+        __threadfence_system();
+    }
+    BE_PDL_TAIL();
+}
+
+__global__ __launch_bounds__(256, 3) void k_spark_roce_ag4_rf_stage1(
+    BeRoceGpuCtx* __restrict__ ctx,
+    uint8_t*      __restrict__ d_out_full,
+    size_t chunk_bytes,
+    size_t dst_off,
+    size_t rank_stride)
+{
+    BE_PDL_ENTRY();
+    __shared__ uint32_t s_rank;
+    __shared__ uint32_t s_ok;
+    __shared__ const uint4* s_cw_in;
+    __shared__ const uint4* s_ccw_in;
+    __shared__ uint4*       s_send1;
+    if (threadIdx.x == 0u) {
+        const uint64_t seq1 = roce_bar_load_seq_l2(ctx->d_bar);
+        const uint32_t flt  = ctx->d_bar[4];
+        s_ok   = (flt == 0u && seq1 > 0ULL) ? 1u : 0u;
+        s_rank = ctx->rank;
+        if (s_ok != 0u) {
+            const uint32_t slot0 = static_cast<uint32_t>((seq1 - 1ULL) & 3ULL);
+            const uint32_t slot1 = static_cast<uint32_t>(seq1 & 3ULL);
+            s_cw_in  = reinterpret_cast<const uint4*>(ctx->d_recv[slot0][0]);
+            s_ccw_in = reinterpret_cast<const uint4*>(ctx->d_recv[slot0][1]);
+            s_send1  = reinterpret_cast<uint4*>(ctx->d_send[slot1]);
+        }
+    }
+    __syncthreads();
+
+    if (s_ok != 0u && chunk_bytes >= 32ULL) {
+        const uint32_t rank   = s_rank;
+        const uint32_t r_cw   = (rank + 1u) & 3u;
+        const uint32_t r_ccw  = (rank + 3u) & 3u;
+        const size_t   n4     = chunk_bytes >> 4u;
+        const size_t   lo4    = n4 >> 1u;
+        const size_t   tid    = static_cast<size_t>(blockIdx.x) * 256ULL + threadIdx.x;
+        const size_t   stride = static_cast<size_t>(gridDim.x) * 256ULL;
+        const uint4*   cw_in4  = s_cw_in;
+        const uint4*   ccw_in4 = s_ccw_in;
+        uint4*         cw_out4  = reinterpret_cast<uint4*>(d_out_full + static_cast<size_t>(r_cw)  * rank_stride + dst_off);
+        uint4*         ccw_out4 = reinterpret_cast<uint4*>(d_out_full + static_cast<size_t>(r_ccw) * rank_stride + dst_off);
+        uint4*         send14   = s_send1;
+        for (size_t i = tid; i < n4; i += stride) {
+            const uint4 vc  = ld_peer_u4(cw_in4  + i);
+            const uint4 vcc = ld_peer_u4(ccw_in4 + i);
+            cw_out4[i]  = vc;
+            ccw_out4[i] = vcc;
+            if (i < lo4) store_u4_nic_coherent(send14 + i, vcc);
+            else         store_u4_nic_coherent(send14 + i, vc);
+        }
+        __threadfence_system();
+    }
+    BE_PDL_TAIL();
+}
+
+__global__ __launch_bounds__(256, 4) void k_spark_roce_ag4_rf_stage2(
+    BeRoceGpuCtx* __restrict__ ctx,
+    uint8_t*      __restrict__ d_out_full,
+    size_t chunk_bytes,
+    size_t dst_off,
+    size_t rank_stride)
+{
+    BE_PDL_ENTRY();
+    __shared__ uint32_t s_rank;
+    __shared__ uint32_t s_ok;
+    __shared__ const uint4* s_opp_lo;
+    __shared__ const uint4* s_opp_hi;
+    if (threadIdx.x == 0u) {
+        const uint64_t seq2 = roce_bar_load_seq_l2(ctx->d_bar);
+        const uint32_t flt  = ctx->d_bar[4];
+        s_ok   = (flt == 0u && seq2 > 0ULL) ? 1u : 0u;
+        s_rank = ctx->rank;
+        if (s_ok != 0u) {
+            const uint32_t slot1 = static_cast<uint32_t>((seq2 - 1ULL) & 3ULL);
+            s_opp_lo = reinterpret_cast<const uint4*>(ctx->d_recv[slot1][1]);
+            s_opp_hi = reinterpret_cast<const uint4*>(ctx->d_recv[slot1][0]);
+        }
+    }
+    __syncthreads();
+
+    if (s_ok != 0u && chunk_bytes >= 32ULL) {
+        const uint32_t rank   = s_rank;
+        const uint32_t r_opp  = (rank + 2u) & 3u;
+        const size_t   n4     = chunk_bytes >> 4u;
+        const size_t   lo4    = n4 >> 1u;
+        const size_t   hi4    = n4 - lo4;
+        const size_t   tid    = static_cast<size_t>(blockIdx.x) * 256ULL + threadIdx.x;
+        const size_t   stride = static_cast<size_t>(gridDim.x) * 256ULL;
+        const uint4*   opp_lo4 = s_opp_lo;
+        const uint4*   opp_hi4 = s_opp_hi;
+        uint4*         opp_out4 = reinterpret_cast<uint4*>(d_out_full + static_cast<size_t>(r_opp) * rank_stride + dst_off);
+        for (size_t i = tid; i < lo4; i += stride) opp_out4[i]       = ld_peer_u4(opp_lo4 + i);
+        for (size_t i = tid; i < hi4; i += stride) opp_out4[lo4 + i] = ld_peer_u4(opp_hi4 + i);
+    }
+    BE_PDL_TAIL();
+}
+
+/* Chunked 4-rail Relay-Free 3S byte AllGather (32B-aligned, 0 CPU relay, 0 spills, strict PDL!) */
+__global__ __launch_bounds__(256, 3) void k_spark_roce_allgather_bytes_relayfree_4_chunk(
+    BeRoceGpuCtx*  __restrict__ ctx,
+    const uint8_t* __restrict__ d_in_local,
+    uint8_t*       __restrict__ d_out_full,
+    size_t chunk_bytes,
+    size_t dst_off,
+    size_t rank_stride)
+{
+    BE_PDL_ENTRY();
+    __shared__ RoceCtaCtx s0;
+    __shared__ RoceCtaCtx s1;
+
+    if (chunk_bytes >= 32ULL) {
+        roce_cta_begin(ctx, s0);
+        const uint32_t rank   = s0.rank;
+        const uint32_t r_cw   = (rank + 1u) & 3u;
+        const uint32_t r_ccw  = (rank + 3u) & 3u;
+        const uint32_t r_opp  = (rank + 2u) & 3u;
+        const size_t   n4     = chunk_bytes >> 4u;
+        const size_t   lo4    = n4 >> 1u;
+        const size_t   hi4    = n4 - lo4;
+        const size_t   tid    = static_cast<size_t>(blockIdx.x) * 256ULL + threadIdx.x;
+        const size_t   stride = static_cast<size_t>(gridDim.x) * 256ULL;
+
+        const uint4* src4   = reinterpret_cast<const uint4*>(d_in_local);
+        uint4*       send04 = reinterpret_cast<uint4*>(s0.d_send);
+        uint8_t*     self_p = d_out_full + static_cast<size_t>(rank) * rank_stride + dst_off;
+        const bool   do_self = (self_p != d_in_local);
+        uint4*       self4  = reinterpret_cast<uint4*>(self_p);
+
+        for (size_t i = tid; i < n4; i += stride) {
+            const uint4 v = src4[i];
+            store_u4_nic_coherent(send04 + i, v);
+            if (do_self) self4[i] = v;
+        }
+        __threadfence();
+        coop_barrier_and_roce_xchg(ctx, s0, gridDim.x, static_cast<uint32_t>(chunk_bytes), kRoceOpDirectBidirSame);
+
+        if (s0.fault == 0u) {
+            roce_cta_begin(ctx, s1);
+            const uint4* cw_in4  = reinterpret_cast<const uint4*>(s0.d_recv[0]);
+            const uint4* ccw_in4 = reinterpret_cast<const uint4*>(s0.d_recv[1]);
+            uint4*       cw_out4  = reinterpret_cast<uint4*>(d_out_full + static_cast<size_t>(r_cw)  * rank_stride + dst_off);
+            uint4*       ccw_out4 = reinterpret_cast<uint4*>(d_out_full + static_cast<size_t>(r_ccw) * rank_stride + dst_off);
+            uint4*       send14   = reinterpret_cast<uint4*>(s1.d_send);
+            for (size_t i = tid; i < n4; i += stride) {
+                const uint4 vc  = ld_peer_u4(cw_in4  + i);
+                const uint4 vcc = ld_peer_u4(ccw_in4 + i);
+                cw_out4[i]  = vc;
+                ccw_out4[i] = vcc;
+                if (i < lo4) store_u4_nic_coherent(send14 + i, vcc);
+                else         store_u4_nic_coherent(send14 + i, vc);
+            }
+            __threadfence();
+            coop_barrier_and_roce_xchg(ctx, s1, gridDim.x, static_cast<uint32_t>(chunk_bytes), kRoceOpDirectBidirSplit);
+
+            if (s1.fault == 0u) {
+                const uint4* opp_lo4 = reinterpret_cast<const uint4*>(s1.d_recv[1]);
+                const uint4* opp_hi4 = reinterpret_cast<const uint4*>(s1.d_recv[0]);
+                uint4*       opp_out4 = reinterpret_cast<uint4*>(d_out_full + static_cast<size_t>(r_opp) * rank_stride + dst_off);
+                for (size_t i = tid; i < lo4; i += stride) opp_out4[i]       = ld_peer_u4(opp_lo4 + i);
+                for (size_t i = tid; i < hi4; i += stride) opp_out4[lo4 + i] = ld_peer_u4(opp_hi4 + i);
+            }
+        }
+    }
+    BE_PDL_TAIL();
+}
+
+void be_roce_launch_allgather_bytes_relayfree_4_chunk(
+    BeRoceGpuCtx* ctx, const void* d_in_local, void* d_out_full,
+    size_t chunk_bytes, size_t dst_off, size_t rank_stride, cudaStream_t stream)
+{
+    if (!ctx || !d_in_local || !d_out_full || chunk_bytes < 32ULL) return;
+    const uint32_t n4   = static_cast<uint32_t>(chunk_bytes >> 4u);
+    const uint32_t want = (chunk_bytes <= 16384ULL) ? 1u : ((n4 + 255u) >> 8u);
+    if (chunk_bytes >= 65536ULL) {
+        const uint32_t grid = (want > 192u) ? 192u : ((want < 1u) ? 1u : want);
+        const uint32_t cb32 = static_cast<uint32_t>(chunk_bytes);
+        be_launch_pdl(stream, dim3(grid), dim3(256u), 0u, false,
+                      k_spark_roce_ag4_rf_stage0,
+                      ctx, reinterpret_cast<const uint8_t*>(d_in_local),
+                      reinterpret_cast<uint8_t*>(d_out_full), chunk_bytes, dst_off, rank_stride);
+        be_launch_pdl(stream, dim3(1u), dim3(32u), 0u, false,
+                      k_spark_roce_xchg_1warp, ctx, cb32, kRoceOpDirectBidirSame);
+        be_launch_pdl(stream, dim3(grid), dim3(256u), 0u, false,
+                      k_spark_roce_ag4_rf_stage1,
+                      ctx, reinterpret_cast<uint8_t*>(d_out_full), chunk_bytes, dst_off, rank_stride);
+        be_launch_pdl(stream, dim3(1u), dim3(32u), 0u, false,
+                      k_spark_roce_xchg_1warp, ctx, cb32, kRoceOpDirectBidirSplit);
+        be_launch_pdl(stream, dim3(grid), dim3(256u), 0u, false,
+                      k_spark_roce_ag4_rf_stage2,
+                      ctx, reinterpret_cast<uint8_t*>(d_out_full), chunk_bytes, dst_off, rank_stride);
+        return;
+    }
+    const uint32_t grid = safe_coop_grid_for(k_spark_roce_allgather_bytes_relayfree_4_chunk, want);
+    be_launch_pdl(stream, dim3(grid), dim3(256u), 0u, true,
+                  k_spark_roce_allgather_bytes_relayfree_4_chunk,
+                  ctx, reinterpret_cast<const uint8_t*>(d_in_local),
+                  reinterpret_cast<uint8_t*>(d_out_full), chunk_bytes, dst_off, rank_stride);
+}
+
 void be_roce_launch_allgather_bytes_zerosync(
     BeRoceGpuCtx* ctx, const void* d_in_local, void* d_out_full,
     uint32_t chunk_bytes, uint64_t dst_off, uint64_t rank_stride, cudaStream_t stream)

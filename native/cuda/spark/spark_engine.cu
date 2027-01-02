@@ -4160,6 +4160,8 @@ struct be_engine {
     bool cert_head_ready = false;
     /* Set while a caller reads d_logits: a runtime with its own short-list head must then fill them all. */
     bool need_all_logits = false;
+    /* Total prefill prompt end position (enables exact 0-ULP DS4.1 Causal Decoder Pyramid when > 0). */
+    uint32_t prefill_total_len = 0u;
 
     /* Pinned host staging for zero-overhead Graph H2D/D2H transfers (Guardrail G2!) */
     int32_t* h_tok_pin = nullptr;
@@ -8602,7 +8604,7 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
     }
     if (const char* pce = std::getenv("BE_PREFILL_CHUNK")) {
         long v = std::strtol(pce, nullptr, 10);
-        if (v >= 256 && v <= 16384) target_chunk = static_cast<uint32_t>((v + 15) & ~15);
+        if (v >= 256 && v <= 32768) target_chunk = static_cast<uint32_t>((v + 15) & ~15);
     }
     e->max_m = std::min<uint32_t>(target_chunk, std::max<uint32_t>(e->opts.max_seq_len, 256u));
 
@@ -9192,7 +9194,13 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             fprintf(stderr, "Spark: %s is not a valid JSON object\n", cfg_path.c_str());
             return BE_ERR_IO_FAILED;
         }
-        if (!ts.index_safetensors_dir(mpath)) { return BE_ERR_IO_FAILED; }
+        const bool has_safetensors = ts.index_safetensors_dir(mpath);
+        const JVal* peek_cfg = root_cfg.has("text_config") ? root_cfg.get("text_config") : &root_cfg;
+        const std::string peek_mt = peek_cfg
+            ? peek_cfg->get_str("model_type", root_cfg.get_str("model_type", ""))
+            : root_cfg.get_str("model_type", "");
+        const bool allow_pack_dir = (peek_mt == "deepseek_v41" || peek_mt == "deepseek_v41_text" || peek_mt == "deepseek_v41_vl");
+        if (!has_safetensors && !allow_pack_dir) { return BE_ERR_IO_FAILED; }
 
         config_hash = be_ssd_fnv1a_64(cfg_txt.data(), cfg_txt.size());
         const JVal* cfg = root_cfg.has("text_config") ? root_cfg.get("text_config") : &root_cfg;
@@ -10385,10 +10393,10 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
         ? std::max(e->mla_kv_lora + e->mla_pe_dim, e->q_heads_loc * (e->mla_nope_dim + e->mla_v_dim)) : 0u;
     uint32_t max_h = std::max(e->info.hidden_size, e->vis_hidden);
     uint32_t max_q = std::max(std::max(e->q_heads_loc * e->info.head_dim * 2u, 3u * max_h), std::max(e->vis_hidden, max_mla));
-    uint32_t max_i = (e->frontier_kind >= 5u)
+    uint32_t max_i = (e->frontier_kind >= 4u)
         ? std::max(std::max(e->inter_loc, std::max(max_h, e->vis_inter)), max_moe_act)
         : std::max(std::max(e->inter_loc, e->info.intermediate_size), std::max(std::max(e->vis_inter, max_q), max_moe_act));
-    if (!std::getenv("BE_PREFILL_CHUNK") && e->max_m > 2048u) {
+    if (e->frontier_kind != 4u && !std::getenv("BE_PREFILL_CHUNK") && e->max_m > 2048u) {
         /* Advisory UMA scratch headroom check: keep 4096..8192 chunks when memory fits,
          * and gracefully trim only if host MemAvailable is tight relative to scratch size! */
         const uint64_t avail_b = read_memavailable_kb() * 1024ULL;
@@ -10399,6 +10407,7 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
         if (e->max_m > cap_m) e->max_m = cap_m;
     }
     uint32_t alloc_m = (std::max(e->max_m, 17u) + 15u) & ~15u;
+    const uint32_t alloc_m_aux = (e->frontier_kind == 4u && e->lm_head.kind == MAT_BF16) ? 16u : alloc_m;
     e->alloc_m_rows = alloc_m;
     alloc_scratch(&e->d_tok_in, alloc_m * 4);
     alloc_scratch(&e->d_pos_dev, 4);
@@ -10406,7 +10415,7 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
     alloc_scratch(&e->d_argmax_pairs, be_engine::kMaxSparkBatchSlots * sizeof(uint64_t));
     alloc_scratch(&e->d_x,     static_cast<size_t>(alloc_m) * max_h * 4);
     alloc_scratch(&e->d_norm,  static_cast<size_t>(alloc_m) * max_h * 4);
-    if (e->frontier_kind < 5u || !e->vis_layers.empty()) {
+    if (e->frontier_kind < 4u || !e->vis_layers.empty()) {
         alloc_scratch(&e->d_x_bf16, static_cast<size_t>(alloc_m) * max_h * 2);
         alloc_scratch(&e->d_q,     static_cast<size_t>(alloc_m) * max_q * 4);
         alloc_scratch(&e->d_k,     static_cast<size_t>(alloc_m) * max_q * 4);
@@ -10414,12 +10423,12 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
         alloc_scratch(&e->d_agate, static_cast<size_t>(alloc_m) * max_q * 4);
         alloc_scratch(&e->d_attn,  static_cast<size_t>(alloc_m) * max_q * 4);
     }
-    alloc_scratch(&e->d_o,     static_cast<size_t>(alloc_m) * max_h * 4);
-    alloc_scratch(&e->d_gate,  static_cast<size_t>(alloc_m) * max_i * 4);
-    alloc_scratch(&e->d_up,    static_cast<size_t>(alloc_m) * max_i * 4);
-    alloc_scratch(&e->d_act,   static_cast<size_t>(alloc_m) * max_i * 4);
-    alloc_scratch(&e->d_down,  static_cast<size_t>(alloc_m) * max_h * 4);
-    alloc_scratch(&e->d_xhad,  static_cast<size_t>(alloc_m) * std::max<uint32_t>(std::max(max_h, max_i), 5u * max_h / std::max(1u, e->opts.tp_world_size)) * 4);
+    alloc_scratch(&e->d_o,     static_cast<size_t>(alloc_m_aux) * max_h * 4);
+    alloc_scratch(&e->d_gate,  static_cast<size_t>(alloc_m_aux) * max_i * 4);
+    alloc_scratch(&e->d_up,    static_cast<size_t>(alloc_m_aux) * max_i * 4);
+    alloc_scratch(&e->d_act,   static_cast<size_t>(alloc_m_aux) * max_i * 4);
+    alloc_scratch(&e->d_down,  static_cast<size_t>(alloc_m_aux) * max_h * 4);
+    alloc_scratch(&e->d_xhad,  static_cast<size_t>(alloc_m_aux) * std::max<uint32_t>(std::max(max_h, max_i), 5u * max_h / std::max(1u, e->opts.tp_world_size)) * 4);
     /* Unified M=1..16 DP4A Q8-g64 & GGUF Q8-g32 scratch (< 2 MiB, covers H, inter_loc, and DFlash2 5*H tap fc!) */
     e->xq8_max_k    = std::max<uint32_t>(std::max(max_h, max_i), 6u * max_h);
     e->act_q8_max_k = std::max<uint32_t>(max_h, max_i);
@@ -10988,6 +10997,9 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
     /* The same for Hy4.1 when it writes with its 8-bit qkvl and o_proj (an env switch and free memory decide). */
     if (e->frontier_kind == 2u && e->hy41_rt != nullptr && e->hy41_rt->has_short_row_aff8()) {
         model ^= 0x4138485934314138ULL; /* "A8HY41A8" */
+    }
+    if (e->frontier_kind == 4u && e->ds41_rt != nullptr && e->ds41_rt->d_ctrl_i8_slab != nullptr) {
+        model ^= 0x4938445334314938ULL; /* "I8DS41I8" */
     }
 #endif
     for (const auto& entry : ts.dio.fds) {
@@ -13237,18 +13249,21 @@ extern "C" int32_t be_engine_generate(
     auto t_pf0 = std::chrono::steady_clock::now() - vote_time;
 
     auto run_prefill_span = [&](uint32_t span_lo, uint32_t span_hi, bool final_logits) -> int32_t {
+        e->prefill_total_len = span_hi;
         uint32_t rem = span_hi - span_lo;
         uint32_t cur = span_lo;
         while (rem > 0u) {
             if (spark_is_cancelled(e)) {
+                e->prefill_total_len = 0u;
                 return e->roce_fault ? BE_ERR_COMM_FAILED : BE_ERR_CANCELLED;
             }
             const uint32_t eff_max_m = e->exact_prefill_parity ? std::min<uint32_t>(e->max_m, 16u) : e->max_m;
             const uint32_t chunk = std::min(rem, eff_max_m);
             const bool is_last = final_logits && (rem == chunk);
             const bool need_df_chunk = use_df2 && (cur + chunk + e->df2.sliding_window > prompt_len);
-            if (!put_tokens(e, prompt_ids + cur, chunk)) return BE_ERR_DISPATCH_FAILED;
+            if (!put_tokens(e, prompt_ids + cur, chunk)) { e->prefill_total_len = 0u; return BE_ERR_DISPATCH_FAILED; }
             if (!forward_causal_internal(e, e->d_tok_in, chunk, cur, nullptr, 0u, is_last, need_df_chunk, prompt_ids + cur)) {
+                e->prefill_total_len = 0u;
                 return BE_ERR_COMM_FAILED;
             }
             if (e->frontier_kind == 3u && e->ling33_rt && enable_ngram_spec && e->ling33_rt->has_native_spec()) {
@@ -13269,6 +13284,7 @@ extern "C" int32_t be_engine_generate(
             cur += chunk;
             rem -= chunk;
         }
+        e->prefill_total_len = 0u;
         return BE_OK;
     };
 
