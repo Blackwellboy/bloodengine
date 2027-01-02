@@ -72,14 +72,16 @@ if (fs.existsSync(metallibDir) && !env.BLOODENGINE_AOT_DIR) {
 }
 
 const child = spawn(found.bin, args, { stdio: "inherit", env });
-// A stop signal to this process must reach the engine. Ctrl-C in a terminal reaches both by itself.
-for (const sig of ["SIGTERM", "SIGHUP", "SIGINT"]) {
-  process.on(sig, () => {
-    if (sig !== "SIGINT" || !process.stdin.isTTY) child.kill(sig);
-  });
-}
+// A stop signal to this process must reach the engine. Ctrl-C reaches it twice, and the first one ends it.
+const signals = ["SIGTERM", "SIGHUP", "SIGINT"];
+for (const sig of signals) process.on(sig, () => child.kill(sig));
 child.on("error", (err) => {
   console.error(`[bloodengine] ${err.message}`);
   process.exit(1);
 });
-child.on("exit", (code, sig) => process.exit(code ?? 128 + (os.constants.signals[sig] || 0)));
+child.on("exit", (code, sig) => {
+  if (!sig) process.exit(code ?? 1);
+  // End by the same signal, so the caller sees a stop and not a crash.
+  for (const s of signals) process.removeAllListeners(s);
+  process.kill(process.pid, sig);
+});
