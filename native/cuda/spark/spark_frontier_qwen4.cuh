@@ -4581,6 +4581,13 @@ struct Qwen4Runtime {
         free_gpu();
         if (!e) return false;
 
+#ifdef BE_HAS_CUBLASLT
+        /* BE_QWEN4_STEADY_FP8=1 takes cuBLASLt's first valid FP8 routine instead of the one that
+         * happens to time fastest at start. Routines round differently, so the timed choice can
+         * give other words after a restart. Off by default. */
+        const char* steady = std::getenv("BE_QWEN4_STEADY_FP8");
+        e->fp8_pf.tune_plans = !(steady && std::strcmp(steady, "1") == 0);
+#endif
         const uint32_t ws = e->opts.tp_world_size;
         const uint32_t rank = e->opts.tp_rank;
         max_seq = e->opts.max_seq_len ? e->opts.max_seq_len : 2048u;
