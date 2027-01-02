@@ -7575,22 +7575,27 @@ static bool forward_causal_internal(
                     }
                     bool ran_split = false;
 #ifdef BE_HAS_CUBLASLT
-                    if (M <= 16u && HD == 128u) {
+                    if (M <= 16u && HD <= 256u && (HD & 31u) == 0u) {
                         const uint32_t num_splits = spark_plan_sdpa_splits(HD, max_seq, win);
-                        float* sbuf = e->fp8_pf.ensure_split_buf(static_cast<size_t>(M) * e->q_heads_loc * num_splits * 130u);
+                        float* sbuf = e->fp8_pf.ensure_split_buf(static_cast<size_t>(M) * e->q_heads_loc * num_splits * (2u + HD));
                         if (sbuf) {
                             using namespace bloodengine::spark::prefill;
                             const uint32_t gqa = e->q_heads_loc / e->kv_heads_loc;
                             const uint32_t h_tiles = (gqa + 15u) >> 4u;
-                            if (!e->exact_prefill_parity && e->attn_tiles && gqa >= 16u && (gqa & 15u) == 0u) {
+                            if (!e->exact_prefill_parity && HD == 128u && e->attn_tiles && gqa >= 16u && (gqa & 15u) == 0u) {
                                 k_tc_sdpa_tiles_part_d128<false><<<dim3(num_splits, e->kv_heads_loc * h_tiles, (M + 6u) >> 2u), 128, 0, e->stream>>>(
                                     e->d_q, lk_cache, nullptr, lv_cache, nullptr, sbuf,
                                     M, e->q_heads_loc, e->kv_heads_loc, start_pos, d_start_pos,
                                     max_seq, slot, attn_scale, e->attn_softcap, win, num_splits);
-                            } else {
+                            } else if (HD == 128u) {
                                 k_mega_sdpa_splitkv_part_d128<false><<<dim3(num_splits, e->kv_heads_loc * h_tiles, M), 256, 0, e->stream>>>(
                                     e->d_q, lk_cache, nullptr, lv_cache, nullptr, sbuf,
                                     M, e->q_heads_loc, e->kv_heads_loc, start_pos, d_start_pos,
+                                    max_seq, slot, attn_scale, e->attn_softcap, win, num_splits);
+                            } else {
+                                k_mega_sdpa_splitkv_part<false><<<dim3(num_splits, e->kv_heads_loc * h_tiles, M), 256, 0, e->stream>>>(
+                                    e->d_q, lk_cache, nullptr, lv_cache, nullptr, sbuf,
+                                    M, e->q_heads_loc, e->kv_heads_loc, HD, start_pos, d_start_pos,
                                     max_seq, slot, attn_scale, e->attn_softcap, win, num_splits);
                             }
                             const bool fuse_o_q8 = !e->post_norm_only && e->d_xq8 &&
