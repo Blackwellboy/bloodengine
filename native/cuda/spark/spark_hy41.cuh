@@ -11036,6 +11036,14 @@ inline std::mutex& hy41_lt_mutex() {
     return mu;
 }
 
+/* BE_HY41_STEADY_FP8=1 takes cuBLASLt's first FP8 routine instead of the one that
+ * happens to time fastest at start. Routines round differently, so the timed choice
+ * can give other words after a restart. Off by default. */
+inline bool hy41_steady_fp8() {
+    const char* s = std::getenv("BE_HY41_STEADY_FP8");
+    return s && std::strcmp(s, "1") == 0;
+}
+
 inline bool hy41_run_cublaslt_mxfp8(
     Hy41MxFp8Workspace& ws,
     const uint8_t* d_act_fp8, const uint8_t* d_act_sc_swz,
@@ -11092,7 +11100,8 @@ inline bool hy41_run_cublaslt_mxfp8(
 
     if (!found) {
         cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
-        const bool can_bench = (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess) &&
+        const bool can_bench = !hy41_steady_fp8() &&
+                               (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess) &&
                                (cap_st == cudaStreamCaptureStatusNone);
         float best_ms = 1e30f;
         const float alpha = 1.0f, beta = 0.0f;
