@@ -28,10 +28,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14
+          - os: macos-15
             slug: darwin-arm64
             kind: metal
-            wheel_plat: macosx_14_0_arm64
+            wheel_plat: macosx_15_0_arm64
           - os: ubuntu-24.04
             slug: linux-x86_64-vulkan
             kind: vulkan
