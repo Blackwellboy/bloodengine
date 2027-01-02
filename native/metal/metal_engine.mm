@@ -24162,7 +24162,7 @@ kernel void be_m5_qmm_nax_64x64(
         id<MTLBuffer> b_tq4_parts = any_tq4_hm ? mtl_new_buffer_checked(dev, (size_t)sdpa_max_m * QH * BE_TQ4_SPLITK_MAX_BLOCKS * max_hd_ly * 4u, MTLResourceStorageModePrivate, "tq4_parts") : nil;
         id<MTLBuffer> b_tq4_sums  = any_tq4_hm ? mtl_new_buffer_checked(dev, (size_t)sdpa_max_m * QH * BE_TQ4_SPLITK_MAX_BLOCKS * 4u, MTLResourceStorageModePrivate, "tq4_sums") : nil;
         id<MTLBuffer> b_tq4_maxs  = any_tq4_hm ? mtl_new_buffer_checked(dev, (size_t)sdpa_max_m * QH * BE_TQ4_SPLITK_MAX_BLOCKS * 4u, MTLResourceStorageModePrivate, "tq4_maxs") : nil;
-        id<MTLBuffer> b_q_half = nax_eng.has_m5_nax ? mtl_new_buffer_checked(dev, (size_t)max_m * QH * max_hd_ly * 2u, MTLResourceStorageModeShared) : nil;
+        id<MTLBuffer> b_q_half = nax_eng.has_m5_nax ? mtl_new_buffer_checked(dev, ((size_t)max_m * QH + 16u) * max_hd_ly * 2u, MTLResourceStorageModeShared) : nil;
         uint32_t max_kv_tok_el = KVH * HD, max_kv_tok_gr = KVH * gph;
         for (const auto& ly : layers) {
             if (ly.kind == 0) {
@@ -24492,6 +24492,7 @@ kernel void be_m5_qmm_nax_64x64(
             if (buf == nil || buf == ac.bf_buf || buf == b_nax_x) {
                 ac.bf_buf = nil; ac.bf_off = 0; ac.bf_M = 0; ac.bf_K = 0;
             }
+            fpi_eng.invalidate_x_cache(buf);
         };
         const bool allow_fullk_i8 = (getenv("BE_FULLK_I8") == nullptr || atoi(getenv("BE_FULLK_I8")) != 0);
         const bool allow_fullk_down = (getenv("BE_FULLK_DOWN") != nullptr && atoi(getenv("BE_FULLK_DOWN")) != 0);
@@ -24755,7 +24756,7 @@ kernel void be_m5_qmm_nax_64x64(
                 !(w.kind == 2u && M <= 8u && is_hy41_model)) {
                 if (fpi_eng.try_dispatch_linear(enc, g_use_conc, (uint32_t)w.kind, w.N, w.K, w.bits, w.gs, w.wpr,
                                                 w.global_mult, w.is_fp8_e5m2, w.w, w.s, w.b, w.bias,
-                                                x, x_off, y, y_off, M, strict_m1_parity, allow_row_i8, &bias_done) ||
+                                                x, x_off, y, y_off, M, strict_m1_parity, allow_row_i8, &bias_done, /*allow_x_cache=*/true) ||
                     gf_eng.try_dispatch_gguf_linear_v29e(enc, g_use_conc, (uint32_t)w.kind, w.bits, w.N, w.K,
                                                          w.w, b_iq_grids, w.bias, x, x_off, y, y_off,
                                                          M, strict_m1_parity, allow_row_i8, &bias_done)) {
@@ -28792,8 +28793,9 @@ kernel void be_m5_qmm_nax_64x64(
                         const bool use_bdv_fa = (getenv("BE_FA_BDV") != nullptr && atoi(getenv("BE_FA_BDV")) != 0);
                         const uint32_t fa_gqa_q = (l_kvh > 0u) ? (QH / l_kvh) : 1u;
                         const bool want_q_gqa = (!is_tree && M >= 17u && nax_eng.has_m5_nax && b_q_half != nil && l_kvh > 0u && QH == fa_gqa_q * l_kvh &&
-                                                 ((l_hd == 256u && fa_gqa_q <= 8u && (nax_eng.p_nax_fa_d256_causal_fast != nil || nax_eng.p_nax_fa_d256_bq2s4 != nil)) ||
-                                                  (l_hd == 128u && fa_gqa_q <= 4u && attn_softcap <= 0.0f && nax_eng.p_nax_fa_d128_reg != nil)));
+                                                 ((l_hd == 256u && (nax_eng.p_nax_fa_d256_causal_fast != nil || nax_eng.p_nax_fa_d256_bq2s4 != nil)) ||
+                                                  (l_hd == 128u && nax_eng.p_nax_fa_d128_reg != nil) ||
+                                                  (l_hd == 512u && nax_eng.p_nax_fa_d512_gqa != nil)));
                         const bool use_d128_v2 = (!want_q_gqa && !is_tree && M >= 17u && nax_eng.has_m5_nax && b_q_half != nil &&
                                                   l_hd == 128u && nax_eng.p_nax_fa_d128_v2 != nil);
                         const bool want_qhm = (!want_q_gqa && (use_d128_v2 || (use_bdv_fa && !is_tree && M >= 17u && nax_eng.has_m5_nax && b_q_half != nil &&
@@ -29299,11 +29301,13 @@ kernel void be_m5_qmm_nax_64x64(
                             }
                         } else if (nax_eng.has_m5_nax) {
                             const uint32_t fa_gqa = (l_kvh > 0u) ? (QH / l_kvh) : 1u;
-                            const bool use_d256_v2 = (q_half_gqa_ready && b_q_half != nil && l_hd == 256u && l_kvh > 0u && fa_gqa >= 1u && fa_gqa <= 8u && QH == fa_gqa * l_kvh &&
+                            const bool use_d256_v2 = (q_half_gqa_ready && b_q_half != nil && l_hd == 256u && l_kvh > 0u && fa_gqa >= 1u && QH == fa_gqa * l_kvh &&
                                                       ((attn_softcap <= 0.0f && nax_eng.p_nax_fa_d256_causal_fast != nil) ||
                                                        (attn_softcap > 0.0f && nax_eng.p_nax_fa_d256_bq2s4 != nil)));
-                            const bool use_d128_reg = (q_half_gqa_ready && b_q_half != nil && l_hd == 128u && l_kvh > 0u && fa_gqa >= 1u && fa_gqa <= 4u && QH == fa_gqa * l_kvh &&
-                                                       attn_softcap <= 0.0f && nax_eng.p_nax_fa_d128_reg != nil);
+                            const bool use_d128_reg = (q_half_gqa_ready && b_q_half != nil && l_hd == 128u && l_kvh > 0u && fa_gqa >= 1u && QH == fa_gqa * l_kvh &&
+                                                       nax_eng.p_nax_fa_d128_reg != nil);
+                            const bool use_d512_gqa = (q_half_gqa_ready && b_q_half != nil && l_hd == 512u && l_kvh > 0u && fa_gqa >= 1u && QH == fa_gqa * l_kvh &&
+                                                       nax_eng.p_nax_fa_d512_gqa != nil);
                             const bool use_d128_v2_run = (!use_d128_reg && l_hd == 128u && b_q_half != nil && nax_eng.p_nax_fa_d128_v2 != nil);
                             const bool use_bdv_fa = (getenv("BE_FA_BDV") != nullptr && atoi(getenv("BE_FA_BDV")) != 0) &&
                                                     ((l_hd == 64u && nax_eng.p_nax_fa_bdv_d64) ||
@@ -29321,9 +29325,8 @@ kernel void be_m5_qmm_nax_64x64(
                                 BE_ENC_BUF(&hot_imp, b_attn, 0, 6);
                                 BE_ENC_BUF(&hot_imp, b_dummy, 0, 7); BE_ENC_BUF(&hot_imp, b_dummy, 0, 8);
                                 BE_ENC_BYTES(&hot_imp, &dfp, sizeof(dfp), 9); BE_ENC_BUF(&hot_imp, sk_buf, 0, 10);
-                                BE_ENC_TG(&hot_imp, MTLSizeMake((M + 1u) >> 1u, l_kvh, 1), MTLSizeMake(128, 1, 1)); cnt_disp();
+                                BE_ENC_TG(&hot_imp, MTLSizeMake((M * fa_gqa + 31u) / 32u, l_kvh, 1), MTLSizeMake(128, 1, 1)); cnt_disp();
                             } else if (use_d128_reg) {
-                                const uint32_t bq_sg = std::max<uint32_t>(1u, 16u / fa_gqa);
                                 struct { uint32_t M, sp, qh, kvh, hd; float sc, cap; uint32_t win, hg, hs, is_sp, comp, bud, pad; } dfp = {
                                     M, start_pos, QH, l_kvh, 128u, l_attn_sc, attn_softcap, ly.window, has_ag ? 1u : 0u, has_sk, 0u, 1u, 0u, 0u
                                 };
@@ -29334,7 +29337,19 @@ kernel void be_m5_qmm_nax_64x64(
                                 BE_ENC_BUF(&hot_imp, (has_ag ? b_ag : b_dummy), 0, 5);
                                 BE_ENC_BUF(&hot_imp, b_attn, 0, 6);
                                 BE_ENC_BYTES(&hot_imp, &dfp, sizeof(dfp), 7); BE_ENC_BUF(&hot_imp, sk_buf, 0, 8);
-                                BE_ENC_TG(&hot_imp, MTLSizeMake((M + 4u * bq_sg - 1u) / (4u * bq_sg), l_kvh, 1), MTLSizeMake(128, 1, 1)); cnt_disp();
+                                BE_ENC_TG(&hot_imp, MTLSizeMake((M * fa_gqa + 63u) / 64u, l_kvh, 1), MTLSizeMake(128, 1, 1)); cnt_disp();
+                            } else if (use_d512_gqa) {
+                                struct { uint32_t M, sp, qh, kvh, hd; float sc, cap; uint32_t win, hg, hs, is_sp, comp, bud, pad; } dfp = {
+                                    M, start_pos, QH, l_kvh, 512u, l_attn_sc, attn_softcap, ly.window, has_ag ? 1u : 0u, has_sk, 0u, 1u, 0u, 0u
+                                };
+                                BE_ENC_PSO(&hot_imp, nax_eng.p_nax_fa_d512_gqa);
+                                BE_ENC_BUF(&hot_imp, b_q_half, 0, 0);
+                                BE_ENC_BUF(&hot_imp, fa_k, fa_doff, 1); BE_ENC_BUF(&hot_imp, fa_ks, fa_soff, 2);
+                                BE_ENC_BUF(&hot_imp, fa_v, fa_doff, 3); BE_ENC_BUF(&hot_imp, fa_vs, fa_soff, 4);
+                                BE_ENC_BUF(&hot_imp, (has_ag ? b_ag : b_dummy), 0, 5);
+                                BE_ENC_BUF(&hot_imp, b_attn, 0, 6);
+                                BE_ENC_BYTES(&hot_imp, &dfp, sizeof(dfp), 7); BE_ENC_BUF(&hot_imp, sk_buf, 0, 8);
+                                BE_ENC_TG(&hot_imp, MTLSizeMake((M * fa_gqa + 15u) / 16u, l_kvh, 1), MTLSizeMake(128, 1, 1)); cnt_disp();
                             } else if (use_d128_v2_run) {
                                 if (!q_half_hm_ready && nax_eng.p_nax_f32_to_half) {
                                     uint32_t qn = M * QH * 128u;
