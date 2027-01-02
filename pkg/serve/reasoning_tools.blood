@@ -1444,6 +1444,7 @@ priv fn feed_muse_glimmer(
             let before_hdr = hdr_eff_pos == std.u64.MAX || sp < hdr_eff_pos
             if before_eom && before_hdr {
                 emit_visible_tracking_non_ws(mut parser, parser.holdback[0u64..sp], mut out_visible)
+                flush_pre_think_ws_if_any(mut parser, mut out_visible)
                 parser.matched_stop = parser.stop_strs[sidx].clone()
                 parser.state = .StoppedBySequence
                 parser.holdback.clear()
