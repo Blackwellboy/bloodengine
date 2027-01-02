@@ -1,4 +1,7 @@
-"""TQ4 chat memory: what the cache writer packs, the reader for prompts gets back in BF16. Runs both kernels on the CPU."""
+"""TQ4 chat memory: what the cache writer packs, the reader for prompts gets back in BF16. Runs both kernels on the CPU.
+
+Then attention over the unpacked values against attention in FP64 over the packed words decoded by hand, for odd lengths,
+restored prefixes and a sliding window."""
 import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -17,6 +20,7 @@ APPEND = part(kernels, "static __global__ __launch_bounds__(32, 4) void k_eng_kv
 UNPACK = part(kernels, "static __global__ __launch_bounds__(256, 4) void k_eng_tq4_unpack_bf16(", "/* Unified Causal")
 
 CPP = r"""
+#include <algorithm>
 #include <barrier>
 #include <cassert>
 #include <cmath>
@@ -61,7 +65,66 @@ template <class F> void warps(unsigned nx, unsigned ny, unsigned threads, F f) {
     });
     for (auto& t : pool) t.join();
 }
+/* The decoding by hand: 4 bits minus 8, times the scale of the group, through the 32-point Hadamard transform. */
+static std::vector<double> decode(const std::vector<uint32_t>& w, const std::vector<float>& s) {
+    std::vector<double> out(s.size() * 32);
+    for (size_t g = 0; g < s.size(); ++g) for (int i = 0; i < 32; ++i) {
+        double sum = 0;
+        for (int j = 0; j < 32; ++j) {
+            const int q = int(w[g * 4 + j / 8] >> (j % 8 * 4) & 15) - 8;
+            sum += (__builtin_popcount(i & j) & 1) ? -q : q;
+        }
+        out[g * 32 + i] = sum * s[g] / std::sqrt(32.0);
+    }
+    return out;
+}
+template <class Key, class Value> static std::vector<double> attend(const double* q, uint32_t from, uint32_t to, uint32_t HD, Key key, Value val) {
+    std::vector<double> dots, out(HD, 0.0);
+    double top = -1e300, sum = 0;
+    for (uint32_t p = from; p <= to; ++p) {
+        double d = 0;
+        for (uint32_t i = 0; i < HD; ++i) d += q[i] * key(p, i);
+        dots.push_back(d / std::sqrt(double(HD))); top = std::max(top, dots.back());
+    }
+    for (double& d : dots) sum += d = std::exp(d - top);
+    for (uint32_t p = from; p <= to; ++p) for (uint32_t i = 0; i < HD; ++i) out[i] += dots[p - from] / sum * val(p, i);
+    return out;
+}
+static void attention(uint32_t total, uint32_t prefix, uint32_t win) {
+    const uint32_t HD = 64, KVH = 1, MAX = total + 3, rows = total - prefix;
+    const size_t groups = size_t(MAX) * 2 * KVH * HD / 32;
+    std::vector<float> k(size_t(total) * HD), v(k.size()), ks(groups), vs(groups);
+    std::vector<uint32_t> kw(groups * 4), vw(groups * 4);
+    srand(total + prefix);
+    for (auto* a : {&k, &v}) for (auto& e : *a) e = (rand() / float(RAND_MAX) - 0.5f) * 4.0f;
+    /* the prefix is written first, the rest by the pass that reads */
+    for (auto [at, n] : {std::pair{0u, prefix}, std::pair{prefix, rows}})
+        if (n) warps(KVH * HD / 32, n, 32, [=, &k, &v, &kw, &ks, &vw, &vs] { k_eng_kv_append_tq4(k.data() + size_t(at) * HD, v.data() + size_t(at) * HD, kw.data(), ks.data(), vw.data(), vs.data(), n, at, nullptr, KVH, HD, MAX, 1); });
+    const uint32_t t0 = (win && prefix + 1 > win) ? prefix + 1 - win : 0, n = total - t0;   /* as the engine does */
+    std::vector<__nv_bfloat16> ko(size_t(MAX) * HD, {0x7FC0}), vo(ko);
+    warps(unsigned((size_t(n) * HD + 255) / 256), 1, 256, [&] { k_eng_tq4_unpack_bf16(kw.data(), ks.data(), vw.data(), vs.data(), ko.data(), vo.data(), t0, n, KVH, HD, MAX, 1); });
+    const auto kd = decode(kw, ks), vd = decode(vw, vs);
+    const size_t slot = size_t(MAX) * HD;
+    for (size_t i = size_t(t0) * HD; i < size_t(total) * HD; ++i) {
+        assert(std::fabs(value(ko[i]) - kd[slot + i]) <= std::fabs(kd[slot + i]) * 0.004 + 1e-6);   /* BF16 rounding only */
+        assert(std::fabs(value(vo[i]) - vd[slot + i]) <= std::fabs(vd[slot + i]) * 0.004 + 1e-6);
+    }
+    double err = 0, all = 0;
+    for (uint32_t m = prefix; m < total; m += (m + 20 < total ? 7 : 1)) {
+        std::vector<double> q(HD);
+        for (auto& e : q) e = (rand() / double(RAND_MAX) - 0.5) * 3;
+        const uint32_t from = (win && m + 1 > win) ? m + 1 - win : 0;
+        const auto want = attend(q.data(), from, m, HD, [&](uint32_t p, uint32_t i) { return kd[slot + size_t(p) * HD + i]; }, [&](uint32_t p, uint32_t i) { return vd[slot + size_t(p) * HD + i]; });
+        const auto got = attend(q.data(), from, m, HD, [&](uint32_t p, uint32_t i) { return value(ko[size_t(p) * HD + i]); }, [&](uint32_t p, uint32_t i) { return value(vo[size_t(p) * HD + i]); });
+        for (uint32_t i = 0; i < HD; ++i) { assert(std::isfinite(got[i])); err += (got[i] - want[i]) * (got[i] - want[i]); all += want[i] * want[i]; }
+    }
+    printf("attention, %u positions after a prefix of %u, window %u: %.3f%% off FP64\n", rows, prefix, win, 100 * std::sqrt(err / all));
+    assert(std::sqrt(err / all) < 0.01);
+}
 int main() {
+    for (uint32_t win : {0u, 128u}) {
+        attention(137, 0, win); attention(317, 137, win); attention(1025, 317, win); attention(1025, 1008, win);
+    }
     for (uint32_t HD : {64u, 128u, 256u}) {
         const uint32_t KVH = 3, MAX = 29, SLOT = 1, M = 23, AT = 4, T0 = 7, gph = HD / 32;
         const size_t per = size_t(KVH) * HD, groups = size_t(MAX) * 2 * KVH * gph;
