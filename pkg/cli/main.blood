@@ -1712,7 +1712,7 @@ priv fn run_metal_v2_generate(
             cfg.temperature.to_f32(),
             cfg.top_p.to_f32(),
             cfg.top_k,
-            base_seed + step_idx,
+            base_seed,
             mut step_buf,
         )
         step_idx += 1u64
