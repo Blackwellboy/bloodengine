@@ -24724,7 +24724,7 @@ kernel void be_m5_qmm_nax_64x64(
                 }
             }
         }
-        BeNativeMtpAdaptiveDepth mtp_depth_ctrl;
+        BeMtpDepthBySpeed mtp_depth_ctrl;
         mtp_depth_ctrl.reset(3u, 5u);
         (void)mtp_depth_ctrl.load_tuning_hint(model_dir);
         BeDualDrafterCoordinator dual_drafter;
