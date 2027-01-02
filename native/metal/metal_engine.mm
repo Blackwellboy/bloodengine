@@ -9408,10 +9408,61 @@ static id<MTLBuffer> load_bf16_mtl_buf(
     return bf;
 }
 
+/* Dynamically detect Apple Silicon GPU core count via IOKit IOAccelerator ("gpu-core-count").
+ * Uses runtime dlopen so dylib/Go-cgo builds require no extra -framework IOKit link flag.
+ * Defaults to 40 (M5 Max baseline) when unavailable; override with BE_GPU_CORES for diagnostics. */
+static uint32_t be_detect_gpu_core_count() {
+    if (const char* env = getenv("BE_GPU_CORES")) {
+        int v = atoi(env);
+        if (v >= 1 && v <= 1024) return (uint32_t)v;
+    }
+    static uint32_t cached = 0u;
+    if (cached != 0u) return cached;
+    uint32_t cores = 0u;
+    void* iok = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY);
+    if (iok) {
+        using FnMatching = CFMutableDictionaryRef (*)(const char*);
+        using FnGetSvcs  = int32_t (*)(uint32_t, CFDictionaryRef, uint32_t*);
+        using FnNext     = uint32_t (*)(uint32_t);
+        using FnProp     = CFTypeRef (*)(uint32_t, CFStringRef, CFAllocatorRef, uint32_t);
+        using FnRel      = int32_t (*)(uint32_t);
+        auto fn_match = reinterpret_cast<FnMatching>(dlsym(iok, "IOServiceMatching"));
+        auto fn_svcs  = reinterpret_cast<FnGetSvcs>(dlsym(iok, "IOServiceGetMatchingServices"));
+        auto fn_next  = reinterpret_cast<FnNext>(dlsym(iok, "IOIteratorNext"));
+        auto fn_prop  = reinterpret_cast<FnProp>(dlsym(iok, "IORegistryEntryCreateCFProperty"));
+        auto fn_rel   = reinterpret_cast<FnRel>(dlsym(iok, "IOObjectRelease"));
+        if (fn_match && fn_svcs && fn_next && fn_prop && fn_rel) {
+            CFMutableDictionaryRef matching = fn_match("IOAccelerator");
+            uint32_t it = 0u;
+            if (matching && fn_svcs(0u, matching, &it) == 0) {
+                uint32_t svc = 0u;
+                while ((svc = fn_next(it)) != 0u) {
+                    CFTypeRef prop = fn_prop(svc, CFSTR("gpu-core-count"), kCFAllocatorDefault, 0u);
+                    if (prop) {
+                        if (CFGetTypeID(prop) == CFNumberGetTypeID()) {
+                            int32_t val = 0;
+                            if (CFNumberGetValue((CFNumberRef)prop, kCFNumberSInt32Type, &val) &&
+                                val > 0 && val <= 1024 && (uint32_t)val > cores) {
+                                cores = (uint32_t)val;
+                            }
+                        }
+                        CFRelease(prop);
+                    }
+                    fn_rel(svc);
+                }
+                fn_rel(it);
+            }
+        }
+    }
+    cached = (cores > 0u) ? cores : 40u;
+    return cached;
+}
+
 struct BeMetalFrontierLinCtx {
     id<MTLDevice> dev = nil;
     id<MTLCommandQueue> queue = nil;
     BeMetalNaxEngine* nax_eng = nullptr;
+    uint32_t dev_gpu_cores = 40u;
     mutable MetalGgufFp4Engine gf_eng;
     mutable BeMetalFpIntEngine fpi_eng;
     id<MTLBuffer> b_iq_grids = nil;
@@ -9433,6 +9484,7 @@ struct BeMetalFrontierLinCtx {
     bool init(id<MTLDevice> d, id<MTLCommandQueue> q, id<MTLLibrary> eng_lib,
               BeMetalNaxEngine* nax, BeMetalAotLibraryCache* aot, uint32_t mm, uint32_t mk_max) {
         dev = d; queue = q; nax_eng = nax; max_m = mm; max_k = mk_max;
+        dev_gpu_cores = be_detect_gpu_core_count();
         auto mkp = [&](const char* nm) -> id<MTLComputePipelineState> {
             if (aot) {
                 id<MTLComputePipelineState> ps = aot->get_pso("engine", eng_lib, nm, false);
@@ -9578,7 +9630,7 @@ struct BeMetalFrontierLinCtx {
                 uint32_t jO, jb2, jmul, jho; float jmu0, jmu1, jis0, jis1;
             } np = { 4u, M, w.N, w.K, w.bits, w.gs, w.wpr, gsh, 1.0f, hb_flags, 0u, 0u, 0u, 0u, 0, 0, 0, 0 };
             const uint32_t tg128 = ((w.N + 63u) / 64u) * ((M + 127u) / 128u);
-            const bool use_bm128 = (M >= 128u) && (nax_eng->p_nax_aff128[w.bits] != nil) && (tg128 >= 40u);
+            const bool use_bm128 = (M >= 128u) && (nax_eng->p_nax_aff128[w.bits] != nil) && (tg128 >= dev_gpu_cores);
             [enc setComputePipelineState:(use_bm128 ? nax_eng->p_nax_aff128[w.bits] : nax_eng->p_nax_aff64[w.bits])];
             [enc setBuffer:w.w offset:0 atIndex:0]; [enc setBuffer:w.s offset:0 atIndex:1];
             [enc setBuffer:(w.b_eff ? w.b_eff : w.b) offset:0 atIndex:2];
@@ -9600,7 +9652,7 @@ struct BeMetalFrontierLinCtx {
                 uint32_t jO, jb2, jmul, jho; float jmu0, jmu1, jis0, jis1;
             } np = { (uint32_t)w.kind, M, w.N, w.K, eff_bits, w.gs, w.wpr, gsh, w.global_mult, w.bias ? 1u : 0u, 0u, 0u, 0u, 0u, 0, 0, 0, 0 };
             const uint32_t tg128 = ((w.N + 63u) / 64u) * ((M + 127u) / 128u);
-            const bool use_bm128 = (M >= 128u) && (nax_eng->p_nax_i8_128x64 != nil) && (tg128 >= 40u);
+            const bool use_bm128 = (M >= 128u) && (nax_eng->p_nax_i8_128x64 != nil) && (tg128 >= dev_gpu_cores);
             [enc setComputePipelineState:(use_bm128 ? nax_eng->p_nax_i8_128x64 : nax_eng->p_nax_i8_64x64)];
             [enc setBuffer:w.w offset:0 atIndex:0];
             [enc setBuffer:(w.s ? w.s : b_dummy) offset:0 atIndex:1];
@@ -17134,6 +17186,8 @@ static int be_metal_engine_entry(int argc, char** argv, BeV2ServiceBridge* v2_br
 
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         if (!dev) { fprintf(stderr, "No Metal device\n"); return 1; }
+        const uint32_t dev_gpu_cores = be_detect_gpu_core_count();
+        const uint32_t dev_argm_splits = (dev_gpu_cores > 40u) ? std::min<uint32_t>(256u, dev_gpu_cores) : 32u;
         /* P0-M03: Declare RAM prefix cache & install OOM purge hook BEFORE model weight/KV/scratch allocations! */
         BeMetalRamPrefixCache ram_cache;
         g_mtl_cache_purge_hook = [&]() { ram_cache.purge_all(); };
@@ -26115,7 +26169,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                     uint32_t jO, jb2, jmul, jho; float jmu0, jmu1, jis0, jis1;
                 } np = { 4u, M, w.N, w.K, w.bits, w.gs, w.wpr, gsh, 1.0f, hb_flags, 0u, 0u, 0u, 0u, 0, 0, 0, 0 };
                 const uint32_t tg128 = ((w.N + 63u) / 64u) * ((M + 127u) / 128u);
-                const bool use_bm128 = (M >= 128u) && (nax_eng.p_nax_aff128[w.bits] != nil) && (tg128 >= 40u);
+                const bool use_bm128 = (M >= 128u) && (nax_eng.p_nax_aff128[w.bits] != nil) && (tg128 >= dev_gpu_cores);
                 BE_ENC_PSO(&hot_imp, (use_bm128 ? nax_eng.p_nax_aff128[w.bits] : nax_eng.p_nax_aff64[w.bits]));
                 BE_ENC_BUF(&hot_imp, w.w, 0, 0); BE_ENC_BUF(&hot_imp, w.s, 0, 1);
                 BE_ENC_BUF(&hot_imp, (w.b_eff ? w.b_eff : w.b), 0, 2);
@@ -26151,7 +26205,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                     uint32_t jO, jb2, jmul, jho; float jmu0, jmu1, jis0, jis1;
                 } np = { (uint32_t)w.kind, M, w.N, w.K, eff_bits, w.gs, w.wpr, gsh, w.global_mult, w.bias ? 1u : 0u, 0u, 0u, 0u, 0u, 0, 0, 0, 0 };
                 const uint32_t tg128 = ((w.N + 63u) / 64u) * ((M + 127u) / 128u);
-                const bool use_bm128 = (M >= 128u) && (nax_eng.p_nax_i8_128x64 != nil) && (tg128 >= 40u);
+                const bool use_bm128 = (M >= 128u) && (nax_eng.p_nax_i8_128x64 != nil) && (tg128 >= dev_gpu_cores);
                 BE_ENC_PSO(&hot_imp, (use_bm128 ? nax_eng.p_nax_i8_128x64 : nax_eng.p_nax_i8_64x64));
                 BE_ENC_BUF(&hot_imp, w.w, 0, 0);
                 BE_ENC_BUF(&hot_imp, (w.s ? w.s : b_dummy), 0, 1);
@@ -26180,7 +26234,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                 if (w.kind == 2u) {
                     struct { uint32_t M, nc, N, n0, K; } cp = { M, w.N, w.N, 0u, w.K };
                     const uint32_t tg128 = ((w.N + 63u) / 64u) * ((M + 127u) / 128u);
-                    const bool use_bf64 = (nax_eng.p_nax_bf16_64 != nil) && (tg128 < 40u);
+                    const bool use_bf64 = (nax_eng.p_nax_bf16_64 != nil) && (tg128 < dev_gpu_cores);
                     BE_ENC_PSO(&hot_imp, (use_bf64 ? nax_eng.p_nax_bf16_64 : p_nax_coop));
                     BE_ENC_BUF(&hot_imp, b_nax_x, 0, 0); BE_ENC_BUF(&hot_imp, w.w, 0, 1);
                     BE_ENC_BUF(&hot_imp, y, y_off, 2); BE_ENC_BYTES(&hot_imp, &cp, sizeof(cp), 3);
@@ -26692,7 +26746,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                         w.jangt_p.mu0, w.jangt_p.mu1, w.jangt_p.inv_sd0, w.jangt_p.inv_sd1
                     };
                     const uint32_t tg128 = ((w.N + 63u) / 64u) * ((M + 127u) / 128u);
-                    const bool use_bm128 = (M >= 128u) && (nax_eng.p_nax_i8_128x64 != nil) && (tg128 >= 40u);
+                    const bool use_bm128 = (M >= 128u) && (nax_eng.p_nax_i8_128x64 != nil) && (tg128 >= dev_gpu_cores);
                     BE_ENC_PSO(&hot_imp, (use_bm128 ? nax_eng.p_nax_i8_128x64 : nax_eng.p_nax_i8_64x64));
                     BE_ENC_BUF(&hot_imp, w.w, 0, 0); BE_ENC_BUF(&hot_imp, w.s, 0, 1);
                     BE_ENC_BUF(&hot_imp, b_dummy, 0, 2); BE_ENC_BUF(&hot_imp, b_nax_xi8, 0, 3);
@@ -26869,7 +26923,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                         0u, 0u, 0u, 0u, 0.0f, 0.0f, 1.0f, 1.0f
                     };
                     const uint32_t tg128 = ((w.N + 63u) / 64u) * ((M + 127u) / 128u);
-                    const bool use_bm128 = (M >= 128u) && (nax_eng.p_nax_i8_128x64 != nil) && (tg128 >= 40u);
+                    const bool use_bm128 = (M >= 128u) && (nax_eng.p_nax_i8_128x64 != nil) && (tg128 >= dev_gpu_cores);
                     BE_ENC_PSO(&hot_imp, (use_bm128 ? nax_eng.p_nax_i8_128x64 : nax_eng.p_nax_i8_64x64));
                     BE_ENC_BUF(&hot_imp, w.w, 0, 0); BE_ENC_BUF(&hot_imp, w.s, 0, 1);
                     BE_ENC_BUF(&hot_imp, b_dummy, 0, 2); BE_ENC_BUF(&hot_imp, b_nax_xi8, 0, 3);
@@ -30777,7 +30831,9 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                         for (const auto& r : qsa_runs) enc_qsa_pick(r, 0u, r.n, r.row, true);
                         conc_barrier(enc);
                         const bool qsa_split = nax_eng.p_sdpa_qsa_split_part && nax_eng.p_sdpa_split_merge && b_sdpa_split && b_blks >= 64u;
-                        const uint32_t qsa_nsp = std::max<uint32_t>(1u, std::min<uint32_t>(std::min<uint32_t>(8u, sdpa_max_splits), (b_blks + 63u) / 64u));
+                        const uint32_t qsa_nsp_cap = std::min<uint32_t>(sdpa_max_splits, std::max<uint32_t>(8u, (dev_gpu_cores + 4u) / 5u));
+                        const uint32_t qsa_blk_div = (dev_gpu_cores > 40u) ? std::max<uint32_t>(16u, (64u * 40u) / dev_gpu_cores) : 64u;
+                        const uint32_t qsa_nsp = std::max<uint32_t>(1u, std::min<uint32_t>(qsa_nsp_cap, (b_blks + qsa_blk_div - 1u) / qsa_blk_div));
                         for (const auto& r : qsa_runs) {
                             const NSUInteger slot_tok = is_batch ? (NSUInteger)r.slot * max_seq : 0u; /* kv_d_off holds a single chat's slot already */
                             const NSUInteger kd = kv_d_off + slot_tok * l_kvh * kv_d_bph(l_hd), ks = kv_s_off + slot_tok * l_kvh * kv_s_bph(l_hd);
@@ -38417,8 +38473,8 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                             BE_ENC_BYTES(&hot_imp, &sp_s, sizeof(sp_s), 7);
                             BE_ENC_TG(&hot_imp, MTLSizeMake(m_eval, 1, 1), MTLSizeMake(256, 1, 1)); cnt_disp();
                         } else if (nax_eng.p_batched_argmax_s1 && nax_eng.p_batched_argmax_s2 && b_argm_val && b_argm_idx && (eff_V == V || m_eval == 1u)) {
-                            /* 2-Stage Parallel Batched Split-Vocab Argmax: [32, m_eval, 1] x 128 -> [m_eval, 1, 1] x 32! */
-                            const uint32_t argm_splits = 32u;
+                            /* 2-Stage Parallel Batched Split-Vocab Argmax: [argm_splits, m_eval, 1] x 128 -> [m_eval, 1, 1] x 32! */
+                            const uint32_t argm_splits = dev_argm_splits;
                             struct { uint32_t M, V, n_splits, pad; } bap = { m_eval, eff_V, argm_splits, 0u };
                             BE_ENC_PSO(&hot_imp, nax_eng.p_batched_argmax_s1);
                             BE_ENC_BUF(&hot_imp, b_log, 0, 0);
@@ -44979,12 +45035,12 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                 conc_barrier(denc);
                             }
                         } else if (nax_eng.p_batched_argmax_s1 && nax_eng.p_batched_argmax_s2 && b_argm_val && b_argm_idx) {
-                            struct { uint32_t M, V, n_splits, pad; } bap = { W, V, 32u, 0u };
+                            struct { uint32_t M, V, n_splits, pad; } bap = { W, V, dev_argm_splits, 0u };
                             [denc setComputePipelineState:nax_eng.p_batched_argmax_s1];
                             [denc setBuffer:dfly2.b_logits offset:0 atIndex:0];
                             [denc setBuffer:b_argm_val offset:0 atIndex:1]; [denc setBuffer:b_argm_idx offset:0 atIndex:2];
                             [denc setBytes:&bap length:sizeof(bap) atIndex:3];
-                            [denc dispatchThreadgroups:MTLSizeMake(32, W, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                            [denc dispatchThreadgroups:MTLSizeMake(dev_argm_splits, W, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                             conc_barrier(denc);
                             [denc setComputePipelineState:nax_eng.p_batched_argmax_s2];
                             [denc setBuffer:b_argm_val offset:0 atIndex:0]; [denc setBuffer:b_argm_idx offset:0 atIndex:1];
@@ -45041,13 +45097,13 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                             conc_barrier(denc);
                         }
                         if (nax_eng.p_batched_argmax_s1 && nax_eng.p_batched_argmax_s2 && b_argm_val && b_argm_idx) {
-                            struct { uint32_t M, V, n_splits, pad; } bap = { k_prop, V, 32u, 0u };
+                            struct { uint32_t M, V, n_splits, pad; } bap = { k_prop, V, dev_argm_splits, 0u };
                             [denc setComputePipelineState:nax_eng.p_batched_argmax_s1];
                             [denc setBuffer:dfly2.b_logits offset:0 atIndex:0];
                             [denc setBuffer:b_argm_val offset:0 atIndex:1];
                             [denc setBuffer:b_argm_idx offset:0 atIndex:2];
                             [denc setBytes:&bap length:sizeof(bap) atIndex:3];
-                            [denc dispatchThreadgroups:MTLSizeMake(32, k_prop, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                            [denc dispatchThreadgroups:MTLSizeMake(dev_argm_splits, k_prop, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                             conc_barrier(denc);
                             [denc setComputePipelineState:nax_eng.p_batched_argmax_s2];
                             [denc setBuffer:b_argm_val offset:0 atIndex:0];
