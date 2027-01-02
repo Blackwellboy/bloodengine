@@ -10559,6 +10559,12 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             fprintf(stderr, "Spark: skipping optional draft with unreadable tensor %s\n", error.name.c_str());
             e->df2.destroy();
         }
+        /* Recorded passes keep this buffer's address, so it must have its full size before the first one is
+         * recorded: growing it later, on the first prompt read in a longer piece, would free it under them. */
+        if (e->df2.loaded && !e->df2.ensure_taps(e->max_m)) {
+            fprintf(stderr, "Spark: skipping optional draft, no memory for its copies of the hidden states\n");
+            e->df2.destroy();
+        }
     }
 
 #ifdef BE_HAS_CUBLASLT
