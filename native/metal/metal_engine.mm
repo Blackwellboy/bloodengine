@@ -41160,7 +41160,8 @@ kernel void be_m5_qmm_nax_64x64(
                             (getenv("BE_DF2_NO_TREE") == nullptr || atoi(getenv("BE_DF2_NO_TREE")) == 0);
         if (can_df2_tree && has_recurrent && (!can_fast_rec_replay || !nax_eng.p_gdn_m1_recur_tree)) can_df2_tree = false;
         for (const auto& ly : layers) {
-            if (ly.kind == 2 || ly.kind == 3) { can_df2_tree = false; break; }
+            /* KDA reads the rows as one line of text and its replay has no path, so it can't check a tree */
+            if (ly.kind == 2 || ly.kind == 3 || ly.kind == 4) { can_df2_tree = false; break; }
             if (ly.kind == 0 && (ly.qk_norm_full || HD > 256u || (HD & 31u) != 0u)) { can_df2_tree = false; break; }
         }
         const uint32_t tree_w_fixed = getenv("BE_TREE_W") ? (uint32_t)std::max(0, std::min(32, atoi(getenv("BE_TREE_W")))) : 0u;
