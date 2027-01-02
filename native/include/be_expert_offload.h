@@ -59,6 +59,23 @@
 #include <sys/sysctl.h>
 #endif
 
+#ifdef __linux__
+#include <pthread.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#if defined(__has_include)
+#if __has_include(<linux/io_uring.h>)
+#include <linux/io_uring.h>
+#if defined(__NR_io_uring_setup) && defined(__NR_io_uring_enter) && defined(__NR_io_uring_register)
+#define BE_STRATA_HAS_RAW_URING 1
+#endif
+#endif
+#endif
+#ifndef BE_STRATA_HAS_RAW_URING
+#define BE_STRATA_HAS_RAW_URING 0
+#endif
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -1934,6 +1951,884 @@ static inline int be_expert_neon_decompress(
     }
     return (cur == end) ? 1 : 0;
 }
+
+#ifdef __linux__
+/* ============================================================================
+ * Linux 16-Worker Async In-Flight-Awaiting `io_uring` `O_DIRECT` Strata
+ * Prefetcher (`be_strata_prefetch_pool_t`, 10 GB/s target, read_amp == 1.000)
+ * & Parallel Striped Pure-SSD Prefix Restore (`be_ssd_prefix_restore_parallel_pread`,
+ * 5.12 GB/s target, 0 MB OS page-cache bloat) — Strictly Additive Linux API.
+ * ============================================================================ */
+
+#define BE_STRATA_PREFETCH_MAX_WORKERS  16u
+#define BE_STRATA_URING_QDEPTH          64u
+#define BE_STRATA_INFLIGHT_BUCKETS      4096u
+#define BE_STRATA_WORK_Q_CAP            1024u
+#define BE_STRATA_PREFETCH_OK           0
+#define BE_STRATA_PREFETCH_DEDUP        1
+
+#define BE_STRATA_SLOT_EMPTY            0u
+#define BE_STRATA_SLOT_IN_FLIGHT        1u
+#define BE_STRATA_SLOT_READY            2u
+#define BE_STRATA_SLOT_ERROR            3u
+#define BE_STRATA_SLOT_TOMBSTONE        4u
+
+static inline uint32_t be_strata_query_dio_align(int fd, uint32_t* out_mem_align) {
+    uint32_t off_align = 512u;
+    uint32_t mem_align = 4096u;
+#if defined(STATX_DIOALIGN) && defined(__NR_statx) && defined(AT_EMPTY_PATH)
+    struct statx stx;
+    memset(&stx, 0, sizeof(stx));
+    if (fd >= 0 && syscall(__NR_statx, fd, "", AT_EMPTY_PATH, STATX_DIOALIGN, &stx) == 0) {
+        if ((stx.stx_mask & STATX_DIOALIGN) != 0u) {
+            if (stx.stx_dio_offset_align >= 512u && (stx.stx_dio_offset_align & (stx.stx_dio_offset_align - 1u)) == 0u) {
+                off_align = stx.stx_dio_offset_align;
+            }
+            if (stx.stx_dio_mem_align >= 512u && (stx.stx_dio_mem_align & (stx.stx_dio_mem_align - 1u)) == 0u) {
+                mem_align = stx.stx_dio_mem_align;
+            }
+        }
+    }
+#else
+    (void)fd;
+#endif
+    if (mem_align < off_align) mem_align = off_align;
+    if (out_mem_align) *out_mem_align = mem_align;
+    return off_align;
+}
+
+static inline int be_strata_open_odirect_ro(const char* path, int* out_is_odirect) {
+    if (out_is_odirect) *out_is_odirect = 0;
+    if (!path || !path[0]) return -1;
+    int cloexec_flag = 0;
+#ifdef O_CLOEXEC
+    cloexec_flag = O_CLOEXEC;
+#endif
+#ifdef O_DIRECT
+    int fd = open(path, O_RDONLY | O_DIRECT | cloexec_flag);
+    if (fd >= 0) {
+        if (out_is_odirect) *out_is_odirect = 1;
+        return fd;
+    }
+#endif
+    int fd_fb = open(path, O_RDONLY | cloexec_flag);
+    if (fd_fb >= 0) {
+#ifdef POSIX_FADV_DONTNEED
+        (void)posix_fadvise(fd_fb, 0, 0, POSIX_FADV_DONTNEED);
+#endif
+    }
+    return fd_fb;
+}
+
+static inline void be_strata_fadvise_dontneed(int fd, uint64_t off, uint64_t len) {
+#ifdef POSIX_FADV_DONTNEED
+    if (fd >= 0 && len > 0ULL) {
+        (void)posix_fadvise(fd, (off_t)off, (off_t)len, POSIX_FADV_DONTNEED);
+    }
+#else
+    (void)fd; (void)off; (void)len;
+#endif
+}
+
+/* Raw Linux io_uring ring (QDEPTH >= 64, zero liburing link dependency). */
+typedef struct be_strata_uring {
+    int                  ring_fd;
+    uint32_t             sq_entries;
+    uint32_t             cq_entries;
+    uint32_t             sq_mask;
+    uint32_t             cq_mask;
+    void*                sq_ring_ptr;
+    size_t               sq_ring_sz;
+    void*                cq_ring_ptr;
+    size_t               cq_ring_sz;
+    void*                sqes_ptr;
+    size_t               sqes_sz;
+    uint32_t*            sq_head;
+    uint32_t*            sq_tail;
+    uint32_t*            sq_array;
+    uint32_t*            cq_head;
+    uint32_t*            cq_tail;
+    void*                cqes_ptr;
+    int                  ready;
+} be_strata_uring_t;
+
+static inline void be_strata_uring_close(be_strata_uring_t* r) {
+    if (!r) return;
+    if (r->sqes_ptr && r->sqes_ptr != MAP_FAILED) munmap(r->sqes_ptr, r->sqes_sz);
+    if (r->cq_ring_ptr && r->cq_ring_ptr != MAP_FAILED && r->cq_ring_ptr != r->sq_ring_ptr) {
+        munmap(r->cq_ring_ptr, r->cq_ring_sz);
+    }
+    if (r->sq_ring_ptr && r->sq_ring_ptr != MAP_FAILED) munmap(r->sq_ring_ptr, r->sq_ring_sz);
+    if (r->ring_fd >= 0) close(r->ring_fd);
+    memset(r, 0, sizeof(*r));
+    r->ring_fd = -1;
+}
+
+static inline int be_strata_uring_init(be_strata_uring_t* r, uint32_t qdepth) {
+    if (!r) return -EINVAL;
+    memset(r, 0, sizeof(*r));
+    r->ring_fd = -1;
+    if (qdepth < BE_STRATA_URING_QDEPTH) qdepth = BE_STRATA_URING_QDEPTH;
+#if BE_STRATA_HAS_RAW_URING
+    struct io_uring_params p;
+    memset(&p, 0, sizeof(p));
+    int fd = (int)syscall(__NR_io_uring_setup, qdepth, &p);
+    if (fd < 0) return -errno;
+    r->ring_fd = fd;
+
+    size_t sring_sz = p.sq_off.array + p.sq_entries * sizeof(uint32_t);
+    size_t cring_sz = p.cq_off.cqes  + p.cq_entries * sizeof(struct io_uring_cqe);
+    if ((p.features & IORING_FEAT_SINGLE_MMAP) != 0u) {
+        if (cring_sz > sring_sz) sring_sz = cring_sz;
+        cring_sz = sring_sz;
+    }
+    int map_flags = MAP_SHARED;
+#ifdef MAP_POPULATE
+    map_flags |= MAP_POPULATE;
+#endif
+    void* sq_ptr = mmap(NULL, sring_sz, PROT_READ | PROT_WRITE, map_flags, fd, IORING_OFF_SQ_RING);
+    if (sq_ptr == MAP_FAILED) { be_strata_uring_close(r); return -errno; }
+    r->sq_ring_ptr = sq_ptr;
+    r->sq_ring_sz  = sring_sz;
+
+    if ((p.features & IORING_FEAT_SINGLE_MMAP) != 0u) {
+        r->cq_ring_ptr = sq_ptr;
+        r->cq_ring_sz  = cring_sz;
+    } else {
+        void* cq_ptr = mmap(NULL, cring_sz, PROT_READ | PROT_WRITE, map_flags, fd, IORING_OFF_CQ_RING);
+        if (cq_ptr == MAP_FAILED) { be_strata_uring_close(r); return -errno; }
+        r->cq_ring_ptr = cq_ptr;
+        r->cq_ring_sz  = cring_sz;
+    }
+
+    size_t sqes_sz = p.sq_entries * sizeof(struct io_uring_sqe);
+    void* sqes = mmap(NULL, sqes_sz, PROT_READ | PROT_WRITE, map_flags, fd, IORING_OFF_SQES);
+    if (sqes == MAP_FAILED) { be_strata_uring_close(r); return -errno; }
+    r->sqes_ptr   = sqes;
+    r->sqes_sz    = sqes_sz;
+    r->sq_entries = p.sq_entries;
+    r->cq_entries = p.cq_entries;
+    r->sq_mask    = *(const uint32_t*)((const uint8_t*)r->sq_ring_ptr + p.sq_off.ring_mask);
+    r->cq_mask    = *(const uint32_t*)((const uint8_t*)r->cq_ring_ptr + p.cq_off.ring_mask);
+    r->sq_head    = (uint32_t*)((uint8_t*)r->sq_ring_ptr + p.sq_off.head);
+    r->sq_tail    = (uint32_t*)((uint8_t*)r->sq_ring_ptr + p.sq_off.tail);
+    r->sq_array   = (uint32_t*)((uint8_t*)r->sq_ring_ptr + p.sq_off.array);
+    r->cq_head    = (uint32_t*)((uint8_t*)r->cq_ring_ptr + p.cq_off.head);
+    r->cq_tail    = (uint32_t*)((uint8_t*)r->cq_ring_ptr + p.cq_off.tail);
+    r->cqes_ptr   = (void*)((uint8_t*)r->cq_ring_ptr + p.cq_off.cqes);
+    r->ready      = 1;
+    return 0;
+#else
+    (void)qdepth;
+    return -ENOSYS;
+#endif
+}
+
+/* Execute a single DIO-safe aligned read (zero-copy when aligned, aligned bounce when unaligned). */
+static inline int be_strata_exec_odirect_read_single(
+    int fd, uint64_t file_offset, size_t byte_len, uint8_t* dst_ptr,
+    uint32_t off_align, uint32_t mem_align,
+    uint8_t** bounce_buf, size_t* bounce_cap,
+    uint64_t* out_nvme_bytes)
+{
+    if (fd < 0 || !dst_ptr || byte_len == 0u) return -EINVAL;
+    if (off_align < 512u || (off_align & (off_align - 1u)) != 0u) off_align = 512u;
+    if (mem_align < off_align || (mem_align & (mem_align - 1u)) != 0u) mem_align = (off_align > 4096u) ? off_align : 4096u;
+    const uint64_t amask = (uint64_t)off_align - 1ULL;
+    const uintptr_t mmask = (uintptr_t)mem_align - 1u;
+    const int aligned_direct =
+        ((file_offset & amask) == 0ULL) &&
+        ((((uintptr_t)dst_ptr) & mmask) == 0u) &&
+        ((byte_len & amask) == 0ULL);
+
+    if (aligned_direct) {
+        uint64_t br = 0ULL;
+        int rc = be_expert_pread_all(fd, dst_ptr, byte_len, file_offset, &br, NULL);
+        if (out_nvme_bytes) *out_nvme_bytes += br;
+        be_strata_fadvise_dontneed(fd, file_offset, byte_len);
+        return rc;
+    }
+
+    const uint64_t a_off  = file_offset & ~amask;
+    const size_t   lead   = (size_t)(file_offset - a_off);
+    const size_t   needed = lead + byte_len;
+    const size_t   a_len  = (size_t)(((uint64_t)needed + amask) & ~amask);
+    if (*bounce_cap < a_len) {
+        void* nb = NULL;
+        if (posix_memalign(&nb, mem_align, a_len) != 0 || !nb) return -ENOMEM;
+        free(*bounce_buf);
+        *bounce_buf = (uint8_t*)nb;
+        *bounce_cap = a_len;
+    }
+    size_t done = 0u;
+    int rc = 0;
+    while (done < a_len) {
+        ssize_t got = pread(fd, *bounce_buf + done, a_len - done, (off_t)(a_off + (uint64_t)done));
+        if (got < 0) {
+            if (errno == EINTR) continue;
+            rc = -errno;
+            break;
+        }
+        if (got == 0) {
+            /* Clean EOF on non-block-multiple file tails once all requested bytes are satisfied. */
+            if (done < needed) rc = -EIO;
+            break;
+        }
+        done += (size_t)got;
+        if (done >= needed && (done & (size_t)amask) != 0u) {
+            /* Short final O_DIRECT block at file EOF already satisfied `needed`. */
+            break;
+        }
+    }
+    if (out_nvme_bytes) *out_nvme_bytes += (uint64_t)done;
+    be_strata_fadvise_dontneed(fd, a_off, a_len);
+    if (rc == 0) {
+        memcpy(dst_ptr, *bounce_buf + lead, byte_len);
+    }
+    return rc;
+}
+
+typedef struct be_strata_inflight_entry {
+    uint64_t key;        /* User key ((layer<<32)|expert) */
+    uint32_t state;      /* BE_STRATA_SLOT_* */
+    int      err_code;
+    int      fd;
+    uint32_t off_align;
+    uint32_t mem_align;
+    uint64_t file_offset;
+    size_t   byte_len;
+    uint8_t* dst_ptr;
+    uint32_t waiters;
+} be_strata_inflight_entry_t;
+
+typedef struct be_strata_prefetch_stats {
+    uint64_t logical_bytes;
+    uint64_t nvme_bytes_read;
+    uint64_t completed_jobs;
+    uint64_t inflight_dedup_hits;
+    uint64_t inflight_awaits;
+    uint32_t num_workers;
+    uint32_t qdepth_per_worker;
+    uint32_t qdepth_hwm;
+    double   read_amp;
+} be_strata_prefetch_stats_t;
+
+typedef struct be_strata_prefetch_pool {
+    uint32_t                    num_workers;
+    uint32_t                    qdepth;
+    int                         stop;
+    pthread_mutex_t             mu;
+    pthread_cond_t              work_cv;
+    pthread_cond_t              done_cv;
+    pthread_t                   workers[BE_STRATA_PREFETCH_MAX_WORKERS];
+    be_strata_inflight_entry_t  table[BE_STRATA_INFLIGHT_BUCKETS];
+    uint32_t                    work_ring[BE_STRATA_WORK_Q_CAP];
+    uint32_t                    work_head;
+    uint32_t                    work_tail;
+    uint32_t                    work_count;
+    uint64_t                    logical_bytes;
+    uint64_t                    nvme_bytes_read;
+    uint64_t                    completed_jobs;
+    uint64_t                    inflight_dedup_hits;
+    uint64_t                    inflight_awaits;
+    uint32_t                    qdepth_hwm;
+} be_strata_prefetch_pool_t;
+
+static inline uint32_t be_strata_key_hash(uint64_t key) {
+    uint64_t x = key ^ (key >> 33);
+    x *= 0xff51afd7ed558ccdULL;
+    x ^= (x >> 33);
+    x *= 0xc4ceb9fe1a85ec53ULL;
+    x ^= (x >> 33);
+    return (uint32_t)(x & (BE_STRATA_INFLIGHT_BUCKETS - 1u));
+}
+
+/* Must be called with pool->mu held. Returns bucket index or BE_STRATA_INFLIGHT_BUCKETS if not found. */
+static inline uint32_t be_strata_table_find_locked(
+    const be_strata_prefetch_pool_t* pool, uint64_t key)
+{
+    const uint32_t h0 = be_strata_key_hash(key);
+    for (uint32_t p = 0u; p < BE_STRATA_INFLIGHT_BUCKETS; ++p) {
+        const uint32_t idx = (h0 + p) & (BE_STRATA_INFLIGHT_BUCKETS - 1u);
+        const uint32_t st  = pool->table[idx].state;
+        if (st == BE_STRATA_SLOT_EMPTY) return BE_STRATA_INFLIGHT_BUCKETS;
+        if (st != BE_STRATA_SLOT_TOMBSTONE && pool->table[idx].key == key) return idx;
+    }
+    return BE_STRATA_INFLIGHT_BUCKETS;
+}
+
+static inline uint32_t be_strata_table_alloc_locked(
+    be_strata_prefetch_pool_t* pool, uint64_t key)
+{
+    const uint32_t h0 = be_strata_key_hash(key);
+    uint32_t reuse_ready = BE_STRATA_INFLIGHT_BUCKETS;
+    for (uint32_t p = 0u; p < BE_STRATA_INFLIGHT_BUCKETS; ++p) {
+        const uint32_t idx = (h0 + p) & (BE_STRATA_INFLIGHT_BUCKETS - 1u);
+        const uint32_t st  = pool->table[idx].state;
+        if (st == BE_STRATA_SLOT_EMPTY || st == BE_STRATA_SLOT_TOMBSTONE) return idx;
+        if ((st == BE_STRATA_SLOT_READY || st == BE_STRATA_SLOT_ERROR) &&
+            pool->table[idx].waiters == 0u && reuse_ready == BE_STRATA_INFLIGHT_BUCKETS) {
+            reuse_ready = idx;
+        }
+    }
+    return reuse_ready;
+}
+
+static inline void* be_strata_prefetch_worker_main(void* arg) {
+    be_strata_prefetch_pool_t* pool = (be_strata_prefetch_pool_t*)arg;
+    be_strata_uring_t ring;
+    const int has_uring = (be_strata_uring_init(&ring, pool->qdepth) == 0);
+    uint8_t* bounce_buf = NULL;
+    size_t   bounce_cap = 0u;
+
+    uint32_t batch_idx[BE_STRATA_URING_QDEPTH];
+    int      batch_fd[BE_STRATA_URING_QDEPTH];
+    uint64_t batch_off[BE_STRATA_URING_QDEPTH];
+    size_t   batch_len[BE_STRATA_URING_QDEPTH];
+    uint8_t* batch_dst[BE_STRATA_URING_QDEPTH];
+    uint32_t batch_oal[BE_STRATA_URING_QDEPTH];
+    uint32_t batch_mal[BE_STRATA_URING_QDEPTH];
+    int      batch_rc[BE_STRATA_URING_QDEPTH];
+    uint64_t batch_br[BE_STRATA_URING_QDEPTH];
+
+    for (;;) {
+        uint32_t n_pop = 0u;
+        pthread_mutex_lock(&pool->mu);
+        while (pool->work_count == 0u && !pool->stop) {
+            pthread_cond_wait(&pool->work_cv, &pool->mu);
+        }
+        if (pool->work_count == 0u && pool->stop) {
+            pthread_mutex_unlock(&pool->mu);
+            break;
+        }
+        const uint32_t cap_pop = (pool->qdepth < BE_STRATA_URING_QDEPTH) ? pool->qdepth : BE_STRATA_URING_QDEPTH;
+        while (pool->work_count > 0u && n_pop < cap_pop) {
+            const uint32_t slot_idx = pool->work_ring[pool->work_head];
+            pool->work_head = (pool->work_head + 1u) & (BE_STRATA_WORK_Q_CAP - 1u);
+            pool->work_count--;
+            batch_idx[n_pop] = slot_idx;
+            batch_fd[n_pop]  = pool->table[slot_idx].fd;
+            batch_off[n_pop] = pool->table[slot_idx].file_offset;
+            batch_len[n_pop] = pool->table[slot_idx].byte_len;
+            batch_dst[n_pop] = pool->table[slot_idx].dst_ptr;
+            batch_oal[n_pop] = pool->table[slot_idx].off_align;
+            batch_mal[n_pop] = pool->table[slot_idx].mem_align;
+            batch_rc[n_pop]  = 0;
+            batch_br[n_pop]  = 0ULL;
+            ++n_pop;
+        }
+        if (n_pop > pool->qdepth_hwm) pool->qdepth_hwm = n_pop;
+        pthread_mutex_unlock(&pool->mu);
+
+#if BE_STRATA_HAS_RAW_URING
+        uint32_t submitted_uring = 0u;
+        if (has_uring) {
+            struct io_uring_sqe* sqes = (struct io_uring_sqe*)ring.sqes_ptr;
+            uint32_t sq_t = *ring.sq_tail;
+            for (uint32_t i = 0u; i < n_pop; ++i) {
+                const uint64_t am = (uint64_t)batch_oal[i] - 1ULL;
+                const uintptr_t mm = (uintptr_t)batch_mal[i] - 1u;
+                const int direct_ok =
+                    (batch_fd[i] >= 0) && (batch_dst[i] != NULL) && (batch_len[i] > 0u) &&
+                    ((batch_off[i] & am) == 0ULL) &&
+                    ((((uintptr_t)batch_dst[i]) & mm) == 0u) &&
+                    ((batch_len[i] & am) == 0ULL) &&
+                    (batch_len[i] <= 0x7FFFF000u);
+                if (direct_ok) {
+                    const uint32_t s_pos = sq_t & ring.sq_mask;
+                    struct io_uring_sqe* sqe = &sqes[s_pos];
+                    memset(sqe, 0, sizeof(*sqe));
+                    sqe->opcode    = IORING_OP_READ;
+                    sqe->fd        = batch_fd[i];
+                    sqe->off       = batch_off[i];
+                    sqe->addr      = (uint64_t)(uintptr_t)batch_dst[i];
+                    sqe->len       = (uint32_t)batch_len[i];
+                    sqe->user_data = (uint64_t)i;
+                    ring.sq_array[s_pos] = s_pos;
+                    ++sq_t;
+                    ++submitted_uring;
+                    batch_rc[i] = 1; /* Pending in io_uring */
+                }
+            }
+            if (submitted_uring > 0u) {
+                __atomic_store_n(ring.sq_tail, sq_t, __ATOMIC_RELEASE);
+                uint32_t reaped = 0u;
+                while (reaped < submitted_uring) {
+                    long er = syscall(__NR_io_uring_enter, ring.ring_fd,
+                                      (reaped == 0u) ? submitted_uring : 0u,
+                                      submitted_uring - reaped,
+                                      IORING_ENTER_GETEVENTS, NULL, 0);
+                    if (er < 0 && errno == EINTR) continue;
+                    uint32_t c_head = *ring.cq_head;
+                    uint32_t c_tail = __atomic_load_n(ring.cq_tail, __ATOMIC_ACQUIRE);
+                    struct io_uring_cqe* cqes = (struct io_uring_cqe*)ring.cqes_ptr;
+                    while (c_head != c_tail) {
+                        const struct io_uring_cqe* cqe = &cqes[c_head & ring.cq_mask];
+                        const uint32_t bi = (uint32_t)cqe->user_data;
+                        if (bi < n_pop) {
+                            if (cqe->res == (int32_t)batch_len[bi]) {
+                                batch_rc[bi] = 0;
+                                batch_br[bi] = (uint64_t)cqe->res;
+                                be_strata_fadvise_dontneed(batch_fd[bi], batch_off[bi], batch_len[bi]);
+                            } else if (cqe->res > 0) {
+                                /* Short read: complete tail synchronously */
+                                uint64_t tail_br = (uint64_t)cqe->res;
+                                batch_rc[bi] = be_expert_pread_all(
+                                    batch_fd[bi], batch_dst[bi] + (size_t)cqe->res,
+                                    batch_len[bi] - (size_t)cqe->res,
+                                    batch_off[bi] + (uint64_t)cqe->res, &tail_br, NULL);
+                                batch_br[bi] = tail_br;
+                                be_strata_fadvise_dontneed(batch_fd[bi], batch_off[bi], batch_len[bi]);
+                            } else if (cqe->res == -EINVAL) {
+                                batch_rc[bi] = 1; /* Fall back to aligned bounce read */
+                            } else {
+                                batch_rc[bi] = (cqe->res < 0) ? cqe->res : -EIO;
+                            }
+                        }
+                        ++c_head;
+                        ++reaped;
+                    }
+                    __atomic_store_n(ring.cq_head, c_head, __ATOMIC_RELEASE);
+                    if (er < 0) break;
+                }
+            }
+        }
+#else
+        (void)has_uring;
+#endif
+
+        /* Execute any unaligned or fallback items via O_DIRECT aligned bounce pread */
+        for (uint32_t i = 0u; i < n_pop; ++i) {
+            if (batch_rc[i] == 1 || (batch_br[i] == 0ULL && batch_rc[i] == 0)) {
+                uint64_t br = 0ULL;
+                batch_rc[i] = be_strata_exec_odirect_read_single(
+                    batch_fd[i], batch_off[i], batch_len[i], batch_dst[i],
+                    batch_oal[i], batch_mal[i], &bounce_buf, &bounce_cap, &br);
+                batch_br[i] = br;
+            }
+        }
+
+        pthread_mutex_lock(&pool->mu);
+        for (uint32_t i = 0u; i < n_pop; ++i) {
+            be_strata_inflight_entry_t* ent = &pool->table[batch_idx[i]];
+            ent->err_code = batch_rc[i];
+            ent->state    = (batch_rc[i] == 0) ? BE_STRATA_SLOT_READY : BE_STRATA_SLOT_ERROR;
+            pool->logical_bytes   += (uint64_t)batch_len[i];
+            pool->nvme_bytes_read += batch_br[i];
+            pool->completed_jobs  += 1ULL;
+        }
+        pthread_cond_broadcast(&pool->done_cv);
+        pthread_mutex_unlock(&pool->mu);
+    }
+
+    free(bounce_buf);
+    be_strata_uring_close(&ring);
+    return NULL;
+}
+
+static inline int be_strata_prefetch_pool_init(
+    be_strata_prefetch_pool_t* pool, uint32_t num_workers, uint32_t qdepth)
+{
+    if (!pool) return -EINVAL;
+    memset(pool, 0, sizeof(*pool));
+    if (num_workers == 0u) num_workers = BE_STRATA_PREFETCH_MAX_WORKERS;
+    if (num_workers > BE_STRATA_PREFETCH_MAX_WORKERS) num_workers = BE_STRATA_PREFETCH_MAX_WORKERS;
+    if (qdepth < BE_STRATA_URING_QDEPTH) qdepth = BE_STRATA_URING_QDEPTH;
+    pool->num_workers = num_workers;
+    pool->qdepth      = qdepth;
+    pthread_mutex_init(&pool->mu, NULL);
+    pthread_cond_init(&pool->work_cv, NULL);
+    pthread_cond_init(&pool->done_cv, NULL);
+    for (uint32_t w = 0u; w < num_workers; ++w) {
+        if (pthread_create(&pool->workers[w], NULL, be_strata_prefetch_worker_main, pool) != 0) {
+            pthread_mutex_lock(&pool->mu);
+            pool->stop = 1;
+            pthread_cond_broadcast(&pool->work_cv);
+            pthread_mutex_unlock(&pool->mu);
+            for (uint32_t j = 0u; j < w; ++j) pthread_join(pool->workers[j], NULL);
+            pthread_cond_destroy(&pool->done_cv);
+            pthread_cond_destroy(&pool->work_cv);
+            pthread_mutex_destroy(&pool->mu);
+            return -EAGAIN;
+        }
+    }
+    return 0;
+}
+
+static inline void be_strata_prefetch_pool_destroy(be_strata_prefetch_pool_t* pool) {
+    if (!pool || pool->num_workers == 0u) return;
+    pthread_mutex_lock(&pool->mu);
+    pool->stop = 1;
+    pthread_cond_broadcast(&pool->work_cv);
+    pthread_cond_broadcast(&pool->done_cv);
+    pthread_mutex_unlock(&pool->mu);
+    for (uint32_t w = 0u; w < pool->num_workers; ++w) {
+        pthread_join(pool->workers[w], NULL);
+    }
+    pthread_cond_destroy(&pool->done_cv);
+    pthread_cond_destroy(&pool->work_cv);
+    pthread_mutex_destroy(&pool->mu);
+    pool->num_workers = 0u;
+}
+
+/* Enqueue async O_DIRECT io_uring expert prefetch; deduplicates already-in-flight keys (read_amp == 1.000!). */
+static inline int be_strata_prefetch_submit(
+    be_strata_prefetch_pool_t* pool,
+    uint64_t key, int fd, uint64_t file_offset, size_t byte_len, uint8_t* dst_ptr)
+{
+    if (!pool || fd < 0 || !dst_ptr || byte_len == 0u) return -EINVAL;
+    uint32_t mem_align = 4096u;
+    const uint32_t off_align = be_strata_query_dio_align(fd, &mem_align);
+
+    pthread_mutex_lock(&pool->mu);
+    const uint32_t ex = be_strata_table_find_locked(pool, key);
+    if (ex < BE_STRATA_INFLIGHT_BUCKETS) {
+        const uint32_t st = pool->table[ex].state;
+        if (st == BE_STRATA_SLOT_IN_FLIGHT) {
+            if (pool->table[ex].byte_len == byte_len) {
+                pool->inflight_dedup_hits += 1ULL;
+                pthread_mutex_unlock(&pool->mu);
+                return BE_STRATA_PREFETCH_DEDUP;
+            }
+            pthread_mutex_unlock(&pool->mu);
+            return -EBUSY;
+        }
+        if (st == BE_STRATA_SLOT_READY && pool->table[ex].byte_len == byte_len) {
+            pool->inflight_dedup_hits += 1ULL;
+            pthread_mutex_unlock(&pool->mu);
+            return BE_STRATA_PREFETCH_DEDUP;
+        }
+        if (pool->table[ex].waiters > 0u) {
+            pthread_mutex_unlock(&pool->mu);
+            return -EBUSY;
+        }
+    }
+    if (pool->work_count >= BE_STRATA_WORK_Q_CAP) {
+        pthread_mutex_unlock(&pool->mu);
+        return -EAGAIN;
+    }
+    const uint32_t idx = (ex < BE_STRATA_INFLIGHT_BUCKETS) ? ex : be_strata_table_alloc_locked(pool, key);
+    if (idx >= BE_STRATA_INFLIGHT_BUCKETS) {
+        pthread_mutex_unlock(&pool->mu);
+        return -ENOSPC;
+    }
+    be_strata_inflight_entry_t* ent = &pool->table[idx];
+    ent->key         = key;
+    ent->state       = BE_STRATA_SLOT_IN_FLIGHT;
+    ent->err_code    = 0;
+    ent->fd          = fd;
+    ent->off_align   = off_align;
+    ent->mem_align   = mem_align;
+    ent->file_offset = file_offset;
+    ent->byte_len    = byte_len;
+    ent->dst_ptr     = dst_ptr;
+    ent->waiters     = 0u;
+
+    pool->work_ring[pool->work_tail] = idx;
+    pool->work_tail = (pool->work_tail + 1u) & (BE_STRATA_WORK_Q_CAP - 1u);
+    pool->work_count++;
+    pthread_cond_signal(&pool->work_cv);
+    pthread_mutex_unlock(&pool->mu);
+    return BE_STRATA_PREFETCH_OK;
+}
+
+/* Await an already-in-flight expert read (0 duplicate NVMe read -> read_amp == 1.000!), or serve demand read on miss. */
+static inline int be_strata_prefetch_await(
+    be_strata_prefetch_pool_t* pool,
+    uint64_t key, int fd, uint64_t file_offset, size_t byte_len, uint8_t* dst_ptr)
+{
+    if (!pool || !dst_ptr || byte_len == 0u) return -EINVAL;
+    pthread_mutex_lock(&pool->mu);
+    const uint32_t idx = be_strata_table_find_locked(pool, key);
+    if (idx < BE_STRATA_INFLIGHT_BUCKETS) {
+        be_strata_inflight_entry_t* ent = &pool->table[idx];
+        if (ent->state == BE_STRATA_SLOT_IN_FLIGHT) {
+            pool->inflight_awaits += 1ULL;
+            ent->waiters += 1u;
+            while (ent->state == BE_STRATA_SLOT_IN_FLIGHT && !pool->stop) {
+                pthread_cond_wait(&pool->done_cv, &pool->mu);
+            }
+            ent->waiters -= 1u;
+        }
+        const int rc = (ent->state == BE_STRATA_SLOT_READY) ? 0 : (ent->err_code ? ent->err_code : -EIO);
+        uint8_t* src_ptr = ent->dst_ptr;
+        const size_t src_len = ent->byte_len;
+        if (ent->waiters == 0u) {
+            ent->state = BE_STRATA_SLOT_TOMBSTONE;
+        }
+        pthread_mutex_unlock(&pool->mu);
+        if (rc == 0 && src_ptr && src_ptr != dst_ptr && src_len >= byte_len) {
+            memcpy(dst_ptr, src_ptr, byte_len);
+        }
+        return rc;
+    }
+    pthread_mutex_unlock(&pool->mu);
+
+    /* Demand miss (no prior prefetch in flight): execute direct O_DIRECT read immediately */
+    uint32_t mem_align = 4096u;
+    const uint32_t off_align = be_strata_query_dio_align(fd, &mem_align);
+    uint8_t* bounce = NULL;
+    size_t   bcap   = 0u;
+    uint64_t br     = 0ULL;
+    const int rc = be_strata_exec_odirect_read_single(
+        fd, file_offset, byte_len, dst_ptr, off_align, mem_align, &bounce, &bcap, &br);
+    free(bounce);
+    pthread_mutex_lock(&pool->mu);
+    pool->logical_bytes   += (uint64_t)byte_len;
+    pool->nvme_bytes_read += br;
+    pool->completed_jobs  += 1ULL;
+    pthread_mutex_unlock(&pool->mu);
+    return rc;
+}
+
+static inline void be_strata_prefetch_get_stats(
+    be_strata_prefetch_pool_t* pool, be_strata_prefetch_stats_t* out)
+{
+    if (!pool || !out) return;
+    memset(out, 0, sizeof(*out));
+    pthread_mutex_lock(&pool->mu);
+    out->logical_bytes       = pool->logical_bytes;
+    out->nvme_bytes_read     = pool->nvme_bytes_read;
+    out->completed_jobs      = pool->completed_jobs;
+    out->inflight_dedup_hits = pool->inflight_dedup_hits;
+    out->inflight_awaits     = pool->inflight_awaits;
+    out->num_workers         = pool->num_workers;
+    out->qdepth_per_worker   = pool->qdepth;
+    out->qdepth_hwm          = pool->qdepth_hwm;
+    out->read_amp            = (pool->logical_bytes > 0ULL)
+        ? ((double)pool->nvme_bytes_read / (double)pool->logical_bytes) : 1.0;
+    pthread_mutex_unlock(&pool->mu);
+}
+
+/* Parallel Striped O_DIRECT io_uring Pure-SSD Prefix-Cache Block Restore (5.12 GB/s target, 0 MB page-cache bloat) */
+typedef struct be_ssd_prefix_restore_span {
+    int      fd;
+    uint64_t file_offset;
+    uint64_t byte_len;
+    uint8_t* dst_ptr;
+} be_ssd_prefix_restore_span_t;
+
+typedef struct be_ssd_prefix_restore_stats {
+    uint64_t logical_bytes;
+    uint64_t nvme_bytes_read;
+    uint32_t workers_used;
+    uint32_t qdepth_used;
+    double   read_amp;
+} be_ssd_prefix_restore_stats_t;
+
+typedef struct be_ssd_restore_chunk {
+    int      fd;
+    uint64_t file_offset;
+    size_t   byte_len;
+    uint8_t* dst_ptr;
+    uint32_t off_align;
+    uint32_t mem_align;
+} be_ssd_restore_chunk_t;
+
+typedef struct be_ssd_restore_worker_ctx {
+    const be_ssd_restore_chunk_t* chunks;
+    size_t                        num_chunks;
+    size_t*                       next_chunk;
+    uint64_t                      nvme_bytes_read;
+    int                           first_err;
+} be_ssd_restore_worker_ctx_t;
+
+static inline void* be_ssd_prefix_restore_worker_main(void* arg) {
+    be_ssd_restore_worker_ctx_t* ctx = (be_ssd_restore_worker_ctx_t*)arg;
+    be_strata_uring_t ring;
+    const int has_uring = (be_strata_uring_init(&ring, BE_STRATA_URING_QDEPTH) == 0);
+    uint8_t* bounce = NULL;
+    size_t   bcap   = 0u;
+
+    for (;;) {
+        const size_t start = __atomic_fetch_add(ctx->next_chunk, (size_t)BE_STRATA_URING_QDEPTH, __ATOMIC_RELAXED);
+        if (start >= ctx->num_chunks) break;
+        const size_t end = (start + (size_t)BE_STRATA_URING_QDEPTH < ctx->num_chunks)
+                         ? (start + (size_t)BE_STRATA_URING_QDEPTH) : ctx->num_chunks;
+        const uint32_t n = (uint32_t)(end - start);
+        int done_flags[BE_STRATA_URING_QDEPTH];
+        memset(done_flags, 0, sizeof(done_flags));
+
+#if BE_STRATA_HAS_RAW_URING
+        if (has_uring) {
+            struct io_uring_sqe* sqes = (struct io_uring_sqe*)ring.sqes_ptr;
+            uint32_t sq_t = *ring.sq_tail;
+            uint32_t sub  = 0u;
+            for (uint32_t i = 0u; i < n; ++i) {
+                const be_ssd_restore_chunk_t* c = &ctx->chunks[start + i];
+                const uint64_t am = (uint64_t)c->off_align - 1ULL;
+                const uintptr_t mm = (uintptr_t)c->mem_align - 1u;
+                if (c->fd >= 0 && c->dst_ptr && c->byte_len > 0u && c->byte_len <= 0x7FFFF000u &&
+                    (c->file_offset & am) == 0ULL && (((uintptr_t)c->dst_ptr) & mm) == 0u &&
+                    (c->byte_len & am) == 0ULL) {
+                    const uint32_t s_pos = sq_t & ring.sq_mask;
+                    struct io_uring_sqe* sqe = &sqes[s_pos];
+                    memset(sqe, 0, sizeof(*sqe));
+                    sqe->opcode    = IORING_OP_READ;
+                    sqe->fd        = c->fd;
+                    sqe->off       = c->file_offset;
+                    sqe->addr      = (uint64_t)(uintptr_t)c->dst_ptr;
+                    sqe->len       = (uint32_t)c->byte_len;
+                    sqe->user_data = (uint64_t)i;
+                    ring.sq_array[s_pos] = s_pos;
+                    ++sq_t;
+                    ++sub;
+                    done_flags[i] = 1;
+                }
+            }
+            if (sub > 0u) {
+                __atomic_store_n(ring.sq_tail, sq_t, __ATOMIC_RELEASE);
+                uint32_t reaped = 0u;
+                while (reaped < sub) {
+                    long er = syscall(__NR_io_uring_enter, ring.ring_fd,
+                                      (reaped == 0u) ? sub : 0u,
+                                      sub - reaped, IORING_ENTER_GETEVENTS, NULL, 0);
+                    if (er < 0 && errno == EINTR) continue;
+                    uint32_t c_head = *ring.cq_head;
+                    uint32_t c_tail = __atomic_load_n(ring.cq_tail, __ATOMIC_ACQUIRE);
+                    struct io_uring_cqe* cqes = (struct io_uring_cqe*)ring.cqes_ptr;
+                    while (c_head != c_tail) {
+                        const struct io_uring_cqe* cqe = &cqes[c_head & ring.cq_mask];
+                        const uint32_t bi = (uint32_t)cqe->user_data;
+                        if (bi < n) {
+                            const be_ssd_restore_chunk_t* c = &ctx->chunks[start + bi];
+                            if (cqe->res == (int32_t)c->byte_len) {
+                                ctx->nvme_bytes_read += (uint64_t)cqe->res;
+                                be_strata_fadvise_dontneed(c->fd, c->file_offset, c->byte_len);
+                                done_flags[bi] = 2;
+                            } else if (cqe->res > 0) {
+                                uint64_t tbr = (uint64_t)cqe->res;
+                                int rc = be_expert_pread_all(
+                                    c->fd, c->dst_ptr + (size_t)cqe->res,
+                                    c->byte_len - (size_t)cqe->res,
+                                    c->file_offset + (uint64_t)cqe->res, &tbr, NULL);
+                                ctx->nvme_bytes_read += tbr;
+                                be_strata_fadvise_dontneed(c->fd, c->file_offset, c->byte_len);
+                                if (rc != 0 && ctx->first_err == 0) ctx->first_err = rc;
+                                done_flags[bi] = 2;
+                            } else {
+                                done_flags[bi] = 0; /* Fall back to synchronous O_DIRECT bounce */
+                            }
+                        }
+                        ++c_head;
+                        ++reaped;
+                    }
+                    __atomic_store_n(ring.cq_head, c_head, __ATOMIC_RELEASE);
+                    if (er < 0) break;
+                }
+            }
+        }
+#else
+        (void)has_uring;
+#endif
+        for (uint32_t i = 0u; i < n; ++i) {
+            if (done_flags[i] != 2) {
+                const be_ssd_restore_chunk_t* c = &ctx->chunks[start + i];
+                uint64_t br = 0ULL;
+                int rc = be_strata_exec_odirect_read_single(
+                    c->fd, c->file_offset, c->byte_len, c->dst_ptr,
+                    c->off_align, c->mem_align, &bounce, &bcap, &br);
+                ctx->nvme_bytes_read += br;
+                if (rc != 0 && ctx->first_err == 0) ctx->first_err = rc;
+            }
+        }
+    }
+    free(bounce);
+    be_strata_uring_close(&ring);
+    return NULL;
+}
+
+static inline int be_ssd_prefix_restore_parallel_pread(
+    const be_ssd_prefix_restore_span_t* spans,
+    size_t num_spans,
+    uint32_t num_workers,
+    uint32_t stripe_bytes,
+    be_ssd_prefix_restore_stats_t* out_stats)
+{
+    if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
+    if (!spans || num_spans == 0u) return -EINVAL;
+    if (num_workers == 0u) num_workers = BE_STRATA_PREFETCH_MAX_WORKERS;
+    if (num_workers > BE_STRATA_PREFETCH_MAX_WORKERS) num_workers = BE_STRATA_PREFETCH_MAX_WORKERS;
+    if (stripe_bytes < 65536u) stripe_bytes = 1048576u; /* 1 MiB DIO-aligned stripes */
+    stripe_bytes = (stripe_bytes + 4095u) & ~4095u;
+
+    size_t total_chunks = 0u;
+    uint64_t logical_bytes = 0ULL;
+    for (size_t i = 0u; i < num_spans; ++i) {
+        if (spans[i].byte_len == 0ULL) continue;
+        logical_bytes += spans[i].byte_len;
+        total_chunks += (size_t)((spans[i].byte_len + (uint64_t)stripe_bytes - 1ULL) / (uint64_t)stripe_bytes);
+    }
+    if (total_chunks == 0u) return 0;
+
+    be_ssd_restore_chunk_t* chunks = (be_ssd_restore_chunk_t*)malloc(total_chunks * sizeof(be_ssd_restore_chunk_t));
+    if (!chunks) return -ENOMEM;
+
+    size_t ci = 0u;
+    for (size_t i = 0u; i < num_spans; ++i) {
+        uint32_t mal = 4096u;
+        const uint32_t oal = be_strata_query_dio_align(spans[i].fd, &mal);
+        uint64_t off = 0ULL;
+        while (off < spans[i].byte_len) {
+            const uint64_t rem = spans[i].byte_len - off;
+            const size_t   len = (rem > (uint64_t)stripe_bytes) ? (size_t)stripe_bytes : (size_t)rem;
+            chunks[ci].fd          = spans[i].fd;
+            chunks[ci].file_offset = spans[i].file_offset + off;
+            chunks[ci].byte_len    = len;
+            chunks[ci].dst_ptr     = spans[i].dst_ptr + off;
+            chunks[ci].off_align   = oal;
+            chunks[ci].mem_align   = mal;
+            ++ci;
+            off += (uint64_t)len;
+        }
+    }
+
+    uint32_t use_w = num_workers;
+    if ((size_t)use_w > total_chunks) use_w = (uint32_t)total_chunks;
+    if (use_w == 0u) use_w = 1u;
+
+    size_t shared_next = 0u;
+    be_ssd_restore_worker_ctx_t wctx[BE_STRATA_PREFETCH_MAX_WORKERS];
+    pthread_t ths[BE_STRATA_PREFETCH_MAX_WORKERS];
+    for (uint32_t w = 0u; w < use_w; ++w) {
+        wctx[w].chunks          = chunks;
+        wctx[w].num_chunks      = total_chunks;
+        wctx[w].next_chunk      = &shared_next;
+        wctx[w].nvme_bytes_read = 0ULL;
+        wctx[w].first_err       = 0;
+    }
+
+    uint32_t launched = 0u;
+    for (uint32_t w = 1u; w < use_w; ++w) {
+        if (pthread_create(&ths[w], NULL, be_ssd_prefix_restore_worker_main, &wctx[w]) == 0) {
+            ++launched;
+        } else {
+            break;
+        }
+    }
+    be_ssd_prefix_restore_worker_main(&wctx[0]);
+    for (uint32_t w = 1u; w <= launched; ++w) {
+        pthread_join(ths[w], NULL);
+    }
+
+    uint64_t nvme_tot = 0ULL;
+    int first_err = 0;
+    for (uint32_t w = 0u; w <= launched; ++w) {
+        nvme_tot += wctx[w].nvme_bytes_read;
+        if (wctx[w].first_err != 0 && first_err == 0) first_err = wctx[w].first_err;
+    }
+    free(chunks);
+
+    if (out_stats) {
+        out_stats->logical_bytes   = logical_bytes;
+        out_stats->nvme_bytes_read = nvme_tot;
+        out_stats->workers_used    = launched + 1u;
+        out_stats->qdepth_used     = BE_STRATA_URING_QDEPTH;
+        out_stats->read_amp        = (logical_bytes > 0ULL) ? ((double)nvme_tot / (double)logical_bytes) : 1.0;
+    }
+    return first_err;
+}
+#endif /* __linux__ */
 
 #ifdef __cplusplus
 } /* extern "C" */

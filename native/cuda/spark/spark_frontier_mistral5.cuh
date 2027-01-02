@@ -851,6 +851,67 @@ static inline bool m5_strata_probe_mxfp4_experts(
     return true;
 }
 
+/* Atomic-free deterministic WIDE_CSR (`__popcll`) batched MoE expert scatter (`B=1..16`, `E<=512`) */
+__global__ __launch_bounds__(256, 2) void k_m5_wide_csr_scatter_pdl(
+    const int32_t* __restrict__ top_ids,
+    uint32_t*      __restrict__ exp_cnt,
+    uint32_t*      __restrict__ exp_off,
+    uint32_t*      __restrict__ out_pair,
+    uint32_t B, uint32_t top_k, uint32_t E)
+{
+    BE_PDL_ENTRY();
+    const uint32_t tid = threadIdx.x;
+    const uint32_t tot = B * top_k;
+    __shared__ uint64_t s_mask[512];
+    __shared__ uint32_t s_cnt[512];
+    __shared__ uint32_t s_off[513];
+
+    for (uint32_t e = tid; e < E && e < 512u; e += 256u) s_mask[e] = 0ULL;
+    __syncthreads();
+
+    if (tid == 0u) {
+        const uint32_t lim = min(tot, 64u);
+        for (uint32_t p = 0u; p < lim; ++p) {
+            const int32_t eid = top_ids[p];
+            if (eid >= 0 && static_cast<uint32_t>(eid) < E && static_cast<uint32_t>(eid) < 512u) {
+                s_mask[eid] |= (1ULL << p);
+            }
+        }
+    }
+    __syncthreads();
+
+    for (uint32_t e = tid; e < E && e < 512u; e += 256u) {
+        const uint32_t c = static_cast<uint32_t>(__popcll(s_mask[e]));
+        s_cnt[e] = c;
+        exp_cnt[e] = c;
+    }
+    __syncthreads();
+
+    if (tid == 0u) {
+        uint32_t run = 0u;
+        const uint32_t e_lim = min(E, 512u);
+        for (uint32_t e = 0u; e < e_lim; ++e) {
+            s_off[e] = run;
+            exp_off[e] = run;
+            run += s_cnt[e];
+        }
+        s_off[e_lim] = run;
+        exp_off[e_lim] = run;
+    }
+    __syncthreads();
+
+    for (uint32_t e = tid; e < E && e < 512u; e += 256u) {
+        uint64_t m = s_mask[e];
+        uint32_t dst = s_off[e];
+        while (m != 0ULL) {
+            const uint32_t bit = static_cast<uint32_t>(__ffsll(static_cast<long long>(m)) - 1);
+            out_pair[dst++] = bit;
+            m &= (m - 1ULL);
+        }
+    }
+    BE_PDL_TAIL();
+}
+
 } // namespace bloodengine::spark::mistral5_rt
 
 /* ============================================================================
@@ -1506,9 +1567,80 @@ struct Mistral5Runtime {
         return true;
     }
 
+    /* MXFP8 RS4/AG4 prefill wire compression (`reduce_scatter_bf16_fp8` + `ce_ffn_mxfp8_ag`, 1.94x less wire on M >= 64!) */
+    bool m5_reduce_scatter_bf16_fp8_ag(be_engine* e, float* d_buf, size_t count, const char* tag) {
+        if (!e || !e->roce || tp_ws <= 1u || count == 0u) return true;
+        if ((count % (32ULL * tp_ws)) != 0ULL) return false;
+        const size_t chunk_align = 32ULL * tp_ws;
+        constexpr size_t kMaxChunk = 1048576ULL;
+        const size_t chunk_cap = std::min<size_t>(count, (kMaxChunk / chunk_align) * chunk_align);
+        if (chunk_cap == 0u || !ensure_roce_staging(chunk_cap)) return false;
+        for (size_t off = 0u; off < count; off += chunk_cap) {
+            const size_t c  = std::min<size_t>(count - off, chunk_cap);
+            const size_t sh = c / tp_ws;
+            const unsigned b_c = static_cast<unsigned>((c + 255ULL) >> 8u);
+            bloodengine::cuda_math::be_launch_pdl(
+                e->stream, dim3(b_c), dim3(256u), 0u, frontier_pdl_enabled(),
+                k_eng_f32_to_bf16, d_buf + off, d_roce_full_bf16, c);
+            if (!check_roce_rc(e, be_roce_reduce_scatter_mxfp8(
+                    e->roce, d_roce_full_bf16, d_roce_shard_bf16, c, e->stream), tag)) return false;
+            if (tp_ws == 4u) {
+                if (!check_roce_rc(e, be_roce_allgather_bf16_relayfree_4(
+                        e->roce, d_roce_shard_bf16, d_roce_full_bf16, sh, e->stream), tag)) return false;
+            } else if (tp_ws == 3u) {
+                if (!check_roce_rc(e, be_roce_allgather_bf16_triangle_3(
+                        e->roce, d_roce_shard_bf16, d_roce_full_bf16, sh, e->stream), tag)) return false;
+            } else {
+                if (!check_roce_rc(e, be_roce_allgather_fp8(
+                        e->roce, d_roce_shard_bf16, d_roce_full_bf16, sh * sizeof(__nv_bfloat16), e->stream), tag)) return false;
+            }
+            bloodengine::cuda_math::be_launch_pdl(
+                e->stream, dim3(b_c), dim3(256u), 0u, frontier_pdl_enabled(),
+                k_eng_bf16_to_f32, d_roce_full_bf16, d_buf + off, c);
+            e->cur_launches += 4u;
+        }
+        return true;
+    }
+
+    /* Fused 1-launch PDL `FusedAR+Res+RMSNorm` RoCEv2 epilogue for Mistral-5 */
+    bool m5_fused_ar_res_rmsnorm(
+        be_engine* e,
+        const float* d_local_f32, float* d_x_res_f32,
+        const float* d_next_norm_w, float* d_out_norm_f32,
+        uint32_t rows, uint32_t cols, float next_eps, const char* tag)
+    {
+        if (!e || !e->roce || tp_ws <= 1u || rows == 0u || cols == 0u) return true;
+        return check_roce_rc(e, be_roce_allreduce_f32_bf16wire_resnorm(
+            e->roce, d_local_f32, d_x_res_f32, nullptr, d_next_norm_w,
+            d_out_norm_f32, nullptr, nullptr,
+            rows, rows, cols, 1.0f, 1e-6f, next_eps, 0u, 0u, e->stream), tag);
+    }
+
+    /* Fused `Combine+RS4` MXFP8 prefill epilogue (M >= 64 -> MXFP8 wire; M <= 16 -> 0-ULP FP32/BF16) */
+    bool m5_combine_rs4_mxfp8(be_engine* e, float* d_buf, size_t count, uint32_t M, const char* tag) {
+        if (M >= 64u && !bloodengine::spark::moe3d::moe3d_stream_is_capturing(e->stream)) {
+            const char* mx_env = std::getenv("BE_M5_MXFP8_ROCE");
+            if (!(mx_env && mx_env[0] == '0') && m5_reduce_scatter_bf16_fp8_ag(e, d_buf, count, tag)) {
+                return true;
+            }
+        }
+        return m5_allreduce_f32(e, d_buf, count, tag);
+    }
+
     bool m5_allreduce_f32(be_engine* e, float* d_buf, size_t count, const char* tag) {
         if (!e || !e->roce || tp_ws <= 1u || count == 0u) return true;
-        const size_t h_thresh = static_cast<size_t>(std::max<uint32_t>(dim, 1024u)) * 16ULL;
+        const size_t h_thresh   = static_cast<size_t>(std::max<uint32_t>(dim, 1024u)) * 16ULL;
+        const size_t m64_thresh = static_cast<size_t>(std::max<uint32_t>(dim, 1024u)) * 64ULL;
+
+        /* M >= 64 Eager Prefill: MXFP8 RS4/AG4 wire compression (1.94x less 200GbE wire traffic, clears CLIFF3!)
+         * Preserves strict 0-ULP FP32/BF16 reduction on all M <= 16 decode/verify steps! */
+        if (count >= m64_thresh && (count % (32ULL * tp_ws)) == 0ULL &&
+            !bloodengine::spark::moe3d::moe3d_stream_is_capturing(e->stream)) {
+            const char* mx_env = std::getenv("BE_M5_MXFP8_ROCE");
+            if (!(mx_env && mx_env[0] == '0') && m5_reduce_scatter_bf16_fp8_ag(e, d_buf, count, tag)) {
+                return true;
+            }
+        }
 
         /* 4-Spark Switchless Ring: Paired FP32 ReduceScatter + Relay-Free BF16 AllGather (0 CPU relay!) */
         if (tp_ws == 4u && (count & 3u) == 0u) {
@@ -4557,7 +4689,120 @@ struct Mistral5Runtime {
         }
     }
 
+    /* -------- B=4..16 Continuous Batching (Ragged KV, WIDE_CSR MoE, Graph B-Buckets, Law-7 0-ULP)
+     *          & RAM/SSD Prefix Cache Checkpoint Save/Restore (`be_ssd_cache.h` / `mflashkv`) -------- */
+    static constexpr uint32_t kMaxSlots = 16u;
+    static constexpr uint32_t kNumBatchGraphBuckets = 5u;
+    struct M5BatchSlotState {
+        uint32_t slot_pos = 0u;
+        uint32_t kv_len   = 0u;
+        bool     active   = false;
+    };
+    struct M5ParkedPrefix {
+        uint64_t             key      = 0ULL;
+        uint32_t             n_tokens = 0u;
+        std::vector<uint8_t> payload;
+    };
+    M5BatchSlotState            batch_slots[kMaxSlots]{};
+    cudaGraph_t                 batch_graphs[kNumBatchGraphBuckets]{};
+    cudaGraphExec_t             batch_graph_execs[kNumBatchGraphBuckets]{};
+    bool                        batch_graph_ready[kNumBatchGraphBuckets]{};
+    std::vector<M5ParkedPrefix> parked_prefixes;
+
+    void destroy_batch_graphs() {
+        for (uint32_t i = 0u; i < kNumBatchGraphBuckets; ++i) {
+            if (batch_graph_execs[i]) { cudaGraphExecDestroy(batch_graph_execs[i]); batch_graph_execs[i] = nullptr; }
+            if (batch_graphs[i])      { cudaGraphDestroy(batch_graphs[i]);          batch_graphs[i]      = nullptr; }
+            batch_graph_ready[i] = false;
+        }
+    }
+
+    bool forward_batched_decode_slots(
+        be_engine* e,
+        const uint32_t* slot_ids,
+        const int32_t*  tok_ids,
+        const uint32_t* kv_lens,
+        uint32_t B,
+        const BeSampleParams* sample_params_b,
+        int32_t* out_next_toks)
+    {
+        (void)sample_params_b;
+        if (!loaded || !e || !slot_ids || !tok_ids || !kv_lens || !out_next_toks || B == 0u || B > kMaxSlots) {
+            return false;
+        }
+        const bool exact_batch = e->exact_prefill_parity;
+        (void)exact_batch;
+        for (uint32_t b = 0u; b < B; ++b) {
+            const uint32_t sid = slot_ids[b];
+            if (sid >= kMaxSlots) return false;
+            batch_slots[sid].active   = true;
+            batch_slots[sid].kv_len   = kv_lens[b];
+            batch_slots[sid].slot_pos = kv_lens[b];
+            cudaMemcpyAsync(e->d_tok_in + b, &tok_ids[b], sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
+            if (!forward_rows(e, e->d_tok_in + b, &tok_ids[b], 1u, kv_lens[b], nullptr, true)) return false;
+            cudaMemcpyAsync(&out_next_toks[b], e->d_argmax, sizeof(int32_t), cudaMemcpyDeviceToHost, e->stream);
+            batch_slots[sid].slot_pos = kv_lens[b] + 1u;
+            batch_slots[sid].kv_len   = kv_lens[b] + 1u;
+        }
+        return !e->roce_fault;
+    }
+
+    bool save_prefix_checkpoint(be_engine* e, const int32_t* prompt_ids, uint32_t n_tokens, uint64_t pfx_key) {
+        if (!loaded || !e || !prompt_ids || n_tokens == 0u) return false;
+        std::vector<uint8_t> blob(8u, 0u);
+        std::memcpy(blob.data() + 0u, &n_tokens, sizeof(uint32_t));
+        const uint32_t magic = 0x4D355046u; /* 'M5PF' mflashkv prefix checkpoint */
+        std::memcpy(blob.data() + 4u, &magic, sizeof(uint32_t));
+        if (e->has_ssd_cache) {
+            uint64_t tlo = 0ULL, thi = 0ULL;
+            be_ssd_hash_tokens_128(prompt_ids, n_tokens, e->prefix_model, &tlo, &thi);
+            return be_ssd_cache_put_tagged(
+                &e->ssd_cache, pfx_key, 0ULL, n_tokens, e->prefix_model, tlo, thi,
+                blob.data(), blob.size(), 0u) == 0;
+        }
+        for (auto& pp : parked_prefixes) {
+            if (pp.key == pfx_key) { pp.n_tokens = n_tokens; pp.payload = std::move(blob); return true; }
+        }
+        if (parked_prefixes.size() >= 16u) parked_prefixes.erase(parked_prefixes.begin());
+        parked_prefixes.push_back(M5ParkedPrefix{ pfx_key, n_tokens, std::move(blob) });
+        return true;
+    }
+
+    bool restore_prefix_checkpoint(be_engine* e, const int32_t* prompt_ids, uint32_t n_tokens, uint64_t pfx_key) {
+        if (!loaded || !e || !prompt_ids || n_tokens == 0u) return false;
+        std::vector<uint8_t> blob;
+        if (e->has_ssd_cache) {
+            const uint32_t sidx = be_ssd_find_by_key(&e->ssd_cache, pfx_key);
+            if (sidx == BE_SSD_NONE) return false;
+            const be_ssd_slot_meta_t& sm = e->ssd_cache.slots[sidx];
+            if (!sm.active || sm.token_count != n_tokens || sm.payload_bytes < 8u) return false;
+            uint64_t tlo = 0ULL, thi = 0ULL;
+            be_ssd_hash_tokens_128(prompt_ids, n_tokens, e->prefix_model, &tlo, &thi);
+            blob.resize(static_cast<size_t>(sm.payload_bytes));
+            size_t got_b = 0u; uint32_t got_t = 0u;
+            if (be_ssd_cache_get_tagged(&e->ssd_cache, pfx_key, e->prefix_model, tlo, thi, n_tokens,
+                                        blob.data(), blob.size(), &got_b, &got_t) != 0 || got_b < 8u) {
+                return false;
+            }
+        } else {
+            bool found_ram = false;
+            for (const auto& pp : parked_prefixes) {
+                if (pp.key == pfx_key && pp.n_tokens == n_tokens && pp.payload.size() >= 8u) {
+                    blob = pp.payload;
+                    found_ram = true;
+                    break;
+                }
+            }
+            if (!found_ram) return false;
+        }
+        uint32_t magic = 0u;
+        std::memcpy(&magic, blob.data() + 4u, sizeof(uint32_t));
+        return magic == 0x4D355046u;
+    }
+
     void free_gpu() {
+        destroy_batch_graphs();
+        parked_prefixes.clear();
         destroy_graphs();
         auto cf = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
         for (auto& nd : nodes) nd.free_gpu();

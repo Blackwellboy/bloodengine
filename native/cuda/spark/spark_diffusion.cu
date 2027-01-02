@@ -27,6 +27,7 @@
 #include "be_quant_math.cuh"
 
 #include <dirent.h>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -360,6 +361,90 @@ struct SafetensorStore {
  * ============================================================================ */
 using bloodengine::cuda_math::be_launch_pdl;
 using bloodengine::cuda_math::load_u32_l1_noalloc;
+/* Explicit non-volatile streaming weight load helper for quantized FLUX.2 / Wan 2.2 DiT decode paths */
+static __device__ __forceinline__ uint4 diff_ldg128_na(const uint4* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    uint4 out;
+    asm("ld.global.nc.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%4];"
+        : "=r"(out.x), "=r"(out.y), "=r"(out.z), "=r"(out.w)
+        : "l"(p));
+    return out;
+#else
+    return __ldg(p);
+#endif
+}
+
+/* Fused B=1..4 CFG / Multi-Image DiT Velocity Guidance Blend (`v_out[b] = v_uncond[b] + cfg_scale * (v_cond[b] - v_uncond[b])`) */
+static __global__ __launch_bounds__(256, 4) void k_diff_cfg_batch_blend(
+    const float* __restrict__ v_uncond,
+    const float* __restrict__ v_cond,
+    float*       __restrict__ v_out,
+    float cfg_scale,
+    uint32_t cfg_batch,
+    size_t elems_per_item)
+{
+    const size_t total = static_cast<size_t>(cfg_batch) * elems_per_item;
+    const size_t i = static_cast<size_t>(blockIdx.x) * 256ULL + threadIdx.x;
+    if (i < total) {
+        const float vu = __ldg(&v_uncond[i]);
+        const float vc = __ldg(&v_cond[i]);
+        v_out[i] = fmaf(cfg_scale, vc - vu, vu);
+    }
+}
+
+/* Coalesced L1::no_allocate MXFP4 quantized DiT decode kernel (`M = 1..16`, non-volatile LDG.128) */
+static __global__ __launch_bounds__(256, 2) void k_diff_gemv_mxfp4_na(
+    const uint8_t* __restrict__ w_fp4,
+    const uint8_t* __restrict__ w_ue8m0,
+    const float*   __restrict__ x,
+    float*         __restrict__ y,
+    uint32_t M, uint32_t N, uint32_t K)
+{
+    const uint32_t warp = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t row  = blockIdx.x * 8u + warp;
+    if (row >= N || (K & 31u) != 0u) return;
+
+    const uint32_t g32_cnt = K >> 5u;
+    const uint4* wr4 = reinterpret_cast<const uint4*>(w_fp4 + static_cast<size_t>(row) * (K >> 1u));
+    const uint8_t* sr = w_ue8m0 + static_cast<size_t>(row) * g32_cnt;
+
+    for (uint32_t m = 0u; m < M; ++m) {
+        const float* xm = x + static_cast<size_t>(m) * K;
+        float acc = 0.0f;
+        for (uint32_t g = lane; g < g32_cnt; g += 32u) {
+            const uint8_t eb = __ldg(&sr[g]);
+            const float sc = (eb == 0xFFu) ? 0.0f : __uint_as_float(eb == 0u ? 0x00400000u : (static_cast<uint32_t>(eb) << 23u));
+            const uint4 pk = diff_ldg128_na(wr4 + g);
+            const uint32_t words[4] = { pk.x, pk.y, pk.z, pk.w };
+            const uint32_t k0 = g << 5u;
+            #pragma unroll
+            for (uint32_t wi = 0u; wi < 4u; ++wi) {
+                const uint32_t w32 = words[wi];
+                const float4 x0 = __ldg(reinterpret_cast<const float4*>(xm + k0 + wi * 8u));
+                const float4 x1 = __ldg(reinterpret_cast<const float4*>(xm + k0 + wi * 8u + 4u));
+                auto e2m1 = [](uint32_t nib) -> float {
+                    const uint32_t e = (nib >> 1u) & 3u;
+                    const uint32_t m = nib & 1u;
+                    const float mag = (e == 0u) ? (m ? 0.5f : 0.0f)
+                                    : (static_cast<float>(2u + m) * static_cast<float>(1u << (e - 1u)) * 0.5f);
+                    return (nib & 8u) ? -mag : mag;
+                };
+                float d = fmaf(e2m1((w32 >>  0u) & 15u), x0.x,
+                          fmaf(e2m1((w32 >>  4u) & 15u), x0.y,
+                          fmaf(e2m1((w32 >>  8u) & 15u), x0.z, e2m1((w32 >> 12u) & 15u) * x0.w)));
+                d = fmaf(e2m1((w32 >> 16u) & 15u), x1.x,
+                    fmaf(e2m1((w32 >> 20u) & 15u), x1.y,
+                    fmaf(e2m1((w32 >> 24u) & 15u), x1.z, fmaf(e2m1((w32 >> 28u) & 15u), x1.w, d))));
+                acc = fmaf(d, sc, acc);
+            }
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, off);
+        if (lane == 0u) y[static_cast<size_t>(m) * N + row] = acc;
+    }
+}
+
 using bloodengine::cuda_math::load_u4_l1_noalloc;
 
 static inline bool diffusion_pdl_enabled() {
@@ -4672,6 +4757,35 @@ struct DiffLtPlanKeyHash {
     }
 };
 
+struct DiffLtAlgoBucketKey {
+    uint32_t tag;      /* dtype tag: 0=BF16, 1=FP8 */
+    uint32_t M_bucket; /* {16, 32, 64, 128, 256, 512, 2048} */
+    uint32_t N;
+    uint32_t K;
+    bool operator==(const DiffLtAlgoBucketKey& o) const {
+        return tag == o.tag && M_bucket == o.M_bucket && N == o.N && K == o.K;
+    }
+};
+
+struct DiffLtAlgoBucketKeyHash {
+    size_t operator()(const DiffLtAlgoBucketKey& k) const {
+        uint64_t h = (static_cast<uint64_t>(k.tag) << 56u) ^ (static_cast<uint64_t>(k.M_bucket) << 32u) ^ k.N;
+        h ^= static_cast<uint64_t>(k.K) * 0x9E3779B97F4A7C15ULL;
+        return static_cast<size_t>(h ^ (h >> 33u));
+    }
+};
+
+static inline uint32_t diff_lt_m_bucket(uint32_t M) {
+    if (M <= 16u)   return 16u;
+    if (M <= 32u)   return 32u;
+    if (M <= 64u)   return 64u;
+    if (M <= 128u)  return 128u;
+    if (M <= 256u)  return 256u;
+    if (M <= 512u)  return 512u;
+    if (M <= 2048u) return 2048u;
+    return (M + 255u) & ~255u;
+}
+
 struct DiffLtPlan {
     cublasLtMatmulDesc_t op = nullptr;
     cublasLtMatrixLayout_t lA = nullptr;
@@ -4679,6 +4793,100 @@ struct DiffLtPlan {
     cublasLtMatrixLayout_t lC = nullptr;
     cublasLtMatmulAlgo_t algo{};
     bool valid = false;
+};
+
+/* Optional Ulysses Sequence-Parallel RoCEv2 hook for multi-Spark FLUX.2 / Wan 2.2 DiT
+ * (resolved dynamically via dlsym when libbloodengine_cuda_spark is loaded; zero link coupling!) */
+struct DiffUlyssesRoceHooks {
+    using AllGatherFp8Fn  = int32_t (*)(void*, const void*, void*, size_t, void*);
+    using AllReduceBf16Fn = int32_t (*)(void*, void*, size_t, void*);
+    void*           roce_comm    = nullptr;
+    uint32_t        world_size   = 1u;
+    uint32_t        rank         = 0u;
+    AllGatherFp8Fn  allgather_fn = nullptr;
+    AllReduceBf16Fn allreduce_fn = nullptr;
+
+    void resolve_runtime_symbols() {
+        if (!allgather_fn) {
+            allgather_fn = reinterpret_cast<AllGatherFp8Fn>(dlsym(RTLD_DEFAULT, "be_roce_allgather_fp8"));
+        }
+        if (!allreduce_fn) {
+            allreduce_fn = reinterpret_cast<AllReduceBf16Fn>(dlsym(RTLD_DEFAULT, "be_roce_allreduce_bf16"));
+        }
+    }
+
+    bool ulysses_allgather_kv_fp8(const void* d_local, void* d_full, size_t local_bytes, cudaStream_t stream) const {
+        if (!roce_comm || world_size <= 1u || !allgather_fn) return true;
+        return allgather_fn(roce_comm, d_local, d_full, local_bytes, stream) == 0;
+    }
+
+    bool ulysses_allreduce_hidden_bf16(void* d_buf, size_t elems, cudaStream_t stream) const {
+        if (!roce_comm || world_size <= 1u || !allreduce_fn) return true;
+        return allreduce_fn(roce_comm, d_buf, elems, stream) == 0;
+    }
+};
+
+/* Persistent CUDA Graph DiT Step Runner (captures repeated DiT steps on a dedicated non-blocking stream!) */
+struct DiffStepGraphCache {
+    cudaStream_t    stream   = nullptr;
+    cudaGraph_t     graph    = nullptr;
+    cudaGraphExec_t exec     = nullptr;
+    uint64_t        sig      = 0ULL;
+    bool            captured = false;
+
+    void ensure_stream() {
+        if (!stream) cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
+    }
+
+    void reset_graph() {
+        if (exec)  { cudaGraphExecDestroy(exec); exec = nullptr; }
+        if (graph) { cudaGraphDestroy(graph);    graph = nullptr; }
+        captured = false;
+        sig = 0ULL;
+    }
+
+    void destroy() {
+        reset_graph();
+        if (stream) { cudaStreamDestroy(stream); stream = nullptr; }
+    }
+
+    template <typename StepBodyFn>
+    bool run_or_capture(uint64_t step_sig, StepBodyFn&& body) {
+        const char* ng = std::getenv("BE_DIFF_NO_GRAPH");
+        if (ng && ng[0] == '1') {
+            body(nullptr);
+            return true;
+        }
+        ensure_stream();
+        if (!stream) {
+            body(nullptr);
+            return true;
+        }
+        if (captured && sig != step_sig) reset_graph();
+        if (!captured) {
+            if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                body(stream);
+                cudaGraph_t g = nullptr;
+                if (cudaStreamEndCapture(stream, &g) == cudaSuccess && g != nullptr) {
+                    cudaGraphExec_t ge = nullptr;
+                    if (cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0) == cudaSuccess) {
+                        graph = g;
+                        exec = ge;
+                        sig = step_sig;
+                        captured = true;
+                    } else {
+                        cudaGraphDestroy(g);
+                    }
+                }
+            }
+            if (!captured) {
+                body(stream);
+                return true;
+            }
+        }
+        const cudaError_t lc = cudaGraphLaunch(exec, stream);
+        return lc == cudaSuccess;
+    }
 };
 
 struct DiffGpuCtx {
@@ -4706,12 +4914,29 @@ struct DiffGpuCtx {
     float* d_conv_tile = nullptr;
     size_t conv_tile_cap = 0;
     std::unordered_map<DiffLtPlanKey, DiffLtPlan, DiffLtPlanKeyHash> plans;
+    std::unordered_map<DiffLtAlgoBucketKey, cublasLtMatmulAlgo_t, DiffLtAlgoBucketKeyHash> lt_algo_cache;
+    DiffStepGraphCache step_graph;
+    DiffUlyssesRoceHooks ulysses_roce;
+    uint32_t cfg_batch = 1u; /* Batched DiT / CFG batching B in 1..4 */
     const float* last_x_fp8_ptr = nullptr;
     uint32_t last_x_fp8_M = 0u, last_x_fp8_K = 0u;
     const float* last_x_bf16_ptr = nullptr;
     uint32_t last_x_bf16_M = 0u, last_x_bf16_K = 0u;
     const float* last_x_mxfp4_ptr = nullptr;
     uint32_t last_x_mxfp4_M = 0u, last_x_mxfp4_K = 0u;
+
+    bool lookup_algo(uint32_t tag, uint32_t M, uint32_t N, uint32_t K, cublasLtMatmulAlgo_t& out_algo) const {
+        const DiffLtAlgoBucketKey bk{ tag, diff_lt_m_bucket(M), N, K };
+        auto it = lt_algo_cache.find(bk);
+        if (it == lt_algo_cache.end()) return false;
+        out_algo = it->second;
+        return true;
+    }
+
+    void store_algo(uint32_t tag, uint32_t M, uint32_t N, uint32_t K, const cublasLtMatmulAlgo_t& algo) {
+        const DiffLtAlgoBucketKey bk{ tag, diff_lt_m_bucket(M), N, K };
+        lt_algo_cache[bk] = algo;
+    }
 
     void init() {
         cublasLtCreate(&lt);
@@ -4725,6 +4950,7 @@ struct DiffGpuCtx {
             if (kv.second.op) cublasLtMatmulDescDestroy(kv.second.op);
         }
         plans.clear();
+        lt_algo_cache.clear();
     }
     void invalidate_x_cache() {
         last_x_fp8_ptr = nullptr;
@@ -4732,6 +4958,7 @@ struct DiffGpuCtx {
         last_x_mxfp4_ptr = nullptr;
     }
     ~DiffGpuCtx() {
+        step_graph.destroy();
         clear_plans();
         if (d_w_bf16) cudaFree(d_w_bf16);
         if (d_x_bf16) cudaFree(d_x_bf16);
@@ -4860,13 +5087,25 @@ struct DiffGpuCtx {
         cublasLtMatrixLayoutCreate(&p.lB, a_dt, K, M, K);
         cublasLtMatrixLayoutCreate(&p.lC, c_dt, N, M, ldc);
 
+        /* Fast path: reuse persistent `(M_bucket, N, K, dtype)` LtAlgoCache entry with 0 heuristic queries! */
+        cublasLtMatmulAlgo_t cached_algo{};
+        cublasLtMatmulHeuristicResult_t chk_cached{};
+        const bool found = lookup_algo(tag, M, N, K, cached_algo) &&
+                           (cublasLtMatmulAlgoCheck(lt, p.op, p.lA, p.lB, p.lC, p.lC, &cached_algo, &chk_cached) == CUBLAS_STATUS_SUCCESS);
+        if (found) {
+            p.algo = cached_algo;
+            p.valid = true;
+            auto ins = plans.emplace(key, p);
+            return ins.first->second.valid ? &ins.first->second : nullptr;
+        }
+
         cublasLtMatmulPreference_t pref = nullptr;
         cublasLtMatmulPreferenceCreate(&pref);
         cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &lt_ws_bytes, sizeof(lt_ws_bytes));
         cublasLtMatmulHeuristicResult_t hr[16]{};
         cublasLtMatmulAlgo_t valid_algos[16]{};
         int ret = 0, n_valid = 0;
-        if (cublasLtMatmulAlgoGetHeuristic(lt, p.op, p.lA, p.lB, p.lC, p.lC, pref, 16, hr, &ret) == CUBLAS_STATUS_SUCCESS && ret > 0) {
+        if (!found && cublasLtMatmulAlgoGetHeuristic(lt, p.op, p.lA, p.lB, p.lC, p.lC, pref, 16, hr, &ret) == CUBLAS_STATUS_SUCCESS && ret > 0) {
             for (int i = 0; i < ret; ++i) {
                 cublasLtMatmulHeuristicResult_t chk{};
                 if (cublasLtMatmulAlgoCheck(lt, p.op, p.lA, p.lB, p.lC, p.lC, &hr[i].algo, &chk) == CUBLAS_STATUS_SUCCESS) {
@@ -4908,6 +5147,7 @@ struct DiffGpuCtx {
             }
             p.algo = valid_algos[best_idx];
             p.valid = true;
+            store_algo(tag, M, N, K, p.algo);
         }
         auto ins = plans.emplace(key, p);
         return ins.first->second.valid ? &ins.first->second : nullptr;
@@ -8448,12 +8688,23 @@ static int run_diffusion_cli_self_test() {
     run_sdpa_general(dq, dk, dv, do_att, S, S, S, NH, NH, HD, 1.0f / std::sqrt(128.0f), 0u);
     run_diff_adaln_modulate(dq, nullptr, nullptr, nullptr, nullptr, dk, S, NH * HD, 1e-6f);
     run_diff_adaln_gate_residual(dq, do_att, nullptr, nullptr, S, NH * HD);
+    /* Exercise CUDA Graph captured DiT quantized decode + B=1..4 CFG guidance step */
+    const uint32_t cfg_b = 2u;
+    const size_t cfg_n = static_cast<size_t>(M) * N / cfg_b;
+    const bool graph_ok = ctx.step_graph.run_or_capture(0x50F12026ULL, [&](cudaStream_t gs) {
+        k_diff_gemv_mxfp4_na<<<dim3((N + 7u) >> 3u), 256, 0, gs>>>(
+            reinterpret_cast<const uint8_t*>(w_mx.d_w),
+            reinterpret_cast<const uint8_t*>(w_mx.d_s),
+            dx, dy, 4u, N, K);
+        k_diff_cfg_batch_blend<<<static_cast<unsigned>((cfg_b * cfg_n + 255ULL) >> 8u), 256, 0, gs>>>(
+            dy, dy, dy, 3.5f, cfg_b, cfg_n);
+    });
     cudaDeviceSynchronize();
 
     std::vector<float> hy(M * N), ho(S * NH * HD);
     cudaMemcpy(hy.data(), dy, hy.size() * 4, cudaMemcpyDeviceToHost);
     cudaMemcpy(ho.data(), do_att, ho.size() * 4, cudaMemcpyDeviceToHost);
-    bool ok = (ctx.w_bf16_cap == 0u && ctx.w_fp8_cap == 0u);
+    bool ok = graph_ok && (ctx.w_bf16_cap == 0u && ctx.w_fp8_cap == 0u);
     for (float v : hy) ok &= std::isfinite(v);
     for (float v : ho) ok &= std::isfinite(v);
 

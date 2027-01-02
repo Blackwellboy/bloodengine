@@ -1130,6 +1130,80 @@ inline cudaError_t launch_int4_awq_gptq_tc_prefill(
         k_eng_int4_awq_gptq_tc_prefill, w, scales_bf16, biases_bf16, x, y, M, N, K, gs, wpr);
 }
 
+/* Coalesced L1::no_allocate AWQ / GPTQ 4-bit Decode / Batch (`B=1..128`) & Verify (`M=1..16`) Kernel */
+__global__ __launch_bounds__(128, 4) void k_eng_awq_gptq_decode_bm8(
+    const uint32_t*      __restrict__ w,
+    const __nv_bfloat16* __restrict__ scales_bf16,
+    const __nv_bfloat16* __restrict__ biases_bf16,
+    const float*         __restrict__ x,
+    float*               __restrict__ y,
+    uint32_t M, uint32_t N, uint32_t K, uint32_t gs, uint32_t wpr)
+{
+    BE_PDL_ENTRY();
+    const uint32_t warp = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t row  = blockIdx.x * 4u + warp;
+    const uint32_t m0   = blockIdx.y * 8u;
+
+    if (row < N && m0 < M && gs > 0u) {
+        const uint32_t m_cnt = min(8u, M - m0);
+        const uint32_t m_max = M - 1u;
+        const uint32_t gpr   = K / gs;
+        const uint32_t* wr   = w + static_cast<size_t>(row) * wpr;
+        const __nv_bfloat16* sr = scales_bf16 + static_cast<size_t>(row) * gpr;
+        const __nv_bfloat16* br = biases_bf16 + static_cast<size_t>(row) * gpr;
+
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+
+        for (uint32_t wi = lane; wi < wpr; wi += 32u) {
+            const uint32_t word = mmq2_ld_nc_u32(wr + wi);
+            const uint32_t gi   = (wi << 3u) / gs;
+            const float sc = __bfloat162float(__ldg(&sr[gi]));
+            const float bi = __bfloat162float(__ldg(&br[gi]));
+            const float w0 = fmaf(static_cast<float>( word        & 15u), sc, bi);
+            const float w1 = fmaf(static_cast<float>((word >>  4) & 15u), sc, bi);
+            const float w2 = fmaf(static_cast<float>((word >>  8) & 15u), sc, bi);
+            const float w3 = fmaf(static_cast<float>((word >> 12) & 15u), sc, bi);
+            const float w4 = fmaf(static_cast<float>((word >> 16) & 15u), sc, bi);
+            const float w5 = fmaf(static_cast<float>((word >> 20) & 15u), sc, bi);
+            const float w6 = fmaf(static_cast<float>((word >> 24) & 15u), sc, bi);
+            const float w7 = fmaf(static_cast<float>((word >> 28) & 15u), sc, bi);
+
+            auto dot_u = [&](uint32_t u, float acc) -> float {
+                const uint32_t mr = min(m0 + u, m_max);
+                const float4* x4 = reinterpret_cast<const float4*>(x + static_cast<size_t>(mr) * K);
+                const float4 p0 = __ldg(&x4[wi * 2u + 0u]);
+                const float4 p1 = __ldg(&x4[wi * 2u + 1u]);
+                acc = fmaf(w0, p0.x, acc); acc = fmaf(w1, p0.y, acc);
+                acc = fmaf(w2, p0.z, acc); acc = fmaf(w3, p0.w, acc);
+                acc = fmaf(w4, p1.x, acc); acc = fmaf(w5, p1.y, acc);
+                acc = fmaf(w6, p1.z, acc); acc = fmaf(w7, p1.w, acc);
+                return acc;
+            };
+            a0 = dot_u(0u, a0);
+            if (m_cnt > 1u) a1 = dot_u(1u, a1);
+            if (m_cnt > 2u) a2 = dot_u(2u, a2);
+            if (m_cnt > 3u) a3 = dot_u(3u, a3);
+            if (m_cnt > 4u) a4 = dot_u(4u, a4);
+            if (m_cnt > 5u) a5 = dot_u(5u, a5);
+            if (m_cnt > 6u) a6 = dot_u(6u, a6);
+            if (m_cnt > 7u) a7 = dot_u(7u, a7);
+        }
+
+        auto reduce_store = [&](uint32_t u, float v) {
+            if (u < m_cnt) {
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
+                if (lane == 0u) y[static_cast<size_t>(m0 + u) * N + row] = v;
+            }
+        };
+        reduce_store(0u, a0); reduce_store(1u, a1); reduce_store(2u, a2); reduce_store(3u, a3);
+        reduce_store(4u, a4); reduce_store(5u, a5); reduce_store(6u, a6); reduce_store(7u, a7);
+    }
+    BE_PDL_TAIL();
+}
+
 inline cudaError_t launch_nf4_decode_bm8(
     const uint32_t* w, const __nv_bfloat16* absmax_bf16, const float* qmap,
     const float* x, float* y,
@@ -1145,4 +1219,37 @@ inline cudaError_t launch_nf4_decode_bm8(
         k_eng_nf4_decode_bm8, w, absmax_bf16, qmap, x, y, M, N, K, gs);
 }
 
+/* B=4..128 Continuous-Batching & 0-ULP SpecDec Verify Dispatchers for INT4 NF4 / AWQ / GPTQ */
+inline cudaError_t launch_nf4_batch_decode(
+    const uint32_t* w, const __nv_bfloat16* absmax_bf16, const float* qmap,
+    const float* x, float* y,
+    uint32_t B, uint32_t N, uint32_t K, uint32_t gs,
+    cudaStream_t stream = nullptr, bool enable_pdl = true)
+{
+    return launch_nf4_decode_bm8(w, absmax_bf16, qmap, x, y, B, N, K, gs, stream, enable_pdl);
+}
+
+inline cudaError_t launch_awq_gptq_batch_decode(
+    const uint32_t* w, const __nv_bfloat16* scales_bf16, const __nv_bfloat16* biases_bf16,
+    const float* x, float* y,
+    uint32_t B, uint32_t N, uint32_t K, uint32_t gs, uint32_t wpr,
+    cudaStream_t stream = nullptr, bool enable_pdl = true)
+{
+    if (B == 0u || N == 0u || K == 0u || gs == 0u || (K & 7u) != 0u || !w || !scales_bf16 || !biases_bf16 || !x || !y) {
+        return cudaErrorInvalidValue;
+    }
+    const dim3 grid((N + 3u) >> 2u, (B + 7u) >> 3u);
+    return bloodengine::cuda_math::be_launch_pdl(
+        stream, grid, dim3(128u), 0u, enable_pdl,
+        k_eng_awq_gptq_decode_bm8, w, scales_bf16, biases_bf16, x, y, B, N, K, gs, wpr);
+}
+
+inline constexpr size_t strata_nf4_slot_bytes(uint32_t N, uint32_t K, uint32_t gs) noexcept {
+    const size_t w_bytes = static_cast<size_t>(N) * (K >> 3u) * 4ULL;
+    const size_t s_bytes = (gs > 0u) ? (static_cast<size_t>(N) * (K / gs) * 2ULL) : 0ULL;
+    return (w_bytes + s_bytes + 255ULL) & ~255ULL;
+}
+
 } // namespace bloodengine::spark::gguf_mmq2
+
+#include "spark_mxfp6_bonsai_tq.cuh"

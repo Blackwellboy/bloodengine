@@ -1384,13 +1384,13 @@ static __device__ __forceinline__ void exl3_decode_superblock_128x128_smem(
     const uint32_t words = bits2 << 3u;
     uint32_t* my_ring    = s_ring + warp * 65u;
 
-    /* Step 1: 16 warps decode 64 subtiles (4 subtiles per warp) */
+    /* Step 1: 8 warps (256T) decode 64 subtiles (8 subtiles per warp) */
     const uint32_t tr_base = (lane & 3u) << 1u;
     const uint32_t tc0     = lane >> 2u;
     const uint32_t tc1     = tc0 + 8u;
     const bool aligned4 = ((reinterpret_cast<uintptr_t>(trellis) & 3ULL) == 0ULL);
 
-    for (uint32_t st = warp; st < 64u; st += 16u) {
+    for (uint32_t st = warp; st < 64u; st += 8u) {
         const uint32_t sk = st >> 3u;
         const uint32_t sn = st & 7u;
         const size_t tile_idx = static_cast<size_t>(bk * 8u + sk) * tn + (bn * 8u + sn);
@@ -1429,8 +1429,8 @@ static __device__ __forceinline__ void exl3_decode_superblock_128x128_smem(
     }
     __syncthreads();
 
-    /* Step 2: Column-wise FWHT-128 (16 warps x 8 cols, 0 bank conflicts!) */
-    for (uint32_t nl = warp; nl < 128u; nl += 16u) {
+    /* Step 2: Column-wise FWHT-128 (8 warps x 16 cols, 0 bank conflicts!) */
+    for (uint32_t nl = warp; nl < 128u; nl += 8u) {
         float v0 = s_blk[(lane +  0u) * 129u + nl];
         float v1 = s_blk[(lane + 32u) * 129u + nl];
         float v2 = s_blk[(lane + 64u) * 129u + nl];
@@ -1443,8 +1443,8 @@ static __device__ __forceinline__ void exl3_decode_superblock_128x128_smem(
     }
     __syncthreads();
 
-    /* Step 3: Row-wise FWHT-128 (16 warps x 8 rows, 0 bank conflicts!) */
-    for (uint32_t kl = warp; kl < 128u; kl += 16u) {
+    /* Step 3: Row-wise FWHT-128 (8 warps x 16 rows, 0 bank conflicts!) */
+    for (uint32_t kl = warp; kl < 128u; kl += 8u) {
         float* row = s_blk + kl * 129u;
         float v0 = row[lane +  0u];
         float v1 = row[lane + 32u];
@@ -1459,10 +1459,10 @@ static __device__ __forceinline__ void exl3_decode_superblock_128x128_smem(
     __syncthreads();
 }
 
-static constexpr size_t kExl3SuperblockSmemBytes = (128u * 129u + 16u * 65u) * sizeof(uint32_t); /* 70,208 bytes */
+static constexpr size_t kExl3SuperblockSmemBytes = (128u * 129u + 8u * 65u) * sizeof(uint32_t); /* 68,128 bytes */
 
 template <uint32_t VARIANT>
-__global__ __launch_bounds__(512, 1) void k_exl3_decode_tile_bf16(
+__global__ __launch_bounds__(256, 2) void k_exl3_decode_tile_bf16(
     const uint16_t* __restrict__ trellis,
     const float*    __restrict__ su,
     const float*    __restrict__ sv,
@@ -1489,7 +1489,7 @@ __global__ __launch_bounds__(512, 1) void k_exl3_decode_tile_bf16(
         const float su3 = su ? __ldg(&su[k0 + lane + 96u]) : 1.0f;
 
         /* 0-bank-conflict SMEM reads at lane + {0,32,64,96} + coalesced 64B BF16 stores! */
-        for (uint32_t nl = warp; nl < 128u; nl += 16u) {
+        for (uint32_t nl = warp; nl < 128u; nl += 8u) {
             const uint32_t gn = n0 + nl;
             if (gn >= n_off && gn < n_off + n_cnt) {
                 const float sv_v = (sv ? __ldg(&sv[gn]) : 1.0f) * (1.0f / 128.0f);
@@ -1505,7 +1505,7 @@ __global__ __launch_bounds__(512, 1) void k_exl3_decode_tile_bf16(
 }
 
 template <uint32_t VARIANT>
-__global__ __launch_bounds__(512, 1) void k_exl3_fp8_pass1_amax(
+__global__ __launch_bounds__(256, 2) void k_exl3_fp8_pass1_amax(
     const uint16_t* __restrict__ trellis,
     const float*    __restrict__ su,
     const float*    __restrict__ sv,
@@ -1531,7 +1531,7 @@ __global__ __launch_bounds__(512, 1) void k_exl3_fp8_pass1_amax(
         const float su2 = su ? __ldg(&su[k0 + lane + 64u]) : 1.0f;
         const float su3 = su ? __ldg(&su[k0 + lane + 96u]) : 1.0f;
 
-        for (uint32_t nl = warp; nl < 128u; nl += 16u) {
+        for (uint32_t nl = warp; nl < 128u; nl += 8u) {
             const uint32_t gn = n0 + nl;
             if (gn >= n_off && gn < n_off + n_cnt) {
                 const float sv_v = (sv ? __ldg(&sv[gn]) : 1.0f) * (1.0f / 128.0f);
@@ -1562,7 +1562,7 @@ __global__ __launch_bounds__(256, 4) void k_exl3_fp8_finalize_sw(
 }
 
 template <uint32_t VARIANT>
-__global__ __launch_bounds__(512, 1) void k_exl3_fp8_pass2_quant(
+__global__ __launch_bounds__(256, 2) void k_exl3_fp8_pass2_quant(
     const uint16_t* __restrict__ trellis,
     const float*    __restrict__ su,
     const float*    __restrict__ sv,
@@ -1597,7 +1597,7 @@ __global__ __launch_bounds__(512, 1) void k_exl3_fp8_pass2_quant(
             if ((lane & 3u) == 0u) dst_u32[lane >> 2u] = p;
         };
 
-        for (uint32_t nl = warp; nl < 128u; nl += 16u) {
+        for (uint32_t nl = warp; nl < 128u; nl += 8u) {
             const uint32_t gn = n0 + nl;
             if (gn >= n_off && gn < n_off + n_cnt) {
                 const float sc     = __ldg(&sw[gn - n_off]);
@@ -1650,7 +1650,7 @@ inline cudaError_t launch_exl3_decode_tile_bf16(
             if (err != cudaSuccess) return err;
             attr_set = true;
         }
-        return be_launch_pdl(stream, grid, dim3(512u), kExl3SuperblockSmemBytes, enable_pdl,
+        return be_launch_pdl(stream, grid, dim3(256u), kExl3SuperblockSmemBytes, enable_pdl,
                              k_exl3_decode_tile_bf16<V>,
                              trellis, su, sv, dst_bf16, N, K, n_off, n_cnt, bits2);
     };
@@ -1687,7 +1687,7 @@ inline cudaError_t launch_exl3_precompute_sw(
             if (e1 != cudaSuccess) return e1;
             attr_set = true;
         }
-        cudaError_t e = be_launch_pdl(stream, grid, dim3(512u), kExl3SuperblockSmemBytes, enable_pdl,
+        cudaError_t e = be_launch_pdl(stream, grid, dim3(256u), kExl3SuperblockSmemBytes, enable_pdl,
                                       k_exl3_fp8_pass1_amax<V>,
                                       trellis, su, sv, sw_out, N, K, 0u, n_cnt, bits2);
         if (e != cudaSuccess) return e;
@@ -1732,7 +1732,7 @@ inline cudaError_t launch_exl3_dequant_to_fp8(
                 if (e2 != cudaSuccess) return e2;
                 attr_set = true;
             }
-            return be_launch_pdl(stream, grid, dim3(512u), kExl3SuperblockSmemBytes, enable_pdl,
+            return be_launch_pdl(stream, grid, dim3(256u), kExl3SuperblockSmemBytes, enable_pdl,
                                  k_exl3_fp8_pass2_quant<V>,
                                  trellis, su, sv, sw, w_fp8, N, K, n_off, n_cnt, bits2);
         };
@@ -1754,14 +1754,14 @@ inline cudaError_t launch_exl3_dequant_to_fp8(
             if (e2 != cudaSuccess) return e2;
             attr_set = true;
         }
-        cudaError_t e = be_launch_pdl(stream, grid, dim3(512u), kExl3SuperblockSmemBytes, enable_pdl,
+        cudaError_t e = be_launch_pdl(stream, grid, dim3(256u), kExl3SuperblockSmemBytes, enable_pdl,
                                       k_exl3_fp8_pass1_amax<V>,
                                       trellis, su, sv, sw, N, K, n_off, n_cnt, bits2);
         if (e != cudaSuccess) return e;
         e = be_launch_pdl(stream, dim3((n_cnt + 255u) >> 8u), dim3(256u), 0, enable_pdl,
                           k_exl3_fp8_finalize_sw, sw, n_cnt);
         if (e != cudaSuccess) return e;
-        return be_launch_pdl(stream, grid, dim3(512u), kExl3SuperblockSmemBytes, enable_pdl,
+        return be_launch_pdl(stream, grid, dim3(256u), kExl3SuperblockSmemBytes, enable_pdl,
                              k_exl3_fp8_pass2_quant<V>,
                              trellis, su, sv, sw, w_fp8, N, K, n_off, n_cnt, bits2);
     };
@@ -2616,7 +2616,7 @@ static __device__ __forceinline__ uint8_t exl3_amax_to_ue8m0(float amax, float& 
 
 /* 1-Pass EXL3 128x128 Superblock -> OCP MXFP8 (F8_E4M3 + 128x4 swizzled UE8M0 scales) */
 template <uint32_t VARIANT>
-__global__ __launch_bounds__(512, 1) void k_exl3_decode_tile_mxfp8(
+__global__ __launch_bounds__(256, 2) void k_exl3_decode_tile_mxfp8(
     const uint16_t* __restrict__ trellis,
     const float*    __restrict__ su,
     const float*    __restrict__ sv,
@@ -2657,7 +2657,7 @@ __global__ __launch_bounds__(512, 1) void k_exl3_decode_tile_mxfp8(
             if (lane == 0u) w_sc_swz[exl3_swz128x4_offset(r_loc, kb, k_blk)] = e;
         };
 
-        for (uint32_t nl = warp; nl < 128u; nl += 16u) {
+        for (uint32_t nl = warp; nl < 128u; nl += 8u) {
             const uint32_t gn    = n0 + nl;
             const uint32_t r_loc = gn - n_off;
             if (r_loc < n_stripe_pad) {
@@ -2955,7 +2955,7 @@ inline cudaError_t launch_exl3_tiled_tc_prefill(
                     if (e != cudaSuccess) return e;
                     attr_set = true;
                 }
-                return be_launch_pdl(stream, grid, dim3(512u), kExl3SuperblockSmemBytes, enable_pdl,
+                return be_launch_pdl(stream, grid, dim3(256u), kExl3SuperblockSmemBytes, enable_pdl,
                                      k_exl3_decode_tile_mxfp8<V>,
                                      trellis, su, sv,
                                      static_cast<uint8_t*>(sc.d_w_tile), sc.d_w_sc_swz,
@@ -8761,7 +8761,7 @@ static __device__ __forceinline__ void mxfp6_e2m3_unpack8_from_smem(
 
 /* 16-block (400B = 26-lane coalesced LDG.128.NA.L2::256B burst!) MXFP6 e2m3 GEMV (0-ULP Law-7 M=1..16+) */
 template <int MB, int RPW>
-__global__ __launch_bounds__(256, (MB == 1 ? 4 : (MB <= 8 ? 2 : 1))) void k_mxfp6_e2m3_gemv(
+__global__ __launch_bounds__(256, (MB == 1 ? 4 : 2)) void k_mxfp6_e2m3_gemv(
     const Mxfp6E2m3Block* __restrict__ w,
     const float*          __restrict__ x,
     float*                __restrict__ y,
@@ -8949,6 +8949,56 @@ inline cudaError_t launch_mxfp6_e2m3_gemv(
     else if (M <= 4u)  return be_launch_pdl(stream, dim3((N + 15u) >> 4u, 1u), dim3(256u), 0, enable_pdl, k_mxfp6_e2m3_gemv<4, 2>, wm, x, y, M, N, K);
     else if (M <= 8u)  return be_launch_pdl(stream, dim3((N + 15u) >> 4u, 1u), dim3(256u), 0, enable_pdl, k_mxfp6_e2m3_gemv<8, 2>, wm, x, y, M, N, K);
     else               return be_launch_pdl(stream, dim3((N + 15u) >> 4u, (M + 15u) >> 4u), dim3(256u), 0, enable_pdl, k_mxfp6_e2m3_gemv<16, 2>, wm, x, y, M, N, K);
+}
+
+/* Law-7 0-ULP SpecDec Verify Dispatchers for GGUF Core (Q4_K/Q5_K/Q6_K/Q8_0/Q4_0/IQ4_XS)
+ * and GGUF Ext (Q2_K/Q3_K/IQ1_M/IQ1_S/IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S/TQ1_0/TQ2_0/Q1_0)
+ * + Strata NVMe Extended GGUF Slot Descriptor (`BE_EXP_CODEC_GGUF_EXT`). */
+inline cudaError_t launch_gguf_core_verify_mb(
+    uint32_t gguf_kind, const void* w,
+    const int8_t* x_q8, const float* x_sc, const float* x_sum, float* y,
+    uint32_t M, uint32_t N, uint32_t K, cudaStream_t stream = nullptr, bool enable_pdl = true)
+{
+    if (M == 0u || M > 16u) return cudaErrorInvalidValue;
+    switch (gguf_kind) {
+        case 12u: return launch_gguf_dp4a_q4_k(w, x_q8, x_sc, x_sum, y, M, N, K, stream, enable_pdl);
+        case 13u: return launch_gguf_dp4a_q5_k(w, x_q8, x_sc, x_sum, y, M, N, K, stream, enable_pdl);
+        case 14u: return launch_gguf_dp4a_q6_k(w, x_q8, x_sc, y, M, N, K, stream, enable_pdl);
+        case 8u:  return launch_gguf_dp4a_q8_0(w, x_q8, x_sc, y, M, N, K, stream, enable_pdl);
+        case 2u:  return launch_gguf_dp4a_q4_0(w, x_q8, x_sc, y, M, N, K, stream, enable_pdl);
+        case 23u: return launch_gguf_dp4a_iq4_xs(w, x_q8, x_sc, y, M, N, K, stream, enable_pdl);
+        case 20u: return launch_gguf_dp4a_iq4_nl(w, x_q8, x_sc, y, M, N, K, stream, enable_pdl);
+        default:  return cudaErrorInvalidValue;
+    }
+}
+
+inline cudaError_t launch_gguf_ext_verify_mb(
+    uint32_t gguf_kind, const void* w, const BeIqGrids* iq_grids,
+    const int8_t* x_q8, const float* x_sc, const float* x_sum, float* y,
+    uint32_t M, uint32_t N, uint32_t K, cudaStream_t stream = nullptr, bool enable_pdl = true)
+{
+    if (M == 0u || M > 16u) return cudaErrorInvalidValue;
+    switch (gguf_kind) {
+        case 10u: return launch_gguf_dp4a_q2_k(w, x_q8, x_sc, x_sum, y, M, N, K, stream, enable_pdl);
+        case 11u: return launch_gguf_dp4a_q3_k(w, x_q8, x_sc, y, M, N, K, stream, enable_pdl);
+        case 16u: return launch_gguf_dp4a_iq2_xxs(w, iq_grids, x_q8, x_sc, y, M, N, K, stream, enable_pdl);
+        case 17u: return launch_gguf_dp4a_iq2_xs(w, iq_grids, x_q8, x_sc, y, M, N, K, stream, enable_pdl);
+        case 18u: return launch_gguf_dp4a_iq3_xxs(w, iq_grids, x_q8, x_sc, y, M, N, K, stream, enable_pdl);
+        case 19u: return launch_gguf_dp4a_iq1_s(w, iq_grids, x_q8, x_sc, y, M, N, K, stream, enable_pdl);
+        case 21u: return launch_gguf_dp4a_iq3_s(w, iq_grids, x_q8, x_sc, y, M, N, K, stream, enable_pdl);
+        case 22u: return launch_gguf_dp4a_iq2_s(w, iq_grids, x_q8, x_sc, y, M, N, K, stream, enable_pdl);
+        case 29u: return launch_gguf_dp4a_iq1_m(w, iq_grids, x_q8, x_sc, y, M, N, K, stream, enable_pdl);
+        case 34u: return launch_gguf_dp4a_tq1_0(w, x_q8, x_sc, y, M, N, K, stream, enable_pdl);
+        case 35u: return launch_gguf_dp4a_tq2_0(w, x_q8, x_sc, y, M, N, K, stream, enable_pdl);
+        case 40u: return launch_gguf_dp4a_q1_0(w, x_q8, x_sc, y, M, N, K, stream, enable_pdl);
+        default:  return cudaErrorInvalidValue;
+    }
+}
+
+inline constexpr size_t strata_iq_gguf_ext_slot_bytes(uint32_t N, uint32_t K, uint32_t blk_elems, uint32_t blk_bytes) noexcept {
+    const size_t bpr = (blk_elems > 0u) ? ((static_cast<size_t>(K) + blk_elems - 1ULL) / blk_elems) : 0ULL;
+    const size_t raw = static_cast<size_t>(N) * bpr * blk_bytes;
+    return (raw + 255ULL) & ~255ULL;
 }
 
 } // namespace bloodengine::spark::gguf_dp4a

@@ -4482,9 +4482,47 @@ struct SparkFp8PrefillEngine {
         void*, const float*, const float*, float*, void*, float*,
         uint32_t, uint32_t, uint32_t, float, float, float, uint32_t, uint32_t, void*) = nullptr;
 
+    struct SparkLtAlgoBucketKey {
+        uint32_t m_bucket, nc, n_ldc, K;
+        bool operator==(const SparkLtAlgoBucketKey& o) const {
+            return m_bucket == o.m_bucket && nc == o.nc && n_ldc == o.n_ldc && K == o.K;
+        }
+    };
+    struct SparkLtAlgoBucketKeyHash {
+        size_t operator()(const SparkLtAlgoBucketKey& k) const {
+            size_t h = std::hash<uint32_t>{}(k.m_bucket);
+            h ^= std::hash<uint32_t>{}(k.nc)    + 0x9e3779b9u + (h << 6) + (h >> 2);
+            h ^= std::hash<uint32_t>{}(k.n_ldc) + 0x9e3779b9u + (h << 6) + (h >> 2);
+            h ^= std::hash<uint32_t>{}(k.K)     + 0x9e3779b9u + (h << 6) + (h >> 2);
+            return h;
+        }
+    };
+    static inline uint32_t fp8_lt_m_bucket(uint32_t M) {
+        if (M <= 16u)   return 16u;
+        if (M <= 32u)   return 32u;
+        if (M <= 64u)   return 64u;
+        if (M <= 128u)  return 128u;
+        if (M <= 256u)  return 256u;
+        if (M <= 512u)  return 512u;
+        if (M <= 2048u) return 2048u;
+        return (M + 255u) & ~255u;
+    }
     std::unordered_map<SparkLtPlanKey, SparkLtPlan, SparkLtPlanKeyHash> plans;
+    std::unordered_map<SparkLtAlgoBucketKey, cublasLtMatmulAlgo_t, SparkLtAlgoBucketKeyHash> lt_algo_cache;
     bool smem_configured = false;
     bool alloc_ok = true;
+
+    bool lookup_algo(uint32_t M_pad, uint32_t nc, uint32_t N_ldc, uint32_t K, cublasLtMatmulAlgo_t& out_algo) const {
+        const SparkLtAlgoBucketKey bk{ fp8_lt_m_bucket(M_pad), nc, N_ldc, K };
+        auto it = lt_algo_cache.find(bk);
+        if (it == lt_algo_cache.end()) return false;
+        out_algo = it->second;
+        return true;
+    }
+    void store_algo(uint32_t M_pad, uint32_t nc, uint32_t N_ldc, uint32_t K, const cublasLtMatmulAlgo_t& algo) {
+        const SparkLtAlgoBucketKey bk{ fp8_lt_m_bucket(M_pad), nc, N_ldc, K };
+        lt_algo_cache[bk] = algo;
+    }
 
     /* A tuning call may fail without harm, but its error stays pending, and the next launch helper that checks
      * cudaGetLastError() after its first kernel would take it for its own and skip the kernels that follow. */
@@ -4554,6 +4592,7 @@ struct SparkFp8PrefillEngine {
             if (kv.second.op) cublasLtMatmulDescDestroy(kv.second.op);
         }
         plans.clear();
+        lt_algo_cache.clear();
         if (d_w_arena)   { cudaFree(d_w_arena);   d_w_arena = nullptr; d_w_fp8[0] = d_w_fp8[1] = nullptr; }
         for (int i = 0; i < 3; ++i) if (d_sw[i]) { cudaFree(d_sw[i]); d_sw[i] = nullptr; }
         auto cf = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
@@ -4836,6 +4875,17 @@ struct SparkFp8PrefillEngine {
         cublasLtMatrixLayoutCreate(&p.lB, CUDA_R_8F_E4M3, K,  M_pad, K);
         cublasLtMatrixLayoutCreate(&p.lC, CUDA_R_16BF,    nc, M_pad, N_ldc);
 
+        cublasLtMatmulAlgo_t cached_algo{};
+        cublasLtMatmulHeuristicResult_t chk_cached{};
+        const bool found = lookup_algo(M_pad, nc, N_ldc, K, cached_algo) &&
+                           (cublasLtMatmulAlgoCheck(lt, p.op, p.lA, p.lB, p.lC, p.lC, &cached_algo, &chk_cached) == CUBLAS_STATUS_SUCCESS);
+        if (found) {
+            p.algo  = cached_algo;
+            p.valid = true;
+            auto ins = plans.emplace(key, p);
+            return ins.first->second.valid ? &ins.first->second : nullptr;
+        }
+
         cublasLtMatmulPreference_t pref = nullptr;
         cublasLtMatmulPreferenceCreate(&pref);
         cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes, sizeof(ws_bytes));
@@ -4846,7 +4896,7 @@ struct SparkFp8PrefillEngine {
         cublasLtMatmulHeuristicResult_t hr[32]{};
         cublasLtMatmulAlgo_t valid_algos[32]{};
         int ret = 0, n_valid = 0;
-        if (cublasLtMatmulAlgoGetHeuristic(lt, p.op, p.lA, p.lB, p.lC, p.lC, pref, 32, hr, &ret) == CUBLAS_STATUS_SUCCESS && ret > 0) {
+        if (!found && cublasLtMatmulAlgoGetHeuristic(lt, p.op, p.lA, p.lB, p.lC, p.lC, pref, 32, hr, &ret) == CUBLAS_STATUS_SUCCESS && ret > 0) {
             for (int hi = 0; hi < ret; ++hi) {
                 cublasLtMatmulHeuristicResult_t chk{};
                 if (cublasLtMatmulAlgoCheck(lt, p.op, p.lA, p.lB, p.lC, p.lC, &hr[hi].algo, &chk) == CUBLAS_STATUS_SUCCESS) {
@@ -4890,6 +4940,7 @@ struct SparkFp8PrefillEngine {
             }
             p.algo  = valid_algos[best_idx];
             p.valid = true;
+            store_algo(M_pad, nc, N_ldc, K, p.algo);
         }
         auto ins = plans.emplace(key, p);
         return ins.first->second.valid ? &ins.first->second : nullptr;
@@ -5628,5 +5679,72 @@ struct SparkFp8PrefillEngine {
         return true;
     }
 };
+
+/* Law-7 0-ULP INT8 W8A16 / W8A8 SpecDec Verify Kernel (`M=1..16`, `LDG.128` L1::no_allocate, `__dp4a`) */
+__global__ __launch_bounds__(256, 2) void k_fast_int8_verify_i8(
+    const int8_t* __restrict__ w_i8,
+    const float*  __restrict__ w_sc, /* [N] per-channel scale */
+    const int8_t* __restrict__ x_q8, /* [M, K] quantized int8 activations */
+    const float*  __restrict__ x_sc, /* [M] per-row activation scale */
+    float*        __restrict__ y,    /* [M, N] */
+    uint32_t M, uint32_t N, uint32_t K)
+{
+    const uint32_t warp = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t row  = blockIdx.x * 8u + warp;
+    const uint32_t m0   = blockIdx.y * 8u;
+    if (row >= N || m0 >= M || (K & 15u) != 0u) return;
+
+    const uint32_t m_cnt  = min(8u, M - m0);
+    const uint32_t k_vec4 = K >> 4u; /* 16 int8 = 1 uint4 = 4 int32 */
+    const uint4* wr4 = reinterpret_cast<const uint4*>(w_i8 + static_cast<size_t>(row) * K);
+    int32_t acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+
+    for (uint32_t vi = lane; vi < k_vec4; vi += 32u) {
+        uint4 wv;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+        asm("ld.global.nc.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%4];"
+            : "=r"(wv.x), "=r"(wv.y), "=r"(wv.z), "=r"(wv.w)
+            : "l"(wr4 + vi));
+#else
+        wv = __ldg(wr4 + vi);
+#endif
+        #pragma unroll
+        for (uint32_t u = 0u; u < 8u; ++u) {
+            if (u < m_cnt) {
+                const uint4* xr4 = reinterpret_cast<const uint4*>(x_q8 + static_cast<size_t>(m0 + u) * K);
+                const uint4 xv   = __ldg(xr4 + vi);
+                int32_t d = __dp4a(static_cast<int32_t>(wv.x), static_cast<int32_t>(xv.x), acc[u]);
+                d = __dp4a(static_cast<int32_t>(wv.y), static_cast<int32_t>(xv.y), d);
+                d = __dp4a(static_cast<int32_t>(wv.z), static_cast<int32_t>(xv.z), d);
+                acc[u] = __dp4a(static_cast<int32_t>(wv.w), static_cast<int32_t>(xv.w), d);
+            }
+        }
+    }
+    const float wsc = __ldg(&w_sc[row]);
+    #pragma unroll
+    for (uint32_t u = 0u; u < 8u; ++u) {
+        if (u < m_cnt) {
+            int32_t s = acc[u];
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) s += __shfl_xor_sync(0xffffffffu, s, off);
+            if (lane == 0u) {
+                y[static_cast<size_t>(m0 + u) * N + row] = static_cast<float>(s) * wsc * __ldg(&x_sc[m0 + u]);
+            }
+        }
+    }
+}
+
+inline cudaError_t launch_fast_int8_verify_i8(
+    const int8_t* w_i8, const float* w_sc, const int8_t* x_q8, const float* x_sc, float* y,
+    uint32_t M, uint32_t N, uint32_t K, cudaStream_t stream = nullptr, bool enable_pdl = true)
+{
+    if (M == 0u || N == 0u || K == 0u || (K & 15u) != 0u || !w_i8 || !w_sc || !x_q8 || !x_sc || !y) {
+        return cudaErrorInvalidValue;
+    }
+    return bloodengine::cuda_math::be_launch_pdl(
+        stream, dim3((N + 7u) >> 3u, (M + 7u) >> 3u), dim3(256u), 0u, enable_pdl,
+        k_fast_int8_verify_i8, w_i8, w_sc, x_q8, x_sc, y, M, N, K);
+}
 
 } // namespace bloodengine::spark::prefill

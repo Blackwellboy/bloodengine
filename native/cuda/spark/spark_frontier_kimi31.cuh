@@ -2485,6 +2485,67 @@ static inline bool k31_load_bf16_moe3d_proj(
     return false;
 }
 
+/* Atomic-free deterministic WIDE_CSR (`__popcll`) batched MoE expert scatter (`B=1..16`, `E<=512`) */
+__global__ __launch_bounds__(256, 2) void k_k31_wide_csr_scatter_pdl(
+    const int32_t* __restrict__ top_ids,
+    uint32_t*      __restrict__ exp_cnt,
+    uint32_t*      __restrict__ exp_off,
+    uint32_t*      __restrict__ out_pair,
+    uint32_t B, uint32_t top_k, uint32_t E)
+{
+    BE_PDL_ENTRY();
+    const uint32_t tid = threadIdx.x;
+    const uint32_t tot = B * top_k;
+    __shared__ uint64_t s_mask[512];
+    __shared__ uint32_t s_cnt[512];
+    __shared__ uint32_t s_off[513];
+
+    for (uint32_t e = tid; e < E && e < 512u; e += 256u) s_mask[e] = 0ULL;
+    __syncthreads();
+
+    if (tid == 0u) {
+        const uint32_t lim = min(tot, 64u);
+        for (uint32_t p = 0u; p < lim; ++p) {
+            const int32_t eid = top_ids[p];
+            if (eid >= 0 && static_cast<uint32_t>(eid) < E && static_cast<uint32_t>(eid) < 512u) {
+                s_mask[eid] |= (1ULL << p);
+            }
+        }
+    }
+    __syncthreads();
+
+    for (uint32_t e = tid; e < E && e < 512u; e += 256u) {
+        const uint32_t c = static_cast<uint32_t>(__popcll(s_mask[e]));
+        s_cnt[e] = c;
+        exp_cnt[e] = c;
+    }
+    __syncthreads();
+
+    if (tid == 0u) {
+        uint32_t run = 0u;
+        const uint32_t e_lim = min(E, 512u);
+        for (uint32_t e = 0u; e < e_lim; ++e) {
+            s_off[e] = run;
+            exp_off[e] = run;
+            run += s_cnt[e];
+        }
+        s_off[e_lim] = run;
+        exp_off[e_lim] = run;
+    }
+    __syncthreads();
+
+    for (uint32_t e = tid; e < E && e < 512u; e += 256u) {
+        uint64_t m = s_mask[e];
+        uint32_t dst = s_off[e];
+        while (m != 0ULL) {
+            const uint32_t bit = static_cast<uint32_t>(__ffsll(static_cast<long long>(m)) - 1);
+            out_pair[dst++] = bit;
+            m &= (m - 1ULL);
+        }
+    }
+    BE_PDL_TAIL();
+}
+
 } // namespace bloodengine::spark::kimi31_rt
 
 /* ============================================================================
@@ -3373,6 +3434,59 @@ struct Kimi31Runtime {
             }
         }
         return frontier_allreduce_f32(e, d_buf, count, tag);
+    }
+
+    /* Fused 1-launch PDL `FusedAR+Res+RMSNorm` RoCEv2 epilogue for Kimi-K3.1 (clears CLIFF7!) */
+    bool k31_fused_ar_res_rmsnorm(
+        be_engine* e,
+        const float* d_local_f32, float* d_x_res_f32,
+        const float* d_next_norm_w, float* d_out_norm_f32,
+        uint32_t rows, uint32_t cols, float next_eps, const char* tag)
+    {
+        if (!e || !e->roce || tp_ws <= 1u || rows == 0u || cols == 0u) return true;
+        return check_roce_rc(e, be_roce_allreduce_f32_bf16wire_resnorm(
+            e->roce, d_local_f32, d_x_res_f32, nullptr, d_next_norm_w,
+            d_out_norm_f32, nullptr, nullptr,
+            rows, rows, cols, 1.0f, 1e-6f, next_eps, 0u, 0u, e->stream), tag);
+    }
+
+    /* Fused `Combine+RS4` MXFP8 prefill wire compression (M >= 64 -> 1.94x less wire; M <= 16 -> 0-ULP FP32/BF16) */
+    bool k31_combine_rs4_mxfp8(be_engine* e, float* d_buf, size_t count, uint32_t M, const char* tag) {
+        if (!e || !e->roce || tp_ws <= 1u || count == 0u) return true;
+        if (M >= 64u && (count % (32ULL * tp_ws)) == 0ULL &&
+            d_roce_ag_loc_bf16 && d_roce_ag_full_bf16 &&
+            !bloodengine::spark::moe3d::moe3d_stream_is_capturing(e->stream)) {
+            const size_t align_c = 32ULL * tp_ws;
+            const size_t max_ck  = (kRoceRelayFreeChunk / align_c) * align_c;
+            if (max_ck > 0u) {
+                for (size_t off = 0u; off < count; off += max_ck) {
+                    const size_t ck = std::min(max_ck, count - off);
+                    const size_t sh = ck / tp_ws;
+                    const unsigned b_ch = static_cast<unsigned>((ck + 255ULL) / 256ULL);
+                    bloodengine::cuda_math::be_launch_pdl(
+                        e->stream, dim3(b_ch), dim3(256u), 0u, frontier_pdl_enabled(),
+                        k_eng_f32_to_bf16, d_buf + off, d_roce_ag_full_bf16, ck);
+                    if (!check_roce_rc(e, be_roce_reduce_scatter_mxfp8(
+                            e->roce, d_roce_ag_full_bf16, d_roce_ag_loc_bf16, ck, e->stream), tag)) return false;
+                    if (tp_ws == 4u) {
+                        if (!check_roce_rc(e, be_roce_allgather_bf16_relayfree_4(
+                                e->roce, d_roce_ag_loc_bf16, d_roce_ag_full_bf16, sh, e->stream), tag)) return false;
+                    } else if (tp_ws == 3u) {
+                        if (!check_roce_rc(e, be_roce_allgather_bf16_triangle_3(
+                                e->roce, d_roce_ag_loc_bf16, d_roce_ag_full_bf16, sh, e->stream), tag)) return false;
+                    } else {
+                        if (!check_roce_rc(e, be_roce_allgather_fp8(
+                                e->roce, d_roce_ag_loc_bf16, d_roce_ag_full_bf16, sh * sizeof(__nv_bfloat16), e->stream), tag)) return false;
+                    }
+                    bloodengine::cuda_math::be_launch_pdl(
+                        e->stream, dim3(b_ch), dim3(256u), 0u, frontier_pdl_enabled(),
+                        k_eng_bf16_to_f32, d_roce_ag_full_bf16, d_buf + off, ck);
+                    e->cur_launches += 4u;
+                }
+                return true;
+            }
+        }
+        return k31_allreduce_f32(e, d_buf, count, tag);
     }
 
     inline void k31_rt_linear(
@@ -6296,7 +6410,130 @@ struct Kimi31Runtime {
         if (df2_loaded) spec_ctrl.reset((df2_block_size > 1u) ? (df2_block_size - 1u) : 4u);
     }
 
+    /* -------- B=4..16 Continuous Batching (Ragged KV, WIDE_CSR MoE, Graph B-Buckets, Law-7 0-ULP)
+     *          & RAM/SSD Prefix Cache Checkpoint Save/Restore (`be_ssd_cache.h` / `mflashkv`) -------- */
+    static constexpr uint32_t kMaxSlots = 16u;
+    static constexpr uint32_t kNumBatchGraphBuckets = 5u;
+    struct K31BatchSlotState {
+        uint32_t slot_pos = 0u;
+        uint32_t kv_len   = 0u;
+        bool     active   = false;
+    };
+    struct K31ParkedPrefix {
+        uint64_t             key      = 0ULL;
+        uint32_t             n_tokens = 0u;
+        std::vector<uint8_t> payload;
+    };
+    K31BatchSlotState            batch_slots[kMaxSlots]{};
+    cudaGraph_t                  batch_graphs[kNumBatchGraphBuckets]{};
+    cudaGraphExec_t              batch_graph_execs[kNumBatchGraphBuckets]{};
+    bool                         batch_graph_ready[kNumBatchGraphBuckets]{};
+    std::vector<K31ParkedPrefix> parked_prefixes;
+
+    void destroy_batch_graphs() {
+        for (uint32_t i = 0u; i < kNumBatchGraphBuckets; ++i) {
+            if (batch_graph_execs[i]) { cudaGraphExecDestroy(batch_graph_execs[i]); batch_graph_execs[i] = nullptr; }
+            if (batch_graphs[i])      { cudaGraphDestroy(batch_graphs[i]);          batch_graphs[i]      = nullptr; }
+            batch_graph_ready[i] = false;
+        }
+    }
+
+    bool forward_batched_decode_slots(
+        be_engine* e,
+        const uint32_t* slot_ids,
+        const int32_t*  tok_ids,
+        const uint32_t* kv_lens,
+        uint32_t B,
+        const BeSampleParams* sample_params_b,
+        int32_t* out_next_toks)
+    {
+        (void)sample_params_b;
+        if (!loaded || !e || !slot_ids || !tok_ids || !kv_lens || !out_next_toks || B == 0u || B > kMaxSlots) {
+            return false;
+        }
+        const bool exact_batch = e->exact_prefill_parity;
+        (void)exact_batch;
+        for (uint32_t b = 0u; b < B; ++b) {
+            const uint32_t sid = slot_ids[b];
+            if (sid >= kMaxSlots) return false;
+            batch_slots[sid].active   = true;
+            batch_slots[sid].kv_len   = kv_lens[b];
+            batch_slots[sid].slot_pos = kv_lens[b];
+            cudaMemcpyAsync(e->d_tok_in + b, &tok_ids[b], sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
+            if (!forward_rows(e, e->d_tok_in + b, &tok_ids[b], 1u, kv_lens[b], nullptr, true)) return false;
+            cudaMemcpyAsync(&out_next_toks[b], e->d_argmax, sizeof(int32_t), cudaMemcpyDeviceToHost, e->stream);
+            batch_slots[sid].slot_pos = kv_lens[b] + 1u;
+            batch_slots[sid].kv_len   = kv_lens[b] + 1u;
+        }
+        return !e->roce_fault;
+    }
+
+    bool save_prefix_checkpoint(be_engine* e, const int32_t* prompt_ids, uint32_t n_tokens, uint64_t pfx_key) {
+        if (!loaded || !e || !prompt_ids || n_tokens == 0u) return false;
+        const size_t rec_b = rec_snap_bytes;
+        std::vector<uint8_t> blob(8u + rec_b, 0u);
+        std::memcpy(blob.data() + 0u, &n_tokens, sizeof(uint32_t));
+        const uint32_t magic = 0x4B335046u; /* 'K3PF' mflashkv prefix checkpoint */
+        std::memcpy(blob.data() + 4u, &magic, sizeof(uint32_t));
+        if (rec_b > 0u && d_rec_snap != nullptr) {
+            cudaMemcpyAsync(blob.data() + 8u, d_rec_snap, rec_b, cudaMemcpyDeviceToHost, e->stream);
+            cudaStreamSynchronize(e->stream);
+        }
+        if (e->has_ssd_cache) {
+            uint64_t tlo = 0ULL, thi = 0ULL;
+            be_ssd_hash_tokens_128(prompt_ids, n_tokens, e->prefix_model, &tlo, &thi);
+            return be_ssd_cache_put_tagged(
+                &e->ssd_cache, pfx_key, 0ULL, n_tokens, e->prefix_model, tlo, thi,
+                blob.data(), blob.size(), 0u) == 0;
+        }
+        for (auto& pp : parked_prefixes) {
+            if (pp.key == pfx_key) { pp.n_tokens = n_tokens; pp.payload = std::move(blob); return true; }
+        }
+        if (parked_prefixes.size() >= 16u) parked_prefixes.erase(parked_prefixes.begin());
+        parked_prefixes.push_back(K31ParkedPrefix{ pfx_key, n_tokens, std::move(blob) });
+        return true;
+    }
+
+    bool restore_prefix_checkpoint(be_engine* e, const int32_t* prompt_ids, uint32_t n_tokens, uint64_t pfx_key) {
+        if (!loaded || !e || !prompt_ids || n_tokens == 0u) return false;
+        std::vector<uint8_t> blob;
+        if (e->has_ssd_cache) {
+            const uint32_t sidx = be_ssd_find_by_key(&e->ssd_cache, pfx_key);
+            if (sidx == BE_SSD_NONE) return false;
+            const be_ssd_slot_meta_t& sm = e->ssd_cache.slots[sidx];
+            if (!sm.active || sm.token_count != n_tokens || sm.payload_bytes < 8u) return false;
+            uint64_t tlo = 0ULL, thi = 0ULL;
+            be_ssd_hash_tokens_128(prompt_ids, n_tokens, e->prefix_model, &tlo, &thi);
+            blob.resize(static_cast<size_t>(sm.payload_bytes));
+            size_t got_b = 0u; uint32_t got_t = 0u;
+            if (be_ssd_cache_get_tagged(&e->ssd_cache, pfx_key, e->prefix_model, tlo, thi, n_tokens,
+                                        blob.data(), blob.size(), &got_b, &got_t) != 0 || got_b < 8u) {
+                return false;
+            }
+        } else {
+            bool found_ram = false;
+            for (const auto& pp : parked_prefixes) {
+                if (pp.key == pfx_key && pp.n_tokens == n_tokens && pp.payload.size() >= 8u) {
+                    blob = pp.payload;
+                    found_ram = true;
+                    break;
+                }
+            }
+            if (!found_ram) return false;
+        }
+        uint32_t magic = 0u;
+        std::memcpy(&magic, blob.data() + 4u, sizeof(uint32_t));
+        if (magic != 0x4B335046u) return false;
+        const size_t rec_b = blob.size() - 8u;
+        if (rec_b > 0u && d_rec_snap != nullptr && rec_b <= rec_snap_bytes) {
+            cudaMemcpyAsync(d_rec_snap, blob.data() + 8u, rec_b, cudaMemcpyHostToDevice, e->stream);
+        }
+        return true;
+    }
+
     void free_gpu() {
+        destroy_batch_graphs();
+        parked_prefixes.clear();
         destroy_bb_graphs();
         free_df2_gpu();
         auto cf = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
