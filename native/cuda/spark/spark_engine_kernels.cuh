@@ -4421,21 +4421,26 @@ static __global__ __launch_bounds__(128, 4) void k_eng_gemv_lossless_bf12(
     BE_PDL_TAIL();
 }
 
-static __global__ __launch_bounds__(128, 2) void k_eng_gemm_lossless_bf12_bm8(
+/* Exactly R rows (2 to 4) against one read of the matrix: a pass of two, a word and its check, pays for two. */
+template <uint32_t R>
+static __global__ __launch_bounds__(128, 4) void k_eng_gemm_lossless_bf12_rows(
     const uint32_t* __restrict__ w12,
     const uint8_t*  __restrict__ e_base_arr,
     const float*    __restrict__ x,
     float*          __restrict__ y,
-    uint32_t M, uint32_t N, uint32_t K)
+    uint32_t N, uint32_t K)
 {
     BE_PDL_ENTRY();
-    const uint32_t warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
-    const uint32_t row  = blockIdx.x * 4u + warp, m0 = blockIdx.y * 8u;
-    if (row < N && m0 < M) {
+    const uint32_t warp = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t row  = blockIdx.x * 4u + warp;
+    if (row < N) {
         const uint32_t e_base = static_cast<uint32_t>(__ldg(&e_base_arr[row]));
-        const uint32_t m_max  = M - 1u, groups = K >> 3u;
+        const uint32_t groups = K >> 3u;
         const uint32_t* wr    = w12 + static_cast<size_t>(row) * (groups * 3u);
-        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+        float acc[R];
+        #pragma unroll
+        for (uint32_t m = 0u; m < R; ++m) acc[m] = 0.0f;
         for (uint32_t g = lane; g < groups; g += 32u) {
             const uint32_t w0 = load_u32_l1_noalloc(wr, static_cast<size_t>(g) * 3u + 0u);
             const uint32_t w1 = load_u32_l1_noalloc(wr, static_cast<size_t>(g) * 3u + 1u);
@@ -4448,19 +4453,20 @@ static __global__ __launch_bounds__(128, 2) void k_eng_gemm_lossless_bf12_bm8(
             const float f5 = unpack_lossless_bf12_f32((w1 >> 28u) | ((w2 & 0xFFu) << 4u), e_base);
             const float f6 = unpack_lossless_bf12_f32(w2 >> 8u, e_base);
             const float f7 = unpack_lossless_bf12_f32(w2 >> 20u, e_base);
-            const uint32_t b = g << 3u;
-            auto mac8 = [&](const float* xr, float& acc) {
-                acc = fmaf(f0, xr[b + 0u], acc); acc = fmaf(f1, xr[b + 1u], acc);
-                acc = fmaf(f2, xr[b + 2u], acc); acc = fmaf(f3, xr[b + 3u], acc);
-                acc = fmaf(f4, xr[b + 4u], acc); acc = fmaf(f5, xr[b + 5u], acc);
-                acc = fmaf(f6, xr[b + 6u], acc); acc = fmaf(f7, xr[b + 7u], acc);
-            };
-            mac8(bm8_xrow(x, m0, 0u, m_max, K), a0); mac8(bm8_xrow(x, m0, 1u, m_max, K), a1);
-            mac8(bm8_xrow(x, m0, 2u, m_max, K), a2); mac8(bm8_xrow(x, m0, 3u, m_max, K), a3);
-            mac8(bm8_xrow(x, m0, 4u, m_max, K), a4); mac8(bm8_xrow(x, m0, 5u, m_max, K), a5);
-            mac8(bm8_xrow(x, m0, 6u, m_max, K), a6); mac8(bm8_xrow(x, m0, 7u, m_max, K), a7);
+            #pragma unroll
+            for (uint32_t m = 0u; m < R; ++m) {
+                const float* xr = x + static_cast<size_t>(m) * K + (g << 3u);
+                float a = acc[m];
+                a = fmaf(f0, xr[0], a); a = fmaf(f1, xr[1], a); a = fmaf(f2, xr[2], a); a = fmaf(f3, xr[3], a);
+                a = fmaf(f4, xr[4], a); a = fmaf(f5, xr[5], a); a = fmaf(f6, xr[6], a); a = fmaf(f7, xr[7], a);
+                acc[m] = a;
+            }
         }
-        bm8_store_rows(y, m0, M, N, row, lane, a0, a1, a2, a3, a4, a5, a6, a7);
+        #pragma unroll
+        for (uint32_t m = 0u; m < R; ++m) {
+            const float s = warp_reduce_sum(acc[m]);
+            if (lane == 0u) y[static_cast<size_t>(m) * N + row] = s;
+        }
     }
     BE_PDL_TAIL();
 }

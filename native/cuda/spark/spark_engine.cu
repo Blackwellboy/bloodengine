@@ -4681,18 +4681,26 @@ static void run_linear(
     }
 
 #if defined(__CUDACC__)
-    /* Lossless BF12 (`M <= 8`, <= 1e-6, 310-322.5 GB/s eff. BF16) dense decode shadow fast path.
-     * Strictly gated to M <= 8, bypassed under `exact_prefill_parity`, opt-out via `BE_NO_BF12=1`. */
-    if (!e->exact_prefill_parity && M <= 8u && w.kind == MAT_BF16 &&
+    /* Lossless BF12 (`M <= 4`, <= 1e-6, 310-322.5 GB/s eff. BF16) dense decode shadow fast path, each row count with
+     * its own kernel. More rows are faster on the BF16 kernels below.
+     * Bypassed under `exact_prefill_parity`, opt-out via `BE_NO_BF12=1`. */
+    if (!e->exact_prefill_parity && M <= 4u && w.kind == MAT_BF16 &&
         w.d_bf12_shadow && w.d_bf12_ebase && (w.K & 7u) == 0u) {
+        const auto few_rows = [&](auto kernel) {
+            bloodengine::cuda_math::be_launch_pdl(
+                e->stream, dim3((w.N + 3u) >> 2u), dim3(128u), 0u, true,
+                kernel, w.d_bf12_shadow, w.d_bf12_ebase, d_x, d_y, w.N, w.K);
+        };
         if (M == 1u) {
             bloodengine::cuda_math::be_launch_pdl(
                 e->stream, dim3((w.N + 3u) >> 2u, 1u), dim3(128u), 0u, true,
                 k_eng_gemv_lossless_bf12, w.d_bf12_shadow, w.d_bf12_ebase, d_x, d_y, M, w.N, w.K);
+        } else if (M == 2u) {
+            few_rows(k_eng_gemm_lossless_bf12_rows<2u>);
+        } else if (M == 3u) {
+            few_rows(k_eng_gemm_lossless_bf12_rows<3u>);
         } else {
-            bloodengine::cuda_math::be_launch_pdl(
-                e->stream, dim3((w.N + 3u) >> 2u, (M + 7u) >> 3u), dim3(128u), 0u, true,
-                k_eng_gemm_lossless_bf12_bm8, w.d_bf12_shadow, w.d_bf12_ebase, d_x, d_y, M, w.N, w.K);
+            few_rows(k_eng_gemm_lossless_bf12_rows<4u>);
         }
         e->cur_launches++;
         if (add_bias && w.d_bias) {

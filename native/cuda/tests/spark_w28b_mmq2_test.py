@@ -1047,10 +1047,10 @@ def verify_source_invariants() -> None:
     assert "asm volatile(\"ld.global.nc" not in janght, "volatile ld.global.nc in spark_janght.cuh"
 
     # Lossless BF12 pack + decode kernels + BE_NO_BF12 opt-out + exact_prefill_parity guard
-    for sym in ("k_eng_pack_lossless_bf12", "k_eng_gemv_lossless_bf12", "k_eng_gemm_lossless_bf12_bm8"):
+    for sym in ("k_eng_pack_lossless_bf12", "k_eng_gemv_lossless_bf12", "k_eng_gemm_lossless_bf12_rows"):
         assert sym in ek, f"Missing {sym} in spark_engine_kernels.cuh"
     assert "BE_NO_BF12" in eng, "Missing BE_NO_BF12 opt-out in spark_engine.cu"
-    assert "M <= 8u" in eng and "d_bf12_shadow" in eng, "Missing M<=8 lossless BF12 dispatch in spark_engine.cu"
+    assert "M <= 4u && w.kind == MAT_BF16" in eng and "d_bf12_shadow" in eng, "Missing M<=4 lossless BF12 dispatch in spark_engine.cu"
     assert "M >= 17u" in eng and "BE_NO_GGUF_MMQ2" in eng, "Missing M>=17 MMQ2 dispatch/opt-out in spark_engine.cu"
 
     # Frontier BF12 shadows & PDL adoption across Qwen4, Mistral5, Inkling2, Ling33, Kimi31
