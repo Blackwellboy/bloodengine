@@ -14369,7 +14369,7 @@ static int be_metal_run_nemochonk(
     const uint32_t dsa_cat_n = QH * HD + HD + HD + dsa_D;
     id<MTLBuffer> b_gdp_cat = [dev newBufferWithLength:(size_t)max_m * gdp_cat_n * 4u options:MTLResourceStorageModePrivate];
     id<MTLBuffer> b_dsa_cat = [dev newBufferWithLength:(size_t)max_m * dsa_cat_n * 4u options:MTLResourceStorageModePrivate];
-    const uint32_t max_xh_k = std::max<uint32_t>({ D, gH * gDv, QH * HD, dense_H, exp_H, lat_D });
+    const uint32_t max_xh_k = std::max<uint32_t>({ 2u * D, gH * gDv, QH * HD, dense_H, exp_H, lat_D });
     id<MTLBuffer> b_xh_tmp     = [dev newBufferWithLength:(size_t)max_m * max_xh_k * 2u options:MTLResourceStorageModePrivate];
     id<MTLBuffer> b_xh_tmp_moe = [dev newBufferWithLength:(size_t)max_m * max_xh_k * 2u options:MTLResourceStorageModePrivate];
     id<MTLBuffer> b_gq0  = [dev newBufferWithLength:(size_t)max_m * cq * 4u options:MTLResourceStorageModeShared];
@@ -14392,8 +14392,9 @@ static int be_metal_run_nemochonk(
     id<MTLBuffer> b_wy_G   = [dev newBufferWithLength:(size_t)max_chunks * gH * 4u options:MTLResourceStorageModePrivate];
     id<MTLBuffer> b_wy_Kn  = [dev newBufferWithLength:(size_t)max_chunks * gH * 24u * gDk * 4u options:MTLResourceStorageModePrivate];
     /* DSA scratch */
+    const uint32_t qh_pad16 = (QH + 15u) & ~15u;
     id<MTLBuffer> b_dq     = [dev newBufferWithLength:(size_t)max_m * QH * HD * 4u options:MTLResourceStorageModeShared];
-    id<MTLBuffer> b_dq_h   = [dev newBufferWithLength:(size_t)max_m * QH * HD * 2u options:MTLResourceStorageModePrivate];
+    id<MTLBuffer> b_dq_h   = [dev newBufferWithLength:(size_t)max_m * qh_pad16 * HD * 2u options:MTLResourceStorageModePrivate];
     id<MTLBuffer> b_dk     = [dev newBufferWithLength:(size_t)max_m * HD * 4u options:MTLResourceStorageModeShared];
     id<MTLBuffer> b_dv     = [dev newBufferWithLength:(size_t)max_m * HD * 4u options:MTLResourceStorageModeShared];
     id<MTLBuffer> b_datt   = [dev newBufferWithLength:(size_t)max_m * QH * HD * 4u options:MTLResourceStorageModeShared];
@@ -14638,6 +14639,7 @@ static int be_metal_run_nemochonk(
 
         NcProfComp cur_pc = NCP_EMBED;
         std::vector<std::pair<int, id<MTLCommandBuffer>>> prof_cbs;
+        std::vector<id<MTLCommandBuffer>> flushed_cbs;
         auto set_pc = [&](NcProfComp pc) {
             if (__builtin_expect(do_prof, 0) && pc != cur_pc) {
                 [enc endEncoding];
@@ -14653,6 +14655,7 @@ static int be_metal_run_nemochonk(
             [enc endEncoding];
             [cb commit];
             if (do_prof) prof_cbs.push_back({(int)cur_pc, cb});
+            else flushed_cbs.push_back(cb);
             cb = [queue commandBufferWithUnretainedReferences];
             enc = [cb computeCommandEncoder];
         };
@@ -15217,6 +15220,13 @@ static int be_metal_run_nemochonk(
             drain_pending_offloads();
             return -1;
         }
+        for (id<MTLCommandBuffer> fcb : flushed_cbs) {
+            if (!be_mtl_wait_checked(fcb, "nc_forward_batch_flushed")) {
+                drain_pending_offloads();
+                return -1;
+            }
+        }
+        flushed_cbs.clear();
         drain_pending_offloads();
         flush_prof_cbs();
         if (cur_prof) cur_prof->total_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tf0).count();

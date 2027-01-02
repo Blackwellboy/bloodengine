@@ -4064,7 +4064,7 @@ kernel void be_nc_dsa_attend_nax(
     device const uint8_t *v_scale [[buffer(4)]],   /* [seq_len, 8] */
     device const uint *indices [[buffer(5)]],      /* [M, topk_stride] */
     device const uint *counts [[buffer(6)]],       /* [M] */
-    device half *q_half_tmp [[buffer(7)]],         /* [M, n_heads, 256] half staging */
+    device half *q_half_tmp [[buffer(7)]],         /* [M, (n_heads+15)&~15, 256] half staging */
     device float *out [[buffer(8)]],               /* [M, n_heads, 256] or [M, n_splits, n_heads, 256] */
     device float *split_ml [[buffer(9)]],          /* [M, n_splits, n_heads, 2] */
     constant NaxNcDsaAttendP &p [[buffer(10)]],
@@ -4078,6 +4078,7 @@ kernel void be_nc_dsa_attend_nax(
     uint sp = tgid.z;
     if (h0 >= p.n_heads || m >= p.M || sp >= p.n_splits) return;
     uint h_cnt = min(16u, p.n_heads - h0);
+    uint qh_pad = (p.n_heads + 15u) & ~15u;
 
     threadgroup half  s_kv[16 * 128]; /* 4,096 B */
     threadgroup float s_sc[16 * 17];  /* 1,088 B (+1 float pad -> 0 BC!) */
@@ -4086,7 +4087,7 @@ kernel void be_nc_dsa_attend_nax(
     threadgroup float s_l[16];        /* 64 B */
     threadgroup float s_alpha[16];    /* 64 B -> Total 5,952 B <= 8,192 B GOLD! */
 
-    device half *Qh = q_half_tmp + (ulong(m) * p.n_heads + h0) * 256ul;
+    device half *Qh = q_half_tmp + (ulong(m) * qh_pad + h0) * 256ul;
     for (uint idx = tid; idx < 16u * 256u; idx += 128u) {
         uint lh = idx >> 8u, d = idx & 255u;
         Qh[idx] = (lh < h_cnt) ? half(clamp(q_in[(ulong(m) * p.n_heads + h0 + lh) * 256ul + d] * p.scale, -65504.0f, 65504.0f)) : half(0.0h);
