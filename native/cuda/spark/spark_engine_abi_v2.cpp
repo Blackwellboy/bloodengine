@@ -1121,7 +1121,12 @@ static int32_t prefill_session_locked(
 
     const uint32_t to_run = prompt_len - input_off;
     const bool unconstrained_greedy = bloodengine::spark::sampling::sampling_is_unconstrained_greedy(eff_samp);
-    const uint32_t enable_spec = (engine->spec_enabled && unconstrained_greedy && rec.slot_idx == 0u) ? 1u : 0u;
+    /* A first token drawn with `be_engine_v2_prefill_sampled` changes nothing in the prompt pass, so the
+     * drafters read the prompt as they do before a greedy reply. */
+    const bool plain_draw = explicit_sampling && eff_samp->want_logprobs == 0u && eff_samp->top_logprobs == 0u &&
+                            (eff_samp->fsm_bitmask_words == 0u || eff_samp->fsm_bitmask_ptr == 0ULL);
+    const uint32_t enable_spec =
+        (engine->spec_enabled && (unconstrained_greedy || plain_draw) && rec.slot_idx == 0u) ? 1u : 0u;
     const uint32_t auto_save_m1 = (engine->prefix_cache_enabled && engine->has_verified_pool &&
                                    full_prompt_len_for_cache >= 2u) ? 1u : 0u;
 

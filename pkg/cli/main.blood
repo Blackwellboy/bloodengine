@@ -1463,7 +1463,19 @@ priv fn run_metal_v2_generate(
         },
     }
 
-    let prefill_res = try handle.prefill_ids(1u64, prompt)
+    let base_seed = if cfg.seed == 0u64 { 42u64 } else { cfg.seed }
+    let first_draw: Option<bloodengine.serve.LiveFirstTokenDraw> = if cfg.temperature > 0.0 && cfg.top_k != 1u32 {
+        .Some(bloodengine.serve.LiveFirstTokenDraw {
+            temperature: cfg.temperature.to_f32(),
+            top_p: cfg.top_p.to_f32(),
+            top_k: cfg.top_k,
+            min_p: 0.0f32,
+            rng_seed: base_seed,
+        })
+    } else {
+        .None
+    }
+    let prefill_res = try prefill_and_draw_first(handle, 1u64, prompt, first_draw)
     let (first_tok, pf_stats) = match prefill_res {
         .Ok(v) => v,
         .Err(e) => {
@@ -1483,7 +1495,6 @@ priv fn run_metal_v2_generate(
     let step_buf: Vec<i32> = Vec.filled(8u64, 0i32)
     let step_idx: u64 = 0u64
 
-    let base_seed = if cfg.seed == 0u64 { 42u64 } else { cfg.seed }
     while out_toks.len() < max_toks.to_u64() && step_idx < (max_toks.to_u64() + 1u64) {
         let dec_res = try handle.decode_next(
             1u64,
@@ -1761,6 +1772,31 @@ priv fn apply_metal_v2_prefix_controls(
     }
 }
 
+/// Read a prompt and give the word that follows it: drawn as asked, or the best one when nothing
+/// is asked or the loaded engine can't draw in the prompt pass.
+priv fn prefill_and_draw_first(
+    h: bloodengine.metal.MetalEngineV2Handle,
+    session_id: u64,
+    prompt_ids: [i32],
+    first_draw: Option<bloodengine.serve.LiveFirstTokenDraw>,
+) -> (i32, bloodengine.metal.BeSessionStepOutV2) needs { bloodengine.metal.MetalV2Sys } fails { bloodengine.metal.MetalError } {
+    if first_draw is .Some(d) {
+        let drawn = h.prefill_ids_sampled(
+            session_id,
+            prompt_ids,
+            d.temperature,
+            d.top_p,
+            d.top_k,
+            d.min_p,
+            d.rng_seed,
+        )?
+        if drawn is .Some(r) {
+            return r
+        }
+    }
+    h.prefill_ids(session_id, prompt_ids)?
+}
+
 priv fn dispatch_metal_v2_serve_cmd(
     cmd: bloodengine.serve.LiveEngineCmd,
 ) -> bloodengine.serve.LiveEngineReply needs { bloodengine.metal.MetalSys, bloodengine.metal.MetalV2Sys } {
@@ -1768,7 +1804,7 @@ priv fn dispatch_metal_v2_serve_cmd(
         .IsAvailable { engine_handle } => {
             .Avail { ok: engine_handle != 0u64 && bloodengine.metal.is_metal_v2_loaded() }
         },
-        .Prefill { engine_handle, session_id, prompt_ids, cache_salt_hash, bypass_cache_read, prefix_save_cutoff_tokens } => {
+        .Prefill { engine_handle, session_id, prompt_ids, cache_salt_hash, bypass_cache_read, prefix_save_cutoff_tokens, first_draw } => {
             let h = bloodengine.metal.MetalEngineV2Handle.from_raw(engine_handle)
             let _ = apply_metal_v2_prefix_controls(h, cache_salt_hash, bypass_cache_read)
             if prefix_save_cutoff_tokens > 0u32 {
@@ -1777,7 +1813,7 @@ priv fn dispatch_metal_v2_serve_cmd(
                     .Err(_) => (),
                 }
             }
-            match try h.prefill_ids(session_id, prompt_ids) {
+            match try prefill_and_draw_first(h, session_id, prompt_ids, first_draw) {
                 .Ok((first_tok, st)) => .Prefill {
                     res: bloodengine.serve.LivePrefillResult {
                         ok: true,

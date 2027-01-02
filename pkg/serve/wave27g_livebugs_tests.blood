@@ -1227,3 +1227,85 @@ test "serve_sse_stream_tracks_specdec_accept_rate_and_phys_footprint" {
     assert health.status == 200u16
     assert !std.text.from_utf8_lossy(health.body).contains("\"accept_rate\":0.0")
 }
+
+/// A stand-in engine that writes down how each prompt pass is asked to draw its word.
+priv fn note_first_draw(cmd: LiveEngineCmd, mut asked: Vec<Option<LiveFirstTokenDraw>>) -> LiveEngineReply {
+    match cmd {
+        .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2701u64 },
+        .Prefill { first_draw, .. } => {
+            asked.push(first_draw)
+            .Prefill { res: LivePrefillResult { ok: true, first_token: 10i32, stats: LiveStepTelemetry.zero() } }
+        },
+        .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: [2i32], stats: LiveStepTelemetry.zero() } },
+        .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+        .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+        .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+        .ResetSession { .. } => .Reset { code: 0i32 },
+        .PhysFootprint => .Footprint { bytes: 0u64 },
+        .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+    }
+}
+
+/// What the server asks of the prompt pass for one chat, in order.
+priv fn first_draws_asked(backend: str, settings: str, streamed: bool) -> Vec<Option<LiveFirstTokenDraw>> needs { std.sys.Net } fails { std.sys.IoError } {
+    let tok_json: [u8] = "{\"model\":{\"type\":\"BPE\",\"unk_token\":\"<unk>\",\"ignore_merges\":false,\"vocab\":{\"<unk>\":0,\"<|im_start|>\":1,\"<|im_end|>\":2,\"user\":3,\"assistant\":4,\"\\n\":5,\"hi\":6,\"ok\":10},\"merges\":[]},\"added_tokens\":[{\"id\":1,\"content\":\"<|im_start|>\",\"special\":true},{\"id\":2,\"content\":\"<|im_end|>\",\"special\":true}],\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false},\"decoder\":{\"type\":\"ByteLevel\"}}"
+    let asked: Vec<Option<LiveFirstTokenDraw>> = []
+    let .Ok(tok) = parse_tokenizer_json(tok_json) else { assert false; return asked }
+    let st = HttpServerState.new(HttpServerConfig {
+        host: "127.0.0.1",
+        port: 0u16,
+        model_id: "qwen3-4b-instruct-2507",
+        model_arch: "qwen3",
+        prefix_cache_mode: "off",
+        metal_backend_name: backend.clone(),
+    })
+    st.attach_tokenizer(move tok)
+    st.attach_live_engine(2701u64)
+    let body = "{\"model\":\"qwen3-4b-instruct-2507\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":4,\"stream\":${streamed},${settings}}"
+    if !streamed {
+        // Logprobs end in an error here, after the prompt pass: the stand-in engine has none to give.
+        let _ = dispatch_http_request_with(mut st, make_test_http_req(.Post, "/v1/chat/completions", body, [], true), |cmd| note_first_draw(cmd, mut asked))
+        return asked
+    }
+    let wire = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n${body}"
+    let srv = ConcurrentBatchServerLoop.bind(st.config)?
+    let c = std.sys.Net.connect(std.sys.SocketAddr.localhost(srv.bound_port), .None) catch {
+        e => { srv.close(); fail e }
+    }
+    let _ = try std.sys.Net.set_nonblocking(c, true)
+    let _ = try std.sys.Net.send(c, std.bytes.of_str(wire))
+    let rx = std.bytes.Bytes.with_capacity(8192u64)
+    let until = std.perf.now_ns() + 10_000_000_000u64
+    while std.perf.now_ns() < until {
+        let _ = srv.poll_and_step(mut st, |cmd| note_first_draw(cmd, mut asked), |_| .Unavailable)
+        let _ = w21e_recv_nb(c, mut rx)
+        if std.text.from_utf8_lossy(rx.view_of()).contains("data: [DONE]") { break }
+    }
+    std.sys.Net.close_quiet(move c)
+    srv.close()
+    asked
+}
+
+test "the first word of a reply is drawn with the settings of the request" {
+    provide { std.sys.Net.Live } {
+        let spark = "Spark-CUDA"
+        let varied = "\"temperature\":0.8,\"top_p\":0.9,\"top_k\":40,\"min_p\":0.05,\"seed\":77"
+        for streamed in [false, true] {
+            let asked = first_draws_asked(spark, varied, streamed)?
+            assert !asked.is_empty()
+            let .Some(d) = asked[asked.len() - 1u64] else { assert false; return }
+            assert d.rng_seed == 77u64 && d.top_k == 40u32
+            assert d.temperature > 0.79f32 && d.temperature < 0.81f32
+            assert d.top_p > 0.89f32 && d.top_p < 0.91f32
+            assert d.min_p > 0.049f32 && d.min_p < 0.051f32
+
+            // Greedy replies, and those whose first word comes from the logits, keep the prompt pass as it was.
+            for settings in ["\"temperature\":0", "\"temperature\":0.8,\"top_k\":1", "${varied},\"logprobs\":true"] {
+                let kept = first_draws_asked(spark, settings, streamed)?
+            assert !kept.is_empty()
+            for k in kept { assert k.is_none() }
+            }
+            for a in first_draws_asked("Metal-V2", varied, streamed)? { assert a.is_none() }
+        }
+    }
+}
