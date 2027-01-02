@@ -15110,6 +15110,13 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
                         close_peer_at(mut srv, i, mut state, on_engine, false)
                         continue
                     }
+                } else if !prog
+                    && now_ns >= srv.peers[i].last_activity_ns
+                    && (now_ns - srv.peers[i].last_activity_ns) >= srv.keepalive_idle_timeout_ns
+                {
+                    close_peer_at(mut srv, i, mut state, on_engine, phase == .FlushingFinalStream)
+                    work += 1u32
+                    continue
                 }
             },
             .ActiveStream => {
@@ -15125,6 +15132,20 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
                     close_peer_at(mut srv, i, mut state, on_engine, true)
                     work += 1u32
                     continue
+                }
+                if srv.peers[i].tx_offset >= srv.peers[i].tx_buf.len() {
+                    // No unsent bytes buffered: keep clock fresh while waiting on long prefill/decode.
+                    srv.peers[i].last_activity_ns = now_ns
+                } else {
+                    let unsent_tx = srv.peers[i].tx_buf.len() - srv.peers[i].tx_offset
+                    let stalled = !prog
+                        && now_ns >= srv.peers[i].last_activity_ns
+                        && (now_ns - srv.peers[i].last_activity_ns) >= srv.keepalive_idle_timeout_ns
+                    if unsent_tx > 16_777_216u64 || stalled {
+                        close_peer_at(mut srv, i, mut state, on_engine, true)
+                        work += 1u32
+                        continue
+                    }
                 }
             },
         }
