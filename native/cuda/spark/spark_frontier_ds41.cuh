@@ -7835,7 +7835,9 @@ struct Ds41Runtime {
         EngramLayer& el = engram_layers[eidx];
         const size_t n_slots   = static_cast<size_t>(M) * kEngramRowsPerTok;
         const size_t in_elems  = static_cast<size_t>(M) * kEngramInDim;
+#ifdef BE_HAS_CUBLASLT
         const uint32_t m_pad128 = (M + 127u) & ~127u;
+#endif
         const bool is_packed_fmt = (el.fmt == ENGRAM_FMT_SAFETENSORS_FP8 || el.fmt == ENGRAM_FMT_PACKED4K_SHARD);
         const bool do_engram_ar  = (el.fmt == ENGRAM_FMT_PACKED4K_SHARD) ? el.need_allreduce
                                  : ((el.fmt == ENGRAM_FMT_SAFETENSORS_FP8) && (tp_ws > 1u));
@@ -8331,7 +8333,9 @@ struct Ds41Runtime {
         const uint32_t m_pad128  = (M + 127u) & ~127u;
         const bool     use_swz   = (M >= 17u);
         const bool     can_ext   = (D <= static_cast<uint32_t>(kHiddenSize) && (D & 31u) == 0u);
+#ifdef BE_HAS_CUBLASLT
         const bool     was_mhc_precomputed = mhc_precomputed;
+#endif
         const bool     use_nv4_l = (M >= 64u) && can_ext && pf_nvfp4_ready && !e->exact_prefill_parity &&
                                    (L.nv4_wq_a.w != nullptr && L.nv4_wkv.w != nullptr && L.nv4_wq_b.w != nullptr &&
                                     (!L.is_idx_src || L.nv4_idx_wq_b.w != nullptr));
@@ -8970,7 +8974,9 @@ struct Ds41Runtime {
 
         /* A5. Joint SWA-128 + Top-512 SDPA + Virtual Sink + Fused InvRoPE (+ direct MXFP8 out on M<=8!) */
         const bool fast_wo_ab_mx = (ds41_is_fast_mxfp8(L.wo_a) && ds41_is_fast_mxfp8(L.wo_b));
+#ifdef BE_HAS_CUBLASLT
         bool sdpa_wrote_mxfp8 = false;
+#endif
         if (by_seat) {
             if (!emit_seat_attention(e, li, layer_inv_freq)) return false;
         } else if (use_int4_mla_kv && active_kp != nullptr && active_kp->d_kv_int4 != nullptr) {
@@ -9079,7 +9085,9 @@ struct Ds41Runtime {
                 fuse_woa_fp8 ? d_x_sc_swz : nullptr,
                 static_cast<int>(eff_start_pos), static_cast<int>(M),
                 L.ratio, active_c_len, /*swa_is_ring=*/1, d_kv_bf16);
+#ifdef BE_HAS_CUBLASLT
             if (fuse_woa_fp8) sdpa_wrote_mxfp8 = true;
+#endif
             e->cur_launches++;
         } else if (M >= 17u && (h_loc & 31u) == 0u && mq64_smem_set) {
             /* Wave 10D BM=32, BN=32 High-Occupancy 16-Warp FlashMLA Prefill (TP=1 & TP=2, 0 spills!) */
@@ -10757,11 +10765,9 @@ struct Ds41Runtime {
         EngramLayer& el = engram_layers[eidx];
         const size_t in_elems     = static_cast<size_t>(M) * kEngramInDim;
         const size_t in_loc_elems = static_cast<size_t>(M_loc) * kEngramInDim;
-        const uint32_t m_loc_p128 = (M_loc + 127u) & ~127u;
         const bool is_packed_fmt  = (el.fmt == ENGRAM_FMT_SAFETENSORS_FP8 || el.fmt == ENGRAM_FMT_PACKED4K_SHARD);
         const bool do_engram_rs   = (el.fmt == ENGRAM_FMT_PACKED4K_SHARD) ? el.need_allreduce
                                   : ((el.fmt == ENGRAM_FMT_SAFETENSORS_FP8) && (tp_ws > 1u));
-        const __nv_bfloat16* eng_in_loc = nullptr;
         if (is_packed_fmt && do_engram_rs) {
             ds41_rt_pdl(e->stream, dim3(static_cast<unsigned>((in_elems + 255ULL) / 256ULL)), dim3(256u), 0u,
                 k_ds41_engram_packed_to_bf16, d_eng_packed, d_eng_in_bf16, static_cast<int>(M));
@@ -10771,7 +10777,6 @@ struct Ds41Runtime {
                 : be_roce_reduce_scatter_mxfp8(e->roce, d_eng_in_bf16, d_branch_bf16, in_elems, e->stream);
             if (!check_roce_rc(e, rc, "ds41_dp_engram_rs")) return false;
             e->cur_launches++;
-            eng_in_loc = d_branch_bf16;
         } else if (is_packed_fmt) {
             const size_t row_off_loc = static_cast<size_t>(tp_rank) * M_loc;
             constexpr size_t kPackedTokStride = static_cast<size_t>(kEngramInDim) + static_cast<size_t>(kEngramInDim >> 5);
@@ -10779,18 +10784,18 @@ struct Ds41Runtime {
                 k_ds41_engram_packed_to_bf16,
                 d_eng_packed + row_off_loc * kPackedTokStride, d_branch_bf16, static_cast<int>(M_loc));
             e->cur_launches++;
-            eng_in_loc = d_branch_bf16;
         } else {
             return false;
         }
 #ifdef BE_HAS_CUBLASLT
+        const uint32_t m_loc_p128 = (M_loc + 127u) & ~127u;
         if (pf_nvfp4_ready && !e->exact_prefill_parity && el.nv4_wkv.w != nullptr && e->lt_handle) {
             const int ek      = static_cast<int>(el.wkv.K);
             const int ek_blk  = ek >> 4;
             const int ek_pad  = (ek_blk + 3) & ~3;
             const unsigned gq = static_cast<unsigned>((static_cast<size_t>(m_loc_p128) * ek_pad * 2ULL + 255ULL) / 256ULL);
             ds41_rt_pdl(e->stream, dim3(gq), dim3(256u), 0u, k_ds41_quant_bf16_to_nvfp4_128x4,
-                eng_in_loc, d_x_fp8, d_x_sc_swz, static_cast<int>(M_loc), ek, static_cast<int>(m_loc_p128), ek_blk, ek_pad);
+                d_branch_bf16, d_x_fp8, d_x_sc_swz, static_cast<int>(M_loc), ek, static_cast<int>(m_loc_p128), ek_blk, ek_pad);
             e->cur_launches++;
             if (!ds41_cublaslt_nvfp4(
                     e->lt_handle, d_lt_mxfp8_ws, lt_mxfp8_ws_bytes,
@@ -10813,7 +10818,7 @@ struct Ds41Runtime {
             const int ek_pad = (ek_blk + 3) & ~3;
             const unsigned gq = static_cast<unsigned>((static_cast<size_t>(m_loc_p128) * ek_pad * 4ULL + 255ULL) / 256ULL);
             ds41_rt_pdl(e->stream, dim3(gq), dim3(256u), 0u, k_ds41_quant_bf16_to_mxfp8<true>,
-                eng_in_loc, d_x_fp8, d_x_sc_swz, static_cast<int>(M_loc), ek, static_cast<int>(m_loc_p128), ek_blk, ek_pad);
+                d_branch_bf16, d_x_fp8, d_x_sc_swz, static_cast<int>(M_loc), ek, static_cast<int>(m_loc_p128), ek_blk, ek_pad);
             e->cur_launches++;
             if (!ds41_cublaslt_mxfp8(
                     e->lt_handle, d_lt_mxfp8_ws, lt_mxfp8_ws_bytes,
