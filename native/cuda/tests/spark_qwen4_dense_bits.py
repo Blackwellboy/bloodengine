@@ -140,6 +140,14 @@ int main() {
     { BeMatrix m = make(2, 96); assert(!q4_maybe_pack_dense(m, nullptr, total, saved, count)); cudaFree(m.d_w); }
     for (int at = 1; at <= 3; ++at) { BeMatrix m = make(2, 64); void* w = m.d_w; fail_at = at; assert(!q4_maybe_pack_dense(m, nullptr, total, saved, count)); fail_at = -1; assert(m.kind == MAT_BF16 && m.d_w == w && !m.d_s); cudaFree(w); }
     assert(live.empty() && count == 0 && saved == 0);
+    {   /* every set of changed matrices has a tag of its own, and none is 0 */
+        std::set<uint64_t> tags;
+        for (uint32_t set = 1; set < 4096; ++set) {
+            uint64_t tag = 0;
+            for (uint32_t i = 0; i < 12; ++i) if (set >> i & 1) tag = q4_dense_tag(tag, i + 1);
+            assert(tag != 0 && tags.insert(tag).second);
+        }
+    }
     puts("Qwen4 dense bits: all right");
 }
 """

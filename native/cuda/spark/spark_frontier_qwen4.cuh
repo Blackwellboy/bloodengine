@@ -416,6 +416,12 @@ static inline uint32_t q4_dense_bits() {
     return b == 8 ? 8u : 0u;
 }
 
+/* One number for the set of changed matrices. When memory runs out some stay in BF16, and two starts can differ in which. */
+static inline uint64_t q4_dense_tag(uint64_t tag, uint32_t place) {
+    const uint64_t x = (tag ^ place) * 0x9E3779B97F4A7C15ULL;
+    return (x ^ (x >> 29)) | 1ULL;
+}
+
 static inline bool q4_dense_eligible(const BeMatrix& m) {
     return (m.kind == MAT_BF16) && (m.d_w != nullptr) &&
            (m.N > 0u) && (m.K >= 64u) && ((m.K & 63u) == 0u) &&
@@ -1889,7 +1895,7 @@ static inline bool q4_convert_hc_mat_to_affine8_g32(
  * Global-Scope Qwen4Runtime Struct (Forward-Declared by be_engine)
  * ============================================================================ */
 struct Qwen4Runtime {
-    uint32_t dense_bits = 0u; /* bits | number of changed matrices << 8, or 0: part of the tag of saved prompts */
+    uint64_t dense_bits = 0u; /* which matrices were changed to fewer bits, or 0: part of the tag of saved prompts */
     struct HcBlock {
         float*         d_norm     = nullptr; /* [hc_count, H] */
         __nv_bfloat16* d_inj_bf16 = nullptr; /* optional [4, 8192] BF16 pre-dequantized hc.inject for GGUF/EXL3 */
@@ -5538,32 +5544,38 @@ struct Qwen4Runtime {
             const uint64_t before = tot_bytes;
             uint64_t saved_bytes = 0ULL;
             uint32_t packed_cnt  = 0u;
+            uint64_t which = 0ULL;
+            uint32_t place = 0u;
+            const auto pack = [&](BeMatrix& m, BeMatrix* beside = nullptr) {
+                ++place;
+                if (q4_maybe_pack_dense(m, e->stream, tot_bytes, saved_bytes, packed_cnt, beside)) which = q4_dense_tag(which, place);
+            };
             for (auto& L : layers) {
                 if (!L.is_qsa) {
-                    q4_maybe_pack_dense(L.gdn_qkv, e->stream, tot_bytes, saved_bytes, packed_cnt);
-                    q4_maybe_pack_dense(L.gdn_z,   e->stream, tot_bytes, saved_bytes, packed_cnt);
-                    q4_maybe_pack_dense(L.gdn_out, e->stream, tot_bytes, saved_bytes, packed_cnt);
+                    pack(L.gdn_qkv);
+                    pack(L.gdn_z);
+                    pack(L.gdn_out);
                 } else {
-                    q4_maybe_pack_dense(L.q_proj,      e->stream, tot_bytes, saved_bytes, packed_cnt);
-                    q4_maybe_pack_dense(L.k_proj,      e->stream, tot_bytes, saved_bytes, packed_cnt);
-                    q4_maybe_pack_dense(L.v_proj,      e->stream, tot_bytes, saved_bytes, packed_cnt);
-                    q4_maybe_pack_dense(L.o_proj,      e->stream, tot_bytes, saved_bytes, packed_cnt);
-                    q4_maybe_pack_dense(L.idx_qk_proj, e->stream, tot_bytes, saved_bytes, packed_cnt);
-                    q4_maybe_pack_dense(L.idx_q_proj,  e->stream, tot_bytes, saved_bytes, packed_cnt);
-                    q4_maybe_pack_dense(L.idx_k_proj,  e->stream, tot_bytes, saved_bytes, packed_cnt);
+                    pack(L.q_proj);
+                    pack(L.k_proj);
+                    pack(L.v_proj);
+                    pack(L.o_proj);
+                    pack(L.idx_qk_proj);
+                    pack(L.idx_q_proj);
+                    pack(L.idx_k_proj);
                 }
-                q4_maybe_pack_dense(L.hc_attn.down, e->stream, tot_bytes, saved_bytes, packed_cnt, &L.hc_attn.down_few);
-                q4_maybe_pack_dense(L.hc_attn.up,   e->stream, tot_bytes, saved_bytes, packed_cnt, &L.hc_attn.up_few);
-                q4_maybe_pack_dense(L.hc_mlp.down,  e->stream, tot_bytes, saved_bytes, packed_cnt, &L.hc_mlp.down_few);
-                q4_maybe_pack_dense(L.hc_mlp.up,    e->stream, tot_bytes, saved_bytes, packed_cnt, &L.hc_mlp.up_few);
+                pack(L.hc_attn.down, &L.hc_attn.down_few);
+                pack(L.hc_attn.up, &L.hc_attn.up_few);
+                pack(L.hc_mlp.down, &L.hc_mlp.down_few);
+                pack(L.hc_mlp.up, &L.hc_mlp.up_few);
                 if (L.has_shared_expert) {
-                    q4_maybe_pack_dense(L.shared_gate, e->stream, tot_bytes, saved_bytes, packed_cnt);
-                    q4_maybe_pack_dense(L.shared_up,   e->stream, tot_bytes, saved_bytes, packed_cnt);
-                    q4_maybe_pack_dense(L.shared_down, e->stream, tot_bytes, saved_bytes, packed_cnt);
+                    pack(L.shared_gate);
+                    pack(L.shared_up);
+                    pack(L.shared_down);
                 }
             }
             if (packed_cnt > 0u) {
-                dense_bits = q4_dense_bits() | (packed_cnt << 8u);
+                dense_bits = which;
                 fprintf(stderr, "[qwen4] BE_QWEN4_DENSE_BITS=%u: changed %u BF16 dense matrices to %u bits (saved %.1f MiB)\n",
                         q4_dense_bits(), packed_cnt, q4_dense_bits(), (static_cast<double>(before) - static_cast<double>(tot_bytes)) / (1024.0 * 1024.0));
             }
