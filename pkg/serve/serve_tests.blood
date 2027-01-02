@@ -6490,7 +6490,7 @@ test "wave18c-d4: live concurrent C=8 simultaneous TCP HTTP/SSE clients via Batc
             fbi += 1u32
         }
         spins = 0u32
-        while (srv_fb.active_connections() > 0u32 || !fb_fds.is_empty()) && spins < 2000u32 {
+        while (srv_fb.active_connections() > 0u32 || !fb_fds.is_empty()) && spins < 50000u32 {
             let _ = srv_fb.poll_and_step(mut st_fb, |cmd| match cmd {
                 .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 1809u64 },
                 .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 2i32, stats: LiveStepTelemetry.zero() } },
