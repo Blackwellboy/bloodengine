@@ -30,8 +30,27 @@ CHECK = r"""
     CASE(layer.fused_q_gate, true)
     CASE(layer.qk_norm_full_row, true)
     CASE(e->embed_tokens.d_signs, e->d_x)
-    CASE(e->embed_tokens.kind, MAT_FP4_MICRO)
-    CASE(e->opts.kv_mode, BE_KV_BF16)
+    CASE(e->embed_tokens.kind, MAT_MXFP8)
+    CASE(e->opts.kv_mode, BE_KV_TQ4)
+    // NVFP4 and MXFP4 files may hold the embeddings in 4 bits too.
+    const auto kind = e->embed_tokens.kind;
+    e->embed_tokens.kind = MAT_FP4_MICRO;
+    check("4-bit embeddings", true);
+    e->embed_tokens.kind = kind;
+    // BF16 chat memory: up to 16 chats, when the build has the kernels a lone chat takes. 4 bits never.
+    assert(batch_decode_kv_ok(e, 64));
+    e->opts.kv_mode = BE_KV_BF16;
+#ifdef BE_HAS_CUBLASLT
+    assert(batch_decode_kv_ok(e, 16) && !batch_decode_kv_ok(e, 17));
+    layer.interleaved_rope = true;
+    assert(!batch_decode_kv_ok(e, 1));
+    layer.interleaved_rope = false;
+#else
+    assert(!batch_decode_kv_ok(e, 1));
+#endif
+    e->opts.kv_mode = BE_KV_TQ4;
+    assert(!batch_decode_kv_ok(e, 1));
+    e->opts.kv_mode = BE_KV_FP8_DEFAULT;
     for (uint32_t kind = 1; kind <= 4; ++kind) {
         e->frontier_kind = kind;
         assert(be_engine_bench_batch(e, B, ids, 137, steps, first, nullptr) == BE_ERR_UNAVAILABLE);

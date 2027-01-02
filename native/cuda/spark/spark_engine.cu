@@ -14929,7 +14929,8 @@ extern "C" int32_t be_engine_generate(
 static bool batch_decode_covers(const be_engine* e) {
     if (e->frontier_kind != 0u || e->post_norm_only) return false; // Frontier models live in their own runtimes.
     const BeMatrix& emb = e->embed_tokens;
-    if (emb.kind != MAT_JANG_AFFINE && emb.kind != MAT_F32 && emb.kind != MAT_BF16 && emb.kind != MAT_BF12) return false;
+    if (emb.kind != MAT_JANG_AFFINE && emb.kind != MAT_FP4_MICRO &&
+        emb.kind != MAT_F32 && emb.kind != MAT_BF16 && emb.kind != MAT_BF12) return false;
     if (emb.d_signs) return false;
     for (const auto& L : e->layers) {
         if (L.is_moe || L.qk_norm_full_row) return false;
@@ -14956,6 +14957,21 @@ static bool batch_decode_covers(const be_engine* e) {
         return false;
     }
     return true;
+}
+
+/* FP8 chat memory works for every shared step. BF16 is read only by the kernels a lone chat takes, for up to 16 chats. */
+static bool batch_decode_kv_ok(const be_engine* e, uint32_t B) {
+    if (e->opts.kv_mode == BE_KV_FP8_DEFAULT) return true;
+#ifdef BE_HAS_CUBLASLT
+    if (e->opts.kv_mode != BE_KV_BF16 || B > 16u || e->info.head_dim > 256u || (e->info.head_dim & 31u) != 0u) return false;
+    for (const auto& L : e->layers) {
+        if (L.kind == LAYER_ATTN && L.interleaved_rope) return false;
+    }
+    return true;
+#else
+    (void)B;
+    return false;
+#endif
 }
 
 static bool forward_batched_decode_slots(
@@ -15015,7 +15031,7 @@ extern "C" int32_t be_engine_bench_batch(
     }
 
     /* Run B-wide batched decode steps using ragged-KV FP8 SDPA (waves of <= 32 for B=33..64)! */
-    const bool batched = batch_decode_covers(e) && e->opts.kv_mode == BE_KV_FP8_DEFAULT && (B <= e->alloc_m_rows);
+    const bool batched = batch_decode_covers(e) && batch_decode_kv_ok(e, B) && (B <= e->alloc_m_rows);
     auto t0 = std::chrono::steady_clock::now();
     for (uint32_t step = 0; step < gen_steps; ++step) {
         if (!batched) {
@@ -15090,6 +15106,11 @@ static bool forward_batched_decode_slots(
             reinterpret_cast<const __nv_bfloat16*>(e->embed_tokens.d_s),
             reinterpret_cast<const __nv_bfloat16*>(e->embed_tokens.d_b),
             d_toks, e->d_x, B, H, e->embed_tokens.bits, e->embed_tokens.gs, e->embed_tokens.wpr, e->embed_scale);
+    } else if (e->embed_tokens.kind == MAT_FP4_MICRO) {
+        k_eng_embed_fp4_micro<<<dim3((H + 255) / 256, B), 256, 0, e->stream>>>(
+            reinterpret_cast<const uint32_t*>(e->embed_tokens.d_w),
+            reinterpret_cast<const uint8_t*>(e->embed_tokens.d_s),
+            d_toks, e->d_x, B, H, e->embed_tokens.bits, e->embed_tokens.global_mult, e->embed_scale);
     } else {
         uint32_t dt = (e->embed_tokens.kind == MAT_F32) ? 0u : ((e->embed_tokens.kind == MAT_BF16) ? 1u : 2u);
         k_eng_embed_dense<<<dim3((H + 255) / 256, B), 256, 0, e->stream>>>(
@@ -15111,7 +15132,7 @@ static bool forward_batched_decode_slots(
 
     for (uint32_t li = 0u; li < e->layers.size(); ++li) {
         auto& L = e->layers[li];
-        const size_t kv_data_off = static_cast<size_t>(loop_idx) * kv_slots_elems;
+        const size_t kv_data_off = static_cast<size_t>(loop_idx) * kv_slots_elems * (e->opts.kv_mode == BE_KV_BF16 ? 2u : 1u);
         const size_t kv_sc_off   = static_cast<size_t>(loop_idx) * kv_slots_grps;
         uint8_t* lk_cache = L.d_k_cache ? (reinterpret_cast<uint8_t*>(L.d_k_cache) + kv_data_off) : nullptr;
         uint8_t* lv_cache = L.d_v_cache ? (reinterpret_cast<uint8_t*>(L.d_v_cache) + kv_data_off) : nullptr;
@@ -15283,6 +15304,60 @@ static bool forward_batched_decode_slots(
                 e->d_gate, e->d_q, e->d_agate, B, e->q_heads_loc, HD);
         }
 
+        bool ran_attn = false;
+#ifdef BE_HAS_CUBLASLT
+        /* Up to 16 chats, like run_linear: the same kernels a lone chat takes, one row each, so the sums run in the
+         * same order and a chat gets the same words in company as alone. */
+        if (B <= 16u && HD <= 256u && (HD & 31u) == 0u && !L.interleaved_rope) {
+            using namespace bloodengine::spark::prefill;
+            const uint32_t QH = e->q_heads_loc, KVH = e->kv_heads_loc;
+            const uint32_t win = L.is_sliding ? L.window : 0u;
+            const uint32_t num_splits = spark_plan_sdpa_splits(HD, max_seq, win);
+            const size_t split_floats = static_cast<size_t>(QH) * num_splits * (2u + HD);
+            float* sbuf = e->fp8_pf.ensure_split_buf(B * split_floats);
+            if (sbuf) {
+                const uint32_t rope_d = e->rope_dim ? e->rope_dim : HD;
+                const uint32_t apply_rope = (L.rope_theta > 0.0f || L.d_rope_inv_freq) ? 1u : 0u;
+                const float* qn_ptr = L.d_q_norm ? L.d_q_norm : (e->has_qk_norm ? e->d_unit_norm : nullptr);
+                const float* kn_ptr = L.d_k_norm ? L.d_k_norm : (e->has_qk_norm ? e->d_unit_norm : nullptr);
+                const uint32_t gqa = QH / KVH;
+                const uint32_t h_tiles = (gqa + 15u) >> 4u;
+                const bool fp8_kv = e->opts.kv_mode == BE_KV_FP8_DEFAULT;
+                for (uint32_t b = 0u; b < B; ++b) {
+                    const uint32_t pos = seq_lens[b];
+                    const uint32_t slot = slot_ids ? slot_ids[b] : b;
+                    float* q_row = e->d_q + static_cast<size_t>(b) * QH * HD;
+                    float* s_row = sbuf + b * split_floats;
+                    k_mega_qknorm_rope_kv_append<<<dim3(QH + KVH, 1u), 32, 0, e->stream>>>(
+                        q_row, nullptr, nullptr,
+                        e->d_k + static_cast<size_t>(b) * KVH * HD, e->d_v + static_cast<size_t>(b) * KVH * HD, nullptr,
+                        qn_ptr, kn_ptr, L.d_rope_inv_freq, lk_cache, lk_scale, lv_cache, lv_scale,
+                        1u, QH, KVH, HD, rope_d, pos, nullptr, max_seq, slot, static_cast<uint32_t>(e->opts.kv_mode),
+                        e->rms_eps, uo, apply_rope,
+                        spark_layer_eff_rope_theta(L, rope_d, pos + 1u), L.rope_scale, L.rope_mscale);
+                    if (!e->exact_prefill_parity && HD == 128u && e->attn_tiles && gqa >= 16u && (gqa & 15u) == 0u) {
+                        (fp8_kv ? k_tc_sdpa_tiles_part_d128<true> : k_tc_sdpa_tiles_part_d128<false>)<<<dim3(num_splits, KVH * h_tiles, 1u), 128, 0, e->stream>>>(
+                            q_row, lk_cache, lk_scale, lv_cache, lv_scale, s_row, 1u, QH, KVH, pos, nullptr,
+                            max_seq, slot, attn_scale, e->attn_softcap, win, num_splits);
+                    } else if (HD == 128u) {
+                        (fp8_kv ? k_mega_sdpa_splitkv_part_d128<true> : k_mega_sdpa_splitkv_part_d128<false>)<<<dim3(num_splits, KVH * h_tiles, 1u), 256, 0, e->stream>>>(
+                            q_row, lk_cache, lk_scale, lv_cache, lv_scale, s_row, 1u, QH, KVH, pos, nullptr,
+                            max_seq, slot, attn_scale, e->attn_softcap, win, num_splits);
+                    } else {
+                        (fp8_kv ? k_mega_sdpa_splitkv_part<true> : k_mega_sdpa_splitkv_part<false>)<<<dim3(num_splits, KVH * h_tiles, 1u), 256, 0, e->stream>>>(
+                            q_row, lk_cache, lk_scale, lv_cache, lv_scale, s_row, 1u, QH, KVH, HD, pos, nullptr,
+                            max_seq, slot, attn_scale, e->attn_softcap, win, num_splits);
+                    }
+                }
+                k_mega_sdpa_splitkv_merge<<<(B * QH + 7u) >> 3u, 256, 0, e->stream>>>(
+                    sbuf, (has_sep_agate || L.fused_q_gate) ? e->d_agate : nullptr, e->d_attn,
+                    B, QH, HD, num_splits, nullptr, nullptr, nullptr);
+                ran_attn = true;
+            }
+        }
+#endif
+        if (!ran_attn && e->opts.kv_mode != BE_KV_FP8_DEFAULT) return false;
+        if (!ran_attn) {
         if (e->has_qk_norm || L.d_q_norm) {
             k_eng_head_rmsnorm<<<dim3(e->q_heads_loc, B), 32, 0, e->stream>>>(e->d_q, L.d_q_norm, B, e->q_heads_loc, HD, e->rms_eps, uo);
         }
@@ -15380,6 +15455,7 @@ static bool forward_batched_decode_slots(
             size_t tot = static_cast<size_t>(B) * e->q_heads_loc * HD;
             k_eng_sigmoid_mul_f32<<<static_cast<unsigned>((tot + 255) / 256), 256, 0, e->stream>>>(e->d_attn, e->d_agate, tot);
         }
+        } /* end !ran_attn */
         run_linear(e, L.o_proj, e->d_attn, e->d_o, B);
         } /* end LAYER_SHORTCONV / LAYER_GDN / LAYER_ATTN */
         if (!roce_allreduce_hidden(e, e->d_o, B, H)) return false;
@@ -18065,7 +18141,7 @@ extern "C" int32_t be_engine_step_multi_slot_async(
                                   num_reqs <= e->ds41_rt->max_batch_slots());
     bool can_batched_decode = (num_reqs >= 1u) && (num_reqs <= e->alloc_m_rows) &&
                               (hy41_batched_ok || ds41_batched_ok ||
-                               (batch_decode_covers(e) && (e->opts.kv_mode == BE_KV_FP8_DEFAULT)));
+                               (batch_decode_covers(e) && batch_decode_kv_ok(e, num_reqs)));
     if (can_batched_decode) {
         uint64_t slot_mask[2] = { 0ULL, 0ULL };
         for (uint32_t b = 0u; b < num_reqs; ++b) {
@@ -18432,7 +18508,7 @@ extern "C" int32_t be_engine_step_multi_slot_sampled(
                                   num_slots <= e->ds41_rt->max_batch_slots());
     const bool can_batched_decode = (num_slots <= e->alloc_m_rows) &&
                                     (hy41_batched_ok || ds41_batched_ok ||
-                                     (batch_decode_covers(e) && (e->opts.kv_mode == BE_KV_FP8_DEFAULT)));
+                                     (batch_decode_covers(e) && batch_decode_kv_ok(e, num_slots)));
     if (can_batched_decode) {
         uint32_t slot_ids[be_engine::kMaxSparkBatchSlots]{};
         uint32_t seq_lens[be_engine::kMaxSparkBatchSlots]{};
