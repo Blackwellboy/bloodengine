@@ -344,6 +344,19 @@ pub extern service MetalV2Sys {
         mut out_tok: i32,
         mut out_stats: BeSessionStepOutV2,
     ) -> i32 = "be_metal_v2_prefill_ids"
+    fn v2_prefill_sampled(
+        handle: u64,
+        session_id: u64,
+        @ptr ids: [i32],
+        n: u32,
+        temp: f32,
+        top_p: f32,
+        top_k: u32,
+        min_p: f32,
+        seed: u64,
+        mut out_tok: i32,
+        mut out_stats: BeSessionStepOutV2,
+    ) -> i32 = "be_metal_v2_prefill_sampled"
     fn v2_decode_next(
         handle: u64,
         session_id: u64,
@@ -587,6 +600,47 @@ pub fn MetalEngineV2Handle.prefill_ids(
         fail map_status(rc)
     }
     (first_tok, stats)
+}
+
+/// Prompt prefill whose first token is drawn with these settings instead of taken as the best one.
+/// Returns `.None`, with the session untouched, when the loaded engine has no
+/// `be_engine_v2_prefill_sampled` (`-10`). Penalties have no part here: they look at generated
+/// tokens only, and there are none yet.
+pub fn MetalEngineV2Handle.prefill_ids_sampled(
+    h: MetalEngineV2Handle,
+    session_id: u64,
+    prompt_ids: [i32],
+    temperature: f32,
+    top_p: f32,
+    top_k: u32,
+    min_p: f32,
+    rng_seed: u64,
+) -> Option<(i32, BeSessionStepOutV2)> needs { MetalV2Sys } fails { MetalError } {
+    if h.raw == 0u64 || prompt_ids.is_empty() {
+        fail .InvalidArg
+    }
+    let first_tok: i32 = -1i32
+    let stats = BeSessionStepOutV2.zero()
+    let rc = MetalV2Sys.v2_prefill_sampled(
+        h.raw,
+        session_id,
+        prompt_ids,
+        prompt_ids.len().to_u32(),
+        temperature,
+        top_p,
+        top_k,
+        min_p,
+        rng_seed,
+        mut first_tok,
+        mut stats,
+    )
+    if rc == -10i32 {
+        return .None
+    }
+    if rc != 0i32 {
+        fail map_status(rc)
+    }
+    .Some((first_tok, stats))
 }
 
 /// Run one autoregressive or multi-token SpecDec decode step into `out_tokens`, returning `(emitted, stats)`.

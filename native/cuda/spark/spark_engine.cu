@@ -16207,8 +16207,9 @@ extern "C" int32_t be_engine_prefill_sampled_slot(
         ? reinterpret_cast<void*>(static_cast<uintptr_t>(sampling->cancel_ctx_ptr))
         : nullptr;
 
-    const bool greedy_unconstrained = bloodengine::spark::sampling::sampling_is_unconstrained_greedy(sampling);
-    const bool use_df2 = (slot_idx == 0u) && (enable_spec != 0u) && greedy_unconstrained && e->df2.loaded;
+    /* The drafters read the prompt whenever the caller asks for it, also when the first token is drawn:
+     * what they keep of a saved prompt serves later greedy replies too. */
+    const bool use_df2 = (slot_idx == 0u) && (enable_spec != 0u) && e->df2.loaded;
     if (slot_idx == 0u && e->df2.loaded) {
         if (use_df2) {
             /* kv_len == start_pos: the next part of a prompt this chat is still reading. */
@@ -16268,7 +16269,7 @@ extern "C" int32_t be_engine_prefill_sampled_slot(
             if (!forward_causal_internal(e, e->d_tok_in, chunk, cur_pos, nullptr, slot_idx, false, need_df_chunk, token_ids + off)) {
                 return BE_ERR_COMM_FAILED;
             }
-            if (slot_idx == 0u && greedy_unconstrained && enable_spec != 0u) {
+            if (slot_idx == 0u && enable_spec != 0u) {
                 if (e->frontier_kind == 3u && e->ling33_rt && e->ling33_rt->has_native_spec()) {
                     e->ling33_rt->dspark_commit_taps(e, cur_pos, chunk);
                 } else if (e->frontier_kind == 5u && e->glm54_rt && e->glm54_rt->has_native_spec()) {
@@ -16314,7 +16315,7 @@ extern "C" int32_t be_engine_prefill_sampled_slot(
                 sampling, nullptr, 0u, static_cast<uint64_t>(last_pos), &sres, true)) {
             return BE_ERR_COMM_FAILED;
         }
-        if (slot_idx == 0u && greedy_unconstrained && enable_spec != 0u) {
+        if (slot_idx == 0u && enable_spec != 0u) {
             if (e->frontier_kind == 3u && e->ling33_rt && e->ling33_rt->has_native_spec()) {
                 e->ling33_rt->dspark_commit_taps(e, last_pos, 1u);
             } else if (e->frontier_kind == 5u && e->glm54_rt && e->glm54_rt->has_native_spec()) {
@@ -16348,7 +16349,7 @@ extern "C" int32_t be_engine_prefill_sampled_slot(
                     sampling, nullptr, 0u, static_cast<uint64_t>(start_pos + seq_len - 1u), &sres, true)) {
                 return BE_ERR_COMM_FAILED;
             }
-            if (slot_idx == 0u && greedy_unconstrained && enable_spec != 0u) {
+            if (slot_idx == 0u && enable_spec != 0u) {
                 if (e->frontier_kind == 3u && e->ling33_rt && e->ling33_rt->has_native_spec()) {
                     e->ling33_rt->dspark_commit_taps(e, cur_pos, last_chunk);
                 } else if (e->frontier_kind == 5u && e->glm54_rt && e->glm54_rt->has_native_spec()) {
@@ -16375,7 +16376,7 @@ extern "C" int32_t be_engine_prefill_sampled_slot(
                     sampling, nullptr, 0u, static_cast<uint64_t>(start_pos), &sres, true)) {
                 return BE_ERR_COMM_FAILED;
             }
-            if (slot_idx == 0u && greedy_unconstrained && enable_spec != 0u) {
+            if (slot_idx == 0u && enable_spec != 0u) {
                 if (e->frontier_kind == 3u && e->ling33_rt && e->ling33_rt->has_native_spec()) {
                     e->ling33_rt->dspark_commit_taps(e, start_pos, 1u);
                 } else if (e->frontier_kind == 5u && e->glm54_rt && e->glm54_rt->has_native_spec()) {

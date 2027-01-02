@@ -150,6 +150,20 @@ int32_t be_metal_v2_prefill_ids(
     be_session_step_out_v2_t *out_stats
 );
 
+int32_t be_metal_v2_prefill_sampled(
+    uint64_t handle,
+    uint64_t session_id,
+    const int32_t *ids,
+    uint32_t n,
+    float temp,
+    float top_p,
+    uint32_t top_k,
+    float min_p,
+    uint64_t seed,
+    int32_t *out_tok,
+    be_session_step_out_v2_t *out_stats
+);
+
 int32_t be_metal_v2_decode_next(
     uint64_t handle,
     uint64_t session_id,

@@ -151,6 +151,17 @@ pub struct LiveDecodeStepRequest {
     pub async_overlap_await_ticket: u64 = 0u64,
 }
 
+/// Settings for drawing the first token of a reply in the prompt pass itself. Penalties have no
+/// part in it: they look at generated tokens only, and there are none yet.
+@derive(Copy, Eq, Show)
+pub struct LiveFirstTokenDraw {
+    pub temperature: f32,
+    pub top_p: f32,
+    pub top_k: u32,
+    pub min_p: f32,
+    pub rng_seed: u64,
+}
+
 /// Result of a live prefill call across C ABI v2.
 @derive(Eq, Show)
 pub struct LivePrefillResult {
@@ -316,6 +327,8 @@ pub enum LiveEngineCmd {
         cache_salt_hash: u64 = 0u64,
         bypass_cache_read: bool = false,
         prefix_save_cutoff_tokens: u32 = 0u32,
+        /// How to draw `first_token`. `.None` takes the best word.
+        first_draw: Option<LiveFirstTokenDraw> = .None,
     },
     Decode { engine_handle: u64, session_id: u64, req: LiveDecodeStepRequest },
     SavePrefixSsd { engine_handle: u64, session_id: u64, cache_key_hex: str, cache_salt_hash: u64 = 0u64 },
@@ -4711,6 +4724,21 @@ priv fn should_prefer_eval_logits_for_cfg(parsed: ParsedInferenceRequest, cfg: H
         || !vs.suppress_tokens.is_empty()
 }
 
+/// How the prompt pass draws the word that follows it. `.None` keeps the best word: for a greedy
+/// request, and where the caller picks that word itself from the logits (`EvalLogits`).
+priv fn first_token_draw(parsed: ParsedInferenceRequest, cfg: HttpServerConfig, seed: u64) -> Option<LiveFirstTokenDraw> {
+    if parsed.temperature <= 0.0 || parsed.top_k == 1u32 || should_prefer_eval_logits_for_cfg(parsed, cfg) {
+        return .None
+    }
+    .Some(LiveFirstTokenDraw {
+        temperature: parsed.temperature,
+        top_p: parsed.top_p,
+        top_k: parsed.top_k,
+        min_p: parsed.validated_sampling.min_p.to_f32(),
+        rng_seed: seed,
+    })
+}
+
 priv fn batch_slot_requires_cpu_eval_logits_for_cfg(parsed: ParsedInferenceRequest, cfg: HttpServerConfig) -> bool {
     if !backend_supports_gpu_decode_sampled(cfg) {
         return batch_slot_requires_cpu_eval_logits(parsed)
@@ -7101,6 +7129,7 @@ priv fn execute_live_turn_seeded_with(
         cache_salt_hash: cache_salt_hash,
         bypass_cache_read: parsed.bypass_cache_read,
         prefix_save_cutoff_tokens: eff_save_cutoff,
+        first_draw: if split_tail_for_fused { .None } else { first_token_draw(parsed, state.config, parsed.seed + seed_offset) },
     }) {
         .Prefill { res } => res,
         _ => LivePrefillResult { ok: false, first_token: -1i32, stats: LiveStepTelemetry.zero() },
@@ -7414,6 +7443,7 @@ priv fn execute_live_turn_seeded_with(
                                     session_id: session_id,
                                     prompt_ids: rec_ids.view_of().to_vec(),
                                     cache_salt_hash: cache_salt_hash,
+                                    first_draw: first_token_draw(parsed, state.config, eff_seed),
                                 }) {
                                     .Prefill { res } => res,
                                     _ => LivePrefillResult { ok: false, first_token: -1i32, stats: LiveStepTelemetry.zero() },
@@ -7760,6 +7790,7 @@ priv fn execute_live_turn_seeded_with(
                                     session_id: session_id,
                                     prompt_ids: rec_ids.view_of().to_vec(),
                                     cache_salt_hash: cache_salt_hash,
+                                    first_draw: first_token_draw(parsed, state.config, eff_seed + step_idx),
                                 }) {
                                     .Prefill { res } => res,
                                     _ => LivePrefillResult { ok: false, first_token: -1i32, stats: LiveStepTelemetry.zero() },
@@ -11784,6 +11815,7 @@ priv fn try_stream_live_tcp_request(
         cache_salt_hash: cache_salt_hash,
         bypass_cache_read: parsed.bypass_cache_read,
         prefix_save_cutoff_tokens: eff_save_cutoff,
+        first_draw: if split_tail_for_fused { .None } else { first_token_draw(parsed, state.config, parsed.seed) },
     }) {
         .Prefill { res } => res,
         _ => LivePrefillResult { ok: false, first_token: -1i32, stats: LiveStepTelemetry.zero() },
@@ -11983,6 +12015,7 @@ priv fn try_stream_live_tcp_request(
                                     session_id: session_id,
                                     prompt_ids: rec_ids.view_of().to_vec(),
                                     cache_salt_hash: cache_salt_hash,
+                                    first_draw: first_token_draw(parsed, state.config, parsed.seed),
                                 }) {
                                     .Prefill { res } => res,
                                     _ => LivePrefillResult { ok: false, first_token: -1i32, stats: LiveStepTelemetry.zero() },
@@ -12494,6 +12527,7 @@ priv fn try_stream_live_tcp_request(
                                     session_id: session_id,
                                     prompt_ids: rec_ids.view_of().to_vec(),
                                     cache_salt_hash: cache_salt_hash,
+                                    first_draw: first_token_draw(parsed, state.config, parsed.seed + step_idx),
                                 }) {
                                     .Prefill { res } => res,
                                     _ => LivePrefillResult { ok: false, first_token: -1i32, stats: LiveStepTelemetry.zero() },
@@ -13983,6 +14017,11 @@ priv fn close_batch_slot_thinking(
         session_id: srv.peers[idx].stream_opt[0].session_id,
         prompt_ids: rec_ids.view_of().to_vec(),
         cache_salt_hash: rec_salt_hash,
+        first_draw: first_token_draw(
+            srv.peers[idx].stream_opt[0].parsed,
+            state.config,
+            srv.peers[idx].stream_opt[0].parsed.seed + srv.peers[idx].stream_opt[0].step_idx,
+        ),
     }) {
         .Prefill { res } => res,
         _ => LivePrefillResult { ok: false, first_token: -1i32, stats: LiveStepTelemetry.zero() },
@@ -15139,6 +15178,11 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
                 prompt_ids: chunk_ids,
                 cache_salt_hash: slot_salt_hash,
                 bypass_cache_read: comp == 0u32 && slot_bypass,
+                first_draw: if is_final_tail && !split_tail_fused {
+                    first_token_draw(srv.peers[pidx].stream_opt[0].parsed, state.config, srv.peers[pidx].stream_opt[0].parsed.seed)
+                } else {
+                    .None
+                },
             }) {
                 .Prefill { res } => res,
                 _ => LivePrefillResult { ok: false, first_token: -1i32, stats: LiveStepTelemetry.zero() },
