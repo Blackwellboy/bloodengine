@@ -1686,6 +1686,44 @@ kernel void be_m5_fpi_quant_x_g64(
     if (lane == 0u) xsb[ulong(row) * groups + g] = float2(sc, all_fin ? (sc * float(qs)) : fpn_nan_f32());
 }
 
+/* Per-32-group INT8 activation quantizer (0 B TG, writes xq[M,K] + float2 xsb32[M, K/32] = {scale, scale*qsum}) */
+kernel void be_m5_fpi_quant_x_g32(
+    device const float *x [[buffer(0)]],
+    device int8_t *xq [[buffer(1)]],
+    device float2 *xsb32 [[buffer(2)]],
+    constant FpiQuantP &p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    uint g = tgid.x * 4u + sg, row = tgid.y;
+    uint groups = p.K >> 5u;
+    if (g >= groups || row >= p.M) return;
+    ulong base = ulong(row) * p.K + ulong(g) * 32ul;
+    float v = x[base + lane];
+    uint fu = uint(fpn_is_finite(v));
+    uint f1 = simd_shuffle_xor(fu, ushort(1)); fu &= f1;
+    uint f2 = simd_shuffle_xor(fu, ushort(2)); fu &= f2;
+    uint f4 = simd_shuffle_xor(fu, ushort(4)); fu &= f4;
+    uint f8 = simd_shuffle_xor(fu, ushort(8)); fu &= f8;
+    uint f16 = simd_shuffle_xor(fu, ushort(16)); fu &= f16;
+    bool all_fin = (fu != 0u);
+    float am = fabs(v);
+    float a1 = simd_shuffle_xor(am, ushort(1)); am = max(am, a1);
+    float a2 = simd_shuffle_xor(am, ushort(2)); am = max(am, a2);
+    float a4 = simd_shuffle_xor(am, ushort(4)); am = max(am, a4);
+    float a8 = simd_shuffle_xor(am, ushort(8)); am = max(am, a8);
+    float a16 = simd_shuffle_xor(am, ushort(16)); am = max(am, a16);
+    float pre = (all_fin && am > 0.0f) ? ((am <= 1e-30f) ? 0x1p64f : ((am >= 1e30f) ? 0x1p-64f : 1.0f)) : 1.0f;
+    float am_s = am * pre;
+    float inv = (all_fin && am_s > 0.0f) ? (127.0f / am_s) : 0.0f;
+    int qi = all_fin ? int(clamp(rint((v * pre) * inv), -127.0f, 127.0f)) : 0;
+    xq[base + lane] = int8_t(qi);
+    int qs = simd_sum(qi);
+    float sc = all_fin ? (am * (1.0f / 127.0f)) : fpn_nan_f32();
+    if (lane == 0u) xsb32[ulong(row) * groups + g] = float2(sc, all_fin ? (sc * float(qs)) : fpn_nan_f32());
+}
+
 /* ============================================================================
  * 2B. Base BF16 & Native FP16 1-Pass Zero-Copy NAX (BM=64/128 x BN=64 x BK=64)
  *     - Converts float X -> bfloat/half inline into double-buffered sX (ZERO b_nax_x!)
@@ -2547,16 +2585,14 @@ inline void fpn_scaled_fullk_nax_core(
         uint k0 = it << 6u;
         bool more = (it + 1u < n_iters);
         if (more) FPN_SF_FETCH(it + 1u);
-        if (sg_act) {
-            a_ten tA0((device int8_t *)(x_i8 + ulong(rb_safe) * p.K + k0), dextents<int, 2>(32, int(rows_v)), array<int, 2>{1, int(p.K)});
-            b_ten tB0(Ws + cur * TILE_SZ, b_ext(), array<int, 2>{1, int(BK_PAD)});
-            op.run(tA0, tB0, ct);
-        }
-        if (more) FPN_SF_STORE(nxt);
-        if (sg_act) {
-            a_ten tA1((device int8_t *)(x_i8 + ulong(rb_safe) * p.K + k0 + 32u), dextents<int, 2>(32, int(rows_v)), array<int, 2>{1, int(p.K)});
-            b_ten tB1(Ws + cur * TILE_SZ + 32u, b_ext(), array<int, 2>{1, int(BK_PAD)});
-            op.run(tA1, tB1, ct);
+        #pragma clang loop unroll(full)
+        for (uint h = 0u; h < 2u; ++h) {
+            if (sg_act) {
+                a_ten tA((device int8_t *)(x_i8 + ulong(rb_safe) * p.K + k0 + h * 32u), dextents<int, 2>(32, int(rows_v)), array<int, 2>{1, int(p.K)});
+                b_ten tB(Ws + cur * TILE_SZ + h * 32u, b_ext(), array<int, 2>{1, int(BK_PAD)});
+                op.run(tA, tB, ct);
+            }
+            if (h == 0u && more) FPN_SF_STORE(nxt);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -3249,151 +3285,274 @@ kernel void be_m5_fpi_int8_dir_v16_nax(
     }
 }
 
-/* 1-Dispatch Single-Walk BM=16 x BN=32 x BK=128 BF16 NAX for ALL Scaled FP & Base INT Formats
+/* Exact lossless E2M1*2 table in int8_t for 1-pass MXFP4 verify16 */
+constant int8_t kFpnE2m1x2I8[16] = { 0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12 };
+
+__attribute__((always_inline)) inline uint fpn_e2m1x2_lu4(uint w16) {
+    return as_type<uint>(char4(
+        kFpnE2m1x2I8[w16 & 15u], kFpnE2m1x2I8[(w16 >> 4u) & 15u],
+        kFpnE2m1x2I8[(w16 >> 8u) & 15u], kFpnE2m1x2I8[(w16 >> 12u) & 15u]));
+}
+
+__attribute__((always_inline)) inline uint fpn_nf4_x4_to_i8(device const float *lut, uint w16, float inv) {
+    float4 v = float4(lut[w16 & 15u], lut[(w16 >> 4u) & 15u], lut[(w16 >> 8u) & 15u], lut[(w16 >> 12u) & 15u]);
+    return fpn_f4_to_i8x4(v, inv);
+}
+
+/* Zero-alloca 1-pass 32-weight -> INT8 decoder for ALL 8 Scaled FP & Base INT Formats */
+__attribute__((always_inline)) inline void fpn_v16_decode_block32_i8(
+    uint mode, device const uint8_t *w, device const uint8_t *s, device const uint8_t *extra,
+    uint gn, uint c, uint K, uint bn, uint bk, bool bk_p2, uint bk_sh, uint gpr, float gm,
+    thread uint4 &qlo, thread uint4 &qhi, thread float &wsc, thread float &wbi)
+{
+    wbi = 0.0f;
+    if (mode <= 2u) {
+        uint4 q0 = uint4(*(device const packed_uint4 *)(w + ulong(gn) * K + c));
+        uint4 q1 = uint4(*(device const packed_uint4 *)(w + ulong(gn) * K + c + 16u));
+        uint bmax = max(fpn_u4_max_u7(q0), fpn_u4_max_u7(q1));
+        if (mode == 2u) {
+            uint8_t eb = s[ulong(gn) * gpr + (c >> 5u)];
+            if (eb == 255u || bmax == 0x7Fu) { qlo = uint4(0u); qhi = uint4(0u); wsc = fpn_nan_f32(); return; }
+            float amax = fpn_fp8_e4m3_ns(uint8_t(bmax));
+            float sc = fpn_ue8m0_ns(eb);
+            if (amax == 0.0f || sc == 0.0f) { qlo = uint4(0u); qhi = uint4(0u); wsc = 0.0f; return; }
+            float mul256 = (127.0f / amax) * 256.0f;
+            if (mul256 <= 65504.0f) {
+                half mh = half(mul256);
+                qlo = uint4(fpn_e4m3_x4_to_i8_h(q0.x, mh), fpn_e4m3_x4_to_i8_h(q0.y, mh), fpn_e4m3_x4_to_i8_h(q0.z, mh), fpn_e4m3_x4_to_i8_h(q0.w, mh));
+                qhi = uint4(fpn_e4m3_x4_to_i8_h(q1.x, mh), fpn_e4m3_x4_to_i8_h(q1.y, mh), fpn_e4m3_x4_to_i8_h(q1.z, mh), fpn_e4m3_x4_to_i8_h(q1.w, mh));
+            } else {
+                qlo = uint4(fpn_e4m3_x4_to_i8(q0.x, mul256), fpn_e4m3_x4_to_i8(q0.y, mul256), fpn_e4m3_x4_to_i8(q0.z, mul256), fpn_e4m3_x4_to_i8(q0.w, mul256));
+                qhi = uint4(fpn_e4m3_x4_to_i8(q1.x, mul256), fpn_e4m3_x4_to_i8(q1.y, mul256), fpn_e4m3_x4_to_i8(q1.z, mul256), fpn_e4m3_x4_to_i8(q1.w, mul256));
+            }
+            wsc = (amax * (1.0f / 127.0f)) * sc;
+            return;
+        }
+        uint g = bk_p2 ? (c >> bk_sh) : (c / bk);
+        float sc = ((device const float *)s)[ulong(gn / bn) * gpr + g];
+        bool bad = !fpn_is_finite(sc) || ((mode == 1u) ? (bmax >= 0x7Cu) : (bmax == 0x7Fu));
+        if (bad) { qlo = uint4(0u); qhi = uint4(0u); wsc = fpn_nan_f32(); return; }
+        float amax = (mode == 1u) ? fpn_fp8_e5m2_ns(uint8_t(bmax)) : fpn_fp8_e4m3_ns(uint8_t(bmax));
+        if (amax == 0.0f || sc == 0.0f) { qlo = uint4(0u); qhi = uint4(0u); wsc = 0.0f; return; }
+        if (mode == 0u) {
+            float mul256 = (127.0f / amax) * 256.0f;
+            if (mul256 <= 65504.0f) {
+                half mh = half(mul256);
+                qlo = uint4(fpn_e4m3_x4_to_i8_h(q0.x, mh), fpn_e4m3_x4_to_i8_h(q0.y, mh), fpn_e4m3_x4_to_i8_h(q0.z, mh), fpn_e4m3_x4_to_i8_h(q0.w, mh));
+                qhi = uint4(fpn_e4m3_x4_to_i8_h(q1.x, mh), fpn_e4m3_x4_to_i8_h(q1.y, mh), fpn_e4m3_x4_to_i8_h(q1.z, mh), fpn_e4m3_x4_to_i8_h(q1.w, mh));
+            } else {
+                qlo = uint4(fpn_e4m3_x4_to_i8(q0.x, mul256), fpn_e4m3_x4_to_i8(q0.y, mul256), fpn_e4m3_x4_to_i8(q0.z, mul256), fpn_e4m3_x4_to_i8(q0.w, mul256));
+                qhi = uint4(fpn_e4m3_x4_to_i8(q1.x, mul256), fpn_e4m3_x4_to_i8(q1.y, mul256), fpn_e4m3_x4_to_i8(q1.z, mul256), fpn_e4m3_x4_to_i8(q1.w, mul256));
+            }
+        } else {
+            float inv = 127.0f / amax;
+            qlo = uint4(fpn_f4_to_i8x4(fpn_fp8_e5m2x4_ns(q0.x), inv), fpn_f4_to_i8x4(fpn_fp8_e5m2x4_ns(q0.y), inv),
+                        fpn_f4_to_i8x4(fpn_fp8_e5m2x4_ns(q0.z), inv), fpn_f4_to_i8x4(fpn_fp8_e5m2x4_ns(q0.w), inv));
+            qhi = uint4(fpn_f4_to_i8x4(fpn_fp8_e5m2x4_ns(q1.x), inv), fpn_f4_to_i8x4(fpn_fp8_e5m2x4_ns(q1.y), inv),
+                        fpn_f4_to_i8x4(fpn_fp8_e5m2x4_ns(q1.z), inv), fpn_f4_to_i8x4(fpn_fp8_e5m2x4_ns(q1.w), inv));
+        }
+        wsc = (amax * (1.0f / 127.0f)) * sc;
+        return;
+    }
+    if (mode == 3u) {
+        /* MXFP4 (gs=32): 100% lossless exact INT8 via E2M1*2 table! */
+        uint4 q = uint4(*(device const packed_uint4 *)(((device const uint *)w) + ulong(gn) * (K >> 3u) + (c >> 3u)));
+        float sc = fpn_ue8m0_ns(s[ulong(gn) * gpr + (c >> 5u)]);
+        if (!fpn_is_finite(sc)) { qlo = uint4(0u); qhi = uint4(0u); wsc = fpn_nan_f32(); return; }
+        qlo = uint4(fpn_e2m1x2_lu4(q.x), fpn_e2m1x2_lu4(q.x >> 16u), fpn_e2m1x2_lu4(q.y), fpn_e2m1x2_lu4(q.y >> 16u));
+        qhi = uint4(fpn_e2m1x2_lu4(q.z), fpn_e2m1x2_lu4(q.z >> 16u), fpn_e2m1x2_lu4(q.w), fpn_e2m1x2_lu4(q.w >> 16u));
+        wsc = (0.5f * sc) * gm;
+        return;
+    }
+    if (mode == 4u) {
+        /* NVFP4 (gs=16): 2 tight 16-elem scales fused into 1 G32 INT8 block */
+        uint4 q = uint4(*(device const packed_uint4 *)(((device const uint *)w) + ulong(gn) * (K >> 3u) + (c >> 3u)));
+        float sc0 = fpn_fp8_e4m3_ns(s[ulong(gn) * gpr + (c >> 4u)]);
+        float sc1 = fpn_fp8_e4m3_ns(s[ulong(gn) * gpr + (c >> 4u) + 1u]);
+        if (!fpn_is_finite(sc0) || !fpn_is_finite(sc1)) { qlo = uint4(0u); qhi = uint4(0u); wsc = fpn_nan_f32(); return; }
+        float msc = max(fabs(sc0), fabs(sc1));
+        if (msc == 0.0f) { qlo = uint4(0u); qhi = uint4(0u); wsc = 0.0f; return; }
+        float m0 = (sc0 / (6.0f * msc)) * (127.0f * 16384.0f);
+        float m1 = (sc1 / (6.0f * msc)) * (127.0f * 16384.0f);
+        qlo = uint4(fpn_e2m1_x4_to_i8(q.x, m0), fpn_e2m1_x4_to_i8(q.x >> 16u, m0), fpn_e2m1_x4_to_i8(q.y, m0), fpn_e2m1_x4_to_i8(q.y >> 16u, m0));
+        qhi = uint4(fpn_e2m1_x4_to_i8(q.z, m1), fpn_e2m1_x4_to_i8(q.z >> 16u, m1), fpn_e2m1_x4_to_i8(q.w, m1), fpn_e2m1_x4_to_i8(q.w >> 16u, m1));
+        wsc = (6.0f * msc * (1.0f / 127.0f)) * gm;
+        return;
+    }
+    if (mode == 6u) {
+        /* INT4 W4A16 (gs=128): 100% lossless exact INT8 (q - 8) + exact bias fold! */
+        uint4 q = uint4(*(device const packed_uint4 *)(((device const uint *)w) + ulong(gn) * (K >> 3u) + (c >> 3u)));
+        uint g = c >> bk_sh;
+        float sc = fpn_bf16(((device const uint16_t *)s)[ulong(gn) * gpr + g]);
+        float bi = fpn_bf16(((device const uint16_t *)extra)[ulong(gn) * gpr + g]);
+        qlo = fpn_unpack_i4_16(uint2(q.x, q.y));
+        qhi = fpn_unpack_i4_16(uint2(q.z, q.w));
+        wsc = sc;
+        wbi = fma(8.0f, sc, bi);
+        return;
+    }
+    if (mode == 7u) {
+        /* INT8 group-scaled (gs=128): 100% lossless exact INT8 (q ^ 0x80) + exact bias fold! */
+        uint4 q0 = uint4(*(device const packed_uint4 *)(w + ulong(gn) * K + c));
+        uint4 q1 = uint4(*(device const packed_uint4 *)(w + ulong(gn) * K + c + 16u));
+        uint g = c >> bk_sh;
+        float sc = fpn_bf16(((device const uint16_t *)s)[ulong(gn) * gpr + g]);
+        float bi = fpn_bf16(((device const uint16_t *)extra)[ulong(gn) * gpr + g]);
+        qlo = q0 ^ uint4(0x80808080u);
+        qhi = q1 ^ uint4(0x80808080u);
+        wsc = sc;
+        wbi = fma(128.0f, sc, bi);
+        return;
+    }
+    /* NF4 (mode == 5u): unrolled zero-alloca lookup -> INT8 */
+    device const float *lut = (device const float *)extra;
+    uint4 q = uint4(*(device const packed_uint4 *)(((device const uint *)w) + ulong(gn) * (K >> 3u) + (c >> 3u)));
+    float sc0 = fpn_bf16(((device const uint16_t *)s)[ulong(gn) * gpr + (c >> bk_sh)]);
+    float sc1 = fpn_bf16(((device const uint16_t *)s)[ulong(gn) * gpr + ((c + 16u) >> bk_sh)]);
+    if (!fpn_is_finite(sc0) || !fpn_is_finite(sc1)) { qlo = uint4(0u); qhi = uint4(0u); wsc = fpn_nan_f32(); return; }
+    float msc = max(fabs(sc0), fabs(sc1));
+    if (msc == 0.0f) { qlo = uint4(0u); qhi = uint4(0u); wsc = 0.0f; return; }
+    float i0 = (sc0 / msc) * 127.0f, i1 = (sc1 / msc) * 127.0f;
+    qlo = uint4(fpn_nf4_x4_to_i8(lut, q.x, i0), fpn_nf4_x4_to_i8(lut, q.x >> 16u, i0),
+                fpn_nf4_x4_to_i8(lut, q.y, i0), fpn_nf4_x4_to_i8(lut, q.y >> 16u, i0));
+    qhi = uint4(fpn_nf4_x4_to_i8(lut, q.z, i1), fpn_nf4_x4_to_i8(lut, q.z >> 16u, i1),
+                fpn_nf4_x4_to_i8(lut, q.w, i1), fpn_nf4_x4_to_i8(lut, q.w >> 16u, i1));
+    wsc = msc * (1.0f / 127.0f);
+}
+
+/* 1-Pass Split-K-4-SG Direct INT8 x INT8 -> INT32 BM=16 x BN=32 x BK=128 NAX for ALL Scaled FP & Base INT Formats
  * FC_FPI_MODE: 0=E4M3, 1=E5M2, 2=MXFP8, 3=MXFP4, 4=NVFP4, 5=NF4, 6=INT4_G, 7=INT8_G.
- * TG SRAM: sX[16*128] (4,096 B) + sW[32*128] (8,192 B) = 12,288 B (12.0 KiB, MaxT=1024, 0 spills!) */
+ * TG SRAM: Ws[32*144] (4,608 B) + mWsc[136] (544 B) + mWbi[136] (544 B) = 5,696 B (5.6 KiB GOLD, 0 spills!) */
 kernel void be_m5_fpi_scaled_v16_nax(
     device const uint8_t *w [[buffer(0)]], device const uint8_t *s [[buffer(1)]],
-    device const uint8_t *extra [[buffer(2)]], device const float *x [[buffer(3)]],
-    device const float *bias [[buffer(4)]], device float *y [[buffer(5)]],
-    constant FpiNaxP &p [[buffer(6)]],
-    uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]])
+    device const uint8_t *extra [[buffer(2)]], device const int8_t *x_i8 [[buffer(3)]],
+    device const float2 *x_sb32 [[buffer(4)]], device const float *bias [[buffer(5)]],
+    device float *y [[buffer(6)]], constant FpiNaxP &p [[buffer(7)]],
+    uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]])
 {
-    threadgroup bfloat sX[16u * 128u] __attribute__((aligned(16))); /* 4,096 B */
-    threadgroup bfloat sW[32u * 128u] __attribute__((aligned(16))); /* 8,192 B -> 12.0 KiB! */
+    constexpr uint BK_PAD = 144u;
+    threadgroup int8_t Ws[32u * BK_PAD] __attribute__((aligned(16))); /* 4,608 B */
+    threadgroup float mWsc[136u] __attribute__((aligned(16)));        /*   544 B */
+    threadgroup float mWbi[136u] __attribute__((aligned(16)));        /*   544 B -> 5,696 B (5.6 KiB GOLD!) */
     const uint n0 = tgid.x * 32u, m0 = tgid.y * 16u;
     if (m0 >= p.M || n0 >= p.N) return;
-    const uint rows = min(16u, p.M - m0), cols = min(32u, p.N - n0);
+    const uint rows = min(16u, p.M - m0);
     const uint mode = FC_FPI_MODE;
-    const bool is_mx8 = (mode == 2u), is_e5m2 = (mode == 1u);
-    const bool is_fp4 = (mode == 3u || mode == 4u), is_nv4 = (mode == 4u);
+    const bool is_mx8 = (mode == 2u), is_fp4 = (mode == 3u || mode == 4u), is_nv4 = (mode == 4u);
     const uint bn = (mode <= 1u) ? max(1u, p.p0) : 1u;
     const uint bk = (mode <= 1u) ? ((p.p1 > 0u) ? p.p1 : p.K)
                   : (is_mx8 ? 32u : (is_nv4 ? 16u : (is_fp4 ? 32u : max(16u, p.p0))));
     const bool bk_p2 = ((bk & (bk - 1u)) == 0u);
     const uint bk_sh = bk_p2 ? ctz(bk) : 0u;
     const uint gpr = (p.K + bk - 1u) / bk;
+    const uint groups = p.K >> 5u;
 
-    const uint xr_l = tid >> 3u, xc_l = (tid & 7u) << 4u; /* 128T -> 16 rows x 16 elems */
-    const uint wr_l = tid >> 2u, wc_l = (tid & 3u) << 5u; /* 128T -> 32 rows x 32 elems */
-    const uint gn = n0 + wr_l;
-    const bool vr = (gn < p.N);
+    const uint lr = tid >> 2u, sub = tid & 3u;
+    const uint gn_l = min(n0 + lr, p.N - 1u);
+    const bool vr_l = (n0 + lr < p.N);
 
-    constexpr auto desc = matmul2d_descriptor(16, 32, 128, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
-    matmul2d<desc, execution_simdgroups<4>> op;
-    using a_t = tensor<threadgroup bfloat, extents<int, 128, 16>, tensor_inline>;
-    using b_t = tensor<threadgroup bfloat, extents<int, 128, 32>, tensor_inline>;
-    auto ct = op.get_destination_cooperative_tensor<a_t, b_t, float>();
-    #pragma clang loop unroll(full)
-    for (ushort i = 0; i < ct.get_capacity(); ++i) ct[i] = 0.0f;
+    const short2 sc = fpn_frag_coord(lane);
+    const uint fm = uint(sc.y), fn = uint(sc.x);
+    const uint rm0 = m0 + fm, rm1 = rm0 + 8u;
+    const bool vr0 = (rm0 < p.M), vr1 = (rm1 < p.M);
+    device const float2 *xsb0 = x_sb32 + ulong(vr0 ? rm0 : (p.M - 1u)) * groups;
+    device const float2 *xsb1 = x_sb32 + ulong(vr1 ? rm1 : (p.M - 1u)) * groups;
 
-    #define FPN_V16_STBF4(DST, V4) do { \
-        (DST)[0] = fpn_f32_to_bf16_ns((V4).x); (DST)[1] = fpn_f32_to_bf16_ns((V4).y); \
-        (DST)[2] = fpn_f32_to_bf16_ns((V4).z); (DST)[3] = fpn_f32_to_bf16_ns((V4).w); \
-    } while (0)
+    constexpr auto desc = matmul2d_descriptor(16, 32, 32, false, true, true, matmul2d_descriptor::mode::multiply);
+    matmul2d<desc, metal::execution_simdgroup> op;
+    using a_ten = tensor<device int8_t, dextents<int, 2>, tensor_inline>;
+    using b_ext = extents<int, 32, 32>;
+    using b_ten = tensor<threadgroup int8_t, b_ext, tensor_inline>;
+    auto ct = op.get_destination_cooperative_tensor<a_ten, b_ten, int32_t>();
 
-    for (uint k0 = 0u; k0 < p.K; k0 += 128u) {
-        threadgroup bfloat *dx = sX + xr_l * 128u + xc_l;
-        if (m0 + xr_l < p.M) {
-            device const float *xp = x + ulong(m0 + xr_l) * p.K + k0 + xc_l;
-            float4 x0 = float4(*(device const packed_float4 *)(xp + 0u));
-            float4 x1 = float4(*(device const packed_float4 *)(xp + 4u));
-            float4 x2 = float4(*(device const packed_float4 *)(xp + 8u));
-            float4 x3 = float4(*(device const packed_float4 *)(xp + 12u));
-            FPN_V16_STBF4(dx +  0u, x0); FPN_V16_STBF4(dx +  4u, x1);
-            FPN_V16_STBF4(dx +  8u, x2); FPN_V16_STBF4(dx + 12u, x3);
-        } else {
-            for (uint j = 0u; j < 16u; ++j) dx[j] = bfloat(0.0f);
+    vec<float, 8> a0(0.0f), a1(0.0f);
+    bool nan0 = false, nan1 = false;
+
+    for (uint g0 = 0u; g0 < groups; g0 += 4u) {
+        uint g32_f = g0 + sub;
+        uint4 rq0 = uint4(0u), rq1 = uint4(0u);
+        float rwsc = 0.0f, rwbi = 0.0f;
+        if (vr_l && g32_f < groups) {
+            fpn_v16_decode_block32_i8(mode, w, s, extra, gn_l, g32_f * 32u, p.K, bn, bk, bk_p2, bk_sh, gpr, p.gm, rq0, rq1, rwsc, rwbi);
         }
-
-        threadgroup bfloat *dw = sW + wr_l * 128u + wc_l;
-        if (vr) {
-            uint c = k0 + wc_l;
-            if (mode <= 2u) {
-                uint4 q0 = uint4(*(device const packed_uint4 *)(w + ulong(gn) * p.K + c));
-                uint4 q1 = uint4(*(device const packed_uint4 *)(w + ulong(gn) * p.K + c + 16u));
-                uint g = bk_p2 ? (c >> bk_sh) : (c / bk);
-                float sc = is_mx8 ? fpn_ue8m0_ns(s[ulong(gn) * gpr + g])
-                                  : (((device const float *)s)[ulong(gn / bn) * gpr + g]);
-                FPN_V16_STBF4(dw +  0u, (is_e5m2 ? fpn_fp8_e5m2x4_ns(q0.x) : fpn_fp8_e4m3x4_ns(q0.x)) * sc);
-                FPN_V16_STBF4(dw +  4u, (is_e5m2 ? fpn_fp8_e5m2x4_ns(q0.y) : fpn_fp8_e4m3x4_ns(q0.y)) * sc);
-                FPN_V16_STBF4(dw +  8u, (is_e5m2 ? fpn_fp8_e5m2x4_ns(q0.z) : fpn_fp8_e4m3x4_ns(q0.z)) * sc);
-                FPN_V16_STBF4(dw + 12u, (is_e5m2 ? fpn_fp8_e5m2x4_ns(q0.w) : fpn_fp8_e4m3x4_ns(q0.w)) * sc);
-                FPN_V16_STBF4(dw + 16u, (is_e5m2 ? fpn_fp8_e5m2x4_ns(q1.x) : fpn_fp8_e4m3x4_ns(q1.x)) * sc);
-                FPN_V16_STBF4(dw + 20u, (is_e5m2 ? fpn_fp8_e5m2x4_ns(q1.y) : fpn_fp8_e4m3x4_ns(q1.y)) * sc);
-                FPN_V16_STBF4(dw + 24u, (is_e5m2 ? fpn_fp8_e5m2x4_ns(q1.z) : fpn_fp8_e4m3x4_ns(q1.z)) * sc);
-                FPN_V16_STBF4(dw + 28u, (is_e5m2 ? fpn_fp8_e5m2x4_ns(q1.w) : fpn_fp8_e4m3x4_ns(q1.w)) * sc);
-            } else if (is_fp4) {
-                uint4 q = uint4(*(device const packed_uint4 *)(((device const uint *)w) + ulong(gn) * (p.K >> 3u) + (c >> 3u)));
-                float sc0 = is_nv4 ? fpn_fp8_e4m3_ns(s[ulong(gn) * gpr + (c >> 4u)]) : fpn_ue8m0_ns(s[ulong(gn) * gpr + (c >> 5u)]);
-                float sc1 = is_nv4 ? fpn_fp8_e4m3_ns(s[ulong(gn) * gpr + (c >> 4u) + 1u]) : sc0;
-                FPN_V16_STBF4(dw +  0u, fpn_e2m1x4_f4(q.x) * sc0);       FPN_V16_STBF4(dw +  4u, fpn_e2m1x4_f4(q.x >> 16u) * sc0);
-                FPN_V16_STBF4(dw +  8u, fpn_e2m1x4_f4(q.y) * sc0);       FPN_V16_STBF4(dw + 12u, fpn_e2m1x4_f4(q.y >> 16u) * sc0);
-                FPN_V16_STBF4(dw + 16u, fpn_e2m1x4_f4(q.z) * sc1);       FPN_V16_STBF4(dw + 20u, fpn_e2m1x4_f4(q.z >> 16u) * sc1);
-                FPN_V16_STBF4(dw + 24u, fpn_e2m1x4_f4(q.w) * sc1);       FPN_V16_STBF4(dw + 28u, fpn_e2m1x4_f4(q.w >> 16u) * sc1);
-            } else if (mode == 6u) {
-                uint4 q = uint4(*(device const packed_uint4 *)(((device const uint *)w) + ulong(gn) * (p.K >> 3u) + (c >> 3u)));
-                uint g = c >> bk_sh;
-                float sc = fpn_bf16(((device const uint16_t *)s)[ulong(gn) * gpr + g]);
-                float bi = fpn_bf16(((device const uint16_t *)extra)[ulong(gn) * gpr + g]);
-                uint qw[4] = { q.x, q.y, q.z, q.w };
-                #pragma clang loop unroll(full)
-                for (uint j = 0u; j < 4u; ++j) {
-                    uint w32 = qw[j];
-                    float4 v0 = fma(float4(float(w32 & 15u), float((w32 >> 4u) & 15u), float((w32 >> 8u) & 15u), float((w32 >> 12u) & 15u)), sc, bi);
-                    float4 v1 = fma(float4(float((w32 >> 16u) & 15u), float((w32 >> 20u) & 15u), float((w32 >> 24u) & 15u), float((w32 >> 28u) & 15u)), sc, bi);
-                    FPN_V16_STBF4(dw + j * 8u, v0); FPN_V16_STBF4(dw + j * 8u + 4u, v1);
-                }
-            } else if (mode == 7u) {
-                uint4 q0 = uint4(*(device const packed_uint4 *)(w + ulong(gn) * p.K + c));
-                uint4 q1 = uint4(*(device const packed_uint4 *)(w + ulong(gn) * p.K + c + 16u));
-                uint g = c >> bk_sh;
-                float sc = fpn_bf16(((device const uint16_t *)s)[ulong(gn) * gpr + g]);
-                float bi = fpn_bf16(((device const uint16_t *)extra)[ulong(gn) * gpr + g]);
-                FPN_V16_STBF4(dw +  0u, fma(float4(as_type<uchar4>(q0.x)), sc, bi));
-                FPN_V16_STBF4(dw +  4u, fma(float4(as_type<uchar4>(q0.y)), sc, bi));
-                FPN_V16_STBF4(dw +  8u, fma(float4(as_type<uchar4>(q0.z)), sc, bi));
-                FPN_V16_STBF4(dw + 12u, fma(float4(as_type<uchar4>(q0.w)), sc, bi));
-                FPN_V16_STBF4(dw + 16u, fma(float4(as_type<uchar4>(q1.x)), sc, bi));
-                FPN_V16_STBF4(dw + 20u, fma(float4(as_type<uchar4>(q1.y)), sc, bi));
-                FPN_V16_STBF4(dw + 24u, fma(float4(as_type<uchar4>(q1.z)), sc, bi));
-                FPN_V16_STBF4(dw + 28u, fma(float4(as_type<uchar4>(q1.w)), sc, bi));
-            } else {
-                device const float *lut = (device const float *)extra;
-                uint4 q = uint4(*(device const packed_uint4 *)(((device const uint *)w) + ulong(gn) * (p.K >> 3u) + (c >> 3u)));
-                float sc0 = fpn_bf16(((device const uint16_t *)s)[ulong(gn) * gpr + (c >> bk_sh)]);
-                float sc1 = fpn_bf16(((device const uint16_t *)s)[ulong(gn) * gpr + ((c + 16u) >> bk_sh)]);
-                uint qw[4] = { q.x, q.y, q.z, q.w };
-                #pragma clang loop unroll(full)
-                for (uint j = 0u; j < 4u; ++j) {
-                    uint w32 = qw[j];
-                    float scj = (j < 2u) ? sc0 : sc1;
-                    float4 v0 = float4(lut[w32 & 15u], lut[(w32 >> 4u) & 15u], lut[(w32 >> 8u) & 15u], lut[(w32 >> 12u) & 15u]) * scj;
-                    float4 v1 = float4(lut[(w32 >> 16u) & 15u], lut[(w32 >> 20u) & 15u], lut[(w32 >> 24u) & 15u], lut[(w32 >> 28u) & 15u]) * scj;
-                    FPN_V16_STBF4(dw + j * 8u, v0); FPN_V16_STBF4(dw + j * 8u + 4u, v1);
-                }
-            }
-        } else {
-            for (uint j = 0u; j < 32u; ++j) dw[j] = bfloat(0.0f);
-        }
+        threadgroup uint8_t *dst = (threadgroup uint8_t *)(Ws + lr * BK_PAD + sub * 32u);
+        *(threadgroup uint4 *)(dst + 0u)  = rq0;
+        *(threadgroup uint4 *)(dst + 16u) = rq1;
+        uint midx = sub * 34u + lr;
+        mWsc[midx] = rwsc; mWbi[midx] = rwbi;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        a_t tA(sX, extents<int, 128, 16>(), array<int, 2>{1, 128});
-        b_t tB(sW, extents<int, 128, 32>(), array<int, 2>{1, 128});
-        op.run(tA, tB, ct);
+
+        uint g32 = g0 + sg;
+        if (g32 < groups) {
+            a_ten tA((device int8_t *)(x_i8 + ulong(m0) * p.K + g32 * 32u), dextents<int, 2>(32, int(rows)), array<int, 2>{1, int(p.K)});
+            b_ten tB(Ws + sg * 32u, b_ext(), array<int, 2>{1, int(BK_PAD)});
+            op.run(tA, tB, ct);
+
+            float2 xm0 = vr0 ? xsb0[g32] : float2(0.0f);
+            float2 xm1 = vr1 ? xsb1[g32] : float2(0.0f);
+            if (vr0 && !fpn_is_finite(xm0.x)) nan0 = true;
+            if (vr1 && !fpn_is_finite(xm1.x)) nan1 = true;
+            uint mb0 = sg * 34u + fn, mb1 = mb0 + 16u;
+            #pragma clang loop unroll(full)
+            for (uint c = 0u; c < 4u; ++c) {
+                float wsc0 = mWsc[mb0 + c], wbi0 = mWbi[mb0 + c];
+                float wsc1 = mWsc[mb1 + c], wbi1 = mWbi[mb1 + c];
+                a0[c]      = fma(float(ct[c]),       xm0.x * wsc0, fma(xm0.y, wbi0, a0[c]));
+                a0[4u + c] = fma(float(ct[4u + c]),  xm1.x * wsc0, fma(xm1.y, wbi0, a0[4u + c]));
+                a1[c]      = fma(float(ct[8u + c]),  xm0.x * wsc1, fma(xm0.y, wbi1, a1[c]));
+                a1[4u + c] = fma(float(ct[12u + c]), xm1.x * wsc1, fma(xm1.y, wbi1, a1[4u + c]));
+            }
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    #undef FPN_V16_STBF4
 
-    const float mult = is_fp4 ? p.gm : 1.0f;
-    #pragma clang loop unroll(full)
-    for (ushort i = 0; i < ct.get_capacity(); ++i) {
-        if (ct.is_valid_element(i)) {
-            auto idx = ct.get_multidimensional_index(i);
-            uint lr = uint(idx[1]), lc = uint(idx[0]);
-            if (lr < rows && lc < cols) {
-                uint gm = m0 + lr, gn_o = n0 + lc;
-                float bv = ((p.p2 & 1u) != 0u) ? bias[gn_o] : 0.0f;
-                y[ulong(gm) * p.N + gn_o] = fma(ct[i], mult, bv);
+    threadgroup float *sRed = (threadgroup float *)Ws;
+    if (sg >= 2u) {
+        threadgroup float *rbase = sRed + (sg - 2u) * 512u;
+        #pragma clang loop unroll(full)
+        for (uint c = 0u; c < 4u; ++c) {
+            rbase[fm * 32u + fn + c]              = nan0 ? fpn_nan_f32() : a0[c];
+            rbase[(fm + 8u) * 32u + fn + c]       = nan1 ? fpn_nan_f32() : a0[4u + c];
+            rbase[fm * 32u + 16u + fn + c]        = nan0 ? fpn_nan_f32() : a1[c];
+            rbase[(fm + 8u) * 32u + 16u + fn + c] = nan1 ? fpn_nan_f32() : a1[4u + c];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg < 2u) {
+        threadgroup float *rpeer = sRed + sg * 512u;
+        #pragma clang loop unroll(full)
+        for (uint c = 0u; c < 4u; ++c) {
+            a0[c]      = (nan0 ? fpn_nan_f32() : a0[c])      + rpeer[fm * 32u + fn + c];
+            a0[4u + c] = (nan1 ? fpn_nan_f32() : a0[4u + c]) + rpeer[(fm + 8u) * 32u + fn + c];
+            a1[c]      = (nan0 ? fpn_nan_f32() : a1[c])      + rpeer[fm * 32u + 16u + fn + c];
+            a1[4u + c] = (nan1 ? fpn_nan_f32() : a1[4u + c]) + rpeer[(fm + 8u) * 32u + 16u + fn + c];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 1u) {
+        #pragma clang loop unroll(full)
+        for (uint c = 0u; c < 4u; ++c) {
+            sRed[fm * 32u + fn + c]              = a0[c];
+            sRed[(fm + 8u) * 32u + fn + c]       = a0[4u + c];
+            sRed[fm * 32u + 16u + fn + c]        = a1[c];
+            sRed[(fm + 8u) * 32u + 16u + fn + c] = a1[4u + c];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        #pragma clang loop unroll(full)
+        for (uint c = 0u; c < 4u; ++c) {
+            uint gn0 = n0 + fn + c, gn1 = n0 + 16u + fn + c;
+            if (gn0 < p.N) {
+                float bv = ((p.p2 & 1u) != 0u) ? bias[gn0] : 0.0f;
+                if (vr0) y[ulong(rm0) * p.N + gn0] = a0[c]      + sRed[fm * 32u + fn + c] + bv;
+                if (vr1) y[ulong(rm1) * p.N + gn0] = a0[4u + c] + sRed[(fm + 8u) * 32u + fn + c] + bv;
+            }
+            if (gn1 < p.N) {
+                float bv = ((p.p2 & 1u) != 0u) ? bias[gn1] : 0.0f;
+                if (vr0) y[ulong(rm0) * p.N + gn1] = a1[c]      + sRed[fm * 32u + 16u + fn + c] + bv;
+                if (vr1) y[ulong(rm1) * p.N + gn1] = a1[4u + c] + sRed[(fm + 8u) * 32u + 16u + fn + c] + bv;
             }
         }
     }
@@ -3460,6 +3619,7 @@ struct BeMetalFpIntEngine {
     /* Metal 4.0 NAX PSOs */
     id<MTLComputePipelineState> p_nax_quant_row_kl = nil;
     id<MTLComputePipelineState> p_nax_quant_g64 = nil;
+    id<MTLComputePipelineState> p_nax_quant_g32 = nil;
     id<MTLComputePipelineState> p_nax_cast_x_fp[2] = {nil};        /* 0=BF16, 1=FP16 */
     id<MTLComputePipelineState> p_nax_bf16_64 = nil;
     id<MTLComputePipelineState> p_nax_bf16_128 = nil;
@@ -3489,7 +3649,14 @@ struct BeMetalFpIntEngine {
     id<MTLBuffer> b_ocol_ = nil;
     id<MTLBuffer> b_oval_ = nil;
     id<MTLBuffer> b_dummy_ = nil;
+    NSMutableArray<id<MTLBuffer>> *retired_scratch_ = nil;
     size_t xq_cap_ = 0u, xfp_cap_ = 0u, xsc_cap_ = 0u, xsb64_cap_ = 0u;
+
+    void retire_scratch(id<MTLBuffer> b) {
+        if (!b) return;
+        if (!retired_scratch_) retired_scratch_ = [NSMutableArray new];
+        [retired_scratch_ addObject:b];
+    }
 
     id<MTLComputePipelineState> mk_fc(id<MTLLibrary> lib, const char *nm, uint32_t mode, uint32_t sub = 0u) {
         if (!lib || !dev_) return nil;
@@ -3525,6 +3692,7 @@ struct BeMetalFpIntEngine {
         if (!dev_) return false;
         size_t need = std::max<size_t>(64u, (size_t)M * (size_t)K * 2u);
         if (!b_xfp_ || need > xfp_cap_) {
+            retire_scratch(b_xfp_);
             b_xfp_ = [dev_ newBufferWithLength:need options:MTLResourceStorageModePrivate];
             xfp_cap_ = b_xfp_ ? need : 0u;
         }
@@ -3535,18 +3703,21 @@ struct BeMetalFpIntEngine {
         if (!dev_) return false;
         size_t need_xq = std::max<size_t>(64u, (size_t)M * (size_t)K);
         size_t need_xsc = std::max<size_t>(64u, (size_t)M * 4u);
-        size_t need_sb = std::max<size_t>(64u, (size_t)M * (size_t)((K + 63u) >> 6u) * 8u);
+        size_t need_sb = std::max<size_t>(64u, (size_t)M * (size_t)((K + 31u) >> 5u) * 8u);
         if (!b_xq_ || need_xq > xq_cap_) {
+            retire_scratch(b_xq_);
             b_xq_ = [dev_ newBufferWithLength:need_xq options:MTLResourceStorageModePrivate];
             xq_cap_ = b_xq_ ? need_xq : 0u;
         }
         if (!b_xsc_ || need_xsc > xsc_cap_) {
+            retire_scratch(b_xsc_); retire_scratch(b_ocol_); retire_scratch(b_oval_);
             b_xsc_ = [dev_ newBufferWithLength:need_xsc options:MTLResourceStorageModePrivate];
             b_ocol_ = [dev_ newBufferWithLength:std::max<size_t>(64u, (size_t)M * 8u) options:MTLResourceStorageModePrivate];
             b_oval_ = [dev_ newBufferWithLength:std::max<size_t>(64u, (size_t)M * 16u) options:MTLResourceStorageModePrivate];
             xsc_cap_ = (b_xsc_ && b_ocol_ && b_oval_) ? need_xsc : 0u;
         }
         if (!b_xsb64_ || need_sb > xsb64_cap_) {
+            retire_scratch(b_xsb64_);
             b_xsb64_ = [dev_ newBufferWithLength:need_sb options:MTLResourceStorageModePrivate];
             xsb64_cap_ = b_xsb64_ ? need_sb : 0u;
         }
@@ -3631,6 +3802,7 @@ struct BeMetalFpIntEngine {
             if (lib_nax_) {
                 p_nax_quant_row_kl = mk_plain(lib_nax_, "be_m5_fpi_quant_x_row_kl");
                 p_nax_quant_g64    = mk_plain(lib_nax_, "be_m5_fpi_quant_x_g64");
+                p_nax_quant_g32    = mk_plain(lib_nax_, "be_m5_fpi_quant_x_g32");
                 p_nax_cast_x_fp[0] = mk_fc(lib_nax_, "be_m5_fpi_cast_x_fp", 0u);
                 p_nax_cast_x_fp[1] = mk_fc(lib_nax_, "be_m5_fpi_cast_x_fp", 1u);
                 p_nax_bf16_64      = mk_plain(lib_nax_, "be_m5_fpi_bf16_nax_64x64");
@@ -3729,7 +3901,7 @@ struct BeMetalFpIntEngine {
                     [enc setBuffer:w_buf offset:0 atIndex:0]; [enc setBuffer:b_xfp_ offset:0 atIndex:1];
                     [enc setBuffer:bi_use offset:0 atIndex:2]; [enc setBuffer:y offset:y_off atIndex:3];
                     [enc setBytes:&dp length:sizeof(dp) atIndex:4];
-                    [enc dispatchThreadgroups:MTLSizeMake((N + 63u) / 64u, (M + 15u) / 16u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    [enc dispatchThreadgroups:MTLSizeMake((N + 31u) / 32u, (M + 15u) / 16u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                     if (bias_done_out) *bias_done_out = true;
                     return true;
                 }
@@ -3883,13 +4055,20 @@ struct BeMetalFpIntEngine {
                 if (bias_done_out) *bias_done_out = true;
                 return true;
             }
-            if (M >= 2u && M <= 16u && !strict_m1_parity && has_m5_nax && ((K & 127u) == 0u) && p_nax_sf_v16[smode]) {
+            if (M >= 2u && M <= 16u && !strict_m1_parity && has_m5_nax && ((K & 31u) == 0u) &&
+                p_nax_quant_g32 && p_nax_sf_v16[smode] && ensure_quant_scratch(M, K)) {
+                BeFpiQuantP qp = { M, K, 0u, 0u };
+                [enc setComputePipelineState:p_nax_quant_g32];
+                [enc setBuffer:x offset:x_off atIndex:0]; [enc setBuffer:b_xq_ offset:0 atIndex:1];
+                [enc setBuffer:b_xsb64_ offset:0 atIndex:2]; [enc setBytes:&qp length:sizeof(qp) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(((K >> 5u) + 3u) / 4u, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                bar();
                 BeFpiDenseP dp = { M, N, K, bn, bk, hb, 1.0f, 1.0f };
                 [enc setComputePipelineState:p_nax_sf_v16[smode]];
                 [enc setBuffer:w_buf offset:0 atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
-                [enc setBuffer:dummy offset:0 atIndex:2]; [enc setBuffer:x offset:x_off atIndex:3];
-                [enc setBuffer:bi_use offset:0 atIndex:4]; [enc setBuffer:y offset:y_off atIndex:5];
-                [enc setBytes:&dp length:sizeof(dp) atIndex:6];
+                [enc setBuffer:dummy offset:0 atIndex:2]; [enc setBuffer:b_xq_ offset:0 atIndex:3];
+                [enc setBuffer:b_xsb64_ offset:0 atIndex:4]; [enc setBuffer:bi_use offset:0 atIndex:5];
+                [enc setBuffer:y offset:y_off atIndex:6]; [enc setBytes:&dp length:sizeof(dp) atIndex:7];
                 [enc dispatchThreadgroups:MTLSizeMake((N + 31u) / 32u, (M + 15u) / 16u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 if (bias_done_out) *bias_done_out = true;
                 return true;
@@ -3956,13 +4135,19 @@ struct BeMetalFpIntEngine {
         if (kind == 17u && s_buf != nil && ((K & 31u) == 0u)) {
             const uint32_t is_nv = (bits != 0u) ? 1u : 0u;
             const uint32_t smode = 3u + is_nv; /* 3=MXFP4, 4=NVFP4 */
-            if (M >= 2u && M <= 16u && !strict_m1_parity && has_m5_nax && ((K & 127u) == 0u) && p_nax_sf_v16[smode]) {
+            if (M >= 2u && M <= 16u && !strict_m1_parity && has_m5_nax && p_nax_quant_g32 && p_nax_sf_v16[smode] && ensure_quant_scratch(M, K)) {
+                BeFpiQuantP qp = { M, K, 0u, 0u };
+                [enc setComputePipelineState:p_nax_quant_g32];
+                [enc setBuffer:x offset:x_off atIndex:0]; [enc setBuffer:b_xq_ offset:0 atIndex:1];
+                [enc setBuffer:b_xsb64_ offset:0 atIndex:2]; [enc setBytes:&qp length:sizeof(qp) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(((K >> 5u) + 3u) / 4u, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                bar();
                 BeFpiDenseP dp = { M, N, K, is_nv, gs, hb, global_mult, 1.0f };
                 [enc setComputePipelineState:p_nax_sf_v16[smode]];
                 [enc setBuffer:w_buf offset:0 atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
-                [enc setBuffer:dummy offset:0 atIndex:2]; [enc setBuffer:x offset:x_off atIndex:3];
-                [enc setBuffer:bi_use offset:0 atIndex:4]; [enc setBuffer:y offset:y_off atIndex:5];
-                [enc setBytes:&dp length:sizeof(dp) atIndex:6];
+                [enc setBuffer:dummy offset:0 atIndex:2]; [enc setBuffer:b_xq_ offset:0 atIndex:3];
+                [enc setBuffer:b_xsb64_ offset:0 atIndex:4]; [enc setBuffer:bi_use offset:0 atIndex:5];
+                [enc setBuffer:y offset:y_off atIndex:6]; [enc setBytes:&dp length:sizeof(dp) atIndex:7];
                 [enc dispatchThreadgroups:MTLSizeMake((N + 31u) / 32u, (M + 15u) / 16u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 if (bias_done_out) *bias_done_out = true;
                 return true;
@@ -4039,13 +4224,19 @@ struct BeMetalFpIntEngine {
                 if (bias_done_out) *bias_done_out = true;
                 return true;
             }
-            if (M >= 2u && M <= 16u && !strict_m1_parity && has_m5_nax && ((K & 127u) == 0u) && p_nax_sf_v16[5]) {
+            if (M >= 2u && M <= 16u && !strict_m1_parity && has_m5_nax && p_nax_quant_g32 && p_nax_sf_v16[5] && ensure_quant_scratch(M, K)) {
+                BeFpiQuantP qp = { M, K, 0u, 0u };
+                [enc setComputePipelineState:p_nax_quant_g32];
+                [enc setBuffer:x offset:x_off atIndex:0]; [enc setBuffer:b_xq_ offset:0 atIndex:1];
+                [enc setBuffer:b_xsb64_ offset:0 atIndex:2]; [enc setBytes:&qp length:sizeof(qp) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(((K >> 5u) + 3u) / 4u, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                bar();
                 BeFpiDenseP dp = { M, N, K, gs, gsh, hb, 1.0f, 1.0f };
                 [enc setComputePipelineState:p_nax_sf_v16[5]];
                 [enc setBuffer:w_buf offset:0 atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
-                [enc setBuffer:b_buf offset:0 atIndex:2]; [enc setBuffer:x offset:x_off atIndex:3];
-                [enc setBuffer:bi_use offset:0 atIndex:4]; [enc setBuffer:y offset:y_off atIndex:5];
-                [enc setBytes:&dp length:sizeof(dp) atIndex:6];
+                [enc setBuffer:b_buf offset:0 atIndex:2]; [enc setBuffer:b_xq_ offset:0 atIndex:3];
+                [enc setBuffer:b_xsb64_ offset:0 atIndex:4]; [enc setBuffer:bi_use offset:0 atIndex:5];
+                [enc setBuffer:y offset:y_off atIndex:6]; [enc setBytes:&dp length:sizeof(dp) atIndex:7];
                 [enc dispatchThreadgroups:MTLSizeMake((N + 31u) / 32u, (M + 15u) / 16u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 if (bias_done_out) *bias_done_out = true;
                 return true;
@@ -4130,13 +4321,19 @@ struct BeMetalFpIntEngine {
                     return true;
                 }
             }
-            if (M >= 2u && M <= 16u && !strict_m1_parity && has_m5_nax && p_nax_sf_v16[6u + imode]) {
+            if (M >= 2u && M <= 16u && !strict_m1_parity && has_m5_nax && p_nax_quant_g32 && p_nax_sf_v16[6u + imode] && ensure_quant_scratch(M, K)) {
+                BeFpiQuantP qp = { M, K, 0u, 0u };
+                [enc setComputePipelineState:p_nax_quant_g32];
+                [enc setBuffer:x offset:x_off atIndex:0]; [enc setBuffer:b_xq_ offset:0 atIndex:1];
+                [enc setBuffer:b_xsb64_ offset:0 atIndex:2]; [enc setBytes:&qp length:sizeof(qp) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(((K >> 5u) + 3u) / 4u, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                bar();
                 BeFpiDenseP dp = { M, N, K, gs, gsh, hb, 1.0f, 1.0f };
                 [enc setComputePipelineState:p_nax_sf_v16[6u + imode]];
                 [enc setBuffer:w_buf offset:0 atIndex:0]; [enc setBuffer:s_buf offset:0 atIndex:1];
-                [enc setBuffer:b_buf offset:0 atIndex:2]; [enc setBuffer:x offset:x_off atIndex:3];
-                [enc setBuffer:bi_use offset:0 atIndex:4]; [enc setBuffer:y offset:y_off atIndex:5];
-                [enc setBytes:&dp length:sizeof(dp) atIndex:6];
+                [enc setBuffer:b_buf offset:0 atIndex:2]; [enc setBuffer:b_xq_ offset:0 atIndex:3];
+                [enc setBuffer:b_xsb64_ offset:0 atIndex:4]; [enc setBuffer:bi_use offset:0 atIndex:5];
+                [enc setBuffer:y offset:y_off atIndex:6]; [enc setBytes:&dp length:sizeof(dp) atIndex:7];
                 [enc dispatchThreadgroups:MTLSizeMake((N + 31u) / 32u, (M + 15u) / 16u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 if (bias_done_out) *bias_done_out = true;
                 return true;
