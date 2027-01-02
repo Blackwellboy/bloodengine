@@ -1384,7 +1384,7 @@ kernel void be_ds41_jangtq2_moe_pair_swiglu_m8(
 {
     uint n0 = tgid.x * 16u + uint(sg) * 4u;
     uint slot = tgid.y;
-    uint M = min(p.M, 8u);
+    uint M = p.M;
     if (slot >= p.topk || M == 0u) return;
 
     alignas(16) threadgroup float xrot_blk[16][33]; /* 2,112 B (1-way 0 BC!) */
@@ -4278,6 +4278,7 @@ kernel void be_ds41_dsa_fill_direct_ci(
     uint k = gid.x, m = gid.y;
     if (k >= p.picks || m >= p.M) return;
     uint vis = (p.start_pos + m + 1u) / max(p.ratio, 1u);
+    if (p.pad0 != 0u && vis > p.picks) return;
     uint lim = min(vis, p.pool_rows);
     ci[ulong(m) * p.picks + k] = (k < lim) ? int(k) : -1;
 }
@@ -6924,22 +6925,12 @@ kernel void be_ds41_router_fused_part(
             }
         } else {
             const device uint4 *w8 = reinterpret_cast<const device uint4 *>(w_raw) + ulong(e) * n8;
-            const uint n16 = n8 >> 1u;
-            for (uint b2 = uint(lane); b2 < n16; b2 += 32u) {
-                uint b0 = b2 * 2u;
-                uint4 u0 = w8[b0 + 0u], u1 = w8[b0 + 1u];
-                uint xb = b0 * 2u;
-                acc += dot(float4(as_type<bfloat4>(u0.xy)), x4[xb + 0u])
-                     + dot(float4(as_type<bfloat4>(u0.zw)), x4[xb + 1u])
-                     + dot(float4(as_type<bfloat4>(u1.xy)), x4[xb + 2u])
-                     + dot(float4(as_type<bfloat4>(u1.zw)), x4[xb + 3u]);
-            }
-            if ((n8 & 1u) != 0u && lane == 0u) {
-                uint b = n8 - 1u;
+            for (uint b = uint(lane); b < n8; b += 32u) {
                 uint4 u = w8[b];
+                float4 f0 = float4(as_type<bfloat4>(u.xy));
+                float4 f1 = float4(as_type<bfloat4>(u.zw));
                 uint xb = b * 2u;
-                acc += dot(float4(as_type<bfloat4>(u.xy)), x4[xb + 0u])
-                     + dot(float4(as_type<bfloat4>(u.zw)), x4[xb + 1u]);
+                acc += dot(f0, x4[xb + 0u]) + dot(f1, x4[xb + 1u]);
             }
         }
         float lg = simd_sum(acc);
@@ -7321,6 +7312,244 @@ inline void ds41_nax_decode_16cols_i8(
             out_c2[4u + k] = char2(kDs41Jh4I8[(w1 >> (8u * k)) & 15u], kDs41Jh4I8[(w1 >> (8u * k + 4u)) & 15u]);
         }
     }
+}
+
+struct Ds41NaxI8x32 { uint4 lo; uint4 hi; };
+
+template <uint SH>
+inline uint ds41_nax_jt_pair_u16(uint u, uint mult, half2 inv_std_q, half2 neg_mu_isd_q) {
+    uint state = (SH == 0u) ? (u & 4095u) : metal::extract_bits(u, SH, 12u);
+    half2 raw_h = as_type<half2>(((state * mult) & 0x8fff8fffu) | 0x30003000u);
+    half2 q = rint(fma(raw_h, inv_std_q, neg_mu_isd_q));
+    return uint(as_type<ushort>(char2(char(q.x), char(q.y))));
+}
+
+inline uint ds41_nax_pack2_u16(uint p0, uint p1) { return p0 | (p1 << 16u); }
+
+inline uint ds41_nax_pack4_i8(char c0, char c1, char c2, char c3) {
+    return as_type<uint>(char4(c0, c1, c2, c3));
+}
+
+template <uint CODEC>
+inline Ds41NaxI8x32 ds41_nax_decode_32cols_reg_alu(
+    const device uint *rp, uint st32, uint words, uint mult,
+    half2 isd, half2 nmu)
+{
+    Ds41NaxI8x32 out;
+    if constexpr (CODEC == 2u) {
+        uint w0 = (st32 < words) ? rp[st32] : 0u;
+        uint w1 = (st32 + 1u < words) ? rp[st32 + 1u] : 0u;
+        uint u0 = w0, u1 = (w0 >> 16u) | (w1 << 16u);
+        out.lo.x = ds41_nax_pack2_u16(ds41_nax_jt_pair_u16<0u>(u0, mult, isd, nmu),  ds41_nax_jt_pair_u16<2u>(u0, mult, isd, nmu));
+        out.lo.y = ds41_nax_pack2_u16(ds41_nax_jt_pair_u16<4u>(u0, mult, isd, nmu),  ds41_nax_jt_pair_u16<6u>(u0, mult, isd, nmu));
+        out.lo.z = ds41_nax_pack2_u16(ds41_nax_jt_pair_u16<8u>(u0, mult, isd, nmu),  ds41_nax_jt_pair_u16<10u>(u0, mult, isd, nmu));
+        out.lo.w = ds41_nax_pack2_u16(ds41_nax_jt_pair_u16<12u>(u0, mult, isd, nmu), ds41_nax_jt_pair_u16<14u>(u0, mult, isd, nmu));
+        out.hi.x = ds41_nax_pack2_u16(ds41_nax_jt_pair_u16<0u>(u1, mult, isd, nmu),  ds41_nax_jt_pair_u16<2u>(u1, mult, isd, nmu));
+        out.hi.y = ds41_nax_pack2_u16(ds41_nax_jt_pair_u16<4u>(u1, mult, isd, nmu),  ds41_nax_jt_pair_u16<6u>(u1, mult, isd, nmu));
+        out.hi.z = ds41_nax_pack2_u16(ds41_nax_jt_pair_u16<8u>(u1, mult, isd, nmu),  ds41_nax_jt_pair_u16<10u>(u1, mult, isd, nmu));
+        out.hi.w = ds41_nax_pack2_u16(ds41_nax_jt_pair_u16<12u>(u1, mult, isd, nmu), ds41_nax_jt_pair_u16<14u>(u1, mult, isd, nmu));
+    } else if constexpr (CODEC == 3u) {
+        uint word0 = (st32 * 3u) >> 1u;
+        uint w0 = (word0 < words) ? rp[word0] : 0u;
+        uint w1 = (word0 + 1u < words) ? rp[word0 + 1u] : 0u;
+        uint w2 = (word0 + 2u < words) ? rp[word0 + 2u] : 0u;
+        uint u0 = ((st32 & 1u) == 0u) ? w0 : ((w0 >> 16u) | (w1 << 16u));
+        uint u1 = ((st32 & 1u) == 0u) ? ((w0 >> 24u) | (w1 << 8u)) : ((w1 >> 8u) | (w2 << 24u));
+        out.lo.x = ds41_nax_pack2_u16(ds41_nax_jt_pair_u16<0u>(u0, mult, isd, nmu),  ds41_nax_jt_pair_u16<2u>(u0, mult, isd, nmu));
+        out.lo.y = ds41_nax_pack2_u16(ds41_nax_jt_pair_u16<6u>(u0, mult, isd, nmu),  ds41_nax_jt_pair_u16<8u>(u0, mult, isd, nmu));
+        out.lo.z = ds41_nax_pack2_u16(ds41_nax_jt_pair_u16<12u>(u0, mult, isd, nmu), ds41_nax_jt_pair_u16<14u>(u0, mult, isd, nmu));
+        out.lo.w = ds41_nax_pack2_u16(ds41_nax_jt_pair_u16<18u>(u0, mult, isd, nmu), ds41_nax_jt_pair_u16<20u>(u0, mult, isd, nmu));
+        out.hi.x = ds41_nax_pack2_u16(ds41_nax_jt_pair_u16<0u>(u1, mult, isd, nmu),  ds41_nax_jt_pair_u16<2u>(u1, mult, isd, nmu));
+        out.hi.y = ds41_nax_pack2_u16(ds41_nax_jt_pair_u16<6u>(u1, mult, isd, nmu),  ds41_nax_jt_pair_u16<8u>(u1, mult, isd, nmu));
+        out.hi.z = ds41_nax_pack2_u16(ds41_nax_jt_pair_u16<12u>(u1, mult, isd, nmu), ds41_nax_jt_pair_u16<14u>(u1, mult, isd, nmu));
+        out.hi.w = ds41_nax_pack2_u16(ds41_nax_jt_pair_u16<18u>(u1, mult, isd, nmu), ds41_nax_jt_pair_u16<20u>(u1, mult, isd, nmu));
+    } else if constexpr (CODEC == 4u) {
+        uint word0 = st32 << 1u;
+        uint w0 = (word0 < words) ? rp[word0] : 0u;
+        uint w1 = (word0 + 1u < words) ? rp[word0 + 1u] : 0u;
+        uint w2 = (word0 + 2u < words) ? rp[word0 + 2u] : 0u;
+        uint u01 = (w0 >> 24u) | (w1 << 8u);
+        uint u11 = (w1 >> 24u) | (w2 << 8u);
+        out.lo.x = ds41_nax_pack2_u16(ds41_nax_jt_pair_u16<0u>(w0, mult, isd, nmu),  ds41_nax_jt_pair_u16<4u>(w0, mult, isd, nmu));
+        out.lo.y = ds41_nax_pack2_u16(ds41_nax_jt_pair_u16<8u>(w0, mult, isd, nmu),  ds41_nax_jt_pair_u16<12u>(w0, mult, isd, nmu));
+        out.lo.z = ds41_nax_pack2_u16(ds41_nax_jt_pair_u16<16u>(w0, mult, isd, nmu), ds41_nax_jt_pair_u16<20u>(w0, mult, isd, nmu));
+        out.lo.w = ds41_nax_pack2_u16(ds41_nax_jt_pair_u16<0u>(u01, mult, isd, nmu), ds41_nax_jt_pair_u16<4u>(u01, mult, isd, nmu));
+        out.hi.x = ds41_nax_pack2_u16(ds41_nax_jt_pair_u16<0u>(w1, mult, isd, nmu),  ds41_nax_jt_pair_u16<4u>(w1, mult, isd, nmu));
+        out.hi.y = ds41_nax_pack2_u16(ds41_nax_jt_pair_u16<8u>(w1, mult, isd, nmu),  ds41_nax_jt_pair_u16<12u>(w1, mult, isd, nmu));
+        out.hi.z = ds41_nax_pack2_u16(ds41_nax_jt_pair_u16<16u>(w1, mult, isd, nmu), ds41_nax_jt_pair_u16<20u>(w1, mult, isd, nmu));
+        out.hi.w = ds41_nax_pack2_u16(ds41_nax_jt_pair_u16<0u>(u11, mult, isd, nmu), ds41_nax_jt_pair_u16<4u>(u11, mult, isd, nmu));
+    } else if constexpr (CODEC == 5u) {
+        uint word0 = (st32 * 5u) >> 1u;
+        bool odd = (st32 & 1u) != 0u;
+        uint w0 = (word0 < words) ? rp[word0] : 0u;
+        uint w1 = (word0 + 1u < words) ? rp[word0 + 1u] : 0u;
+        uint w2 = (word0 + 2u < words) ? rp[word0 + 2u] : 0u;
+        uint w3 = (odd && word0 + 3u < words) ? rp[word0 + 3u] : 0u;
+        uint v0_0 = odd ? ((w0 >> 16u) | (w1 << 16u)) : w0;
+        uint u1_0 = odd ? (w1 >> 8u) : ((w0 >> 24u) | (w1 << 8u));
+        uint v0_1 = odd ? ((w1 >> 24u) | (w2 << 8u)) : ((w1 >> 8u) | (w2 << 24u));
+        uint u1_1 = odd ? ((w2 >> 16u) | (w3 << 16u)) : w2;
+        out.lo.x = ds41_nax_pack2_u16(ds41_nax_jt_pair_u16<0u>(v0_0, mult, isd, nmu),  ds41_nax_jt_pair_u16<4u>(v0_0, mult, isd, nmu));
+        out.lo.y = ds41_nax_pack2_u16(ds41_nax_jt_pair_u16<10u>(v0_0, mult, isd, nmu), ds41_nax_jt_pair_u16<14u>(v0_0, mult, isd, nmu));
+        out.lo.z = ds41_nax_pack2_u16(ds41_nax_jt_pair_u16<20u>(v0_0, mult, isd, nmu), ds41_nax_jt_pair_u16<0u>(u1_0, mult, isd, nmu));
+        out.lo.w = ds41_nax_pack2_u16(ds41_nax_jt_pair_u16<6u>(u1_0, mult, isd, nmu),  ds41_nax_jt_pair_u16<10u>(u1_0, mult, isd, nmu));
+        out.hi.x = ds41_nax_pack2_u16(ds41_nax_jt_pair_u16<0u>(v0_1, mult, isd, nmu),  ds41_nax_jt_pair_u16<4u>(v0_1, mult, isd, nmu));
+        out.hi.y = ds41_nax_pack2_u16(ds41_nax_jt_pair_u16<10u>(v0_1, mult, isd, nmu), ds41_nax_jt_pair_u16<14u>(v0_1, mult, isd, nmu));
+        out.hi.z = ds41_nax_pack2_u16(ds41_nax_jt_pair_u16<20u>(v0_1, mult, isd, nmu), ds41_nax_jt_pair_u16<0u>(u1_1, mult, isd, nmu));
+        out.hi.w = ds41_nax_pack2_u16(ds41_nax_jt_pair_u16<6u>(u1_1, mult, isd, nmu),  ds41_nax_jt_pair_u16<10u>(u1_1, mult, isd, nmu));
+    } else if constexpr (CODEC == 6u) {
+        uint word0 = 3u * st32;
+        uint w0 = (word0 < words) ? rp[word0] : 0u;
+        uint w1 = (word0 + 1u < words) ? rp[word0 + 1u] : 0u;
+        uint w2 = (word0 + 2u < words) ? rp[word0 + 2u] : 0u;
+        uint w3 = (word0 + 3u < words) ? rp[word0 + 3u] : 0u;
+        uint u01 = (w0 >> 24u) | (w1 << 8u);
+        uint v10 = (w1 >> 16u) | (w2 << 16u);
+        uint v11 = (w2 >> 16u) | (w3 << 16u);
+        uint u11 = (v10 >> 24u) | (v11 << 8u);
+        out.lo.x = ds41_nax_pack2_u16(ds41_nax_jt_pair_u16<0u>(w0, mult, isd, nmu),   ds41_nax_jt_pair_u16<6u>(w0, mult, isd, nmu));
+        out.lo.y = ds41_nax_pack2_u16(ds41_nax_jt_pair_u16<12u>(w0, mult, isd, nmu),  ds41_nax_jt_pair_u16<18u>(w0, mult, isd, nmu));
+        out.lo.z = ds41_nax_pack2_u16(ds41_nax_jt_pair_u16<0u>(u01, mult, isd, nmu),  ds41_nax_jt_pair_u16<6u>(u01, mult, isd, nmu));
+        out.lo.w = ds41_nax_pack2_u16(ds41_nax_jt_pair_u16<12u>(u01, mult, isd, nmu), ds41_nax_jt_pair_u16<18u>(u01, mult, isd, nmu));
+        out.hi.x = ds41_nax_pack2_u16(ds41_nax_jt_pair_u16<0u>(v10, mult, isd, nmu),  ds41_nax_jt_pair_u16<6u>(v10, mult, isd, nmu));
+        out.hi.y = ds41_nax_pack2_u16(ds41_nax_jt_pair_u16<12u>(v10, mult, isd, nmu), ds41_nax_jt_pair_u16<18u>(v10, mult, isd, nmu));
+        out.hi.z = ds41_nax_pack2_u16(ds41_nax_jt_pair_u16<0u>(u11, mult, isd, nmu),  ds41_nax_jt_pair_u16<6u>(u11, mult, isd, nmu));
+        out.hi.w = ds41_nax_pack2_u16(ds41_nax_jt_pair_u16<12u>(u11, mult, isd, nmu), ds41_nax_jt_pair_u16<18u>(u11, mult, isd, nmu));
+    } else if constexpr (CODEC == 12u) {
+        uint word0 = st32 * 2u;
+        uint w0 = (word0 < words) ? rp[word0] : 0u;
+        uint w1 = (word0 + 1u < words) ? rp[word0 + 1u] : 0u;
+        auto pk4 = [&](uint w, uint s) -> uint {
+            return ds41_nax_pack4_i8(kDs41Jh2I8[(w >> s) & 3u], kDs41Jh2I8[(w >> (s + 2u)) & 3u],
+                                     kDs41Jh2I8[(w >> (s + 4u)) & 3u], kDs41Jh2I8[(w >> (s + 6u)) & 3u]);
+        };
+        out.lo = uint4(pk4(w0, 0u), pk4(w0, 8u), pk4(w0, 16u), pk4(w0, 24u));
+        out.hi = uint4(pk4(w1, 0u), pk4(w1, 8u), pk4(w1, 16u), pk4(w1, 24u));
+    } else if constexpr (CODEC == 13u) {
+        uint word0 = st32 * 3u;
+        uint w0 = (word0 < words) ? rp[word0] : 0u;
+        uint w1 = (word0 + 1u < words) ? rp[word0 + 1u] : 0u;
+        uint w2 = (word0 + 2u < words) ? rp[word0 + 2u] : 0u;
+        auto dec13_16 = [&](uint a, uint c) -> uint4 {
+            uint r[4];
+            #pragma clang loop unroll(full)
+            for (uint q = 0u; q < 4u; ++q) {
+                uint b0 = (q * 2u) * 6u, b1 = (q * 2u + 1u) * 6u;
+                uint p0 = (b0 < 32u) ? ((a >> b0) | ((b0 > 26u) ? (c << (32u - b0)) : 0u)) : (c >> (b0 - 32u));
+                uint p1 = (b1 < 32u) ? ((a >> b1) | ((b1 > 26u) ? (c << (32u - b1)) : 0u)) : (c >> (b1 - 32u));
+                r[q] = ds41_nax_pack4_i8(kDs41Jh3I8[p0 & 7u], kDs41Jh3I8[(p0 >> 3u) & 7u],
+                                         kDs41Jh3I8[p1 & 7u], kDs41Jh3I8[(p1 >> 3u) & 7u]);
+            }
+            return uint4(r[0], r[1], r[2], r[3]);
+        };
+        out.lo = dec13_16(w0, w1);
+        out.hi = dec13_16((w1 >> 16u) | (w2 << 16u), w2 >> 16u);
+    } else {
+        uint word0 = st32 * 4u;
+        uint w0 = (word0 < words) ? rp[word0] : 0u;
+        uint w1 = (word0 + 1u < words) ? rp[word0 + 1u] : 0u;
+        uint w2 = (word0 + 2u < words) ? rp[word0 + 2u] : 0u;
+        uint w3 = (word0 + 3u < words) ? rp[word0 + 3u] : 0u;
+        auto pk4 = [&](uint w, uint s) -> uint {
+            return ds41_nax_pack4_i8(kDs41Jh4I8[(w >> s) & 15u], kDs41Jh4I8[(w >> (s + 4u)) & 15u],
+                                     kDs41Jh4I8[(w >> (s + 8u)) & 15u], kDs41Jh4I8[(w >> (s + 12u)) & 15u]);
+        };
+        out.lo = uint4(pk4(w0, 0u), pk4(w0, 16u), pk4(w1, 0u), pk4(w1, 16u));
+        out.hi = uint4(pk4(w2, 0u), pk4(w2, 16u), pk4(w3, 0u), pk4(w3, 16u));
+    }
+    return out;
+}
+
+template <uint CODEC>
+inline Ds41NaxI8x32 ds41_nax_decode_32cols_reg_lut(
+    const device uint *rp, uint st32, uint words, uint mult,
+    half2 isd, half2 nmu, constant ushort *lut)
+{
+    if constexpr (CODEC >= 12u) {
+        return ds41_nax_decode_32cols_reg_alu<CODEC>(rp, st32, words, mult, isd, nmu);
+    }
+    Ds41NaxI8x32 out;
+    if constexpr (CODEC == 2u) {
+        uint w0 = (st32 < words) ? rp[st32] : 0u;
+        uint w1 = (st32 + 1u < words) ? rp[st32 + 1u] : 0u;
+        uint u0 = w0, u1 = (w0 >> 16u) | (w1 << 16u);
+        out.lo.x = uint(lut[u0 & 4095u])                       | (uint(lut[metal::extract_bits(u0, 2u, 12u)])  << 16u);
+        out.lo.y = uint(lut[metal::extract_bits(u0, 4u, 12u)]) | (uint(lut[metal::extract_bits(u0, 6u, 12u)])  << 16u);
+        out.lo.z = uint(lut[metal::extract_bits(u0, 8u, 12u)]) | (uint(lut[metal::extract_bits(u0, 10u, 12u)]) << 16u);
+        out.lo.w = uint(lut[metal::extract_bits(u0, 12u, 12u)])| (uint(lut[metal::extract_bits(u0, 14u, 12u)]) << 16u);
+        out.hi.x = uint(lut[u1 & 4095u])                       | (uint(lut[metal::extract_bits(u1, 2u, 12u)])  << 16u);
+        out.hi.y = uint(lut[metal::extract_bits(u1, 4u, 12u)]) | (uint(lut[metal::extract_bits(u1, 6u, 12u)])  << 16u);
+        out.hi.z = uint(lut[metal::extract_bits(u1, 8u, 12u)]) | (uint(lut[metal::extract_bits(u1, 10u, 12u)]) << 16u);
+        out.hi.w = uint(lut[metal::extract_bits(u1, 12u, 12u)])| (uint(lut[metal::extract_bits(u1, 14u, 12u)]) << 16u);
+    } else if constexpr (CODEC == 3u) {
+        uint word0 = (st32 * 3u) >> 1u;
+        uint w0 = (word0 < words) ? rp[word0] : 0u;
+        uint w1 = (word0 + 1u < words) ? rp[word0 + 1u] : 0u;
+        uint w2 = (word0 + 2u < words) ? rp[word0 + 2u] : 0u;
+        uint u0 = ((st32 & 1u) == 0u) ? w0 : ((w0 >> 16u) | (w1 << 16u));
+        uint u1 = ((st32 & 1u) == 0u) ? ((w0 >> 24u) | (w1 << 8u)) : ((w1 >> 8u) | (w2 << 24u));
+        out.lo.x = uint(lut[u0 & 4095u])                       | (uint(lut[metal::extract_bits(u0, 2u, 12u)])  << 16u);
+        out.lo.y = uint(lut[metal::extract_bits(u0, 6u, 12u)]) | (uint(lut[metal::extract_bits(u0, 8u, 12u)])  << 16u);
+        out.lo.z = uint(lut[metal::extract_bits(u0, 12u, 12u)])| (uint(lut[metal::extract_bits(u0, 14u, 12u)]) << 16u);
+        out.lo.w = uint(lut[metal::extract_bits(u0, 18u, 12u)])| (uint(lut[metal::extract_bits(u0, 20u, 12u)]) << 16u);
+        out.hi.x = uint(lut[u1 & 4095u])                       | (uint(lut[metal::extract_bits(u1, 2u, 12u)])  << 16u);
+        out.hi.y = uint(lut[metal::extract_bits(u1, 6u, 12u)]) | (uint(lut[metal::extract_bits(u1, 8u, 12u)])  << 16u);
+        out.hi.z = uint(lut[metal::extract_bits(u1, 12u, 12u)])| (uint(lut[metal::extract_bits(u1, 14u, 12u)]) << 16u);
+        out.hi.w = uint(lut[metal::extract_bits(u1, 18u, 12u)])| (uint(lut[metal::extract_bits(u1, 20u, 12u)]) << 16u);
+    } else if constexpr (CODEC == 4u) {
+        uint word0 = st32 << 1u;
+        uint w0 = (word0 < words) ? rp[word0] : 0u;
+        uint w1 = (word0 + 1u < words) ? rp[word0 + 1u] : 0u;
+        uint w2 = (word0 + 2u < words) ? rp[word0 + 2u] : 0u;
+        uint u01 = (w0 >> 24u) | (w1 << 8u);
+        uint u11 = (w1 >> 24u) | (w2 << 8u);
+        out.lo.x = uint(lut[w0 & 4095u])                       | (uint(lut[metal::extract_bits(w0, 4u, 12u)])  << 16u);
+        out.lo.y = uint(lut[metal::extract_bits(w0, 8u, 12u)]) | (uint(lut[metal::extract_bits(w0, 12u, 12u)]) << 16u);
+        out.lo.z = uint(lut[metal::extract_bits(w0, 16u, 12u)])| (uint(lut[metal::extract_bits(w0, 20u, 12u)]) << 16u);
+        out.lo.w = uint(lut[u01 & 4095u])                      | (uint(lut[metal::extract_bits(u01, 4u, 12u)]) << 16u);
+        out.hi.x = uint(lut[w1 & 4095u])                       | (uint(lut[metal::extract_bits(w1, 4u, 12u)])  << 16u);
+        out.hi.y = uint(lut[metal::extract_bits(w1, 8u, 12u)]) | (uint(lut[metal::extract_bits(w1, 12u, 12u)]) << 16u);
+        out.hi.z = uint(lut[metal::extract_bits(w1, 16u, 12u)])| (uint(lut[metal::extract_bits(w1, 20u, 12u)]) << 16u);
+        out.hi.w = uint(lut[u11 & 4095u])                      | (uint(lut[metal::extract_bits(u11, 4u, 12u)]) << 16u);
+    } else if constexpr (CODEC == 5u) {
+        uint word0 = (st32 * 5u) >> 1u;
+        bool odd = (st32 & 1u) != 0u;
+        uint w0 = (word0 < words) ? rp[word0] : 0u;
+        uint w1 = (word0 + 1u < words) ? rp[word0 + 1u] : 0u;
+        uint w2 = (word0 + 2u < words) ? rp[word0 + 2u] : 0u;
+        uint w3 = (odd && word0 + 3u < words) ? rp[word0 + 3u] : 0u;
+        uint v0_0 = odd ? ((w0 >> 16u) | (w1 << 16u)) : w0;
+        uint u1_0 = odd ? (w1 >> 8u) : ((w0 >> 24u) | (w1 << 8u));
+        uint v0_1 = odd ? ((w1 >> 24u) | (w2 << 8u)) : ((w1 >> 8u) | (w2 << 24u));
+        uint u1_1 = odd ? ((w2 >> 16u) | (w3 << 16u)) : w2;
+        out.lo.x = uint(lut[v0_0 & 4095u])                       | (uint(lut[metal::extract_bits(v0_0, 4u, 12u)])  << 16u);
+        out.lo.y = uint(lut[metal::extract_bits(v0_0, 10u, 12u)])| (uint(lut[metal::extract_bits(v0_0, 14u, 12u)]) << 16u);
+        out.lo.z = uint(lut[metal::extract_bits(v0_0, 20u, 12u)])| (uint(lut[u1_0 & 4095u])                        << 16u);
+        out.lo.w = uint(lut[metal::extract_bits(u1_0, 6u, 12u)]) | (uint(lut[metal::extract_bits(u1_0, 10u, 12u)]) << 16u);
+        out.hi.x = uint(lut[v0_1 & 4095u])                       | (uint(lut[metal::extract_bits(v0_1, 4u, 12u)])  << 16u);
+        out.hi.y = uint(lut[metal::extract_bits(v0_1, 10u, 12u)])| (uint(lut[metal::extract_bits(v0_1, 14u, 12u)]) << 16u);
+        out.hi.z = uint(lut[metal::extract_bits(v0_1, 20u, 12u)])| (uint(lut[u1_1 & 4095u])                        << 16u);
+        out.hi.w = uint(lut[metal::extract_bits(u1_1, 6u, 12u)]) | (uint(lut[metal::extract_bits(u1_1, 10u, 12u)]) << 16u);
+    } else {
+        uint word0 = 3u * st32;
+        uint w0 = (word0 < words) ? rp[word0] : 0u;
+        uint w1 = (word0 + 1u < words) ? rp[word0 + 1u] : 0u;
+        uint w2 = (word0 + 2u < words) ? rp[word0 + 2u] : 0u;
+        uint w3 = (word0 + 3u < words) ? rp[word0 + 3u] : 0u;
+        uint u01 = (w0 >> 24u) | (w1 << 8u);
+        uint v10 = (w1 >> 16u) | (w2 << 16u);
+        uint v11 = (w2 >> 16u) | (w3 << 16u);
+        uint u11 = (v10 >> 24u) | (v11 << 8u);
+        out.lo.x = uint(lut[w0 & 4095u])                       | (uint(lut[metal::extract_bits(w0, 6u, 12u)])   << 16u);
+        out.lo.y = uint(lut[metal::extract_bits(w0, 12u, 12u)])| (uint(lut[metal::extract_bits(w0, 18u, 12u)])  << 16u);
+        out.lo.z = uint(lut[u01 & 4095u])                      | (uint(lut[metal::extract_bits(u01, 6u, 12u)])  << 16u);
+        out.lo.w = uint(lut[metal::extract_bits(u01, 12u, 12u)])|(uint(lut[metal::extract_bits(u01, 18u, 12u)]) << 16u);
+        out.hi.x = uint(lut[v10 & 4095u])                      | (uint(lut[metal::extract_bits(v10, 6u, 12u)])  << 16u);
+        out.hi.y = uint(lut[metal::extract_bits(v10, 12u, 12u)])|(uint(lut[metal::extract_bits(v10, 18u, 12u)]) << 16u);
+        out.hi.z = uint(lut[u11 & 4095u])                      | (uint(lut[metal::extract_bits(u11, 6u, 12u)])  << 16u);
+        out.hi.w = uint(lut[metal::extract_bits(u11, 12u, 12u)])|(uint(lut[metal::extract_bits(u11, 18u, 12u)]) << 16u);
+    }
+    return out;
 }
 
 template <uint CODEC>
@@ -9620,26 +9849,30 @@ inline void ds41_jang_gu_i8_bm16_core(
     const device int8_t *xb = x_rot_i8 + ulong(y_row) * ulong(p.K);
     const int k_ld = int(p.K);
     const uint steps64 = p.K >> 6u;
-    threadgroup int8_t *wp_dst = &Ws[sg][r_in][0];
-    threadgroup uint *zu = reinterpret_cast<threadgroup uint *>(wp_dst);
+    threadgroup uint4 *wp4 = reinterpret_cast<threadgroup uint4 *>(&Ws[sg][r_in][0]);
+
+    Ds41NaxI8x32 g_lo = vr ? ds41_nax_decode_32cols_reg_alu<CODEC>(wg, 0u, p.words, p.mult, inv_std_q, neg_mu_isd_q) : Ds41NaxI8x32{uint4(0u), uint4(0u)};
+    Ds41NaxI8x32 g_hi = vr ? ds41_nax_decode_32cols_reg_alu<CODEC>(wg, 1u, p.words, p.mult, inv_std_q, neg_mu_isd_q) : Ds41NaxI8x32{uint4(0u), uint4(0u)};
+    wp4[0] = g_lo.lo; wp4[1] = g_lo.hi; wp4[2] = g_hi.lo; wp4[3] = g_hi.hi;
+    simdgroup_barrier(mem_flags::mem_threadgroup);
 
     for (uint st = 0u; st < steps64; ++st) {
         a_ten tA(const_cast<device int8_t *>(xb + st * 64u), a_ext(64, int(tgp_bm)), array<int, 2>{1, k_ld});
-        if (vr) {
-            ds41_nax_decode_32cols_i8<CODEC>(wg, st * 2u, p.words, p.mult, inv_std_q, neg_mu_isd_q, wp_dst);
-            ds41_nax_decode_32cols_i8<CODEC>(wg, st * 2u + 1u, p.words, p.mult, inv_std_q, neg_mu_isd_q, wp_dst + 32);
-        } else { for (uint z = 0u; z < 16u; ++z) zu[z] = 0u; }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
         op.run(tA, tB, ct_g);
+        Ds41NaxI8x32 u_lo = vr ? ds41_nax_decode_32cols_reg_alu<CODEC>(wu, st * 2u, p.words, p.mult, inv_std_q, neg_mu_isd_q) : Ds41NaxI8x32{uint4(0u), uint4(0u)};
+        Ds41NaxI8x32 u_hi = vr ? ds41_nax_decode_32cols_reg_alu<CODEC>(wu, st * 2u + 1u, p.words, p.mult, inv_std_q, neg_mu_isd_q) : Ds41NaxI8x32{uint4(0u), uint4(0u)};
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        wp4[0] = u_lo.lo; wp4[1] = u_lo.hi; wp4[2] = u_hi.lo; wp4[3] = u_hi.hi;
         simdgroup_barrier(mem_flags::mem_threadgroup);
 
-        if (vr) {
-            ds41_nax_decode_32cols_i8<CODEC>(wu, st * 2u, p.words, p.mult, inv_std_q, neg_mu_isd_q, wp_dst);
-            ds41_nax_decode_32cols_i8<CODEC>(wu, st * 2u + 1u, p.words, p.mult, inv_std_q, neg_mu_isd_q, wp_dst + 32);
-        } else { for (uint z = 0u; z < 16u; ++z) zu[z] = 0u; }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
         op.run(tA, tB, ct_u);
-        simdgroup_barrier(mem_flags::mem_threadgroup);
+        if (st + 1u < steps64) {
+            g_lo = vr ? ds41_nax_decode_32cols_reg_alu<CODEC>(wg, (st + 1u) * 2u, p.words, p.mult, inv_std_q, neg_mu_isd_q) : Ds41NaxI8x32{uint4(0u), uint4(0u)};
+            g_hi = vr ? ds41_nax_decode_32cols_reg_alu<CODEC>(wg, (st + 1u) * 2u + 1u, p.words, p.mult, inv_std_q, neg_mu_isd_q) : Ds41NaxI8x32{uint4(0u), uint4(0u)};
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            wp4[0] = g_lo.lo; wp4[1] = g_lo.hi; wp4[2] = g_hi.lo; wp4[3] = g_hi.hi;
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
     }
 
     const short2 sc = ds41_nax_frag_coord(uint(lane));
@@ -9727,18 +9960,23 @@ inline void ds41_jang_dn_i8_bm16_core(
     const device int8_t *xb = x_rot_i8 + ulong(y_row) * ulong(p.K);
     const int k_ld = int(p.K);
     const uint steps64 = p.K >> 6u;
-    threadgroup int8_t *wp_dst = &Ws[sg][r_in][0];
-    threadgroup uint *zu = reinterpret_cast<threadgroup uint *>(wp_dst);
+    threadgroup uint4 *wp4 = reinterpret_cast<threadgroup uint4 *>(&Ws[sg][r_in][0]);
+
+    Ds41NaxI8x32 d_lo = vr ? ds41_nax_decode_32cols_reg_alu<CODEC>(wd, 0u, p.words, p.mult, inv_std_q, neg_mu_isd_q) : Ds41NaxI8x32{uint4(0u), uint4(0u)};
+    Ds41NaxI8x32 d_hi = vr ? ds41_nax_decode_32cols_reg_alu<CODEC>(wd, 1u, p.words, p.mult, inv_std_q, neg_mu_isd_q) : Ds41NaxI8x32{uint4(0u), uint4(0u)};
+    wp4[0] = d_lo.lo; wp4[1] = d_lo.hi; wp4[2] = d_hi.lo; wp4[3] = d_hi.hi;
+    simdgroup_barrier(mem_flags::mem_threadgroup);
 
     for (uint st = 0u; st < steps64; ++st) {
         a_ten tA(const_cast<device int8_t *>(xb + st * 64u), a_ext(64, int(tgp_bm)), array<int, 2>{1, k_ld});
-        if (vr) {
-            ds41_nax_decode_32cols_i8<CODEC>(wd, st * 2u, p.words, p.mult, inv_std_q, neg_mu_isd_q, wp_dst);
-            ds41_nax_decode_32cols_i8<CODEC>(wd, st * 2u + 1u, p.words, p.mult, inv_std_q, neg_mu_isd_q, wp_dst + 32);
-        } else { for (uint z = 0u; z < 16u; ++z) zu[z] = 0u; }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
         op.run(tA, tB, ct);
-        simdgroup_barrier(mem_flags::mem_threadgroup);
+        if (st + 1u < steps64) {
+            d_lo = vr ? ds41_nax_decode_32cols_reg_alu<CODEC>(wd, (st + 1u) * 2u, p.words, p.mult, inv_std_q, neg_mu_isd_q) : Ds41NaxI8x32{uint4(0u), uint4(0u)};
+            d_hi = vr ? ds41_nax_decode_32cols_reg_alu<CODEC>(wd, (st + 1u) * 2u + 1u, p.words, p.mult, inv_std_q, neg_mu_isd_q) : Ds41NaxI8x32{uint4(0u), uint4(0u)};
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            wp4[0] = d_lo.lo; wp4[1] = d_lo.hi; wp4[2] = d_hi.lo; wp4[3] = d_hi.hi;
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
     }
 
     const short2 sc = ds41_nax_frag_coord(uint(lane));
@@ -9777,7 +10015,7 @@ inline void ds41_jang_dn_i8_bm16_core(
     }
 }
 
-/* 8-SG (256t) BM=64, BN=128, BK=64 INT8xINT8->INT32 NAX MoE (15,360 B SILVER 2 TGs/core, 0 BC, 4x As reuse!) */
+/* 8-SG (256t) BM=64, BN=128, BK=64 INT8xINT8->INT32 NAX MoE (15,360 B, 0 BC, 8KB L1-const LUT + Reg-Prefetch + Hoisted x_rot_q8!) */
 template <uint CODEC>
 inline void ds41_jang_gu_i8_bn128_core(
     const device int8_t *x_rot_i8, const device float *x_row_sc,
@@ -9786,6 +10024,7 @@ inline void ds41_jang_gu_i8_bn128_core(
     const device int *offsets, const device float *x_orig,
     const device int *ocol, const device int *in_perm,
     device float *out_inter, constant Ds41NaxJangMoeP &p,
+    constant ushort *jt_lut,
     threadgroup int8_t (*As)[80], threadgroup int8_t (*Ws)[80],
     uint3 tgid, ushort sg, ushort lane)
 {
@@ -9810,8 +10049,12 @@ inline void ds41_jang_gu_i8_bn128_core(
     const uint a_row = uint(sg) * 8u + (uint(lane) >> 2u); /* 0..63 */
     const uint a_c4  = uint(lane) & 3u;                    /* 0..3 -> 16B coalesced uint4/thread! */
     const bool a_ok  = (int(a_row) < int(tgp_bm));
-    const device uint4 *xa4 = a_ok ? reinterpret_cast<const device uint4 *>(x_rot_i8 + ulong(y_row + int(a_row)) * ulong(p.K)) : nullptr;
+    const uint a_src_row = a_ok
+        ? ((p.use_in_perm == 2u) ? (uint(in_perm[y_row + int(a_row)]) / max(p.in_div, 1u)) : uint(y_row + int(a_row)))
+        : 0u;
+    const device uint4 *xa4 = a_ok ? reinterpret_cast<const device uint4 *>(x_rot_i8 + ulong(a_src_row) * ulong(p.K)) : nullptr;
     threadgroup uint4 *as_dst = reinterpret_cast<threadgroup uint4 *>(&As[a_row][a_c4 * 16u]);
+    threadgroup uint4 *wp4 = reinterpret_cast<threadgroup uint4 *>(&Ws[w_row][w_half * 32u]);
 
     const half2 inv_std_q = half2(half(p.inv_std0 * 55.0f), half(p.inv_std1 * 55.0f));
     const half2 neg_mu_isd_q = half2(half(-p.mean0 * p.inv_std0 * 55.0f), half(-p.mean1 * p.inv_std1 * 55.0f));
@@ -9821,7 +10064,7 @@ inline void ds41_jang_gu_i8_bn128_core(
     const bool sg_act = (int(sm) < int(tgp_bm));
     const uint sg_rows = sg_act ? uint(min(16, int(tgp_bm) - int(sm))) : 0u;
 
-    /* TG-to-TG relaxed=false NAX: 0 BC on BOTH As[64][80] (4x reuse!) & Ws[128][80], 15,360 B SILVER! */
+    /* TG-to-TG relaxed=false NAX: 0 BC on BOTH As[64][80] & Ws[128][80], L1 const LUT + Reg-Prefetch! */
     constexpr auto desc = matmul2d_descriptor(
         16, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, metal::execution_simdgroup> op;
@@ -9838,23 +10081,32 @@ inline void ds41_jang_gu_i8_bn128_core(
     a_ten tA(&As[sm][0], a_ext(), array<int, 2>{1, 80});
     b_ten tB(&Ws[sg_n * 64u][0], b_ext(), array<int, 2>{1, 80});
     const uint steps64 = p.K >> 6u;
-    threadgroup int8_t *wp_dst = &Ws[w_row][w_half * 32u];
-    threadgroup uint *zu = reinterpret_cast<threadgroup uint *>(wp_dst);
+
+    *as_dst = a_ok ? xa4[a_c4] : uint4(0u);
+    Ds41NaxI8x32 w0 = vr ? ds41_nax_decode_32cols_reg_lut<CODEC>(wg, w_half, p.words, p.mult, inv_std_q, neg_mu_isd_q, jt_lut)
+                         : Ds41NaxI8x32{uint4(0u), uint4(0u)};
+    wp4[0] = w0.lo; wp4[1] = w0.hi;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     for (uint st = 0u; st < steps64; ++st) {
         uint st32 = st * 2u + w_half;
-        *as_dst = a_ok ? xa4[st * 4u + a_c4] : uint4(0u);
-        if (vr) ds41_nax_decode_32cols_i8<CODEC>(wg, st32, p.words, p.mult, inv_std_q, neg_mu_isd_q, wp_dst);
-        else { for (uint z = 0u; z < 8u; ++z) zu[z] = 0u; }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg_act) op.run(tA, tB, ct_g);
+        Ds41NaxI8x32 wu_r = vr ? ds41_nax_decode_32cols_reg_lut<CODEC>(wu, st32, p.words, p.mult, inv_std_q, neg_mu_isd_q, jt_lut)
+                               : Ds41NaxI8x32{uint4(0u), uint4(0u)};
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        wp4[0] = wu_r.lo; wp4[1] = wu_r.hi;
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        if (vr) ds41_nax_decode_32cols_i8<CODEC>(wu, st32, p.words, p.mult, inv_std_q, neg_mu_isd_q, wp_dst);
-        else { for (uint z = 0u; z < 8u; ++z) zu[z] = 0u; }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg_act) op.run(tA, tB, ct_u);
-        if (st + 1u < steps64) threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (st + 1u < steps64) {
+            uint4 na = a_ok ? xa4[(st + 1u) * 4u + a_c4] : uint4(0u);
+            Ds41NaxI8x32 wg_r = vr ? ds41_nax_decode_32cols_reg_lut<CODEC>(wg, st32 + 2u, p.words, p.mult, inv_std_q, neg_mu_isd_q, jt_lut)
+                                   : Ds41NaxI8x32{uint4(0u), uint4(0u)};
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            *as_dst = na;
+            wp4[0] = wg_r.lo; wp4[1] = wg_r.hi;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
     }
 
     if (!sg_act) return;
@@ -9862,8 +10114,10 @@ inline void ds41_jang_gu_i8_bn128_core(
     const uint fm = uint(sc.y), fn = uint(sc.x);
     const uint rm0 = uint(y_row) + sm + fm, rm1 = rm0 + 8u;
     const bool vr0 = (fm < sg_rows), vr1 = (fm + 8u < sg_rows);
-    const float rsc0 = vr0 ? (x_row_sc[rm0] * inv_q) : 0.0f;
-    const float rsc1 = vr1 ? (x_row_sc[rm1] * inv_q) : 0.0f;
+    const uint sc_i0 = (vr0 && p.use_in_perm == 2u) ? (uint(in_perm[rm0]) / max(p.in_div, 1u)) : rm0;
+    const uint sc_i1 = (vr1 && p.use_in_perm == 2u) ? (uint(in_perm[rm1]) / max(p.in_div, 1u)) : rm1;
+    const float rsc0 = vr0 ? (x_row_sc[sc_i0] * inv_q) : 0.0f;
+    const float rsc1 = vr1 ? (x_row_sc[sc_i1] * inv_q) : 0.0f;
     const device float *scg_e = sc_gate + ulong(expert) * ulong(p.N);
     const device float *scu_e = sc_up   + ulong(expert) * ulong(p.N);
     const device int *oc_e = ocol + ulong(expert) * ulong(p.outliers);
@@ -9907,7 +10161,7 @@ inline void ds41_jang_dn_i8_bn128_core(
     const device int8_t *x_rot_i8, const device float *x_row_sc,
     const device uint *packed, const device float *scales_f32, const device half *wout,
     const device int *offsets, const device float *x_orig, const device int *ocol,
-    device float *out, constant Ds41NaxJangMoeP &p,
+    device float *out, constant Ds41NaxJangMoeP &p, constant ushort *jt_lut,
     threadgroup int8_t (*Ws)[80],
     uint3 tgid, ushort sg, ushort lane)
 {
@@ -9951,18 +10205,25 @@ inline void ds41_jang_dn_i8_bn128_core(
     const device int8_t *xb = x_rot_i8 + ulong(y_row + int(sm)) * ulong(p.K);
     b_ten tB(&Ws[sg_n * 64u][0], b_ext(), array<int, 2>{1, 80});
     const uint steps64 = p.K >> 6u;
-    threadgroup int8_t *wp_dst = &Ws[w_row][w_half * 32u];
-    threadgroup uint *zu = reinterpret_cast<threadgroup uint *>(wp_dst);
+    threadgroup uint4 *wp4 = reinterpret_cast<threadgroup uint4 *>(&Ws[w_row][w_half * 32u]);
+
+    Ds41NaxI8x32 w0 = vr ? ds41_nax_decode_32cols_reg_lut<CODEC>(wd, w_half, p.words, p.mult, inv_std_q, neg_mu_isd_q, jt_lut)
+                         : Ds41NaxI8x32{uint4(0u), uint4(0u)};
+    wp4[0] = w0.lo; wp4[1] = w0.hi;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     for (uint st = 0u; st < steps64; ++st) {
-        if (vr) ds41_nax_decode_32cols_i8<CODEC>(wd, st * 2u + w_half, p.words, p.mult, inv_std_q, neg_mu_isd_q, wp_dst);
-        else { for (uint z = 0u; z < 8u; ++z) zu[z] = 0u; }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg_act) {
             a_ten tA(const_cast<device int8_t *>(xb + st * 64u), a_ext(64, int(sg_rows)), array<int, 2>{1, int(p.K)});
             op.run(tA, tB, ct);
         }
-        if (st + 1u < steps64) threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (st + 1u < steps64) {
+            Ds41NaxI8x32 wn = vr ? ds41_nax_decode_32cols_reg_lut<CODEC>(wd, (st + 1u) * 2u + w_half, p.words, p.mult, inv_std_q, neg_mu_isd_q, jt_lut)
+                                 : Ds41NaxI8x32{uint4(0u), uint4(0u)};
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            wp4[0] = wn.lo; wp4[1] = wn.hi;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
     }
 
     if (!sg_act) return;
@@ -10153,9 +10414,9 @@ kernel void be_m5_ds41_jang_gu_i8_bn128_b2(
     const device uint *w_up [[buffer(5)]], const device float *sc_up [[buffer(6)]], const device half *wo_up [[buffer(7)]],
     const device int *offsets [[buffer(8)]], const device float *x_orig [[buffer(9)]],
     const device int *ocol [[buffer(10)]], const device int *in_perm [[buffer(11)]],
-    device float *out_inter [[buffer(12)]], constant Ds41NaxJangMoeP &p [[buffer(13)]],
+    device float *out_inter [[buffer(12)]], constant Ds41NaxJangMoeP &p [[buffer(13)]], constant ushort *jt_lut [[buffer(14)]],
     uint3 tgid [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
-{ alignas(16) threadgroup int8_t As[64][80]; alignas(16) threadgroup int8_t Ws[128][80]; ds41_jang_gu_i8_bn128_core<2u>(x_rot_i8, x_row_sc, w_gate, sc_gate, wo_gate, w_up, sc_up, wo_up, offsets, x_orig, ocol, in_perm, out_inter, p, As, Ws, tgid, sg, lane); }
+{ alignas(16) threadgroup int8_t As[64][80]; alignas(16) threadgroup int8_t Ws[128][80]; ds41_jang_gu_i8_bn128_core<2u>(x_rot_i8, x_row_sc, w_gate, sc_gate, wo_gate, w_up, sc_up, wo_up, offsets, x_orig, ocol, in_perm, out_inter, p, jt_lut, As, Ws, tgid, sg, lane); }
 
 kernel void be_m5_ds41_jang_gu_i8_bn128_b3(
     const device int8_t *x_rot_i8 [[buffer(0)]], const device float *x_row_sc [[buffer(1)]],
@@ -10163,9 +10424,9 @@ kernel void be_m5_ds41_jang_gu_i8_bn128_b3(
     const device uint *w_up [[buffer(5)]], const device float *sc_up [[buffer(6)]], const device half *wo_up [[buffer(7)]],
     const device int *offsets [[buffer(8)]], const device float *x_orig [[buffer(9)]],
     const device int *ocol [[buffer(10)]], const device int *in_perm [[buffer(11)]],
-    device float *out_inter [[buffer(12)]], constant Ds41NaxJangMoeP &p [[buffer(13)]],
+    device float *out_inter [[buffer(12)]], constant Ds41NaxJangMoeP &p [[buffer(13)]], constant ushort *jt_lut [[buffer(14)]],
     uint3 tgid [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
-{ alignas(16) threadgroup int8_t As[64][80]; alignas(16) threadgroup int8_t Ws[128][80]; ds41_jang_gu_i8_bn128_core<3u>(x_rot_i8, x_row_sc, w_gate, sc_gate, wo_gate, w_up, sc_up, wo_up, offsets, x_orig, ocol, in_perm, out_inter, p, As, Ws, tgid, sg, lane); }
+{ alignas(16) threadgroup int8_t As[64][80]; alignas(16) threadgroup int8_t Ws[128][80]; ds41_jang_gu_i8_bn128_core<3u>(x_rot_i8, x_row_sc, w_gate, sc_gate, wo_gate, w_up, sc_up, wo_up, offsets, x_orig, ocol, in_perm, out_inter, p, jt_lut, As, Ws, tgid, sg, lane); }
 
 kernel void be_m5_ds41_jang_gu_i8_bn128_b4(
     const device int8_t *x_rot_i8 [[buffer(0)]], const device float *x_row_sc [[buffer(1)]],
@@ -10173,9 +10434,9 @@ kernel void be_m5_ds41_jang_gu_i8_bn128_b4(
     const device uint *w_up [[buffer(5)]], const device float *sc_up [[buffer(6)]], const device half *wo_up [[buffer(7)]],
     const device int *offsets [[buffer(8)]], const device float *x_orig [[buffer(9)]],
     const device int *ocol [[buffer(10)]], const device int *in_perm [[buffer(11)]],
-    device float *out_inter [[buffer(12)]], constant Ds41NaxJangMoeP &p [[buffer(13)]],
+    device float *out_inter [[buffer(12)]], constant Ds41NaxJangMoeP &p [[buffer(13)]], constant ushort *jt_lut [[buffer(14)]],
     uint3 tgid [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
-{ alignas(16) threadgroup int8_t As[64][80]; alignas(16) threadgroup int8_t Ws[128][80]; ds41_jang_gu_i8_bn128_core<4u>(x_rot_i8, x_row_sc, w_gate, sc_gate, wo_gate, w_up, sc_up, wo_up, offsets, x_orig, ocol, in_perm, out_inter, p, As, Ws, tgid, sg, lane); }
+{ alignas(16) threadgroup int8_t As[64][80]; alignas(16) threadgroup int8_t Ws[128][80]; ds41_jang_gu_i8_bn128_core<4u>(x_rot_i8, x_row_sc, w_gate, sc_gate, wo_gate, w_up, sc_up, wo_up, offsets, x_orig, ocol, in_perm, out_inter, p, jt_lut, As, Ws, tgid, sg, lane); }
 
 kernel void be_m5_ds41_jang_gu_i8_bn128_b5(
     const device int8_t *x_rot_i8 [[buffer(0)]], const device float *x_row_sc [[buffer(1)]],
@@ -10183,9 +10444,9 @@ kernel void be_m5_ds41_jang_gu_i8_bn128_b5(
     const device uint *w_up [[buffer(5)]], const device float *sc_up [[buffer(6)]], const device half *wo_up [[buffer(7)]],
     const device int *offsets [[buffer(8)]], const device float *x_orig [[buffer(9)]],
     const device int *ocol [[buffer(10)]], const device int *in_perm [[buffer(11)]],
-    device float *out_inter [[buffer(12)]], constant Ds41NaxJangMoeP &p [[buffer(13)]],
+    device float *out_inter [[buffer(12)]], constant Ds41NaxJangMoeP &p [[buffer(13)]], constant ushort *jt_lut [[buffer(14)]],
     uint3 tgid [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
-{ alignas(16) threadgroup int8_t As[64][80]; alignas(16) threadgroup int8_t Ws[128][80]; ds41_jang_gu_i8_bn128_core<5u>(x_rot_i8, x_row_sc, w_gate, sc_gate, wo_gate, w_up, sc_up, wo_up, offsets, x_orig, ocol, in_perm, out_inter, p, As, Ws, tgid, sg, lane); }
+{ alignas(16) threadgroup int8_t As[64][80]; alignas(16) threadgroup int8_t Ws[128][80]; ds41_jang_gu_i8_bn128_core<5u>(x_rot_i8, x_row_sc, w_gate, sc_gate, wo_gate, w_up, sc_up, wo_up, offsets, x_orig, ocol, in_perm, out_inter, p, jt_lut, As, Ws, tgid, sg, lane); }
 
 kernel void be_m5_ds41_jang_gu_i8_bn128_b6(
     const device int8_t *x_rot_i8 [[buffer(0)]], const device float *x_row_sc [[buffer(1)]],
@@ -10193,9 +10454,9 @@ kernel void be_m5_ds41_jang_gu_i8_bn128_b6(
     const device uint *w_up [[buffer(5)]], const device float *sc_up [[buffer(6)]], const device half *wo_up [[buffer(7)]],
     const device int *offsets [[buffer(8)]], const device float *x_orig [[buffer(9)]],
     const device int *ocol [[buffer(10)]], const device int *in_perm [[buffer(11)]],
-    device float *out_inter [[buffer(12)]], constant Ds41NaxJangMoeP &p [[buffer(13)]],
+    device float *out_inter [[buffer(12)]], constant Ds41NaxJangMoeP &p [[buffer(13)]], constant ushort *jt_lut [[buffer(14)]],
     uint3 tgid [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
-{ alignas(16) threadgroup int8_t As[64][80]; alignas(16) threadgroup int8_t Ws[128][80]; ds41_jang_gu_i8_bn128_core<6u>(x_rot_i8, x_row_sc, w_gate, sc_gate, wo_gate, w_up, sc_up, wo_up, offsets, x_orig, ocol, in_perm, out_inter, p, As, Ws, tgid, sg, lane); }
+{ alignas(16) threadgroup int8_t As[64][80]; alignas(16) threadgroup int8_t Ws[128][80]; ds41_jang_gu_i8_bn128_core<6u>(x_rot_i8, x_row_sc, w_gate, sc_gate, wo_gate, w_up, sc_up, wo_up, offsets, x_orig, ocol, in_perm, out_inter, p, jt_lut, As, Ws, tgid, sg, lane); }
 
 kernel void be_m5_ds41_jang_gu_i8_bn128_jh2(
     const device int8_t *x_rot_i8 [[buffer(0)]], const device float *x_row_sc [[buffer(1)]],
@@ -10203,9 +10464,9 @@ kernel void be_m5_ds41_jang_gu_i8_bn128_jh2(
     const device uint *w_up [[buffer(5)]], const device float *sc_up [[buffer(6)]], const device half *wo_up [[buffer(7)]],
     const device int *offsets [[buffer(8)]], const device float *x_orig [[buffer(9)]],
     const device int *ocol [[buffer(10)]], const device int *in_perm [[buffer(11)]],
-    device float *out_inter [[buffer(12)]], constant Ds41NaxJangMoeP &p [[buffer(13)]],
+    device float *out_inter [[buffer(12)]], constant Ds41NaxJangMoeP &p [[buffer(13)]], constant ushort *jt_lut [[buffer(14)]],
     uint3 tgid [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
-{ alignas(16) threadgroup int8_t As[64][80]; alignas(16) threadgroup int8_t Ws[128][80]; ds41_jang_gu_i8_bn128_core<12u>(x_rot_i8, x_row_sc, w_gate, sc_gate, wo_gate, w_up, sc_up, wo_up, offsets, x_orig, ocol, in_perm, out_inter, p, As, Ws, tgid, sg, lane); }
+{ alignas(16) threadgroup int8_t As[64][80]; alignas(16) threadgroup int8_t Ws[128][80]; ds41_jang_gu_i8_bn128_core<12u>(x_rot_i8, x_row_sc, w_gate, sc_gate, wo_gate, w_up, sc_up, wo_up, offsets, x_orig, ocol, in_perm, out_inter, p, jt_lut, As, Ws, tgid, sg, lane); }
 
 kernel void be_m5_ds41_jang_gu_i8_bn128_jh3(
     const device int8_t *x_rot_i8 [[buffer(0)]], const device float *x_row_sc [[buffer(1)]],
@@ -10213,9 +10474,9 @@ kernel void be_m5_ds41_jang_gu_i8_bn128_jh3(
     const device uint *w_up [[buffer(5)]], const device float *sc_up [[buffer(6)]], const device half *wo_up [[buffer(7)]],
     const device int *offsets [[buffer(8)]], const device float *x_orig [[buffer(9)]],
     const device int *ocol [[buffer(10)]], const device int *in_perm [[buffer(11)]],
-    device float *out_inter [[buffer(12)]], constant Ds41NaxJangMoeP &p [[buffer(13)]],
+    device float *out_inter [[buffer(12)]], constant Ds41NaxJangMoeP &p [[buffer(13)]], constant ushort *jt_lut [[buffer(14)]],
     uint3 tgid [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
-{ alignas(16) threadgroup int8_t As[64][80]; alignas(16) threadgroup int8_t Ws[128][80]; ds41_jang_gu_i8_bn128_core<13u>(x_rot_i8, x_row_sc, w_gate, sc_gate, wo_gate, w_up, sc_up, wo_up, offsets, x_orig, ocol, in_perm, out_inter, p, As, Ws, tgid, sg, lane); }
+{ alignas(16) threadgroup int8_t As[64][80]; alignas(16) threadgroup int8_t Ws[128][80]; ds41_jang_gu_i8_bn128_core<13u>(x_rot_i8, x_row_sc, w_gate, sc_gate, wo_gate, w_up, sc_up, wo_up, offsets, x_orig, ocol, in_perm, out_inter, p, jt_lut, As, Ws, tgid, sg, lane); }
 
 kernel void be_m5_ds41_jang_gu_i8_bn128_jh4(
     const device int8_t *x_rot_i8 [[buffer(0)]], const device float *x_row_sc [[buffer(1)]],
@@ -10223,73 +10484,73 @@ kernel void be_m5_ds41_jang_gu_i8_bn128_jh4(
     const device uint *w_up [[buffer(5)]], const device float *sc_up [[buffer(6)]], const device half *wo_up [[buffer(7)]],
     const device int *offsets [[buffer(8)]], const device float *x_orig [[buffer(9)]],
     const device int *ocol [[buffer(10)]], const device int *in_perm [[buffer(11)]],
-    device float *out_inter [[buffer(12)]], constant Ds41NaxJangMoeP &p [[buffer(13)]],
+    device float *out_inter [[buffer(12)]], constant Ds41NaxJangMoeP &p [[buffer(13)]], constant ushort *jt_lut [[buffer(14)]],
     uint3 tgid [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
-{ alignas(16) threadgroup int8_t As[64][80]; alignas(16) threadgroup int8_t Ws[128][80]; ds41_jang_gu_i8_bn128_core<14u>(x_rot_i8, x_row_sc, w_gate, sc_gate, wo_gate, w_up, sc_up, wo_up, offsets, x_orig, ocol, in_perm, out_inter, p, As, Ws, tgid, sg, lane); }
+{ alignas(16) threadgroup int8_t As[64][80]; alignas(16) threadgroup int8_t Ws[128][80]; ds41_jang_gu_i8_bn128_core<14u>(x_rot_i8, x_row_sc, w_gate, sc_gate, wo_gate, w_up, sc_up, wo_up, offsets, x_orig, ocol, in_perm, out_inter, p, jt_lut, As, Ws, tgid, sg, lane); }
 
 kernel void be_m5_ds41_jang_dn_i8_bn128_b2(
     const device int8_t *x_rot_i8 [[buffer(0)]], const device float *x_row_sc [[buffer(1)]],
     const device uint *packed [[buffer(2)]], const device float *scales_f32 [[buffer(3)]], const device half *wout [[buffer(4)]],
     const device int *offsets [[buffer(5)]], const device float *x_orig [[buffer(6)]], const device int *ocol [[buffer(7)]],
-    device float *out [[buffer(8)]], constant Ds41NaxJangMoeP &p [[buffer(9)]],
+    device float *out [[buffer(8)]], constant Ds41NaxJangMoeP &p [[buffer(9)]], constant ushort *jt_lut [[buffer(10)]],
     uint3 tgid [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
-{ alignas(16) threadgroup int8_t Ws[128][80]; ds41_jang_dn_i8_bn128_core<2u>(x_rot_i8, x_row_sc, packed, scales_f32, wout, offsets, x_orig, ocol, out, p, Ws, tgid, sg, lane); }
+{ alignas(16) threadgroup int8_t Ws[128][80]; ds41_jang_dn_i8_bn128_core<2u>(x_rot_i8, x_row_sc, packed, scales_f32, wout, offsets, x_orig, ocol, out, p, jt_lut, Ws, tgid, sg, lane); }
 
 kernel void be_m5_ds41_jang_dn_i8_bn128_b3(
     const device int8_t *x_rot_i8 [[buffer(0)]], const device float *x_row_sc [[buffer(1)]],
     const device uint *packed [[buffer(2)]], const device float *scales_f32 [[buffer(3)]], const device half *wout [[buffer(4)]],
     const device int *offsets [[buffer(5)]], const device float *x_orig [[buffer(6)]], const device int *ocol [[buffer(7)]],
-    device float *out [[buffer(8)]], constant Ds41NaxJangMoeP &p [[buffer(9)]],
+    device float *out [[buffer(8)]], constant Ds41NaxJangMoeP &p [[buffer(9)]], constant ushort *jt_lut [[buffer(10)]],
     uint3 tgid [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
-{ alignas(16) threadgroup int8_t Ws[128][80]; ds41_jang_dn_i8_bn128_core<3u>(x_rot_i8, x_row_sc, packed, scales_f32, wout, offsets, x_orig, ocol, out, p, Ws, tgid, sg, lane); }
+{ alignas(16) threadgroup int8_t Ws[128][80]; ds41_jang_dn_i8_bn128_core<3u>(x_rot_i8, x_row_sc, packed, scales_f32, wout, offsets, x_orig, ocol, out, p, jt_lut, Ws, tgid, sg, lane); }
 
 kernel void be_m5_ds41_jang_dn_i8_bn128_b4(
     const device int8_t *x_rot_i8 [[buffer(0)]], const device float *x_row_sc [[buffer(1)]],
     const device uint *packed [[buffer(2)]], const device float *scales_f32 [[buffer(3)]], const device half *wout [[buffer(4)]],
     const device int *offsets [[buffer(5)]], const device float *x_orig [[buffer(6)]], const device int *ocol [[buffer(7)]],
-    device float *out [[buffer(8)]], constant Ds41NaxJangMoeP &p [[buffer(9)]],
+    device float *out [[buffer(8)]], constant Ds41NaxJangMoeP &p [[buffer(9)]], constant ushort *jt_lut [[buffer(10)]],
     uint3 tgid [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
-{ alignas(16) threadgroup int8_t Ws[128][80]; ds41_jang_dn_i8_bn128_core<4u>(x_rot_i8, x_row_sc, packed, scales_f32, wout, offsets, x_orig, ocol, out, p, Ws, tgid, sg, lane); }
+{ alignas(16) threadgroup int8_t Ws[128][80]; ds41_jang_dn_i8_bn128_core<4u>(x_rot_i8, x_row_sc, packed, scales_f32, wout, offsets, x_orig, ocol, out, p, jt_lut, Ws, tgid, sg, lane); }
 
 kernel void be_m5_ds41_jang_dn_i8_bn128_b5(
     const device int8_t *x_rot_i8 [[buffer(0)]], const device float *x_row_sc [[buffer(1)]],
     const device uint *packed [[buffer(2)]], const device float *scales_f32 [[buffer(3)]], const device half *wout [[buffer(4)]],
     const device int *offsets [[buffer(5)]], const device float *x_orig [[buffer(6)]], const device int *ocol [[buffer(7)]],
-    device float *out [[buffer(8)]], constant Ds41NaxJangMoeP &p [[buffer(9)]],
+    device float *out [[buffer(8)]], constant Ds41NaxJangMoeP &p [[buffer(9)]], constant ushort *jt_lut [[buffer(10)]],
     uint3 tgid [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
-{ alignas(16) threadgroup int8_t Ws[128][80]; ds41_jang_dn_i8_bn128_core<5u>(x_rot_i8, x_row_sc, packed, scales_f32, wout, offsets, x_orig, ocol, out, p, Ws, tgid, sg, lane); }
+{ alignas(16) threadgroup int8_t Ws[128][80]; ds41_jang_dn_i8_bn128_core<5u>(x_rot_i8, x_row_sc, packed, scales_f32, wout, offsets, x_orig, ocol, out, p, jt_lut, Ws, tgid, sg, lane); }
 
 kernel void be_m5_ds41_jang_dn_i8_bn128_b6(
     const device int8_t *x_rot_i8 [[buffer(0)]], const device float *x_row_sc [[buffer(1)]],
     const device uint *packed [[buffer(2)]], const device float *scales_f32 [[buffer(3)]], const device half *wout [[buffer(4)]],
     const device int *offsets [[buffer(5)]], const device float *x_orig [[buffer(6)]], const device int *ocol [[buffer(7)]],
-    device float *out [[buffer(8)]], constant Ds41NaxJangMoeP &p [[buffer(9)]],
+    device float *out [[buffer(8)]], constant Ds41NaxJangMoeP &p [[buffer(9)]], constant ushort *jt_lut [[buffer(10)]],
     uint3 tgid [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
-{ alignas(16) threadgroup int8_t Ws[128][80]; ds41_jang_dn_i8_bn128_core<6u>(x_rot_i8, x_row_sc, packed, scales_f32, wout, offsets, x_orig, ocol, out, p, Ws, tgid, sg, lane); }
+{ alignas(16) threadgroup int8_t Ws[128][80]; ds41_jang_dn_i8_bn128_core<6u>(x_rot_i8, x_row_sc, packed, scales_f32, wout, offsets, x_orig, ocol, out, p, jt_lut, Ws, tgid, sg, lane); }
 
 kernel void be_m5_ds41_jang_dn_i8_bn128_jh2(
     const device int8_t *x_rot_i8 [[buffer(0)]], const device float *x_row_sc [[buffer(1)]],
     const device uint *packed [[buffer(2)]], const device float *scales_f32 [[buffer(3)]], const device half *wout [[buffer(4)]],
     const device int *offsets [[buffer(5)]], const device float *x_orig [[buffer(6)]], const device int *ocol [[buffer(7)]],
-    device float *out [[buffer(8)]], constant Ds41NaxJangMoeP &p [[buffer(9)]],
+    device float *out [[buffer(8)]], constant Ds41NaxJangMoeP &p [[buffer(9)]], constant ushort *jt_lut [[buffer(10)]],
     uint3 tgid [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
-{ alignas(16) threadgroup int8_t Ws[128][80]; ds41_jang_dn_i8_bn128_core<12u>(x_rot_i8, x_row_sc, packed, scales_f32, wout, offsets, x_orig, ocol, out, p, Ws, tgid, sg, lane); }
+{ alignas(16) threadgroup int8_t Ws[128][80]; ds41_jang_dn_i8_bn128_core<12u>(x_rot_i8, x_row_sc, packed, scales_f32, wout, offsets, x_orig, ocol, out, p, jt_lut, Ws, tgid, sg, lane); }
 
 kernel void be_m5_ds41_jang_dn_i8_bn128_jh3(
     const device int8_t *x_rot_i8 [[buffer(0)]], const device float *x_row_sc [[buffer(1)]],
     const device uint *packed [[buffer(2)]], const device float *scales_f32 [[buffer(3)]], const device half *wout [[buffer(4)]],
     const device int *offsets [[buffer(5)]], const device float *x_orig [[buffer(6)]], const device int *ocol [[buffer(7)]],
-    device float *out [[buffer(8)]], constant Ds41NaxJangMoeP &p [[buffer(9)]],
+    device float *out [[buffer(8)]], constant Ds41NaxJangMoeP &p [[buffer(9)]], constant ushort *jt_lut [[buffer(10)]],
     uint3 tgid [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
-{ alignas(16) threadgroup int8_t Ws[128][80]; ds41_jang_dn_i8_bn128_core<13u>(x_rot_i8, x_row_sc, packed, scales_f32, wout, offsets, x_orig, ocol, out, p, Ws, tgid, sg, lane); }
+{ alignas(16) threadgroup int8_t Ws[128][80]; ds41_jang_dn_i8_bn128_core<13u>(x_rot_i8, x_row_sc, packed, scales_f32, wout, offsets, x_orig, ocol, out, p, jt_lut, Ws, tgid, sg, lane); }
 
 kernel void be_m5_ds41_jang_dn_i8_bn128_jh4(
     const device int8_t *x_rot_i8 [[buffer(0)]], const device float *x_row_sc [[buffer(1)]],
     const device uint *packed [[buffer(2)]], const device float *scales_f32 [[buffer(3)]], const device half *wout [[buffer(4)]],
     const device int *offsets [[buffer(5)]], const device float *x_orig [[buffer(6)]], const device int *ocol [[buffer(7)]],
-    device float *out [[buffer(8)]], constant Ds41NaxJangMoeP &p [[buffer(9)]],
+    device float *out [[buffer(8)]], constant Ds41NaxJangMoeP &p [[buffer(9)]], constant ushort *jt_lut [[buffer(10)]],
     uint3 tgid [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
-{ alignas(16) threadgroup int8_t Ws[128][80]; ds41_jang_dn_i8_bn128_core<14u>(x_rot_i8, x_row_sc, packed, scales_f32, wout, offsets, x_orig, ocol, out, p, Ws, tgid, sg, lane); }
+{ alignas(16) threadgroup int8_t Ws[128][80]; ds41_jang_dn_i8_bn128_core<14u>(x_rot_i8, x_row_sc, packed, scales_f32, wout, offsets, x_orig, ocol, out, p, jt_lut, Ws, tgid, sg, lane); }
 )MSL";
 
 /* ============================================================================
@@ -11350,6 +11611,7 @@ struct BeMetalDS41 {
     id<MTLComputePipelineState> p_nax_jang_dn_bm16[16] = {};
     id<MTLComputePipelineState> p_nax_jang_gu_bn128[16] = {};
     id<MTLComputePipelineState> p_nax_jang_dn_bn128[16] = {};
+    id<MTLBuffer> b_jt_lut[16] = {};
 
     static bool detect_m5_nax(id<MTLDevice> device) {
         if (be_metal_emulate_no_nax()) return false;
@@ -11586,6 +11848,28 @@ struct BeMetalDS41 {
                 p_nax_jang_dn_bn128[12] = mk_pso(lib4, "deepseek_v41", "be_m5_ds41_jang_dn_i8_bn128_jh2", true);
                 p_nax_jang_dn_bn128[13] = mk_pso(lib4, "deepseek_v41", "be_m5_ds41_jang_dn_i8_bn128_jh3", true);
                 p_nax_jang_dn_bn128[14] = mk_pso(lib4, "deepseek_v41", "be_m5_ds41_jang_dn_i8_bn128_jh4", true);
+                /* Precompute 8 KiB L1-constant 12-bit JANGT INT8 pair LUTs (b2..b6 = 40 KiB total, 0-ULP bit-exact!) */
+                for (uint32_t cd = 2u; cd <= 6u; ++cd) {
+                    b_jt_lut[cd] = [dev newBufferWithLength:4096u * sizeof(uint16_t) options:MTLResourceStorageModeShared];
+                    uint16_t *dst = (uint16_t *)[b_jt_lut[cd] contents];
+                    const uint32_t mult = be_ds41_jangt_mult(cd);
+                    float m0 = 0.0f, m1 = 0.0f, s0 = 0.0f, s1 = 0.0f;
+                    be_ds41_jangt_stats(cd, m0, m1, s0, s1);
+                    const _Float16 isd0 = (_Float16)(s0 * 55.0f), isd1 = (_Float16)(s1 * 55.0f);
+                    const _Float16 nmu0 = (_Float16)(-m0 * s0 * 55.0f), nmu1 = (_Float16)(-m1 * s1 * 55.0f);
+                    for (uint32_t st = 0u; st < 4096u; ++st) {
+                        const uint32_t raw_u = ((st * mult) & 0x8fff8fffu) | 0x30003000u;
+                        const uint16_t h0_u = (uint16_t)(raw_u & 0xFFFFu), h1_u = (uint16_t)(raw_u >> 16u);
+                        _Float16 rh0, rh1;
+                        std::memcpy(&rh0, &h0_u, 2);
+                        std::memcpy(&rh1, &h1_u, 2);
+                        const _Float16 f0 = (_Float16)std::fma((double)rh0, (double)isd0, (double)nmu0);
+                        const _Float16 f1 = (_Float16)std::fma((double)rh1, (double)isd1, (double)nmu1);
+                        const int8_t c0 = (int8_t)(int)std::nearbyintf((float)f0);
+                        const int8_t c1 = (int8_t)(int)std::nearbyintf((float)f1);
+                        dst[st] = (uint16_t)((uint8_t)c0) | ((uint16_t)((uint8_t)c1) << 8u);
+                    }
+                }
             }
         }
         return (p_m3_jang_moe != nil && p_router != nil && p_hc_up_mix != nil && p_hc_down_sinkhorn != nil);
@@ -11906,7 +12190,7 @@ struct BeMetalDS41 {
                           id<MTLBuffer> out_scores, const BeDS41IndexP &p,
                           bool force_m3 = false) const {
         if (has_m5_nax && !force_m3 && p.use_cand == 0u && p.heads == 32u && p.dim == 128u &&
-            p.rows >= 4u && p_nax_dsa_index_bq4 != nil) {
+            p.rows > 16u && p_nax_dsa_index_bq4 != nil) {
             [enc setComputePipelineState:p_nax_dsa_index_bq4];
             [enc setBuffer:q_bf16 offset:0 atIndex:0];
             [enc setBuffer:k_bf16 offset:0 atIndex:1];

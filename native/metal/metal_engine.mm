@@ -10535,8 +10535,9 @@ static int be_metal_run_deepseek_v41(
     id<MTLBuffer> b_eng_kv_b = engram_ready ? [dev newBufferWithLength:(size_t)max_m * (c.hc_mult + 1u) * D * 2u options:MTLResourceStorageModeShared] : nil;
     id<MTLBuffer> b_rt_log   = [dev newBufferWithLength:(size_t)max_m * E * 4u options:MTLResourceStorageModeShared];
     id<MTLBuffer> b_rt_sc    = [dev newBufferWithLength:(size_t)16u * E * 4u options:MTLResourceStorageModePrivate];
-    id<MTLBuffer> b_mx8_xi8  = ds41.has_m5_nax ? [dev newBufferWithLength:(size_t)max_m * std::max<uint32_t>(3u * D, o_grp * grp_in) options:MTLResourceStorageModePrivate] : nil;
-    id<MTLBuffer> b_mx8_xsc  = ds41.has_m5_nax ? [dev newBufferWithLength:(size_t)max_m * o_grp * 4u options:MTLResourceStorageModePrivate] : nil;
+    const uint32_t mx8_max_k = std::max<uint32_t>({3u * D, o_grp * grp_in, o_grp * o_lora, q_lora, I, HD, 3u * c.engram_n_heads * c.engram_head_dim});
+    id<MTLBuffer> b_mx8_xi8  = ds41.has_m5_nax ? [dev newBufferWithLength:(size_t)max_m * mx8_max_k * 2u options:MTLResourceStorageModePrivate] : nil;
+    id<MTLBuffer> b_mx8_xsc  = ds41.has_m5_nax ? [dev newBufferWithLength:(size_t)max_m * std::max<uint32_t>(1u, o_grp) * 4u options:MTLResourceStorageModePrivate] : nil;
     id<MTLBuffer> b_rt_ids   = [dev newBufferWithLength:(size_t)max_routes * 4u options:MTLResourceStorageModeShared];
     id<MTLBuffer> b_rt_w     = [dev newBufferWithLength:(size_t)max_routes * 4u options:MTLResourceStorageModeShared];
     id<MTLBuffer> b_sh_g     = [dev newBufferWithLength:(size_t)max_m * I * 4u options:MTLResourceStorageModeShared];
@@ -11387,14 +11388,17 @@ static int be_metal_run_deepseek_v41(
 
             BeDS41JangRotP rp0{ D, routes, M, tk, n_exp, ex.gu_out, 0u, (uint32_t)ex.gu_codec >= 12u ? 1u : 0u, 1u, 1u, 0u, 0u };
             if (use_bn128_gu || use_bm16_gu) {
+                /* Hoist x_rot_q8 to M unique tokens (6x fewer FWHTs + 6x smaller SLC-hot x_rot_i8!) when gu_out == 0 on bn128! */
+                const bool hoist_rot_gu = (use_bn128_gu && ex.gu_out == 0u);
+                if (hoist_rot_gu) { rp0.routes = M; rp0.use_perm = 0u; rp0.use_expert_id = 0u; }
                 [enc setComputePipelineState:ds41.p_jang_rot_q8];
                 [enc setBuffer:x_norm_f32 offset:0 atIndex:0]; [enc setBuffer:(ex.g_su ? ex.g_su : lin.b_dummy) offset:0 atIndex:1];
                 [enc setBuffer:lin.b_dummy offset:0 atIndex:2]; [enc setBuffer:(ex.g_oc ? ex.g_oc : lin.b_dummy) offset:0 atIndex:3];
                 [enc setBuffer:b_moe_perm offset:0 atIndex:4]; [enc setBuffer:b_moe_sids offset:0 atIndex:5];
                 [enc setBuffer:b_moe_rot offset:0 atIndex:6]; [enc setBuffer:b_moe_rot_sc offset:0 atIndex:7];
                 [enc setBytes:&rp0 length:sizeof(rp0) atIndex:8];
-                [enc dispatchThreadgroups:MTLSizeMake(routes, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                BeDS41JangMoeP gp = mk_mp(ex.gu_codec, D, I, ex.gu_words, ex.gu_out, 1u, tk);
+                [enc dispatchThreadgroups:MTLSizeMake(hoist_rot_gu ? M : routes, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                BeDS41JangMoeP gp = mk_mp(ex.gu_codec, D, I, ex.gu_words, ex.gu_out, hoist_rot_gu ? 2u : 1u, tk);
                 if (use_bn128_gu) [enc setComputePipelineState:ds41.p_nax_jang_gu_bn128[(uint32_t)ex.gu_codec]];
                 else              [enc setComputePipelineState:ds41.p_nax_jang_gu_bm16[(uint32_t)ex.gu_codec]];
                 [enc setBuffer:b_moe_rot offset:0 atIndex:0]; [enc setBuffer:b_moe_rot_sc offset:0 atIndex:1];
@@ -11403,6 +11407,10 @@ static int be_metal_run_deepseek_v41(
                 [enc setBuffer:b_moe_off offset:0 atIndex:8]; [enc setBuffer:x_norm_f32 offset:0 atIndex:9];
                 [enc setBuffer:(ex.g_oc ? ex.g_oc : lin.b_dummy) offset:0 atIndex:10]; [enc setBuffer:b_moe_perm offset:0 atIndex:11];
                 [enc setBuffer:b_moe_int offset:0 atIndex:12]; [enc setBytes:&gp length:sizeof(gp) atIndex:13];
+                if (use_bn128_gu) {
+                    id<MTLBuffer> jt_lut_b = ds41.b_jt_lut[(uint32_t)ex.gu_codec];
+                    [enc setBuffer:(jt_lut_b ? jt_lut_b : lin.b_dummy) offset:0 atIndex:14];
+                }
                 [enc dispatchThreadgroupsWithIndirectBuffer:b_moe_ind
                                        indirectBufferOffset:(use_bn128_gu ? 30u * 4u : 24u * 4u)
                                       threadsPerThreadgroup:MTLSizeMake(use_bn128_gu ? 256u : 64u, 1, 1)];
@@ -11447,6 +11455,10 @@ static int be_metal_run_deepseek_v41(
                 [enc setBuffer:b_moe_off offset:0 atIndex:5]; [enc setBuffer:b_moe_int offset:0 atIndex:6];
                 [enc setBuffer:(ex.d_oc ? ex.d_oc : lin.b_dummy) offset:0 atIndex:7]; [enc setBuffer:b_moe_sdn offset:0 atIndex:8];
                 [enc setBytes:&dp length:sizeof(dp) atIndex:9];
+                if (use_bn128_dn) {
+                    id<MTLBuffer> jt_lut_b = ds41.b_jt_lut[(uint32_t)ex.dn_codec];
+                    [enc setBuffer:(jt_lut_b ? jt_lut_b : lin.b_dummy) offset:0 atIndex:10];
+                }
                 [enc dispatchThreadgroupsWithIndirectBuffer:b_moe_ind
                                        indirectBufferOffset:(use_bn128_dn ? 33u * 4u : 27u * 4u)
                                       threadsPerThreadgroup:MTLSizeMake(use_bn128_dn ? 256u : 64u, 1, 1)];
@@ -11879,6 +11891,16 @@ static int be_metal_run_deepseek_v41(
                     prof_disp();
                     cur_in = dst; cur_lists = next_lists;
                 }
+                /* Exact 0-ULP boundary guard: if a verify batch straddles pool_rows == idx_topk,
+                 * rows with vis <= idx_topk must keep sequential [0..vis-1] order matching M=1! */
+                if (M > 1u && ((start_pos + 1u) / std::max<uint32_t>(1u, ly.ratio)) <= idx_topk) {
+                    conc_bar(enc, allow_conc);
+                    BeDS41FillCiP fcp{ M, picks, pool_rows, start_pos, ly.ratio, 1u };
+                    [enc setComputePipelineState:ds41.p_dsa_fill_ci];
+                    [enc setBuffer:b_ci offset:0 atIndex:0]; [enc setBytes:&fcp length:sizeof(fcp) atIndex:1];
+                    [enc dispatchThreads:MTLSizeMake(picks, M, 1) threadsPerThreadgroup:MTLSizeMake(std::min<uint32_t>(256u, picks), 1, 1)];
+                    prof_disp();
+                }
             }
             if (kv_need_carry_blit) {
                 auto& kp = kv_pools[ly.kv_pool_idx];
@@ -11904,8 +11926,9 @@ static int be_metal_run_deepseek_v41(
             id<MTLBuffer> raw_src = use_linear_swa ? ly.swa_ring : b_raw_cat;
             uint32_t raw_rows_n = use_linear_swa ? (eff_swa_head + M) : (pf_hist_cnt + M);
             id<MTLBuffer> pool_bf = (ly.kv_pool_idx >= 0) ? kv_pools[ly.kv_pool_idx].kv_pool_bf : raw_src;
-            if (M <= 16u && (SWA + picks) >= 64u) {
-                const uint32_t slots_per_blk = ((SWA + picks) <= 256u) ? 16u : 32u;
+            if (M <= 16u && HD == 512u && SWA >= 64u) {
+                /* Must NOT depend on M or picks (0-ULP M=1 == M=2..16 across pos=128/256!) */
+                const uint32_t slots_per_blk = (ly.kv_pool_idx < 0) ? 16u : 32u;
                 uint32_t wb = (SWA + slots_per_blk - 1u) / slots_per_blk;
                 uint32_t pb = (picks > 0u) ? ((picks + slots_per_blk - 1u) / slots_per_blk) : 0u;
                 BeDS41SplitAttnP sp{
