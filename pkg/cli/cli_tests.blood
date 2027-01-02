@@ -128,6 +128,7 @@ test "standardized cross-backend CLI flags and legacy aliases parse cleanly" {
             assert c.weights == "bf12"
             assert c.vision == "on"
             assert c.prefill_chunk == 2048u32
+            assert build_metal_runtime_config(c).reserved_ptrs == [0u64, 2048u64, 0u64]
             assert c.expert_offload == "ssd"
             assert c.expert_ram_gb == 24.5
             assert c.expert_ssd_dir == "/nvme/exp"

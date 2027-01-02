@@ -1398,7 +1398,7 @@ pub fn build_metal_runtime_config(cfg: CliRunConfig) -> bloodengine.metal.BeRunt
         prefix_cache_dir_ptr: 0u64,
         expert_ssd_dir_ptr: 0u64,
         engram_dir_ptr: 0u64,
-        reserved_ptrs: [0u64; 3],
+        reserved_ptrs: [0u64, cfg.prefill_chunk.to_u64(), 0u64],
     }
 }
 
