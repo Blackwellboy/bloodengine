@@ -6351,6 +6351,11 @@ static bool forward_causal_internal(
         if (ok_f && !d_start_pos && slot < be_engine::kMaxSparkBatchSlots) {
             e->slot_recurrent_pos[slot] = start_pos + M;
         }
+        // Short rows run as a graph that takes its position from one pinned buffer. Exact prefill chains such steps
+        // without reading anything back, so wait here: the next step would overwrite a position still to be copied.
+        if (ok_f && !d_start_pos && M <= 16u && !compute_logits && e->exact_prefill_parity) {
+            ok_f = cudaStreamSynchronize(e->stream) == cudaSuccess;
+        }
         return ok_f;
     }
     const uint32_t H = e->info.hidden_size;
