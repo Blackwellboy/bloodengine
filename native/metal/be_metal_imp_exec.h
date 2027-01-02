@@ -252,6 +252,45 @@ static inline __attribute__((always_inline)) void be_enc_barrier(
     t->fn_barrier(t->enc, t->sel_barrier, scope);
 }
 
+/* Rebind `t` lazily whenever `enc` changes (e.g. across CB splits or helper boundaries). */
+static inline __attribute__((always_inline)) void be_metal_imp_sync(
+    BeMetalImpTable *t, __unsafe_unretained id<MTLComputeCommandEncoder> enc)
+{
+    if (__builtin_expect(t->enc != enc || t->fn_set_buf == NULL, 0)) {
+        be_metal_imp_init(t, enc);
+    }
+}
+
+static inline __attribute__((always_inline)) void be_metal_imp_invalidate_state(BeMetalImpTable *t)
+{
+    t->last_pso = nil;
+    t->buf_valid_mask = 0u;
+}
+
+/* Direct IMP dispatchers safe across interleaved sub-engine `[enc ...]` calls (0 objc_msgSend, 0 ARC traffic, 0 stale-slot risk). */
+static inline __attribute__((always_inline)) void be_enc_set_pso_raw(
+    BeMetalImpTable *t, __unsafe_unretained id<MTLComputePipelineState> pso)
+{
+    if (__builtin_expect(pso != nil, 1)) {
+        t->fn_set_pso(t->enc, t->sel_set_pso, pso);
+        t->last_pso = pso;
+    }
+}
+
+static inline __attribute__((always_inline)) void be_enc_set_buf_raw(
+    BeMetalImpTable *t, __unsafe_unretained id<MTLBuffer> buf, NSUInteger offset, NSUInteger index)
+{
+    t->fn_set_buf(t->enc, t->sel_set_buf, buf, offset, index);
+}
+
+#define BE_ENC_PSO(tbl, pso)               be_enc_set_pso_raw((tbl), (pso))
+#define BE_ENC_BUF(tbl, buf, off, idx)     be_enc_set_buf_raw((tbl), (buf), (NSUInteger)(off), (NSUInteger)(idx))
+#define BE_ENC_BUFS(tbl, bufs, offs, rng)  be_enc_set_bufs((tbl), (bufs), (offs), (rng))
+#define BE_ENC_BYTES(tbl, ptr, len, idx)   be_enc_set_bytes((tbl), (ptr), (NSUInteger)(len), (NSUInteger)(idx))
+#define BE_ENC_TG(tbl, tg, tptg)           be_enc_dispatch_tg((tbl), (tg), (tptg))
+#define BE_ENC_THR(tbl, thr, tptg)         be_enc_dispatch_threads((tbl), (thr), (tptg))
+#define BE_ENC_BARRIER(tbl, scope)         be_enc_barrier((tbl), (scope))
+
 /* ============================================================================
  * 2. Flat SoA Layer Execution Plan Runner (Binary Counterpart to `pkg/metal/exec_plan.blood`)
  * ============================================================================ */

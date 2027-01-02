@@ -4693,4 +4693,38 @@ struct MetalFrontierEngine {
         if (local_aot && !force_jit) (void)local_aot->save_archives();
         return (p_mla_sdpa_part && p_kda_recur && p_moe_topk_fr && p_moe_dn_jt && p_hy41_ihc_col && p_gemv_jh2_fast);
     }
+
+    /* 4-Stream Sinkhorn mHC Collapse & Inject-Mix Dispatch Helpers (`be_m_ihc_{collapse,inject_mix}_4s`) */
+    bool encode_ihc_collapse_4s(
+        id<MTLComputeCommandEncoder> enc,
+        id<MTLBuffer> hc_buf, id<MTLBuffer> hc_pre, id<MTLBuffer> out_buf,
+        uint32_t M, uint32_t H, uint32_t hc = 4u, float eps = 1e-6f) const
+    {
+        if (!enc || !p_ihc_col || !hc_buf || !hc_pre || !out_buf || M == 0u || H == 0u) return false;
+        struct { uint32_t M, H, hc, iters; float mag, eps; } p = { M, H, hc, 0u, 1.0f, eps };
+        [enc setComputePipelineState:p_ihc_col];
+        [enc setBuffer:hc_buf offset:0 atIndex:0];
+        [enc setBuffer:hc_pre offset:0 atIndex:1];
+        [enc setBuffer:out_buf offset:0 atIndex:2];
+        [enc setBytes:&p length:sizeof(p) atIndex:3];
+        [enc dispatchThreads:MTLSizeMake(H, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        return true;
+    }
+
+    bool encode_ihc_inject_mix_4s(
+        id<MTLComputeCommandEncoder> enc,
+        id<MTLBuffer> hc_buf, id<MTLBuffer> y_sub, id<MTLBuffer> h_res, id<MTLBuffer> h_post,
+        uint32_t M, uint32_t H, uint32_t hc = 4u, float eps = 1e-6f) const
+    {
+        if (!enc || !p_ihc_inj || !hc_buf || !y_sub || !h_res || !h_post || M == 0u || H == 0u) return false;
+        struct { uint32_t M, H, hc, iters; float mag, eps; } p = { M, H, hc, 0u, 1.0f, eps };
+        [enc setComputePipelineState:p_ihc_inj];
+        [enc setBuffer:hc_buf offset:0 atIndex:0];
+        [enc setBuffer:y_sub offset:0 atIndex:1];
+        [enc setBuffer:h_res offset:0 atIndex:2];
+        [enc setBuffer:h_post offset:0 atIndex:3];
+        [enc setBytes:&p length:sizeof(p) atIndex:4];
+        [enc dispatchThreads:MTLSizeMake(H, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        return true;
+    }
 };
