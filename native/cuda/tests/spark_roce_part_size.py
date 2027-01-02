@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""CPU check that a Spark's part of a shared sum fits its buffer with 2, 3 and 4 Sparks (Mistral 5, Kimi K3.1).
+"""CPU check that a Spark's part of a shared sum fits its buffer with 2, 3 and 4 Sparks (Mistral 5, Kimi K3.1,
+GLM-5.4).
 
 The engine's own functions run with stand-ins for CUDA and the link. The stand-ins refuse a write past a buffer and add
 up what the other Sparks hold, so the sums are compared with FP64. Odd sizes have to take the plain way.
@@ -22,6 +23,10 @@ m5 += cut("spark_frontier_mistral5.cuh", "    bool m5_combine_rs4_mxfp8(", "    
 k31 = cut("spark_frontier_kimi31.cuh", "    bool k31_combine_rs4_mxfp8(", "    inline void k31_rt_linear(")
 k31_alloc = cut("spark_frontier_kimi31.cuh", "        if (tp_ws >= 3u) {\n            const size_t shard_cap", "        {\n            const auto wp_cfg")
 k31_chunk = cut("spark_frontier_kimi31.cuh", "static constexpr size_t kRoceRelayFreeChunk", "\n")
+glm = cut("spark_frontier_glm54.cuh", "    bool glm54_reduce_scatter_bf16_fp8_ag(", "    /* Fused 1-launch PDL")
+glm += cut("spark_frontier_glm54.cuh", "    bool glm54_combine_rs4_mxfp8(", "    /* Wave 23/28 Switchless")
+glm_alloc = cut("spark_frontier_glm54.cuh", "        if (tp_ws >= 3u) {\n            const size_t shard_cap", "        {\n            const auto wp_cfg")
+glm_chunk = cut("spark_frontier_glm54.cuh", "static constexpr size_t kRoceRelayFreeChunk", "\n")
 
 CPP = r"""
 #include <algorithm>
@@ -119,6 +124,21 @@ struct Kimi {
 @ALLOC@        return true;
     }
 @K31@};
+namespace bloodengine { namespace spark { namespace glm54_rt { using cuda_math::be_launch_pdl; } } }
+template <class T> static bool glm54_cuda_malloc(T*& p, size_t n) { return cudaMalloc(&p, n * sizeof(T)) == cudaSuccess; }
+static uint32_t glm54_pdl_enabled() { return 0u; }
+struct Glm {
+    @GLMCHUNK@
+    uint32_t tp_ws = 1u;
+    bool force_fp32_ar = false;
+    float* d_roce_rs_f32 = nullptr;
+    __nv_bfloat16 *d_roce_ag_loc_bf16 = nullptr, *d_roce_ag_full_bf16 = nullptr;
+    void free_gpu() {}
+    bool glm54_allreduce_f32(be_engine*, float* d, size_t n, const char*) { return plain_sum(d, n); }
+    bool load() {
+@GLMALLOC@        return true;
+    }
+@GLM@};
 
 template <class Run> static void check(const char* who, size_t count, bool has_buffers, Run run) {
     std::vector<float> d(count);
@@ -141,11 +161,13 @@ int main() {
         for (g_rank = 0u; g_rank < g_ws; ++g_rank) {
             Mistral m; m.tp_ws = g_ws;
             Kimi k; k.tp_ws = g_ws;
-            if (!k.load()) return 1;
+            Glm g; g.tp_ws = g_ws;
+            if (!k.load() || !g.load()) return 1;
             for (size_t width : {317u, 1025u, 4096u, 6144u}) for (uint32_t rows : {64u, 96u, 137u, 317u, 1025u}) {
                 const size_t n = width * rows;
                 check("Mistral 5", n, true, [&](float* d) { return m.m5_combine_rs4_mxfp8(&e, d, n, rows, "test"); });
                 check("Kimi K3.1", n, g_ws > 2u, [&](float* d) { return k.k31_combine_rs4_mxfp8(&e, d, n, rows, "test"); });
+                check("GLM-5.4", n, g_ws > 2u, [&](float* d) { return g.glm54_combine_rs4_mxfp8(&e, d, n, rows, "test"); });
             }
         }
         std::printf("ok %u Sparks\n", g_ws);
@@ -153,6 +175,7 @@ int main() {
 }
 """
 CPP = CPP.replace("@M5@", m5).replace("@K31@", k31).replace("@ALLOC@", k31_alloc).replace("@CHUNK@", k31_chunk)
+CPP = CPP.replace("@GLM@", glm).replace("@GLMALLOC@", glm_alloc).replace("@GLMCHUNK@", glm_chunk)
 with TemporaryDirectory() as tmp:
     src, exe = Path(tmp) / "part.cpp", Path(tmp) / "part"
     src.write_text(CPP)
