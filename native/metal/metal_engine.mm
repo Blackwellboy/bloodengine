@@ -19302,6 +19302,7 @@ kernel void be_m5_nax_bf16_coop(
         uint64_t fast_ple_rows_fetched = 0ULL;
         BeFastEngramReader fast_ple_reader;
         bool fast_ple_active = false;
+        bool fast_ple_inited = false;
         BeMetalPleUmaRing ple_uma_ring;
         BeEngramAsyncPrefetcher ple_async_prefetcher;
         bool ple_async_active = false;
@@ -20417,12 +20418,37 @@ kernel void be_m5_nax_bf16_coop(
                     pl.slot_h2.assign(max_batch, pl.eos_id);
                     pl.conv_st = [dev newBufferWithLength:c_hist * max_batch options:MTLResourceStorageModeShared];
                     memset([pl.conv_st contents], 0, c_hist * max_batch);
+                    auto ensure_gguf_fast_ple = [&]() {
+                        if (fast_ple_inited) return;
+                        BeFastEngramReader::Config fe_cfg;
+                        const uint64_t ram_budget_b = (engram_ram_gb > 0.0)
+                            ? (uint64_t)(engram_ram_gb * 1024.0 * 1024.0 * 1024.0) : 0ULL;
+                        fe_cfg.ram_budget_bytes = ram_budget_b;
+                        fe_cfg.mode = (ram_budget_b > 0ULL || engram_mode == "ram" || engram_mode == "tier" || ple_mode == "tier")
+                            ? BE_ENGRAM_TIER : BE_ENGRAM_SSD;
+                        fe_cfg.coalesce_mode = BE_ENGRAM_COALESCE_ADAPTIVE;
+                        fe_cfg.hot_cache_slots = BeEngramHotRowCache::kDefaultSlots64K;
+                        fe_cfg.enable_shared_mmap = true;
+                        fast_ple_reader.init(fe_cfg);
+                        fast_ple_inited = true;
+                    };
                     if (ts.count("per_layer_token_embd.weight")) {
                         MetalPleShard psh;
                         psh.w = ts.at("per_layer_token_embd.weight");
                         psh.rows = psh.w.shape.empty() ? 0u : (uint32_t)psh.w.shape[0];
-                        if (engram_vram) psh.res_w = load_mtl_buf_nocache(dev, psh.w, tot_bytes);
-                        else ple_ssd_bytes += psh.w.len;
+                        if (engram_vram) {
+                            psh.res_w = load_mtl_buf_nocache(dev, psh.w, tot_bytes);
+                        } else {
+                            ple_ssd_bytes += psh.w.len;
+                            if (psh.rows > 0u) {
+                                uint32_t w_rb = (uint32_t)(psh.w.len / psh.rows);
+                                if (w_rb > 0u) {
+                                    ensure_gguf_fast_ple();
+                                    fast_ple_reader.register_shard(li, 0u, psh.w.file, w_rb, psh.w.off, psh.w.len);
+                                    fast_ple_active = true;
+                                }
+                            }
+                        }
                         pl.shards.push_back(std::move(psh));
                     } else {
                         for (uint32_t si = 0u; ; ++si) {
@@ -20431,8 +20457,19 @@ kernel void be_m5_nax_bf16_coop(
                             MetalPleShard psh;
                             psh.w = ts.at(sp + ".weight");
                             psh.rows = psh.w.shape.empty() ? 0u : (uint32_t)psh.w.shape[0];
-                            if (engram_vram) psh.res_w = load_mtl_buf_nocache(dev, psh.w, tot_bytes);
-                            else ple_ssd_bytes += psh.w.len;
+                            if (engram_vram) {
+                                psh.res_w = load_mtl_buf_nocache(dev, psh.w, tot_bytes);
+                            } else {
+                                ple_ssd_bytes += psh.w.len;
+                                if (psh.rows > 0u) {
+                                    uint32_t w_rb = (uint32_t)(psh.w.len / psh.rows);
+                                    if (w_rb > 0u) {
+                                        ensure_gguf_fast_ple();
+                                        fast_ple_reader.register_shard(li, si * 3u + 0u, psh.w.file, w_rb, psh.w.off, psh.w.len);
+                                        fast_ple_active = true;
+                                    }
+                                }
+                            }
                             pl.shards.push_back(std::move(psh));
                         }
                     }
@@ -21224,7 +21261,10 @@ kernel void be_m5_nax_bf16_coop(
 #endif
                 fe_cfg.hot_cache_slots = BeEngramHotRowCache::kDefaultSlots64K;
                 fe_cfg.enable_shared_mmap = true;
-                fast_ple_reader.init(fe_cfg);
+                if (!fast_ple_inited) {
+                    fast_ple_reader.init(fe_cfg);
+                    fast_ple_inited = true;
+                }
                 if (!engram_dir.empty()) {
                     if (fast_ple_reader.open_path(engram_dir, 192u) == 0) fast_ple_active = true;
                 }
@@ -24957,7 +24997,13 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                     ly.ple.b_sidx = [dev newBufferWithLength:n_slots * 4 options:MTLResourceStorageModeShared];
                     ly.ple.b_grow = [dev newBufferWithLength:n_slots * 4 options:MTLResourceStorageModeShared];
                     auto dt_c = [](const std::string& dt) -> uint32_t {
-                        return (dt == "F32") ? BE_PLE_DT_F32 : ((dt == "BF16") ? BE_PLE_DT_BF16 : BE_PLE_DT_FP16);
+                        if (dt == "F32")         return BE_PLE_DT_F32;
+                        if (dt == "BF16")        return BE_PLE_DT_BF16;
+                        if (dt == "GGUF_Q8_0")   return BE_PLE_DT_GGUF_Q8_0;
+                        if (dt == "GGUF_IQ4_NL") return BE_PLE_DT_GGUF_IQ4_NL;
+                        if (dt == "GGUF_Q4_0")   return BE_PLE_DT_GGUF_Q4_0;
+                        if (dt == "GGUF_Q5_1")   return BE_PLE_DT_GGUF_Q5_1;
+                        return BE_PLE_DT_FP16;
                     };
                     const uint32_t nh = (uint32_t)ly.ple.sizes.size();
                     const uint32_t hd = (nh > 0u) ? (ly.ple.ple_dim / nh) : 1u;
@@ -25822,6 +25868,19 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
             if (M < 64u || !nax_eng.has_m5_nax || !b_nax_xi8 || !b_nax_xsb || w.K > max_k_nax) return 0u;
             if (w.signs && w.kind != 21 && w.had_block >= 64u && (w.K % w.had_block) == 0u) return 0u;
             if (w.kind == 4u && w.N <= 16u && (w.K & 63u) == 0u && (w.gs & 31u) == 0u && nax_eng.p_aff_smalln) return 0u;
+            /* enc_lin dispatches cr_eng, fpi_eng, and gf_eng BEFORE universal INT8 NAX and reads FP32 x directly
+             * (never b_nax_xi8). Never report a fused INT8 quant mode (which lets callers skip wf32=1 writes to b_act/b_norm)! */
+            const bool allow_cr_bf16_m = (getenv("BE_NO_CR_BF16") == nullptr || atoi(getenv("BE_NO_CR_BF16")) == 0);
+            if (allow_cr_bf16_m && w.kind == 2u && !w.signs && cr_eng.p_bf16_nax_64x128 != nil &&
+                b_nax_x != nil && nax_eng.p_nax_f32_to_bf16_vec != nil && (w.K & 31u) == 0u && w.N > 32u) return 0u;
+            const bool allow_v29e_m = (getenv("BE_NO_V29E") == nullptr || atoi(getenv("BE_NO_V29E")) == 0);
+            if (allow_v29e_m) {
+                if (be_gguf_kind_to_gt((uint32_t)w.kind, w.bits) != 0u) return 0u;
+                if (w.kind == 2u || w.kind == 3u || w.kind == 27u) return 0u;
+                if (w.kind == 17u && w.s != nil && (w.K & 31u) == 0u) return 0u;
+                if (w.kind == 18u && w.s != nil && w.b != nil && w.gs >= 16u && ((w.gs & (w.gs - 1u)) == 0u) && (w.K & 31u) == 0u) return 0u;
+                if (w.kind == 4u && (w.bits == 4u || w.bits == 8u) && w.gs == 128u && w.s != nil && w.b != nil && (w.K & 127u) == 0u) return 0u;
+            }
             if (can_1pass_aff_bf16(w, M) || can_1pass_aff(w, M, allow_row_i8) || can_1pass_jangh(w, M, allow_row_i8) || can_fullk_aff(w, M, allow_row_i8) || can_fullk_gf(w, M, allow_row_i8)) return 0u;
             if (w.kind == 4u && w.gs == 64u && (w.K & 63u) == 0u && w.bits <= 8u &&
                 nax_eng.p_quant_rows_qi8_g64 && nax_eng.p_nax_aff64[w.bits]) return 2u;
@@ -26019,6 +26078,16 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                 BE_ENC_BUF(&hot_imp, y, y_off, 2);
                 BE_ENC_BYTES(&hot_imp, &snp, sizeof(snp), 3);
                 BE_ENC_TG(&hot_imp, MTLSizeMake((w.N + 3u) / 4u, M, 1), MTLSizeMake(128, 1, 1));
+            } else if (w.kind == 4u && M >= 2u && M <= 8u && w.N <= 256u && w.K >= 2048u &&
+                       (w.bits == 4u || w.bits == 6u || w.bits == 8u) &&
+                       (w.K & 31u) == 0u && w.gs >= 32u && (w.gs & 15u) == 0u &&
+                       nax_eng.p_qmv_sol_sk4_aff[w.bits] != nil) {
+                /* Small-M tiny-N large-K (e.g. mHC inject/down N<=256, K>=2048): 4-SG split-K GEMV
+                 * beats aff_smalln & bm16_db64+sk_reduce by >2x with 0 barriers and 0-ULP parity! */
+                BE_ENC_PSO(&hot_imp, nax_eng.p_qmv_sol_sk4_aff[w.bits]);
+                BE_ENC_BUF(&hot_imp, w.w, 0, 0); BE_ENC_BUF(&hot_imp, w.s, 0, 1); BE_ENC_BUF(&hot_imp, w.b, 0, 2);
+                BE_ENC_BUF(&hot_imp, x, x_off, 3); BE_ENC_BUF(&hot_imp, y, y_off, 4); BE_ENC_BYTES(&hot_imp, &gp, sizeof(gp), 5);
+                BE_ENC_TG(&hot_imp, MTLSizeMake((w.N + 1u) / 2u, M, 1), MTLSizeMake(128, 1, 1));
             } else if (((M >= 17u) || (M >= 2u && !strict_m1_parity)) && w.kind == 4u && w.N <= 32u && (w.K & 63u) == 0u && (w.gs & 31u) == 0u && nax_eng.p_aff_smalln) {
                 struct { uint32_t M, N, K, bits, gs, wpr, gsh; } snp = { M, w.N, w.K, w.bits, w.gs, w.wpr, gsh };
                 BE_ENC_PSO(&hot_imp, nax_eng.p_aff_smalln);
@@ -27295,7 +27364,13 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
 
         uint32_t ple_chunk_seq = 0u;
         auto ple_dt_code = [](const std::string& dt) -> uint32_t {
-            return (dt == "F32") ? BE_PLE_DT_F32 : ((dt == "BF16") ? BE_PLE_DT_BF16 : BE_PLE_DT_FP16);
+            if (dt == "F32")         return BE_PLE_DT_F32;
+            if (dt == "BF16")        return BE_PLE_DT_BF16;
+            if (dt == "GGUF_Q8_0")   return BE_PLE_DT_GGUF_Q8_0;
+            if (dt == "GGUF_IQ4_NL") return BE_PLE_DT_GGUF_IQ4_NL;
+            if (dt == "GGUF_Q4_0")   return BE_PLE_DT_GGUF_Q4_0;
+            if (dt == "GGUF_Q5_1")   return BE_PLE_DT_GGUF_Q5_1;
+            return BE_PLE_DT_FP16;
         };
         auto ple_build_ssd_params = [&](const MetalPleBlock& pl, uint32_t M, uint32_t n_unique) -> BePleSsdStageParams {
             BePleSsdStageParams sp{};

@@ -13540,8 +13540,9 @@ struct MetalGgufFp4Engine {
         id<MTLBuffer> iq_use = iq_grids_buf ? iq_grids_buf : dummy;
         const uint32_t hb = bias_buf ? 1u : 0u;
 
-        /* 1A. Fast Direct INT8 x INT8 -> INT32 BM=16 x BN=64 NAX Verify for M=2..16 (6.5 KiB GOLD, <=1.4x AR!) */
-        if (M >= 2u && M <= 16u && !strict_m1_parity && has_m5_nax && p_nax_gguf_quant_g32 != nil && ensure_v29e_dense_scratch(M, K)) {
+        /* 1A. Fast Direct INT8 x INT8 -> INT32 BM=16 x BN=64 NAX Verify for M=9..16 (DFlash2/large verify).
+         * For M=2..8 (MTP/small verify), direct FP32 verify16_* is faster (8x more TGs, 0 quant/barrier) and 0-ULP! */
+        if (M >= 9u && M <= 16u && !strict_m1_parity && has_m5_nax && p_nax_gguf_quant_g32 != nil && ensure_v29e_dense_scratch(M, K)) {
             id<MTLComputePipelineState> pv = get_nax_gguf_v16(gt);
             if (pv) {
                 BeGfNaxQuantP qp = { M, K, 0u, 0u };

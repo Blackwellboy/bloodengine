@@ -5936,7 +5936,7 @@ struct BeMetalFpIntEngine {
                 if (bias_done_out) *bias_done_out = true;
                 return true;
             }
-            if (M >= 2u && M <= 16u && !strict_m1_parity && has_m5_nax && ((K & 31u) == 0u) &&
+            if (M >= 9u && M <= 16u && !strict_m1_parity && has_m5_nax && ((K & 31u) == 0u) &&
                 p_nax_cast_x_fp[fm] && ensure_xfp_scratch(M, K)) {
                 id<MTLComputePipelineState> pv = (fm == 1u) ? p_nax_fp16_v16 : p_nax_bf16_v16;
                 if (pv) {
