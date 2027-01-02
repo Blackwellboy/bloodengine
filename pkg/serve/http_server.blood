@@ -6599,11 +6599,10 @@ priv fn compute_post_reply_save_key(
 /// Probe SSD prefix cache safely across `full_prompt_key_hex`, `pre_final_user_key_hex`, and
 /// verified fallback boundary rungs:
 /// 1. NEVER accepts a key whose `restored_tokens > prompt_ids.len()` (preventing RoPE position corruption!).
-/// 2. Supports exact-length replay (`restored_tokens == prompt_ids.len()`, `prompt_tokens >= 2`):
-///    returns `prompt_tokens - 1` so only the final 1 token prefills!
+/// 2. Nor one as long as the prompt: a word must be left to read, and the engine would append the last one again.
 /// 3. Verifies exact boundary token prefix parity (`prompt_ids[0..cmp_len] == saved_tokens[0..cmp_len]`)
 ///    whenever the key is present in `state.prefix_key_ring`.
-/// 4. Immediately calls `ResetSession` and rejects any restore with `restored_tokens == 0` or `restored_tokens > prompt_tokens`!
+/// 4. Immediately calls `ResetSession` and rejects any restore with `restored_tokens == 0` or `restored_tokens >= prompt_tokens`!
 priv fn probe_and_restore_verified_prefix(
     mut state: HttpServerState,
     session_id: u64,
@@ -6711,7 +6710,7 @@ priv fn probe_and_restore_verified_prefix(
             _ => LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() },
         }
         if lres.hit {
-            let valid_len = lres.restored_tokens > 0u32 && lres.restored_tokens <= prompt_tokens
+            let valid_len = lres.restored_tokens > 0u32 && lres.restored_tokens < prompt_tokens
             let valid_ring = if valid_len {
                 match lookup_prefix_ring_meta(state, cand_key) {
                     .Some(meta) => lres.restored_tokens <= meta.saved_token_count && tokens_match_prefix(prompt_ids, meta.saved_tokens, lres.restored_tokens),
@@ -6721,18 +6720,13 @@ priv fn probe_and_restore_verified_prefix(
                 false
             }
             if valid_len && valid_ring {
-                let eff_restored = if lres.restored_tokens == prompt_tokens {
-                    prompt_tokens - 1u32
-                } else {
-                    lres.restored_tokens
-                }
                 state.prefix_cache_hits += 1u64
                 state.ssd_prefix_loads += 1u64
                 state.total_ssd_read_bytes += lres.stats.ssd_read_bytes
                 if lres.stats.phys_footprint_bytes > 0u64 {
                     state.last_phys_footprint_bytes = lres.stats.phys_footprint_bytes
                 }
-                return eff_restored
+                return lres.restored_tokens
             }
             let _ = on_engine(.ResetSession { engine_handle: state.engine_handle, session_id: session_id })
         } else if lres.stats.status_code == 0i32 && lres.stats.prefix_hit_tokens > 0u32 {

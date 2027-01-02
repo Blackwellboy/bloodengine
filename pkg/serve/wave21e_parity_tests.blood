@@ -1626,6 +1626,48 @@ test "w24b_sampled_batch_unsupported_falls_back_to_pr89_greedy_batch_plus_warm_d
     }
 }
 
+/// One chat whose key finds a saved state `off` words shorter than its prompt. Returns (prompt length, words read).
+priv fn words_read_after_load(off: u32) -> (u32, u32) {
+    let tok_json: [u8] = "{\"model\":{\"type\":\"BPE\",\"unk_token\":\"<unk>\",\"ignore_merges\":false,\"vocab\":{\"<unk>\":0,\"h\":1,\"A\":2,\"B\":3,\"t\":4},\"merges\":[]},\"added_tokens\":[{\"id\":98,\"content\":\"<|im_start|>\",\"special\":true},{\"id\":99,\"content\":\"<|im_end|>\",\"special\":true}],\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false},\"decoder\":{\"type\":\"ByteLevel\"}}"
+    let .Ok(tok) = parse_tokenizer_json(tok_json) else { assert false; return (0u32, 0u32) }
+    let st = HttpServerState.new(HttpServerConfig { model_id: "one-turn", model_arch: "qwen2", max_context: 4096u32, prefix_cache_mode: "ssd" })
+    st.attach_tokenizer(move tok)
+    st.attach_live_engine(2112u64)
+    let whole: u32 = 0u32
+    let read: u32 = 0u32
+    // The first round has no saved state and shows how long the prompt is.
+    for round in 0u32..2u32 {
+        let saved = if round == 1u32 { whole - off } else { 0u32 }
+        let r = dispatch_http_request_with(
+            mut st,
+            make_test_http_req(.Post, "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"hh\"}],\"max_tokens\":1,\"temperature\":0,\"cache_prompt\":true}", [], true),
+        ) { cmd =>
+            match cmd {
+                .IsAvailable { .. } => .Avail { ok: true },
+                .Prefill { prompt_ids, .. } => {
+                    read = prompt_ids.len().to_u32()
+                    .Prefill { res: LivePrefillResult { ok: true, first_token: 2i32, stats: LiveStepTelemetry.zero() } }
+                },
+                .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: [3i32], stats: LiveStepTelemetry.zero() } },
+                .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+                .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: saved > 0u32, restored_tokens: saved, stats: LiveStepTelemetry.zero() } },
+                .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+                _ => .Reset { code: 0i32 },
+            }
+        }
+        assert r.status == 200u16
+        if round == 0u32 { whole = read }
+    }
+    (whole, read)
+}
+
+test "a saved state as long as the prompt isn't used, a shorter one leaves only the rest to read" {
+    let (whole, read) = words_read_after_load(0u32)
+    assert whole > 3u32 && read == whole
+    let (_, rest) = words_read_after_load(2u32)
+    assert rest == 2u32
+}
+
 /// One whole reply with thinking off. Returns `(saved_keys, cold_turn2_hit_saved)` so we verify BOTH:
 /// 1. `SavePrefixSsd` is still called for the exact prompt snapshot even when thinking-strip diverges;
 /// 2. A cold-restarted Turn 2 NEVER falsely hits a `<think>\n\n</think>\n`-tainted snapshot under `post_reply_key`!
@@ -2422,7 +2464,8 @@ test "w25a_bug5a_streaming_long_prompt_full_ssd_probe_and_exact_replay" {
         assert st.prefix_cache_hits > hits_before
 
         // Case 3: Exact-length replay (`restored_tokens == prompt_len == 512`) ->
-        // MUST NOT reject/reset! Restores `511` tokens and prefills ONLY the final `1` token!
+        // the state already holds the last word, and engines append what they are sent: sending it again would double it.
+        // So the session is reset and the whole prompt read.
         let exact_prompt = ""
         let ei: u32 = 0u32
         while ei < 512u32 { exact_prompt.push("a"); ei += 1u32 }
@@ -2462,9 +2505,9 @@ test "w25a_bug5a_streaming_long_prompt_full_ssd_probe_and_exact_replay" {
         std.sys.Net.close_quiet(move c3)
         srv3.close()
         let t3 = std.text.from_utf8_lossy(rx3.view_of())
-        assert c3_resets_before_prefill == 0u32
-        assert c3_prefill_lens.len() == 1u64 && c3_prefill_lens[0] == 1u64
-        assert t3.contains("\"cached_tokens\":511")
+        assert c3_resets_before_prefill >= 1u32
+        assert c3_prefill_lens.len() == 1u64 && c3_prefill_lens[0] == 512u64
+        assert !t3.contains("\"cached_tokens\":511")
     }
 }
 
