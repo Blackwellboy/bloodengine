@@ -44,11 +44,12 @@ template<class... T> int fine(T...) {return 0;}
 #define cublasLtMatmulDescDestroy fine
 int cublasLtMatmulDescCreate(int** d,int,int){*d=nullptr;return 0;}
 int cublasLtMatmulPreferenceCreate(int** p){*p=nullptr;return 0;}
-int types[3]; int made;
-int cublasLtMatrixLayoutCreate(int** d,int type,uint64_t,uint64_t,int64_t){types[made%3]=type;*d=&types[made++%3];return 0;}
+int types[3]; int made, rows, by_size;
+int cublasLtMatrixLayoutCreate(int** d,int type,uint64_t,uint64_t m,int64_t){rows=int(m);types[made%3]=type;*d=&types[made++%3];return 0;}
 int asked_type;
 int cublasLtMatmulAlgoGetHeuristic(int*,int*,int*,int*,int* c,int*,int*,int,cublasLtMatmulHeuristicResult_t* o,int* n){
-    asked_type=*c; *n=2; o[0].algo=asked_type*10; o[1].algo=asked_type*10+1; return 0;
+    asked_type=*c; *n=2; const int first=asked_type*10+(by_size && rows>200 ? 5 : 0);
+    o[0].algo=first; o[1].algo=first+1; return 0;
 }
 int chosen,fast,capturing,timed,clock_now,events[2],next_event;
 int cublasLtMatmul(int*,int*,const float*,const void*,int*,const void*,int*,const float*,void*,int*,void*,int*,
@@ -88,6 +89,15 @@ int main(int argc,char** argv){
         if(steady){hy41_lt_cache().clear();capturing=1;
             assert(hy41_run_cublaslt_mxfp8(ws,x,x,x,x,out,f32,256,256,512,512,&stream));
             capturing=0;bad+=chosen!=want;}
+    }
+    /* cuBLASLt's first routine can differ by size. 144 rows must get the same one whatever size came before. */
+    by_size=1; fast=-1;
+    for(uint32_t before:{0u,320u}){
+        Hy41MxFp8Workspace ws; uint8_t x[1]; float out[1]; int stream=0;
+        hy41_lt_cache().clear();
+        if(before)assert(hy41_run_cublaslt_mxfp8(ws,x,x,x,x,out,false,before,before,512,512,&stream));
+        assert(hy41_run_cublaslt_mxfp8(ws,x,x,x,x,out,false,144,144,512,512,&stream));
+        bad+=steady && chosen!=CUDA_R_16BF*10;
     }
     std::printf("wrong=%d\n",bad);
     return bad!=0;
