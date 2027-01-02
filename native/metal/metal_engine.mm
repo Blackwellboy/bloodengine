@@ -12619,6 +12619,7 @@ static int be_metal_run_deepseek_v41(
         int32_t last_pf_tok = -1;
         bool just_pf = false;
         std::vector<int32_t> v2_toks;
+        bool was_loaded = false; uint64_t loaded_sid = 0ULL; /* the chat whose saved beginning was just loaded: its next prompt is only what follows */
 
         auto ds_eff_tag = [&]() -> uint64_t {
             const uint64_t salt = v2_bridge->prefix_cache_salt_hash.load(std::memory_order_acquire);
@@ -12783,12 +12784,15 @@ static int be_metal_run_deepseek_v41(
                 v2_bridge->out_first_token = -1;
             } else if (op == BE_V2_OP_RESET) {
                 g_mtl_gpu_faulted.store(false, std::memory_order_release);
-                ds41_reset(); cur_pos = 0u; last_pf_tok = -1; just_pf = false; v2_toks.clear();
+                ds41_reset(); cur_pos = 0u; last_pf_tok = -1; just_pf = false; v2_toks.clear(); was_loaded = false;
             } else if (op == BE_V2_OP_PREFILL && v2_bridge->prompt_ids && v2_bridge->prompt_len > 0u) {
                 g_mtl_gpu_faulted.store(false, std::memory_order_release);
-                ds41_reset(); cur_pos = 0u; v2_toks.assign(v2_bridge->prompt_ids, v2_bridge->prompt_ids + v2_bridge->prompt_len);
+                const bool goes_on = was_loaded && loaded_sid == v2_bridge->session_id;
+                was_loaded = false;
+                if (!goes_on) { ds41_reset(); cur_pos = 0u; v2_toks.clear(); }
+                if (v2_bridge->prompt_len >= max_seq - cur_pos) rc = BE_ERR_INVALID_ARG;
                 uint32_t rem = v2_bridge->prompt_len, off = 0u; int32_t tok = -1;
-                while (rem > 0u) {
+                while (rc == BE_OK && rem > 0u) {
                     uint32_t ch = ds_pf_chunker.next(rem);
                     auto tc0 = std::chrono::steady_clock::now();
                     tok = ds41_forward(v2_bridge->prompt_ids + off, ch, cur_pos, ch == rem, false, true);
@@ -12797,6 +12801,7 @@ static int be_metal_run_deepseek_v41(
                     if (g_mtl_gpu_faulted.load(std::memory_order_acquire)) {
                         rc = BE_ERR_DISPATCH_FAILED; tok = -1; break;
                     }
+                    v2_toks.insert(v2_toks.end(), v2_bridge->prompt_ids + off, v2_bridge->prompt_ids + off + ch);
                     cur_pos += ch; off += ch; rem -= ch;
                 }
                 v2_bridge->out_first_token = tok;
@@ -12804,6 +12809,7 @@ static int be_metal_run_deepseek_v41(
                 just_pf = (rc == BE_OK);
             } else if (op == BE_V2_OP_DECODE) {
                 int32_t tin = v2_bridge->last_token;
+                was_loaded = false;
                 int32_t tok = ds41_forward(&tin, 1u, cur_pos, true, false, true);
                 if (g_mtl_gpu_faulted.load(std::memory_order_acquire)) {
                     rc = BE_ERR_DISPATCH_FAILED; tok = -1;
@@ -12816,6 +12822,7 @@ static int be_metal_run_deepseek_v41(
             } else if (op == BE_V2_OP_EVAL_LOGITS) {
                 int32_t tin = v2_bridge->last_token;
                 if (!(just_pf && tin == last_pf_tok) && tin >= 0) {
+                    was_loaded = false;
                     (void)ds41_forward(&tin, 1u, cur_pos, true, false, true);
                     if (g_mtl_gpu_faulted.load(std::memory_order_acquire)) rc = BE_ERR_DISPATCH_FAILED;
                     else { cur_pos += 1u; v2_toks.push_back(tin); }
@@ -12853,7 +12860,7 @@ static int be_metal_run_deepseek_v41(
                     v2_bridge->out_restored_tokens = cur_pos;
                 }
             } else if (op == BE_V2_OP_LOAD_PFX) {
-                ds41_reset(); cur_pos = 0u; last_pf_tok = -1; just_pf = false; v2_toks.clear();
+                ds41_reset(); cur_pos = 0u; last_pf_tok = -1; just_pf = false; v2_toks.clear(); was_loaded = false;
                 bool loaded = false;
                 if (v2_bridge->prefix_bypass_cache_read.load(std::memory_order_acquire) == 0u) {
                     const uint64_t eff_tag = ds_eff_tag();
@@ -12887,6 +12894,7 @@ static int be_metal_run_deepseek_v41(
                     }
                 }
                 v2_bridge->out_restored_tokens = loaded ? cur_pos : 0u;
+                was_loaded = loaded; loaded_sid = v2_bridge->session_id;
             }
             double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
             v2_bridge->out_stats.status_code = rc;
@@ -15353,6 +15361,7 @@ static int be_metal_run_nemochonk(
         int32_t last_pf_tok = -1;
         NSUInteger last_pf_x_off = 0u;
         bool just_pf = false;
+        bool was_loaded = false; uint64_t loaded_sid = 0ULL; /* the chat whose saved beginning was just loaded: its next prompt is only what follows */
 
         auto nc_eff_tag = [&]() -> uint64_t {
             const uint64_t salt = v2_bridge->prefix_cache_salt_hash.load(std::memory_order_acquire);
@@ -15531,12 +15540,15 @@ static int be_metal_run_nemochonk(
                 v2_bridge->out_first_token = -1;
             } else if (op == BE_V2_OP_RESET) {
                 g_mtl_gpu_faulted.store(false, std::memory_order_release);
-                nc_reset(); cur_pos = 0u; last_pf_tok = -1; last_pf_x_off = 0u; just_pf = false;
+                nc_reset(); cur_pos = 0u; last_pf_tok = -1; last_pf_x_off = 0u; just_pf = false; was_loaded = false;
             } else if (op == BE_V2_OP_PREFILL && v2_bridge->prompt_ids && v2_bridge->prompt_len > 0u) {
                 g_mtl_gpu_faulted.store(false, std::memory_order_release);
-                nc_reset(); cur_pos = 0u;
+                const bool goes_on = was_loaded && loaded_sid == v2_bridge->session_id;
+                was_loaded = false;
+                if (!goes_on) { nc_reset(); cur_pos = 0u; }
+                if (v2_bridge->prompt_len >= max_seq - cur_pos) rc = BE_ERR_INVALID_ARG;
                 uint32_t rem = v2_bridge->prompt_len, off = 0u; int32_t tok = -1;
-                while (rem > 0u) {
+                while (rc == BE_OK && rem > 0u) {
                     uint32_t ch = nc_pf_chunker.next(rem);
                     auto tc0 = std::chrono::steady_clock::now();
                     tok = nc_forward(v2_bridge->prompt_ids + off, ch, cur_pos, ch == rem);
@@ -15553,6 +15565,7 @@ static int be_metal_run_nemochonk(
                 just_pf = (rc == BE_OK);
             } else if (op == BE_V2_OP_DECODE) {
                 int32_t tin = v2_bridge->last_token;
+                was_loaded = false;
                 int32_t tok = nc_forward(&tin, 1u, cur_pos, true);
                 if (g_mtl_gpu_faulted.load(std::memory_order_acquire)) {
                     rc = BE_ERR_DISPATCH_FAILED; tok = -1;
@@ -15566,6 +15579,7 @@ static int be_metal_run_nemochonk(
                 int32_t tin = v2_bridge->last_token;
                 if (tin >= 0) {
                     if (!(just_pf && tin == last_pf_tok)) {
+                        was_loaded = false;
                         (void)nc_forward(&tin, 1u, cur_pos, true, true);
                         if (g_mtl_gpu_faulted.load(std::memory_order_acquire)) rc = BE_ERR_DISPATCH_FAILED;
                         else cur_pos += 1u;
@@ -15611,7 +15625,7 @@ static int be_metal_run_nemochonk(
                     v2_bridge->out_restored_tokens = cur_pos;
                 }
             } else if (op == BE_V2_OP_LOAD_PFX) {
-                nc_reset(); cur_pos = 0u; last_pf_tok = -1; last_pf_x_off = 0u; just_pf = false;
+                nc_reset(); cur_pos = 0u; last_pf_tok = -1; last_pf_x_off = 0u; just_pf = false; was_loaded = false;
                 bool loaded = false;
                 if (v2_bridge->prefix_bypass_cache_read.load(std::memory_order_acquire) == 0u) {
                     const uint64_t eff_tag = nc_eff_tag();
@@ -15645,6 +15659,7 @@ static int be_metal_run_nemochonk(
                     }
                 }
                 v2_bridge->out_restored_tokens = loaded ? cur_pos : 0u;
+                was_loaded = loaded; loaded_sid = v2_bridge->session_id;
             }
             double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
             v2_bridge->out_stats.status_code = rc;
