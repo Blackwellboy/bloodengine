@@ -8545,7 +8545,7 @@ priv fn handle_chat_completions(
                             if has_rlp {
                                 let rlps = tr.event_reasoning_logprobs[ev_i]
                                 let lp_f = format_openai_chat_logprobs_slice_json(rlps, 0u64, rlps.len())
-                                let rc_c = "data: {\"id\":${std.json.encode(req_id)},\"object\":\"chat.completion.chunk\",\"model\":${std.json.encode(model)},\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":${std.json.encode(ev.reasoning_delta)}}${lp_f},\"finish_reason\":null}]}\n\n"
+                                let rc_c = "data: {\"id\":${std.json.encode(req_id)},\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":${std.json.encode(model)},\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":${std.json.encode(ev.reasoning_delta)}}${lp_f},\"finish_reason\":null}]}\n\n"
                                 for b in std.bytes.of_str(rc_c) { out.push(b) }
                             } else {
                                 let rc_b: [u8] = ev.reasoning_delta
@@ -8558,7 +8558,7 @@ priv fn handle_chat_completions(
                             if has_vlp {
                                 let vlps = tr.event_visible_logprobs[ev_i]
                                 let lp_f = format_openai_chat_logprobs_slice_json(vlps, 0u64, vlps.len())
-                                let vc_c = "data: {\"id\":${std.json.encode(req_id)},\"object\":\"chat.completion.chunk\",\"model\":${std.json.encode(model)},\"choices\":[{\"index\":0,\"delta\":{\"content\":${std.json.encode(ev.visible_delta)}}${lp_f},\"finish_reason\":null}]}\n\n"
+                                let vc_c = "data: {\"id\":${std.json.encode(req_id)},\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":${std.json.encode(model)},\"choices\":[{\"index\":0,\"delta\":{\"content\":${std.json.encode(ev.visible_delta)}}${lp_f},\"finish_reason\":null}]}\n\n"
                                 for b in std.bytes.of_str(vc_c) { out.push(b) }
                             } else {
                                 let vc_b: [u8] = ev.visible_delta
@@ -8584,7 +8584,7 @@ priv fn handle_chat_completions(
                     let fin_wire = format_openai_sse_chunk(build_openai_finish_chunk(req_id, model, tr.finish_reason))
                     for b in std.bytes.of_str(fin_wire) { out.push(b) }
                 } else {
-                    let role_c = "data: {\"id\":${std.json.encode(req_id)},\"object\":\"chat.completion.chunk\",\"model\":${std.json.encode(model)},\"choices\":[{\"index\":${ci},\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n"
+                    let role_c = "data: {\"id\":${std.json.encode(req_id)},\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":${std.json.encode(model)},\"choices\":[{\"index\":${ci},\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n"
                     for b in std.bytes.of_str(role_c) { out.push(b) }
                     let vci: u64 = 0u64
                     while vci < tr.visible_chunks.len() {
@@ -8595,7 +8595,7 @@ priv fn handle_chat_completions(
                         } else {
                             ""
                         }
-                        let delta_c = "data: {\"id\":${std.json.encode(req_id)},\"object\":\"chat.completion.chunk\",\"model\":${std.json.encode(model)},\"choices\":[{\"index\":${ci},\"delta\":{\"content\":${std.json.encode(vc)}}${lp_f},\"finish_reason\":null}]}\n\n"
+                        let delta_c = "data: {\"id\":${std.json.encode(req_id)},\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":${std.json.encode(model)},\"choices\":[{\"index\":${ci},\"delta\":{\"content\":${std.json.encode(vc)}}${lp_f},\"finish_reason\":null}]}\n\n"
                         for b in std.bytes.of_str(delta_c) { out.push(b) }
                         vci += 1u64
                     }
@@ -8608,7 +8608,7 @@ priv fn handle_chat_completions(
                         for b in std.bytes.of_str(tc_wire) { out.push(b) }
                         tci += 1u32
                     }
-                    let fin_c = "data: {\"id\":${std.json.encode(req_id)},\"object\":\"chat.completion.chunk\",\"model\":${std.json.encode(model)},\"choices\":[{\"index\":${ci},\"delta\":{},\"finish_reason\":${std.json.encode(tr.finish_reason)}}]}\n\n"
+                    let fin_c = "data: {\"id\":${std.json.encode(req_id)},\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":${std.json.encode(model)},\"choices\":[{\"index\":${ci},\"delta\":{},\"finish_reason\":${std.json.encode(tr.finish_reason)}}]}\n\n"
                     for b in std.bytes.of_str(fin_c) { out.push(b) }
                 }
                 ci += 1u32
@@ -8638,7 +8638,7 @@ priv fn handle_chat_completions(
 
         let total_comp: u32 = 0u32
         let total_reason: u32 = 0u32
-        let body = "{\"id\":${std.json.encode(req_id)},\"object\":\"chat.completion\",\"model\":${std.json.encode(model)},\"choices\":["
+        let body = "{\"id\":${std.json.encode(req_id)},\"object\":\"chat.completion\",\"created\":1700000000,\"model\":${std.json.encode(model)},\"choices\":["
         let ci: u32 = 0u32
         while ci.to_u64() < winners.len() {
             if ci > 0u32 { body.push(",") }
@@ -8723,7 +8723,7 @@ priv fn handle_chat_completions(
                 let fin_wire = format_openai_sse_chunk(build_openai_finish_chunk(req_id, model, "stop"))
                 for b in std.bytes.of_str(fin_wire) { out.push(b) }
             } else {
-                let chunk_c = "data: {\"id\":${std.json.encode(req_id)},\"object\":\"chat.completion.chunk\",\"model\":${std.json.encode(model)},\"choices\":[{\"index\":${ci},\"delta\":{\"role\":\"assistant\",\"content\":${std.json.encode(rep)}},\"finish_reason\":\"stop\"}]}\n\n"
+                let chunk_c = "data: {\"id\":${std.json.encode(req_id)},\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":${std.json.encode(model)},\"choices\":[{\"index\":${ci},\"delta\":{\"role\":\"assistant\",\"content\":${std.json.encode(rep)}},\"finish_reason\":\"stop\"}]}\n\n"
                 for b in std.bytes.of_str(chunk_c) { out.push(b) }
             }
             ci += 1u32
@@ -8737,7 +8737,7 @@ priv fn handle_chat_completions(
     }
 
     let total = prompt_tokens + mock_comp_toks
-    let body = "{\"id\":${std.json.encode(req_id)},\"object\":\"chat.completion\",\"model\":${std.json.encode(model)},\"choices\":["
+    let body = "{\"id\":${std.json.encode(req_id)},\"object\":\"chat.completion\",\"created\":1700000000,\"model\":${std.json.encode(model)},\"choices\":["
     let ci: u32 = 0u32
     while ci < req_n {
         if ci > 0u32 { body.push(",") }
@@ -9137,7 +9137,7 @@ priv fn handle_completions(
                         if comp_lp > 0u32 && vci < tr.vis_chunk_logprobs.len() && !tr.vis_chunk_logprobs[vci].is_empty() {
                             let vlps = tr.vis_chunk_logprobs[vci]
                             let lp_f = format_openai_completion_logprobs_slice_json(vlps, 0u64, vlps.len(), txt_off, comp_lp)
-                            let c_tok = "data: {\"id\":${std.json.encode(cid)},\"object\":\"text_completion\",\"model\":${std.json.encode(model)},\"choices\":[{\"index\":0,\"text\":${std.json.encode(vc)}${lp_f},\"finish_reason\":null}]}\n\n"
+                            let c_tok = "data: {\"id\":${std.json.encode(cid)},\"object\":\"text_completion\",\"created\":1700000000,\"model\":${std.json.encode(model)},\"choices\":[{\"index\":0,\"text\":${std.json.encode(vc)}${lp_f},\"finish_reason\":null}]}\n\n"
                             for b in std.bytes.of_str(c_tok) { out.push(b) }
                         } else {
                             let vc_b: [u8] = vc
@@ -9152,7 +9152,7 @@ priv fn handle_completions(
                         let _ = state.framer.write_openai_completion_delta(cid_b, mod_b, suf_b)
                         for b in state.framer.frame_bytes() { out.push(b) }
                     }
-                    let fin = "data: {\"id\":${std.json.encode(cid)},\"object\":\"text_completion\",\"model\":${std.json.encode(model)},\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":${std.json.encode(tr.finish_reason)}}]}\n\n"
+                    let fin = "data: {\"id\":${std.json.encode(cid)},\"object\":\"text_completion\",\"created\":1700000000,\"model\":${std.json.encode(model)},\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":${std.json.encode(tr.finish_reason)}}]}\n\n"
                     for b in std.bytes.of_str(fin) { out.push(b) }
                 } else {
                     let final_t = ""
@@ -9164,19 +9164,19 @@ priv fn handle_completions(
                     } else {
                         ""
                     }
-                    let c_ev = "data: {\"id\":${std.json.encode(cid)},\"object\":\"text_completion\",\"model\":${std.json.encode(model)},\"choices\":[{\"index\":${ci},\"text\":${std.json.encode(final_t)}${lp_f},\"finish_reason\":${std.json.encode(tr.finish_reason)}}]}\n\n"
+                    let c_ev = "data: {\"id\":${std.json.encode(cid)},\"object\":\"text_completion\",\"created\":1700000000,\"model\":${std.json.encode(model)},\"choices\":[{\"index\":${ci},\"text\":${std.json.encode(final_t)}${lp_f},\"finish_reason\":${std.json.encode(tr.finish_reason)}}]}\n\n"
                     for b in std.bytes.of_str(c_ev) { out.push(b) }
                 }
                 ci += 1u32
             }
             if include_usage {
-                let u = "data: {\"id\":${std.json.encode(cid)},\"object\":\"text_completion\",\"model\":${std.json.encode(model)},\"choices\":[],\"usage\":{\"prompt_tokens\":${turn0.prompt_tokens},\"completion_tokens\":${total_comp},\"total_tokens\":${turn0.prompt_tokens + total_comp}}}\n\n"
+                let u = "data: {\"id\":${std.json.encode(cid)},\"object\":\"text_completion\",\"created\":1700000000,\"model\":${std.json.encode(model)},\"choices\":[],\"usage\":{\"prompt_tokens\":${turn0.prompt_tokens},\"completion_tokens\":${total_comp},\"total_tokens\":${turn0.prompt_tokens + total_comp}}}\n\n"
                 for b in std.bytes.of_str(u) { out.push(b) }
             }
             for b in std.bytes.of_str(openai_sse_done()) { out.push(b) }
             return sse_response(move out)
         }
-        let body = "{\"id\":${std.json.encode(cid)},\"object\":\"text_completion\",\"model\":${std.json.encode(model)},\"choices\":["
+        let body = "{\"id\":${std.json.encode(cid)},\"object\":\"text_completion\",\"created\":1700000000,\"model\":${std.json.encode(model)},\"choices\":["
         let total_comp: u32 = 0u32
         let ci: u32 = 0u32
         while ci.to_u64() < winners.len() {
@@ -9230,23 +9230,23 @@ priv fn handle_completions(
                 let tb: [u8] = text_out
                 let _ = state.framer.write_openai_completion_delta(cid_b, mod_b, tb)
                 for b in state.framer.frame_bytes() { out.push(b) }
-                let fin = "data: {\"id\":${std.json.encode(cid)},\"object\":\"text_completion\",\"model\":${std.json.encode(model)},\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":\"stop\"}]}\n\n"
+                let fin = "data: {\"id\":${std.json.encode(cid)},\"object\":\"text_completion\",\"created\":1700000000,\"model\":${std.json.encode(model)},\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":\"stop\"}]}\n\n"
                 for b in std.bytes.of_str(fin) { out.push(b) }
             } else {
-                let c_ev = "data: {\"id\":${std.json.encode(cid)},\"object\":\"text_completion\",\"model\":${std.json.encode(model)},\"choices\":[{\"index\":${ci},\"text\":${std.json.encode(text_out)},\"finish_reason\":\"stop\"}]}\n\n"
+                let c_ev = "data: {\"id\":${std.json.encode(cid)},\"object\":\"text_completion\",\"created\":1700000000,\"model\":${std.json.encode(model)},\"choices\":[{\"index\":${ci},\"text\":${std.json.encode(text_out)},\"finish_reason\":\"stop\"}]}\n\n"
                 for b in std.bytes.of_str(c_ev) { out.push(b) }
             }
             ci += 1u32
         }
         if include_usage {
-            let u = "data: {\"id\":${std.json.encode(cid)},\"object\":\"text_completion\",\"model\":${std.json.encode(model)},\"choices\":[],\"usage\":{\"prompt_tokens\":${prompt_tokens},\"completion_tokens\":${req_n * 2u32},\"total_tokens\":${prompt_tokens + req_n * 2u32}}}\n\n"
+            let u = "data: {\"id\":${std.json.encode(cid)},\"object\":\"text_completion\",\"created\":1700000000,\"model\":${std.json.encode(model)},\"choices\":[],\"usage\":{\"prompt_tokens\":${prompt_tokens},\"completion_tokens\":${req_n * 2u32},\"total_tokens\":${prompt_tokens + req_n * 2u32}}}\n\n"
             for b in std.bytes.of_str(u) { out.push(b) }
         }
         for b in std.bytes.of_str(openai_sse_done()) { out.push(b) }
         return sse_response(move out)
     }
 
-    let body = "{\"id\":${std.json.encode(cid)},\"object\":\"text_completion\",\"model\":${std.json.encode(model)},\"choices\":["
+    let body = "{\"id\":${std.json.encode(cid)},\"object\":\"text_completion\",\"created\":1700000000,\"model\":${std.json.encode(model)},\"choices\":["
     let out_idx: u32 = 0u32
     let pi: u64 = 0u64
     while pi < eff_prompts.len() {
@@ -13027,9 +13027,9 @@ priv fn try_stream_live_tcp_request(
                 let _ = state.framer.write_openai_completion_delta(cmpl_id_b, mod_b, suf_b)
                 tail_wire.push_bytes(state.framer.frame_bytes())
             }
-            tail_wire.push_str("data: {\"id\":${std.json.encode(cmpl_id)},\"object\":\"text_completion\",\"model\":${std.json.encode(model)},\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":${std.json.encode(finish_reason)}}]}\n\n")
+            tail_wire.push_str("data: {\"id\":${std.json.encode(cmpl_id)},\"object\":\"text_completion\",\"created\":1700000000,\"model\":${std.json.encode(model)},\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":${std.json.encode(finish_reason)}}]}\n\n")
             if parsed.include_usage {
-                tail_wire.push_str("data: {\"id\":${std.json.encode(cmpl_id)},\"object\":\"text_completion\",\"model\":${std.json.encode(model)},\"choices\":[],\"usage\":{\"prompt_tokens\":${prompt_tokens},\"completion_tokens\":${emitted_tokens},\"total_tokens\":${prompt_tokens + emitted_tokens}}}\n\n")
+                tail_wire.push_str("data: {\"id\":${std.json.encode(cmpl_id)},\"object\":\"text_completion\",\"created\":1700000000,\"model\":${std.json.encode(model)},\"choices\":[],\"usage\":{\"prompt_tokens\":${prompt_tokens},\"completion_tokens\":${emitted_tokens},\"total_tokens\":${prompt_tokens + emitted_tokens}}}\n\n")
             }
             tail_wire.push_str(openai_sse_done())
         } else if req.path == "/v1/responses" {
@@ -13876,7 +13876,7 @@ priv fn append_stream_event_to_tx(
         if rt.path == "/v1/chat/completions" {
             if rt.wants_logprobs && !reason_lps.is_empty() {
                 let lp_f = format_openai_chat_logprobs_slice_json(reason_lps, 0u64, reason_lps.len())
-                tx.push_str("data: {\"id\":${std.json.encode(rt.chat_id)},\"object\":\"chat.completion.chunk\",\"model\":${std.json.encode(rt.model)},\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":${std.json.encode(ev.reasoning_delta)}}${lp_f},\"finish_reason\":null}]}\n\n")
+                tx.push_str("data: {\"id\":${std.json.encode(rt.chat_id)},\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":${std.json.encode(rt.model)},\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":${std.json.encode(ev.reasoning_delta)}}${lp_f},\"finish_reason\":null}]}\n\n")
             } else {
                 let _ = framer.write_openai_reasoning_delta(chat_id_b, mod_b, rd_b)
                 tx.push_bytes(framer.frame_bytes())
@@ -13928,7 +13928,7 @@ priv fn append_stream_event_to_tx(
         if rt.path == "/v1/chat/completions" {
             if rt.wants_logprobs && !vis_lps.is_empty() {
                 let lp_f = format_openai_chat_logprobs_slice_json(vis_lps, 0u64, vis_lps.len())
-                tx.push_str("data: {\"id\":${std.json.encode(rt.chat_id)},\"object\":\"chat.completion.chunk\",\"model\":${std.json.encode(rt.model)},\"choices\":[{\"index\":0,\"delta\":{\"content\":${std.json.encode(ev.visible_delta)}}${lp_f},\"finish_reason\":null}]}\n\n")
+                tx.push_str("data: {\"id\":${std.json.encode(rt.chat_id)},\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":${std.json.encode(rt.model)},\"choices\":[{\"index\":0,\"delta\":{\"content\":${std.json.encode(ev.visible_delta)}}${lp_f},\"finish_reason\":null}]}\n\n")
             } else {
                 let _ = framer.write_openai_content_delta(chat_id_b, mod_b, vd_b)
                 tx.push_bytes(framer.frame_bytes())
@@ -13936,7 +13936,7 @@ priv fn append_stream_event_to_tx(
         } else if rt.path == "/v1/completions" {
             if rt.parsed.completion_logprobs > 0u32 && !vis_lps.is_empty() {
                 let lp_f = format_openai_completion_logprobs_slice_json(vis_lps, 0u64, vis_lps.len(), rt.comp_text_offset, rt.parsed.completion_logprobs)
-                tx.push_str("data: {\"id\":${std.json.encode(rt.cmpl_id)},\"object\":\"text_completion\",\"model\":${std.json.encode(rt.model)},\"choices\":[{\"index\":0,\"text\":${std.json.encode(ev.visible_delta)}${lp_f},\"finish_reason\":null}]}\n\n")
+                tx.push_str("data: {\"id\":${std.json.encode(rt.cmpl_id)},\"object\":\"text_completion\",\"created\":1700000000,\"model\":${std.json.encode(rt.model)},\"choices\":[{\"index\":0,\"text\":${std.json.encode(ev.visible_delta)}${lp_f},\"finish_reason\":null}]}\n\n")
             } else {
                 let _ = framer.write_openai_completion_delta(cmpl_id_b, mod_b, vd_b)
                 tx.push_bytes(framer.frame_bytes())
@@ -14362,9 +14362,9 @@ priv fn finalize_batch_stream_slot(
             let _ = state.framer.write_openai_completion_delta(cmpl_b, mod_b, suf_b)
             srv.peers[idx].tx_buf.push_bytes(state.framer.frame_bytes())
         }
-        srv.peers[idx].tx_buf.push_str("data: {\"id\":${std.json.encode(rt.cmpl_id)},\"object\":\"text_completion\",\"model\":${std.json.encode(rt.model)},\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":${std.json.encode(finish_reason)}}]}\n\n")
+        srv.peers[idx].tx_buf.push_str("data: {\"id\":${std.json.encode(rt.cmpl_id)},\"object\":\"text_completion\",\"created\":1700000000,\"model\":${std.json.encode(rt.model)},\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":${std.json.encode(finish_reason)}}]}\n\n")
         if rt.parsed.include_usage {
-            srv.peers[idx].tx_buf.push_str("data: {\"id\":${std.json.encode(rt.cmpl_id)},\"object\":\"text_completion\",\"model\":${std.json.encode(rt.model)},\"choices\":[],\"usage\":{\"prompt_tokens\":${rt.prompt_tokens},\"completion_tokens\":${rt.emitted_tokens},\"total_tokens\":${rt.prompt_tokens + rt.emitted_tokens}}}\n\n")
+            srv.peers[idx].tx_buf.push_str("data: {\"id\":${std.json.encode(rt.cmpl_id)},\"object\":\"text_completion\",\"created\":1700000000,\"model\":${std.json.encode(rt.model)},\"choices\":[],\"usage\":{\"prompt_tokens\":${rt.prompt_tokens},\"completion_tokens\":${rt.emitted_tokens},\"total_tokens\":${rt.prompt_tokens + rt.emitted_tokens}}}\n\n")
         }
         srv.peers[idx].tx_buf.push_str(openai_sse_done())
     } else if rt.path == "/v1/responses" {
