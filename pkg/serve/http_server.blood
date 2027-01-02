@@ -14972,13 +14972,21 @@ priv fn engine_places(cfg: HttpServerConfig) -> u32 {
     if eng < cap { eng } else { cap }
 }
 
-/// Requests that can start a reply. Health, model lists, CORS checks, tokenize, and admin calls never wait.
+/// Requests that can start a reply. Health, model lists, CORS checks, tokenize, template, and admin calls never wait.
 priv fn needs_chat_place(req: HttpRequest) -> bool {
-    req.method == .Post
-        && !req.path.starts_with("/admin/")
-        && req.path != "/tokenize"
-        && req.path != "/detokenize"
-        && req.path != "/apply-template"
+    if req.method != .Post {
+        return false
+    }
+    req.path == "/v1/chat/completions"
+        || req.path == "/v1/completions"
+        || req.path == "/v1/responses"
+        || req.path == "/v1/messages"
+        || req.path == "/api/chat"
+        || req.path == "/api/generate"
+        || req.path == "/v1/audio/voice/turn"
+        || req.path == "/v1/rerank"
+        || req.path == "/v1/probes/next-token"
+        || req.path == "/v1/probes/choice"
 }
 
 /// Ticket of the request that has waited longest for a chat place, `0` when none waits.
