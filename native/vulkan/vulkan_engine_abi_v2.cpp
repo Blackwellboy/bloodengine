@@ -261,7 +261,7 @@ BE_VK_EXPORT int32_t be_engine_v2_decode_next(be_engine_v2_t* engine, uint64_t s
         s.just_prefilled = false;
         const bool greedy = !(std::isfinite(temperature) && temperature > 0.0f) || top_k == 1;
         feed(*engine, s, &last_token, 1, !greedy);
-        out_tokens[0] = greedy ? checked_token(m, 0) : sample(m.logits(0), m.vocab(), temperature, top_p, top_k, rng_seed);
+        out_tokens[0] = greedy ? checked_token(m, 0) : sample(m.logits(0), m.vocab(), temperature, top_p, top_k, rng_seed + s.tokens.size());
         fill_stats(out_stats, *engine, t0, 1, 0, s.tokens.size());
         return BE_OK;
     });
