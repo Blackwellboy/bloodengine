@@ -25029,7 +25029,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                 }
             }
         }
-        if (sample_temp > 1e-6f || spec_on) {
+        if (sample_temp > 1e-6f || spec_on || v2_bridge != nullptr) {
             (void)df2.init_sampler(dev, std::max(36u, max_batch + 4u), metal_aot_on ? &aot_cache : nullptr);
         }
 
@@ -41641,7 +41641,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                             if (!v2_bridge->out_tokens || v2_bridge->max_out_tokens == 0u || st.pos + 1u >= max_seq) {
                                 rc = BE_ERR_INVALID_ARG;
                             } else {
-                                sample_temp = v2_bridge->temperature;
+                                sample_temp = (v2_bridge->top_k == 1u) ? 0.0f : v2_bridge->temperature;
                                 sample_top_p = (v2_bridge->top_p > 0.0f && v2_bridge->top_p <= 1.0f) ? v2_bridge->top_p : 1.0f;
                                 sample_seed = v2_bridge->rng_seed;
                                 int32_t cur_tok = v2_bridge->last_token;
@@ -41666,7 +41666,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                         } else if (!v2_bridge->out_tokens || v2_bridge->max_out_tokens == 0u || v2_sess_pos + 1u >= max_seq) {
                             rc = BE_ERR_INVALID_ARG;
                         } else {
-                            sample_temp = v2_bridge->temperature;
+                            sample_temp = (v2_bridge->top_k == 1u) ? 0.0f : v2_bridge->temperature;
                             sample_top_p = (v2_bridge->top_p > 0.0f && v2_bridge->top_p <= 1.0f) ? v2_bridge->top_p : 1.0f;
                             sample_seed = v2_bridge->rng_seed;
                             const uint32_t v2_top_k = v2_bridge->top_k;
