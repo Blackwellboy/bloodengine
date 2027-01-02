@@ -1494,31 +1494,54 @@ kernel void be_m_fpi_fp_gemv_fast(
     device const float *xr = x + ulong(m) * p.K;
     float a0 = 0.0f, a1 = 0.0f;
 
-    for (uint i = lane; i < k8; i += 32u) {
-        uint c = i << 3u;
-        float4 x0 = float4(*(device const packed_float4 *)(xr + c));
-        float4 x1 = float4(*(device const packed_float4 *)(xr + c + 4u));
-        #define FPI_FP_DOT8(WP, ACC) do { \
-            if (is_fp16) { \
-                float4 wv0 = float4(*(device const packed_half4 *)((WP) + c)); \
-                float4 wv1 = float4(*(device const packed_half4 *)((WP) + c + 4u)); \
-                (ACC) += dot(wv0, x0) + dot(wv1, x1); \
-            } else { \
-                uint4 raw = uint4(*(device const packed_uint4 *)((WP) + c)); \
-                (ACC) += dot(fpi_bf16x4(uint2(raw.x, raw.y)), x0) + dot(fpi_bf16x4(uint2(raw.z, raw.w)), x1); \
-            } \
-        } while (0)
-        FPI_FP_DOT8(w0, a0);
-        if (v1) FPI_FP_DOT8(w1, a1);
-        #undef FPI_FP_DOT8
-    }
-    /* Odd tail K % 8 != 0 */
-    uint tail0 = k8 << 3u;
-    if (tail0 + lane < p.K) {
-        uint c = tail0 + lane;
-        float xv = xr[c];
-        a0 = fma(is_fp16 ? fpi_fp16(w0[c]) : fpi_bf16(w0[c]), xv, a0);
-        if (v1) a1 = fma(is_fp16 ? fpi_fp16(w1[c]) : fpi_bf16(w1[c]), xv, a1);
+    if ((p.K & 7u) == 0u) {
+        device const uint4 *w0_4 = (device const uint4 *)w0;
+        device const uint4 *w1_4 = (device const uint4 *)w1;
+        device const float4 *x4 = (device const float4 *)xr;
+        for (uint i = lane; i < k8; i += 32u) {
+            float4 x0 = x4[i * 2u], x1 = x4[i * 2u + 1u];
+            uint4 u0 = w0_4[i];
+            if (is_fp16) {
+                a0 += dot(float4(as_type<half4>(u0.xy)), x0) + dot(float4(as_type<half4>(u0.zw)), x1);
+                if (v1) {
+                    uint4 u1 = w1_4[i];
+                    a1 += dot(float4(as_type<half4>(u1.xy)), x0) + dot(float4(as_type<half4>(u1.zw)), x1);
+                }
+            } else {
+                a0 += dot(float4(as_type<bfloat4>(u0.xy)), x0) + dot(float4(as_type<bfloat4>(u0.zw)), x1);
+                if (v1) {
+                    uint4 u1 = w1_4[i];
+                    a1 += dot(float4(as_type<bfloat4>(u1.xy)), x0) + dot(float4(as_type<bfloat4>(u1.zw)), x1);
+                }
+            }
+        }
+    } else {
+        for (uint i = lane; i < k8; i += 32u) {
+            uint c = i << 3u;
+            float4 x0 = float4(*(device const packed_float4 *)(xr + c));
+            float4 x1 = float4(*(device const packed_float4 *)(xr + c + 4u));
+            #define FPI_FP_DOT8(WP, ACC) do { \
+                if (is_fp16) { \
+                    float4 wv0 = float4(*(device const packed_half4 *)((WP) + c)); \
+                    float4 wv1 = float4(*(device const packed_half4 *)((WP) + c + 4u)); \
+                    (ACC) += dot(wv0, x0) + dot(wv1, x1); \
+                } else { \
+                    uint4 raw = uint4(*(device const packed_uint4 *)((WP) + c)); \
+                    (ACC) += dot(fpi_bf16x4(uint2(raw.x, raw.y)), x0) + dot(fpi_bf16x4(uint2(raw.z, raw.w)), x1); \
+                } \
+            } while (0)
+            FPI_FP_DOT8(w0, a0);
+            if (v1) FPI_FP_DOT8(w1, a1);
+            #undef FPI_FP_DOT8
+        }
+        /* Odd tail K % 8 != 0 */
+        uint tail0 = k8 << 3u;
+        if (tail0 + lane < p.K) {
+            uint c = tail0 + lane;
+            float xv = xr[c];
+            a0 = fma(is_fp16 ? fpi_fp16(w0[c]) : fpi_bf16(w0[c]), xv, a0);
+            if (v1) a1 = fma(is_fp16 ? fpi_fp16(w1[c]) : fpi_bf16(w1[c]), xv, a1);
+        }
     }
     float s0 = simd_sum(a0) + ((p.p2 != 0u) ? bias[r0] : 0.0f);
     float s1 = v1 ? (simd_sum(a1) + ((p.p2 != 0u) ? bias[r1] : 0.0f)) : 0.0f;
