@@ -2902,7 +2902,11 @@ struct Hy41Runtime {
     }
 
     /* Writing (up to 16 rows) is faster on the 8-bit qkvl and o_proj, reading on their MXFP8 form, so one Spark keeps
-     * both where memory allows. This drops the 8-bit ones again. */
+     * both where memory allows. Loading must not fail because of them: it checks the free memory as it
+     * goes, and drops the 8-bit ones for good when it gets short. */
+    static constexpr double kShortRowAff8MinFreeGib = 10.0;
+    bool keep_short_row_aff8 = false;
+
     bool has_short_row_aff8() const {
         for (const auto& L : layers) {
             if ((L.qkvl_dw.valid() && L.q_a_proj.kind == MAT_JANG_AFFINE) ||
@@ -2911,11 +2915,19 @@ struct Hy41Runtime {
         return false;
     }
     void free_short_row_aff8() {
+        keep_short_row_aff8 = false;
         auto drop = [&](BeMatrix& m) { hy41_detach_pool_mat(m); m.free_gpu(); };
         for (auto& L : layers) {
             if (L.qkvl_dw.valid()) { drop(L.q_a_proj); drop(L.kv_a_proj); drop(L.linear_gate); }
             if (L.o_proj_dw.valid()) drop(L.o_proj);
         }
+    }
+    void trim_short_row_aff8() {
+        if (!keep_short_row_aff8) return;
+        const double avail = parse_meminfo_avail_gib();
+        if (avail >= kShortRowAff8MinFreeGib) return;
+        fprintf(stderr, "[Hy41] %.1f GiB free: writing uses the MXFP8 qkvl and o_proj, their 8-bit copies are dropped.\n", avail);
+        free_short_row_aff8();
     }
 
     bool run_dense_dw(
@@ -3458,6 +3470,8 @@ struct Hy41Runtime {
         /* Load all 42 layers */
         layers.clear();
         layers.resize(num_layers);
+        const char* short_env = std::getenv("BE_HY41_SHORT_ROW_AFF8");
+        keep_short_row_aff8 = tp_ws == 1u && !(short_env && short_env[0] == '0');
         dsa_layer_ids.clear();
         bloodengine::spark::moe3d::Moe3DKind detected_moe_kind = bloodengine::spark::moe3d::MOE3D_NONE;
         Nvfp4LayerLoadBuf nvfp4_load_buf;
@@ -3528,8 +3542,7 @@ struct Hy41Runtime {
             }
             /* Pack BF16 MLA projections into fused `Hy41DenseWeight` & free BF16 originals immediately! */
             {
-                const char* short_env = std::getenv("BE_HY41_SHORT_ROW_AFF8");
-                const bool keep_short_row_aff8 = tp_ws == 1u && !(short_env && short_env[0] == '0');
+                trim_short_row_aff8();
                 BeMatrix* qkvl_parts[3] = {&L.q_a_proj, &L.kv_a_proj, &L.linear_gate};
                 pack_dense_from_bf16(qkvl_parts, 3u, L.qkvl_dw, e->stream, false, nullptr, keep_short_row_aff8);
                 BeMatrix* qb_p[1] = {&L.q_b_proj};
@@ -3866,6 +3879,7 @@ struct Hy41Runtime {
         }
 
         /* Load Native Inline Zero-KV `DFly2.1` Drafter (`model.dfly_layers.*`) BEFORE Engram so /proc/meminfo is accurate! */
+        trim_short_row_aff8();
         load_dfly(e, ts, c, root_cfg, mpref, wmode, tot_bytes);
 
         if (pk_cfg.use_page_kinds && tp_rank == 0u) {
@@ -3901,6 +3915,7 @@ struct Hy41Runtime {
         fast_decoys.release();
 
         /* Pre-allocate scratch up to min(max_seq, 2048/4096) when plenty of UMA is free (0ms lazy cudaMalloc on PF2048/4096!) */
+        trim_short_row_aff8();
         const double avail_pre = parse_meminfo_avail_gib();
         if (!std::getenv("BE_PREFILL_CHUNK") && tp_ws == 1u &&
             detected_moe_kind == bloodengine::spark::moe3d::MOE3D_NVFP4 &&
@@ -4034,7 +4049,8 @@ struct Hy41Runtime {
                 }
             }
             use_bf16_act = ok_bf16;
-            if (use_bf16_act || parse_meminfo_avail_gib() < 10.0) free_short_row_aff8();
+            if (use_bf16_act) free_short_row_aff8();
+            trim_short_row_aff8();
             if (use_bf16_act) {
                 snprintf(e->info.quant_summary, sizeof(e->info.quant_summary), "Hy4.1 NVFP4 + MXFP8-BF16Act (Wave10E)");
                 if (tp_rank == 0u) {
