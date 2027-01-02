@@ -10762,6 +10762,10 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
     if (e->frontier_kind == 4u && e->ds41_rt != nullptr && e->ds41_rt->d_dense_w4 != nullptr) {
         model ^= 0x5734445334315734ULL; /* "W4DS41W4" */
     }
+    /* The same for Hy4.1 when it writes with its 8-bit qkvl and o_proj (an env switch and free memory decide). */
+    if (e->frontier_kind == 2u && e->hy41_rt != nullptr && e->hy41_rt->has_short_row_aff8()) {
+        model ^= 0x4138485934314138ULL; /* "A8HY41A8" */
+    }
 #endif
     for (const auto& entry : ts.dio.fds) {
         const auto& file = entry.second;
