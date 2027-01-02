@@ -1184,7 +1184,11 @@ pub fn parse_run_config(args: Vec<str>, is_serve: bool) -> Result<CliRunConfig, 
             "--backend" => {
                 if !has_next { return .Err("missing value for --backend") }
                 i += 1u64
-                cfg.backend = args[i].clone()
+                let wanted = args[i].lower()
+                match wanted {
+                    "auto" | "metal" | "spark" | "cuda" | "blackwell" | "vulkan" | "cpu" => { cfg.backend = wanted.clone() },
+                    _ => { return .Err("unknown --backend '${args[i]}'. Use auto, metal, spark, cuda, blackwell, vulkan or cpu") },
+                }
             },
             "--fast-pages" => {
                 if !has_next { return .Err("missing value for --fast-pages") }

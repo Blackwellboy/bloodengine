@@ -1143,6 +1143,17 @@ test "serve: a folder with config.json and pre-packed rank weights (.ds41j) is a
     }
 }
 
+test "--backend takes any spelling of its names and refuses others" {
+    provide { std.sys.Host } {
+        let upper = parse_run_config(["serve", "--model", "/m", "--backend", "Metal"], true)
+        assert upper is .Ok(u) && u.backend == "metal"
+        // No engine, for trying the server alone.
+        assert parse_run_config(["serve", "--model", "/m", "--backend", "cpu"], true) is .Ok(c) && c.backend == "cpu"
+        let wrong = parse_run_config(["serve", "--model", "/m", "--backend", "mettal"], true)
+        assert wrong is .Err(w) && w.contains("mettal") && w.contains("vulkan")
+    }
+}
+
 test "cli: --vision off sets BE_CFG_FLAG_VISION_OFF and --ple rejects unsupported values" {
     provide { std.sys.Host } {
         let r_voff = parse_run_config(["run", "--model", "/models/qwen4", "--vision", "off"], false)
