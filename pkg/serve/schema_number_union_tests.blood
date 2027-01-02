@@ -1,0 +1,31 @@
+namespace bloodengine.serve
+
+priv fn union_accepts(schema: str, value: str) -> bool {
+    let .Ok(c) = CompiledJsonSchema.compile(schema) else { return false }
+    validate_json_against_compiled_schema(c, std.bytes.of_str(value))
+}
+
+test "number branches of a union each keep their own range" {
+    let s = "{\"anyOf\":[{\"type\":\"integer\",\"minimum\":1,\"maximum\":5},{\"type\":\"integer\",\"minimum\":100,\"maximum\":200}]}"
+    assert union_accepts(s, "3")
+    assert union_accepts(s, "150")
+    assert !union_accepts(s, "50")
+}
+
+test "number branches keep their ranges inside a list and next to other types" {
+    let s = "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"array\",\"items\":{\"anyOf\":[{\"type\":\"integer\",\"minimum\":1,\"maximum\":5},{\"type\":\"number\",\"minimum\":100,\"maximum\":200},{\"type\":\"null\"}]}}},\"required\":[\"a\"],\"additionalProperties\":false}"
+    assert union_accepts(s, "{\"a\":[3,150.5,null,1]}")
+    assert !union_accepts(s, "{\"a\":[3.5]}")
+    assert !union_accepts(s, "{\"a\":[50]}")
+    assert !union_accepts(s, "{\"a\":[150")
+}
+
+test "number branches may overlap, and a fixed value keeps its place next to them" {
+    let s = "{\"anyOf\":[{\"type\":\"integer\",\"minimum\":1,\"maximum\":20},{\"type\":\"number\",\"minimum\":15,\"maximum\":30}]}"
+    assert union_accepts(s, "17") && union_accepts(s, "17.5") && !union_accepts(s, "3.5") && !union_accepts(s, "31") && union_accepts(s, "30")
+    let many = "{\"type\":\"array\",\"items\":{\"anyOf\":[{\"type\":\"integer\",\"minimum\":1,\"maximum\":5},{\"type\":\"integer\",\"minimum\":10,\"maximum\":15},{\"type\":\"integer\",\"minimum\":20,\"maximum\":25},{\"type\":\"integer\",\"minimum\":-9,\"maximum\":-7}]}}"
+    assert union_accepts(many, "[1,12,24,-8,5,10,20,3,3,3,3,3,3,3]") && !union_accepts(many, "[1,12,26]") && !union_accepts(many, "[-1]")
+    assert union_accepts("{\"anyOf\":[{\"const\":5},{\"type\":\"integer\",\"minimum\":100}]}", "5") && union_accepts("{\"anyOf\":[{\"const\":5},{\"type\":\"integer\",\"minimum\":100}]}", "100")
+    assert !union_accepts("{\"anyOf\":[{\"const\":5},{\"type\":\"integer\",\"minimum\":100}]}", "6")
+    assert union_accepts("{\"type\":[\"integer\",\"null\"],\"minimum\":3}", "4") && !union_accepts("{\"type\":[\"integer\",\"null\"],\"minimum\":3}", "2")
+}
