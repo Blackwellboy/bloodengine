@@ -216,7 +216,7 @@ What you expected, if it went wrong:
 | T3 | **Server test with a tiny real model:** start, stream, tool call, JSON schema, cancel, restart. | any GPU | open | Runs in minutes and is documented |
 | T4 | **Broken-file fuzzing** for the safetensors, GGUF, tokenizer and JSON readers. | any | open | No crash or hang after a long run; each find becomes a test |
 | T5 | **Answer-quality check** per model and format against the original weights: distance between predictions plus a small question set. | any GPU | open | One table per release; a worse result blocks it |
-| T6 | **Same benchmark for everyone:** one command that records machine, commit, model, flags and the median. | any GPU | open | Results from two people can be compared directly |
+| T6 | **Same benchmark for everyone:** one command that records machine, commit, model, flags and the median. | any GPU | done | Results from two people can be compared directly |
 | T7 | **State-machine checks** (`pkg/verify`) for the batch scheduler, prefix cache and both SSD pools. | any | open | The checker covers every state change |
 | T8 | **24-hour soak test:** many users, cancels, long chats, SSD cache full. | any GPU | open | Memory and speed stay level; answers stay right |
 | T9 | **Model files people really have.** Run `inspect` on your GGUF and safetensors files and report the ones it refuses or describes wrongly. | any | open | Each find becomes a test |
