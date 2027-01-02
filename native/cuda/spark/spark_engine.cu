@@ -487,6 +487,18 @@ struct TensorEntry {
 struct TensorLoadError { std::string name; };
 struct OutOfMemory : TensorLoadError {};
 
+/* What an allocation failed on. A smaller --max-batch or --max-context may be all it takes, so give the numbers. */
+static std::string spark_alloc_failure_detail(size_t bytes, cudaError_t rc) {
+    int dev = -1;
+    size_t free_b = 0, total_b = 0;
+    (void)cudaGetDevice(&dev);
+    (void)cudaMemGetInfo(&free_b, &total_b);
+    char text[256];
+    std::snprintf(text, sizeof(text), " (%zu MiB asked, %zu of %zu MiB free on CUDA device %d: %s)",
+                  (bytes + (1u << 20u) - 1u) >> 20u, free_b >> 20u, total_b >> 20u, dev, cudaGetErrorName(rc));
+    return text;
+}
+
 struct TensorStore {
     bool is_gguf = false;
     bool use_dio = true;
@@ -10653,16 +10665,18 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
     /* Allocate Zero-Copy M_PAD=8 Scratch Buffers */
     auto alloc_scratch = [](auto** p, size_t bytes) {
         if (bytes == 0) return;
-        if (cudaMalloc(p, bytes) != cudaSuccess || !*p) {
+        const cudaError_t rc = cudaMalloc(p, bytes);
+        if (rc != cudaSuccess || !*p) {
             *p = nullptr;
-            throw OutOfMemory{"scratch buffers"};
+            throw OutOfMemory{"scratch buffers" + spark_alloc_failure_detail(bytes, rc)};
         }
     };
     auto alloc_host_pin = [](auto** p, size_t bytes) {
         if (bytes == 0) return;
-        if (cudaHostAlloc(p, bytes, cudaHostAllocDefault) != cudaSuccess || !*p) {
+        const cudaError_t rc = cudaHostAlloc(p, bytes, cudaHostAllocDefault);
+        if (rc != cudaSuccess || !*p) {
             *p = nullptr;
-            throw OutOfMemory{"scratch buffers"};
+            throw OutOfMemory{"scratch buffers in the computer's own memory" + spark_alloc_failure_detail(bytes, rc)};
         }
     };
     uint32_t max_moe_act = 0;
