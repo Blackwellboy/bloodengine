@@ -208,7 +208,7 @@ kernel void be_m_df2_qknorm_rope_kv_ring(
     }
 }
 
-/* 4-SG Causal/Non-Causal SWA-2048 Circular Ring GQA Attention for DFlash2 (Grid (qh, M) x 128 threads, HD <= 256!) */
+/* 4-SG Vectorized bfloat4 Zero-Modulo Causal/Non-Causal SWA-2048 Circular Ring GQA Attention for DFlash2 (Grid (qh, M) x 128 threads, HD <= 256!) */
 struct Df2AttnP { uint M; uint qh; uint kvh; uint hd; uint kv_cap; uint block_ctx_len; uint window; float scale; uint is_causal; };
 kernel void be_m_df2_noncausal_attn(
     device const float *q [[buffer(0)]],
@@ -232,9 +232,53 @@ kernel void be_m_df2_noncausal_attn(
 
     threadgroup float sm_m[4];
     threadgroup float sm_l[4];
-    threadgroup float sm_o[4][256];
+    alignas(16) threadgroup float sm_o[4][256];
 
     ulong qbase = (ulong(row) * p.qh + qh) * hd;
+    ulong kh_base = ulong(kh) * p.kv_cap * hd;
+    const uint cap = p.kv_cap;
+    const long kp_start = k_lo + long(sg);
+    uint slot = (kp_start < k_hi) ? uint(ulong(kp_start) % ulong(cap)) : 0u;
+    float m_max = -1e30f, l_sum = 0.0f;
+
+    if (hd == 128u) {
+        /* Fast vectorized bfloat4 path: 32 lanes x 4 = 128, ZERO inner-loop branches or 64-bit modulo! */
+        float4 qv = ((device const float4 *)(q + qbase))[lane] * p.scale;
+        float4 acc = float4(0.0f);
+        for (long kp = kp_start; kp < k_hi; kp += 4L) {
+            ulong kbase = kh_base + ulong(slot) * 128ul;
+            float4 kv = float4(((device const bfloat4 *)(k_cache + kbase))[lane]);
+            float4 vv = float4(((device const bfloat4 *)(v_cache + kbase))[lane]);
+            float sc = simd_sum(dot(qv, kv));
+            float nm = max(m_max, sc);
+            float al = (m_max <= -1e29f) ? 0.0f : metal::precise::exp(m_max - nm);
+            float be = metal::precise::exp(sc - nm);
+            l_sum = fma(l_sum, al, be);
+            acc = fma(acc, al, vv * be);
+            m_max = nm;
+            slot += 4u;
+            if (slot >= cap) slot -= cap;
+        }
+        if (lane == 0u) { sm_m[sg] = m_max; sm_l[sg] = l_sum; }
+        ((threadgroup float4 *)&sm_o[sg][0])[lane] = acc;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            float gm = max(max(sm_m[0], sm_m[1]), max(sm_m[2], sm_m[3]));
+            float w0 = (sm_m[0] <= -1e29f) ? 0.0f : metal::precise::exp(sm_m[0] - gm);
+            float w1 = (sm_m[1] <= -1e29f) ? 0.0f : metal::precise::exp(sm_m[1] - gm);
+            float w2 = (sm_m[2] <= -1e29f) ? 0.0f : metal::precise::exp(sm_m[2] - gm);
+            float w3 = (sm_m[3] <= -1e29f) ? 0.0f : metal::precise::exp(sm_m[3] - gm);
+            float gl = w0 * sm_l[0] + w1 * sm_l[1] + w2 * sm_l[2] + w3 * sm_l[3];
+            float inv_l = (gl > 0.0f) ? (1.0f / gl) : 0.0f;
+            float4 vo = ((threadgroup float4 *)&sm_o[0][0])[lane] * w0
+                      + ((threadgroup float4 *)&sm_o[1][0])[lane] * w1
+                      + ((threadgroup float4 *)&sm_o[2][0])[lane] * w2
+                      + ((threadgroup float4 *)&sm_o[3][0])[lane] * w3;
+            ((device float4 *)(out + qbase))[lane] = vo * inv_l;
+        }
+        return;
+    }
+
     float qv0 = (lane +   0u < hd) ? (q[qbase + lane +   0u] * p.scale) : 0.0f;
     float qv1 = (lane +  32u < hd) ? (q[qbase + lane +  32u] * p.scale) : 0.0f;
     float qv2 = (lane +  64u < hd) ? (q[qbase + lane +  64u] * p.scale) : 0.0f;
@@ -246,22 +290,19 @@ kernel void be_m_df2_noncausal_attn(
 
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
     float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
-    float m_max = -1e30f, l_sum = 0.0f;
-    ulong kh_base = ulong(kh) * p.kv_cap * hd;
 
-    for (long kp = k_lo + long(sg); kp < k_hi; kp += 4L) {
-        uint slot = uint(ulong(kp) % ulong(p.kv_cap));
+    for (long kp = kp_start; kp < k_hi; kp += 4L) {
         ulong kbase = kh_base + ulong(slot) * hd;
-        float dot = 0.0f;
-        if (lane +   0u < hd) dot = fma(qv0, float(k_cache[kbase + lane +   0u]), dot);
-        if (lane +  32u < hd) dot = fma(qv1, float(k_cache[kbase + lane +  32u]), dot);
-        if (lane +  64u < hd) dot = fma(qv2, float(k_cache[kbase + lane +  64u]), dot);
-        if (lane +  96u < hd) dot = fma(qv3, float(k_cache[kbase + lane +  96u]), dot);
-        if (lane + 128u < hd) dot = fma(qv4, float(k_cache[kbase + lane + 128u]), dot);
-        if (lane + 160u < hd) dot = fma(qv5, float(k_cache[kbase + lane + 160u]), dot);
-        if (lane + 192u < hd) dot = fma(qv6, float(k_cache[kbase + lane + 192u]), dot);
-        if (lane + 224u < hd) dot = fma(qv7, float(k_cache[kbase + lane + 224u]), dot);
-        float sc = simd_sum(dot);
+        float dot_v = 0.0f;
+        if (lane +   0u < hd) dot_v = fma(qv0, float(k_cache[kbase + lane +   0u]), dot_v);
+        if (lane +  32u < hd) dot_v = fma(qv1, float(k_cache[kbase + lane +  32u]), dot_v);
+        if (lane +  64u < hd) dot_v = fma(qv2, float(k_cache[kbase + lane +  64u]), dot_v);
+        if (lane +  96u < hd) dot_v = fma(qv3, float(k_cache[kbase + lane +  96u]), dot_v);
+        if (lane + 128u < hd) dot_v = fma(qv4, float(k_cache[kbase + lane + 128u]), dot_v);
+        if (lane + 160u < hd) dot_v = fma(qv5, float(k_cache[kbase + lane + 160u]), dot_v);
+        if (lane + 192u < hd) dot_v = fma(qv6, float(k_cache[kbase + lane + 192u]), dot_v);
+        if (lane + 224u < hd) dot_v = fma(qv7, float(k_cache[kbase + lane + 224u]), dot_v);
+        float sc = simd_sum(dot_v);
         float nm = max(m_max, sc);
         float al = (m_max <= -1e29f) ? 0.0f : metal::precise::exp(m_max - nm);
         float be = metal::precise::exp(sc - nm);
@@ -275,6 +316,8 @@ kernel void be_m_df2_noncausal_attn(
         if (lane + 192u < hd) a6 = fma(be, float(v_cache[kbase + lane + 192u]), a6 * al);
         if (lane + 224u < hd) a7 = fma(be, float(v_cache[kbase + lane + 224u]), a7 * al);
         m_max = nm;
+        slot += 4u;
+        if (slot >= cap) slot -= cap;
     }
 
     if (lane == 0u) { sm_m[sg] = m_max; sm_l[sg] = l_sum; }
