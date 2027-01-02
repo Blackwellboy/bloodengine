@@ -302,6 +302,29 @@ jobs:
           gh release upload "${{ needs.publish-release.outputs.tag }}" \
             "bloodengine-site-${{ needs.publish-release.outputs.tag }}.tar.gz" --clobber
 
+      - name: Commit updated CONTRIBUTORS.md, contributors.json, and cached avatars to main
+        env:
+          RELEASE_TAG: ${{ needs.publish-release.outputs.tag }}
+        run: |
+          mkdir -p /tmp/contrib-sync/avatars
+          cp CONTRIBUTORS.md /tmp/contrib-sync/CONTRIBUTORS.md
+          cp website/data/contributors.json /tmp/contrib-sync/contributors.json
+          cp -r website/static/assets/avatars/. /tmp/contrib-sync/avatars/
+          git fetch origin main
+          git checkout -B main origin/main
+          cp /tmp/contrib-sync/CONTRIBUTORS.md CONTRIBUTORS.md
+          cp /tmp/contrib-sync/contributors.json website/data/contributors.json
+          mkdir -p website/static/assets/avatars
+          cp -r /tmp/contrib-sync/avatars/. website/static/assets/avatars/
+          git config user.name "jjang-ai"
+          git config user.email "eric@jangq.ai"
+          git add CONTRIBUTORS.md website/data/contributors.json website/static/assets/avatars/
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(contributors): sync contributors for ${RELEASE_TAG} [skip ci]"
+            git pull --rebase origin main
+            git push origin HEAD:main || echo "::warning::Could not push CONTRIBUTORS.md sync to main"
+          fi
+
       - name: Deploy to Cloudflare Pages (if configured)
         if: vars.CF_PAGES_ENABLED == 'true'
         uses: cloudflare/wrangler-action@v3

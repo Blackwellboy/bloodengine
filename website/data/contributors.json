@@ -1,17 +1,17 @@
 {
   "schema_version": 1,
   "repository": "jjang-ai/bloodengine",
-  "generated_at": "2027-01-02T09:20:08Z",
-  "latest_release": "v0.1.0-beta.1",
+  "generated_at": "2027-01-02T09:46:25Z",
+  "latest_release": "v0.1.0-beta.4",
   "excluded_coowners": [
     "jjang-ai",
     "Blackwellboy"
   ],
   "stats": {
     "contributor_count": 17,
-    "total_merged_prs": 26,
+    "total_merged_prs": 28,
     "total_reports": 39,
-    "release_count": 1,
+    "release_count": 2,
     "hardware_category_count": 9
   },
   "categories": [
@@ -114,10 +114,10 @@
   ],
   "releases": [
     {
-      "tag": "next",
-      "name": "Upcoming (in main)",
+      "tag": "v0.1.0-beta.4",
+      "name": "BloodEngine v0.1.0-beta.4",
       "published_at": "2027-01-02",
-      "url": "https://github.com/jjang-ai/bloodengine/commits/main",
+      "url": "https://github.com/jjang-ai/bloodengine/releases/tag/v0.1.0-beta.4",
       "prerelease": true,
       "contributor_count": 15
     },
@@ -141,11 +141,11 @@
       "report_count": 6,
       "total_contributions": 14,
       "releases": [
-        "next"
+        "v0.1.0-beta.4"
       ],
       "release_count": 1,
-      "first_release": "next",
-      "latest_release": "next",
+      "first_release": "v0.1.0-beta.4",
+      "latest_release": "v0.1.0-beta.4",
       "latest_date": "2027-01-02",
       "categories": [
         "vulkan",
@@ -169,7 +169,7 @@
           "number": 205,
           "title": "perf(cuda): bound Mistral5 paged MoE scratch to execution window",
           "url": "https://github.com/jjang-ai/bloodengine/pull/205",
-          "release": "next",
+          "release": "v0.1.0-beta.4",
           "categories": [],
           "date": "2027-01-02"
         },
@@ -178,7 +178,7 @@
           "number": 196,
           "title": "Reproducible 126K Nano prefill reference on RTX 5060 Ti (Basalt)",
           "url": "https://github.com/jjang-ai/bloodengine/issues/196",
-          "release": "next",
+          "release": "v0.1.0-beta.4",
           "categories": [
             "blackwell"
           ],
@@ -189,7 +189,7 @@
           "number": 194,
           "title": "Mistral5 CUDA: investigate grouped expert prefill on discrete GPUs",
           "url": "https://github.com/jjang-ai/bloodengine/issues/194",
-          "release": "next",
+          "release": "v0.1.0-beta.4",
           "categories": [
             "blackwell"
           ],
@@ -200,7 +200,7 @@
           "number": 191,
           "title": "fix(serve): stream repetition-only CPU EvalLogits requests",
           "url": "https://github.com/jjang-ai/bloodengine/pull/191",
-          "release": "next",
+          "release": "v0.1.0-beta.4",
           "categories": [
             "serving-api"
           ],
@@ -211,7 +211,7 @@
           "number": 184,
           "title": "feat(cuda): opt into buffered Mistral5 expert reads on discrete GPUs",
           "url": "https://github.com/jjang-ai/bloodengine/pull/184",
-          "release": "next",
+          "release": "v0.1.0-beta.4",
           "categories": [
             "blackwell"
           ],
@@ -222,7 +222,7 @@
           "number": 167,
           "title": "fix(serve): emit indexed tool-call deltas for secondary choices",
           "url": "https://github.com/jjang-ai/bloodengine/pull/167",
-          "release": "next",
+          "release": "v0.1.0-beta.4",
           "categories": [
             "serving-api"
           ],
@@ -233,7 +233,7 @@
           "number": 166,
           "title": "test: add deterministic pinned Qwen2 accuracy runner",
           "url": "https://github.com/jjang-ai/bloodengine/pull/166",
-          "release": "next",
+          "release": "v0.1.0-beta.4",
           "categories": [
             "benchmarks-qa"
           ],
@@ -244,7 +244,7 @@
           "number": 165,
           "title": "fix(gguf): preserve validated embedded sampling defaults",
           "url": "https://github.com/jjang-ai/bloodengine/pull/165",
-          "release": "next",
+          "release": "v0.1.0-beta.4",
           "categories": [
             "formats-quant",
             "tokenizer-schema"
@@ -256,7 +256,7 @@
           "number": 164,
           "title": "fix(benchmark): separate generation timing from SSE delivery",
           "url": "https://github.com/jjang-ai/bloodengine/pull/164",
-          "release": "next",
+          "release": "v0.1.0-beta.4",
           "categories": [
             "serving-api",
             "benchmarks-qa"
@@ -268,7 +268,7 @@
           "number": 163,
           "title": "fix(cuda): discover toolkit and guard conditional declarations",
           "url": "https://github.com/jjang-ai/bloodengine/pull/163",
-          "release": "next",
+          "release": "v0.1.0-beta.4",
           "categories": [],
           "date": "2027-01-02"
         },
@@ -277,7 +277,7 @@
           "number": 160,
           "title": "Qwen2 BF16 GGUF on RTX 5060 Ti: native CUDA raw output differs from equivalent safetensors",
           "url": "https://github.com/jjang-ai/bloodengine/issues/160",
-          "release": "next",
+          "release": "v0.1.0-beta.4",
           "categories": [
             "blackwell",
             "formats-quant"
@@ -289,7 +289,7 @@
           "number": 159,
           "title": "T6 on RTX 5060 Ti: reported decode >300K tok/s when stream arrives in a burst",
           "url": "https://github.com/jjang-ai/bloodengine/issues/159",
-          "release": "next",
+          "release": "v0.1.0-beta.4",
           "categories": [
             "blackwell",
             "benchmarks-qa"
@@ -301,7 +301,7 @@
           "number": 158,
           "title": "RTX 5060 Ti / CUDA 13.5: sm_120a build fails on unused-variable warnings and CUDA include discovery",
           "url": "https://github.com/jjang-ai/bloodengine/issues/158",
-          "release": "next",
+          "release": "v0.1.0-beta.4",
           "categories": [
             "blackwell"
           ],
@@ -312,7 +312,7 @@
           "number": 157,
           "title": "V3: Real AMD BC-250 and RTX A4500 Vulkan results (PR #138)",
           "url": "https://github.com/jjang-ai/bloodengine/issues/157",
-          "release": "next",
+          "release": "v0.1.0-beta.4",
           "categories": [
             "vulkan",
             "amd",
@@ -332,11 +332,11 @@
       "report_count": 9,
       "total_contributions": 12,
       "releases": [
-        "next"
+        "v0.1.0-beta.4"
       ],
       "release_count": 1,
-      "first_release": "next",
-      "latest_release": "next",
+      "first_release": "v0.1.0-beta.4",
+      "latest_release": "v0.1.0-beta.4",
       "latest_date": "2027-01-02",
       "categories": [
         "vulkan",
@@ -362,7 +362,7 @@
           "number": 270,
           "title": "Plan: Hexagon NPU engine for Snapdragon phones",
           "url": "https://github.com/jjang-ai/bloodengine/issues/270",
-          "release": "next",
+          "release": "v0.1.0-beta.4",
           "categories": [
             "android"
           ],
@@ -373,7 +373,7 @@
           "number": 243,
           "title": "V9: Galaxy S23 Ultra (Adreno 740), Android 16, llama.cpp speed and vulkaninfo",
           "url": "https://github.com/jjang-ai/bloodengine/issues/243",
-          "release": "next",
+          "release": "v0.1.0-beta.4",
           "categories": [
             "vulkan",
             "android",
@@ -386,7 +386,7 @@
           "number": 242,
           "title": "V3: Galaxy S23 Ultra (Adreno 740), Android 16",
           "url": "https://github.com/jjang-ai/bloodengine/issues/242",
-          "release": "next",
+          "release": "v0.1.0-beta.4",
           "categories": [
             "vulkan",
             "android"
@@ -398,7 +398,7 @@
           "number": 235,
           "title": "T6: benchmark figures for RTX 5070 Ti (Windows and WSL) and M2 Pro",
           "url": "https://github.com/jjang-ai/bloodengine/issues/235",
-          "release": "next",
+          "release": "v0.1.0-beta.4",
           "categories": [
             "blackwell",
             "apple-m1-m3",
@@ -412,7 +412,7 @@
           "number": 230,
           "title": "A repeated question gets a different answer with the prompt cache on",
           "url": "https://github.com/jjang-ai/bloodengine/issues/230",
-          "release": "next",
+          "release": "v0.1.0-beta.4",
           "categories": [
             "specdec-cache"
           ],
@@ -423,7 +423,7 @@
           "number": 182,
           "title": "spark: Qwen4 is slow on cards it doesn't fit (16 GB): keep busy experts on the card, the rest in RAM",
           "url": "https://github.com/jjang-ai/bloodengine/issues/182",
-          "release": "next",
+          "release": "v0.1.0-beta.4",
           "categories": [
             "dgx-spark"
           ],
@@ -434,7 +434,7 @@
           "number": 173,
           "title": "spark: GGUF prompts over 16 tokens no longer read stale input",
           "url": "https://github.com/jjang-ai/bloodengine/pull/173",
-          "release": "next",
+          "release": "v0.1.0-beta.4",
           "categories": [
             "dgx-spark",
             "formats-quant"
@@ -446,7 +446,7 @@
           "number": 162,
           "title": "X3: native Windows build, NVIDIA cards first",
           "url": "https://github.com/jjang-ai/bloodengine/issues/162",
-          "release": "next",
+          "release": "v0.1.0-beta.4",
           "categories": [
             "windows"
           ],
@@ -457,7 +457,7 @@
           "number": 151,
           "title": "tests: check the chat server with a small real model (T3)",
           "url": "https://github.com/jjang-ai/bloodengine/pull/151",
-          "release": "next",
+          "release": "v0.1.0-beta.4",
           "categories": [
             "benchmarks-qa"
           ],
@@ -468,7 +468,7 @@
           "number": 150,
           "title": "T3: server test with a tiny real model",
           "url": "https://github.com/jjang-ai/bloodengine/issues/150",
-          "release": "next",
+          "release": "v0.1.0-beta.4",
           "categories": [
             "serving-api",
             "benchmarks-qa"
@@ -480,7 +480,7 @@
           "number": 148,
           "title": "serve: say why chat is off and how to fix it (A6)",
           "url": "https://github.com/jjang-ai/bloodengine/pull/148",
-          "release": "next",
+          "release": "v0.1.0-beta.4",
           "categories": [
             "serving-api"
           ],
@@ -491,7 +491,7 @@
           "number": 146,
           "title": "A6: clear start-up errors",
           "url": "https://github.com/jjang-ai/bloodengine/issues/146",
-          "release": "next",
+          "release": "v0.1.0-beta.4",
           "categories": [
             "serving-api"
           ],
@@ -509,11 +509,11 @@
       "report_count": 1,
       "total_contributions": 11,
       "releases": [
-        "next"
+        "v0.1.0-beta.4"
       ],
       "release_count": 1,
-      "first_release": "next",
-      "latest_release": "next",
+      "first_release": "v0.1.0-beta.4",
+      "latest_release": "v0.1.0-beta.4",
       "latest_date": "2027-01-02",
       "categories": [
         "vulkan",
@@ -530,7 +530,7 @@
           "number": 226,
           "title": "feat(vulkan): load dense Qwen3 Q4_K_M GGUF weights",
           "url": "https://github.com/jjang-ai/bloodengine/pull/226",
-          "release": "next",
+          "release": "v0.1.0-beta.4",
           "categories": [
             "vulkan",
             "formats-quant"
@@ -542,7 +542,7 @@
           "number": 193,
           "title": "feat(vulkan): load dense Qwen3 Q8_0 GGUF weights",
           "url": "https://github.com/jjang-ai/bloodengine/pull/193",
-          "release": "next",
+          "release": "v0.1.0-beta.4",
           "categories": [
             "vulkan",
             "formats-quant"
@@ -554,7 +554,7 @@
           "number": 190,
           "title": "fix(serve): preserve literal Muse terminal suffixes",
           "url": "https://github.com/jjang-ai/bloodengine/pull/190",
-          "release": "next",
+          "release": "v0.1.0-beta.4",
           "categories": [
             "serving-api"
           ],
@@ -565,7 +565,7 @@
           "number": 183,
           "title": "fix(tokenizer): honor Inkling2 GGUF tokenizer metadata",
           "url": "https://github.com/jjang-ai/bloodengine/pull/183",
-          "release": "next",
+          "release": "v0.1.0-beta.4",
           "categories": [
             "formats-quant",
             "tokenizer-schema"
@@ -577,7 +577,7 @@
           "number": 176,
           "title": "fix(serve): keep Responses IDs and timestamps stable on retrieval",
           "url": "https://github.com/jjang-ai/bloodengine/pull/176",
-          "release": "next",
+          "release": "v0.1.0-beta.4",
           "categories": [
             "serving-api"
           ],
@@ -588,7 +588,7 @@
           "number": 175,
           "title": "V4: Plan and coordinate GGUF support for Vulkan",
           "url": "https://github.com/jjang-ai/bloodengine/issues/175",
-          "release": "next",
+          "release": "v0.1.0-beta.4",
           "categories": [
             "vulkan",
             "formats-quant"
@@ -600,7 +600,7 @@
           "number": 174,
           "title": "fix(vulkan): reject unsupported prefix cache modes",
           "url": "https://github.com/jjang-ai/bloodengine/pull/174",
-          "release": "next",
+          "release": "v0.1.0-beta.4",
           "categories": [
             "vulkan",
             "specdec-cache"
@@ -612,7 +612,7 @@
           "number": 154,
           "title": "fix(schema): intersect numeric enum choices with bounds",
           "url": "https://github.com/jjang-ai/bloodengine/pull/154",
-          "release": "next",
+          "release": "v0.1.0-beta.4",
           "categories": [
             "tokenizer-schema"
           ],
@@ -623,7 +623,7 @@
           "number": 153,
           "title": "fix(schema): reject unsupported compound const and enum values",
           "url": "https://github.com/jjang-ai/bloodengine/pull/153",
-          "release": "next",
+          "release": "v0.1.0-beta.4",
           "categories": [
             "tokenizer-schema"
           ],
@@ -634,7 +634,7 @@
           "number": 145,
           "title": "fix(serve): evict rich response records with FIFO entries",
           "url": "https://github.com/jjang-ai/bloodengine/pull/145",
-          "release": "next",
+          "release": "v0.1.0-beta.4",
           "categories": [
             "serving-api"
           ],
@@ -645,7 +645,7 @@
           "number": 144,
           "title": "fix(tokenizer): respect Qwen2 GGUF pre-tokenization metadata",
           "url": "https://github.com/jjang-ai/bloodengine/pull/144",
-          "release": "next",
+          "release": "v0.1.0-beta.4",
           "categories": [
             "formats-quant",
             "tokenizer-schema"
@@ -659,16 +659,16 @@
       "name": "Gavinbombay",
       "avatar_url": "/assets/avatars/gavinbombay.jpg",
       "profile_url": "https://github.com/Gavinbombay",
-      "pr_count": 2,
-      "open_pr_count": 5,
+      "pr_count": 4,
+      "open_pr_count": 4,
       "report_count": 3,
-      "total_contributions": 5,
+      "total_contributions": 7,
       "releases": [
-        "next"
+        "v0.1.0-beta.4"
       ],
       "release_count": 1,
-      "first_release": "next",
-      "latest_release": "next",
+      "first_release": "v0.1.0-beta.4",
+      "latest_release": "v0.1.0-beta.4",
       "latest_date": "2027-01-02",
       "categories": [
         "vulkan",
@@ -685,7 +685,29 @@
           "number": 258,
           "title": "ci(vulkan): add Mesa lavapipe CI workflow for native/vulkan changes (#202)",
           "url": "https://github.com/jjang-ai/bloodengine/pull/258",
-          "release": "next",
+          "release": "v0.1.0-beta.4",
+          "categories": [
+            "vulkan"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "pr",
+          "number": 253,
+          "title": "vulkan: add K-parallel 16-byte MoE expert_linear_splitk shader (#206)",
+          "url": "https://github.com/jjang-ai/bloodengine/pull/253",
+          "release": "v0.1.0-beta.4",
+          "categories": [
+            "vulkan"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "pr",
+          "number": 247,
+          "title": "vulkan: add K-parallel M-tiled (32x4, TM=4) linear shader for BF16 and 4-bit affine (#206)",
+          "url": "https://github.com/jjang-ai/bloodengine/pull/247",
+          "release": "v0.1.0-beta.4",
           "categories": [
             "vulkan"
           ],
@@ -696,7 +718,7 @@
           "number": 234,
           "title": "docs: record Intel Arc 140T passing Vulkan checks (#201)",
           "url": "https://github.com/jjang-ai/bloodengine/pull/234",
-          "release": "next",
+          "release": "v0.1.0-beta.4",
           "categories": [
             "vulkan",
             "intel",
@@ -709,7 +731,7 @@
           "number": 206,
           "title": "V5: Plan for Vulkan speed (K-parallel decode, tiled/coopmat prefill, and optional extensions)",
           "url": "https://github.com/jjang-ai/bloodengine/issues/206",
-          "release": "next",
+          "release": "v0.1.0-beta.4",
           "categories": [
             "vulkan"
           ],
@@ -720,7 +742,7 @@
           "number": 202,
           "title": "V8: Run Vulkan shader, model, and CLI checks in CI on Mesa lavapipe",
           "url": "https://github.com/jjang-ai/bloodengine/issues/202",
-          "release": "next",
+          "release": "v0.1.0-beta.4",
           "categories": [
             "vulkan"
           ],
@@ -731,7 +753,7 @@
           "number": 201,
           "title": "V3 / V9: Intel Arc 140T (Arrow Lake-P), Ubuntu 26.04 Linux",
           "url": "https://github.com/jjang-ai/bloodengine/issues/201",
-          "release": "next",
+          "release": "v0.1.0-beta.4",
           "categories": [
             "vulkan",
             "intel"
@@ -750,11 +772,11 @@
       "report_count": 3,
       "total_contributions": 4,
       "releases": [
-        "next"
+        "v0.1.0-beta.4"
       ],
       "release_count": 1,
-      "first_release": "next",
-      "latest_release": "next",
+      "first_release": "v0.1.0-beta.4",
+      "latest_release": "v0.1.0-beta.4",
       "latest_date": "2027-01-02",
       "categories": [
         "vulkan",
@@ -773,7 +795,7 @@
           "number": 236,
           "title": "formats: accept empty safetensors tensors (ComfyUI scaled_fp8)",
           "url": "https://github.com/jjang-ai/bloodengine/pull/236",
-          "release": "next",
+          "release": "v0.1.0-beta.4",
           "categories": [
             "formats-quant"
           ],
@@ -784,7 +806,7 @@
           "number": 228,
           "title": "T9: inspect refuses a valid safetensors file with an empty tensor (ComfyUI fp8_scaled), plus three smaller finds",
           "url": "https://github.com/jjang-ai/bloodengine/issues/228",
-          "release": "next",
+          "release": "v0.1.0-beta.4",
           "categories": [
             "formats-quant"
           ],
@@ -795,7 +817,7 @@
           "number": 225,
           "title": "V9: Quadro RTX 4000, Windows 11, llama.cpp speed and vulkaninfo",
           "url": "https://github.com/jjang-ai/bloodengine/issues/225",
-          "release": "next",
+          "release": "v0.1.0-beta.4",
           "categories": [
             "vulkan",
             "ampere-nvidia",
@@ -809,7 +831,7 @@
           "number": 198,
           "title": "V3: Quadro RTX 4000, Windows 11, all Vulkan checks passed",
           "url": "https://github.com/jjang-ai/bloodengine/issues/198",
-          "release": "next",
+          "release": "v0.1.0-beta.4",
           "categories": [
             "vulkan",
             "ampere-nvidia",
@@ -829,11 +851,11 @@
       "report_count": 2,
       "total_contributions": 3,
       "releases": [
-        "next"
+        "v0.1.0-beta.4"
       ],
       "release_count": 1,
-      "first_release": "next",
-      "latest_release": "next",
+      "first_release": "v0.1.0-beta.4",
+      "latest_release": "v0.1.0-beta.4",
       "latest_date": "2027-01-02",
       "categories": [
         "vulkan",
@@ -851,7 +873,7 @@
           "number": 197,
           "title": "vulkan: add Qwen4 GDN linear-attention shaders and FP64 tests (#192)",
           "url": "https://github.com/jjang-ai/bloodengine/pull/197",
-          "release": "next",
+          "release": "v0.1.0-beta.4",
           "categories": [
             "vulkan",
             "benchmarks-qa"
@@ -863,7 +885,7 @@
           "number": 192,
           "title": "V7: Plan for Qwen4 on Vulkan",
           "url": "https://github.com/jjang-ai/bloodengine/issues/192",
-          "release": "next",
+          "release": "v0.1.0-beta.4",
           "categories": [
             "vulkan"
           ],
@@ -874,7 +896,7 @@
           "number": 178,
           "title": "V9: RX 7900 XTX, Windows 11",
           "url": "https://github.com/jjang-ai/bloodengine/issues/178",
-          "release": "next",
+          "release": "v0.1.0-beta.4",
           "categories": [
             "vulkan",
             "amd",
@@ -894,11 +916,11 @@
       "report_count": 2,
       "total_contributions": 2,
       "releases": [
-        "next"
+        "v0.1.0-beta.4"
       ],
       "release_count": 1,
-      "first_release": "next",
-      "latest_release": "next",
+      "first_release": "v0.1.0-beta.4",
+      "latest_release": "v0.1.0-beta.4",
       "latest_date": "2027-01-02",
       "categories": [
         "blackwell",
@@ -915,7 +937,7 @@
           "number": 241,
           "title": "RTX 5080: Cyber-Frost-35B (Qwen4-35B-A3B, EXL3 v2) runs at ~84 tok/s decode with vision/spec off",
           "url": "https://github.com/jjang-ai/bloodengine/issues/241",
-          "release": "next",
+          "release": "v0.1.0-beta.4",
           "categories": [
             "blackwell",
             "formats-quant"
@@ -927,7 +949,7 @@
           "number": 229,
           "title": "RTX 5080 + RTX 5060 Ti (sm_120a): CWC-Mistral-Nemo-12B runs pinned per card; fails with \"not enough memory for scratch buffers\" when both GPUs are visible",
           "url": "https://github.com/jjang-ai/bloodengine/issues/229",
-          "release": "next",
+          "release": "v0.1.0-beta.4",
           "categories": [
             "blackwell"
           ],
@@ -945,11 +967,11 @@
       "report_count": 2,
       "total_contributions": 2,
       "releases": [
-        "next"
+        "v0.1.0-beta.4"
       ],
       "release_count": 1,
-      "first_release": "next",
-      "latest_release": "next",
+      "first_release": "v0.1.0-beta.4",
+      "latest_release": "v0.1.0-beta.4",
       "latest_date": "2027-01-02",
       "categories": [
         "vulkan",
@@ -967,7 +989,7 @@
           "number": 273,
           "title": "V6: run, serve, and A4 app checks on AMD Strix Halo (Radeon 8060S), Ubuntu 26.04 Linux",
           "url": "https://github.com/jjang-ai/bloodengine/issues/273",
-          "release": "next",
+          "release": "v0.1.0-beta.4",
           "categories": [
             "vulkan",
             "amd",
@@ -980,7 +1002,7 @@
           "number": 271,
           "title": "V9: AMD Strix Halo (Ryzen AI Max+ 395 / Radeon 8060S, 128 GB UMA), Ubuntu 26.04 Linux",
           "url": "https://github.com/jjang-ai/bloodengine/issues/271",
-          "release": "next",
+          "release": "v0.1.0-beta.4",
           "categories": [
             "vulkan",
             "amd"
@@ -999,11 +1021,11 @@
       "report_count": 2,
       "total_contributions": 2,
       "releases": [
-        "next"
+        "v0.1.0-beta.4"
       ],
       "release_count": 1,
-      "first_release": "next",
-      "latest_release": "next",
+      "first_release": "v0.1.0-beta.4",
+      "latest_release": "v0.1.0-beta.4",
       "latest_date": "2027-01-02",
       "categories": [
         "vulkan",
@@ -1021,7 +1043,7 @@
           "number": 256,
           "title": "V9: Radeon RX 9060 XT 16 GB, Windows 11, llama.cpp Vulkan benchmark",
           "url": "https://github.com/jjang-ai/bloodengine/issues/256",
-          "release": "next",
+          "release": "v0.1.0-beta.4",
           "categories": [
             "vulkan",
             "amd",
@@ -1035,7 +1057,7 @@
           "number": 255,
           "title": "V3: Radeon RX 9060 XT 16 GB, Windows 11, native Vulkan checks passed",
           "url": "https://github.com/jjang-ai/bloodengine/issues/255",
-          "release": "next",
+          "release": "v0.1.0-beta.4",
           "categories": [
             "vulkan",
             "amd",
@@ -1055,11 +1077,11 @@
       "report_count": 2,
       "total_contributions": 2,
       "releases": [
-        "next"
+        "v0.1.0-beta.4"
       ],
       "release_count": 1,
-      "first_release": "next",
-      "latest_release": "next",
+      "first_release": "v0.1.0-beta.4",
+      "latest_release": "v0.1.0-beta.4",
       "latest_date": "2027-01-02",
       "categories": [
         "dgx-spark",
@@ -1076,7 +1098,7 @@
           "number": 204,
           "title": "T8: 24-hour soak test on 1x NVIDIA DGX Spark GB10",
           "url": "https://github.com/jjang-ai/bloodengine/issues/204",
-          "release": "next",
+          "release": "v0.1.0-beta.4",
           "categories": [
             "dgx-spark",
             "benchmarks-qa"
@@ -1088,7 +1110,7 @@
           "number": 203,
           "title": "A4: App reports on 1x NVIDIA DGX Spark GB10",
           "url": "https://github.com/jjang-ai/bloodengine/issues/203",
-          "release": "next",
+          "release": "v0.1.0-beta.4",
           "categories": [
             "dgx-spark",
             "serving-api"
@@ -1107,11 +1129,11 @@
       "report_count": 2,
       "total_contributions": 2,
       "releases": [
-        "next"
+        "v0.1.0-beta.4"
       ],
       "release_count": 1,
-      "first_release": "next",
-      "latest_release": "next",
+      "first_release": "v0.1.0-beta.4",
+      "latest_release": "v0.1.0-beta.4",
       "latest_date": "2027-01-02",
       "categories": [
         "blackwell",
@@ -1131,7 +1153,7 @@
           "number": 232,
           "title": "RFC / Benchmark: Opt-in MongrelKV (.mhsp v2) saved-prompt format for Qwen4-35B-A3B (3-way RTX PRO 6000 & RTX 5080 results)",
           "url": "https://github.com/jjang-ai/bloodengine/issues/232",
-          "release": "next",
+          "release": "v0.1.0-beta.4",
           "categories": [
             "blackwell",
             "formats-quant",
@@ -1145,7 +1167,7 @@
           "number": 231,
           "title": "A3: RTX PRO 6000 Blackwell Server Edition (96 GB), Ubuntu 24.04 Linux (+ RTX 5080 Laptop 16 GB)",
           "url": "https://github.com/jjang-ai/bloodengine/issues/231",
-          "release": "next",
+          "release": "v0.1.0-beta.4",
           "categories": [
             "blackwell"
           ],
@@ -1163,11 +1185,11 @@
       "report_count": 0,
       "total_contributions": 1,
       "releases": [
-        "next"
+        "v0.1.0-beta.4"
       ],
       "release_count": 1,
-      "first_release": "next",
-      "latest_release": "next",
+      "first_release": "v0.1.0-beta.4",
+      "latest_release": "v0.1.0-beta.4",
       "latest_date": "2027-01-02",
       "categories": [
         "benchmarks-qa"
@@ -1180,7 +1202,7 @@
           "number": 142,
           "title": "T6: shared benchmark script — one command, machine+commit+model+flags+median",
           "url": "https://github.com/jjang-ai/bloodengine/pull/142",
-          "release": "next",
+          "release": "v0.1.0-beta.4",
           "categories": [
             "benchmarks-qa"
           ],
@@ -1198,11 +1220,11 @@
       "report_count": 1,
       "total_contributions": 1,
       "releases": [
-        "next"
+        "v0.1.0-beta.4"
       ],
       "release_count": 1,
-      "first_release": "next",
-      "latest_release": "next",
+      "first_release": "v0.1.0-beta.4",
+      "latest_release": "v0.1.0-beta.4",
       "latest_date": "2027-01-02",
       "categories": [
         "blackwell",
@@ -1218,7 +1240,7 @@
           "number": 260,
           "title": "RTX 5090 (sm_120a): GGUF path lacks GDN layer detection + ssm_* tensor mapping for hybrid MoE models",
           "url": "https://github.com/jjang-ai/bloodengine/issues/260",
-          "release": "next",
+          "release": "v0.1.0-beta.4",
           "categories": [
             "blackwell",
             "formats-quant"
@@ -1237,11 +1259,11 @@
       "report_count": 1,
       "total_contributions": 1,
       "releases": [
-        "next"
+        "v0.1.0-beta.4"
       ],
       "release_count": 1,
-      "first_release": "next",
-      "latest_release": "next",
+      "first_release": "v0.1.0-beta.4",
+      "latest_release": "v0.1.0-beta.4",
       "latest_date": "2027-01-02",
       "categories": [
         "blackwell",
@@ -1258,7 +1280,7 @@
           "number": 261,
           "title": "RTX 5060 8 GB, Debian 13 — Qwen3-4B Q4_K_M benchmark + server test",
           "url": "https://github.com/jjang-ai/bloodengine/issues/261",
-          "release": "next",
+          "release": "v0.1.0-beta.4",
           "categories": [
             "blackwell",
             "serving-api",
@@ -1356,11 +1378,11 @@
       "report_count": 1,
       "total_contributions": 1,
       "releases": [
-        "next"
+        "v0.1.0-beta.4"
       ],
       "release_count": 1,
-      "first_release": "next",
-      "latest_release": "next",
+      "first_release": "v0.1.0-beta.4",
+      "latest_release": "v0.1.0-beta.4",
       "latest_date": "2027-01-02",
       "categories": [
         "dgx-spark",
@@ -1374,7 +1396,7 @@
           "number": 207,
           "title": "Spark: reuse the full prompt and first prediction on exact retries",
           "url": "https://github.com/jjang-ai/bloodengine/issues/207",
-          "release": "next",
+          "release": "v0.1.0-beta.4",
           "categories": [
             "dgx-spark",
             "specdec-cache"

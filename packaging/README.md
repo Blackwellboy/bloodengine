@@ -20,7 +20,7 @@ Every tagged GitHub release (`v*`) runs [`.github/workflows/release.yml`](../.gi
 3. Push tag `v*` — `.github/workflows/release.yml` automatically:
    - Builds `darwin-arm64` (`macos-15`, `libbloodengine_metal.dylib` + Metal 3.2 `be_metal_base.metallib` via `--allow-no-nax`), `linux-x86_64-vulkan` (`ubuntu-24.04`), and `linux-arm64-vulkan` (`ubuntu-24.04-arm`).
    - Generates `SHA256SUMS.txt`, `bloodengine.rb`, 4 PyPI wheels (`macosx_15_0_arm64`, `manylinux_2_28_x86_64`, `manylinux_2_28_aarch64`, `py3-none-any`), and staged npm packages.
-   - Publishes GitHub Release + PyPI + npm + Homebrew tap bump + `bloodengine-site-<tag>.tar.gz` (with refreshed contributors, avatars, and localized 5-locale site).
+   - Publishes GitHub Release + PyPI + npm + Homebrew tap bump + `bloodengine-site-<tag>.tar.gz` (with refreshed contributors, cached avatars, and localized 5-locale site), and auto-commits updated `CONTRIBUTORS.md`, `website/data/contributors.json`, and any new cached avatars back to `main` with `[skip ci]`.
 
 ## Packaging Guardrails
 
