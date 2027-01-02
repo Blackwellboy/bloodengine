@@ -3374,6 +3374,8 @@ pub struct CompiledFsmLane {
     pub num_excl_max: bool,
     pub num_buf: [u8; 64],
     pub num_len: u32,
+    /// `anyOf` node whose number branches are checked together when the number ends, or `SCHEMA_NODE_NONE`.
+    pub num_union: u32,
     pub key_pos: u32,
     pub key_hash: u64,
     pub active_key_mask: BitSet256,
@@ -3420,6 +3422,7 @@ priv fn make_compiled_lane(initial_state: JsonFsmState, root_node: u32) -> Compi
         num_excl_max: false,
         num_buf: [0u8; 64],
         num_len: 0u32,
+        num_union: SCHEMA_NODE_NONE,
         key_pos: 0u32,
         key_hash: 0u64,
         active_key_mask: BitSet256.zero(),
@@ -3461,6 +3464,7 @@ priv fn clone_compiled_lane(src: CompiledFsmLane) -> CompiledFsmLane {
         num_excl_max: src.num_excl_max,
         num_buf: src.num_buf,
         num_len: src.num_len,
+        num_union: src.num_union,
         key_pos: src.key_pos,
         key_hash: src.key_hash,
         active_key_mask: src.active_key_mask,
@@ -3667,30 +3671,47 @@ priv fn parse_lane_number_f64(buf: [u8; 64], len: u32) -> (bool, f64) {
 }
 
 @inline
-priv fn lane_number_within_bounds(lane: CompiledFsmLane) -> bool {
+priv fn number_within_bounds(v: f64, has_min: bool, min: f64, excl_min: bool, has_max: bool, max: f64, excl_max: bool) -> bool {
+    if has_min && !(if excl_min { v > min } else { v >= min }) { return false }
+    if has_max && !(if excl_max { v < max } else { v <= max }) { return false }
+    true
+}
+
+@inline
+priv fn lane_number_within_bounds(lane: CompiledFsmLane, schema: CompiledJsonSchema) -> bool {
+    if lane.num_union != SCHEMA_NODE_NONE {
+        return lane_number_fits_union(lane, schema)
+    }
+    lane_number_in_own_bounds(lane)
+}
+
+@inline
+priv fn lane_number_in_own_bounds(lane: CompiledFsmLane) -> bool {
     if !lane.num_has_min && !lane.num_has_max {
         return true
     }
     let parsed = parse_lane_number_f64(lane.num_buf, lane.num_len)
-    if !parsed.0 {
-        return false
+    parsed.0 && number_within_bounds(
+        parsed.1, lane.num_has_min, lane.num_min, lane.num_excl_min, lane.num_has_max, lane.num_max, lane.num_excl_max,
+    )
+}
+
+/// One lane serves all number branches of an `anyOf`, so they don't use up the lanes other branches need.
+priv fn lane_number_fits_union(lane: CompiledFsmLane, schema: CompiledJsonSchema) -> bool {
+    let whole = lane.state == .InNumZero || lane.state == .InNumInt
+    let parsed = parse_lane_number_f64(lane.num_buf, lane.num_len)
+    let un = schema.nodes[lane.num_union.to_u64()]
+    for i in 0u32..un.anyof_len {
+        let nd = schema.nodes[schema.anyof_children[(un.anyof_start + i).to_u64()].to_u64()]
+        if nd.kind != .Number && !(nd.kind == .Integer && whole) { continue }
+        if nd.bounds_idx == SCHEMA_NODE_NONE { return true }
+        let nb = schema.num_bounds[nd.bounds_idx.to_u64()]
+        if parsed.0 && number_within_bounds(
+            parsed.1, (nb.flags & 1u32) != 0u32, nb.minimum, (nb.flags & 2u32) != 0u32,
+            (nb.flags & 4u32) != 0u32, nb.maximum, (nb.flags & 8u32) != 0u32,
+        ) { return true }
     }
-    let v = parsed.1
-    if lane.num_has_min {
-        if lane.num_excl_min {
-            if !(v > lane.num_min) { return false }
-        } else {
-            if !(v >= lane.num_min) { return false }
-        }
-    }
-    if lane.num_has_max {
-        if lane.num_excl_max {
-            if !(v < lane.num_max) { return false }
-        } else {
-            if !(v <= lane.num_max) { return false }
-        }
-    }
-    true
+    false
 }
 
 @inline
@@ -3700,6 +3721,9 @@ priv fn lane_push_num_byte(mut lane: CompiledFsmLane, b: u8) {
         lane.num_len += 1u32
     } else if lane.num_has_min || lane.num_has_max {
         lane.state = .Error
+    } else {
+        // Too long to compare: in a union only a branch without bounds can still take it.
+        lane.num_len = 65u32
     }
 }
 
@@ -3710,7 +3734,7 @@ priv fn lane_is_complete(lane: CompiledFsmLane, schema: CompiledJsonSchema) -> b
     }
     match lane.state {
         .Done => true,
-        .InNumZero | .InNumInt | .InNumFrac | .InNumExp => lane_number_within_bounds(lane),
+        .InNumZero | .InNumInt | .InNumFrac | .InNumExp => lane_number_within_bounds(lane, schema),
         .InRawConst => can_close_raw_const(lane, schema),
         _ => false,
     }
@@ -3725,7 +3749,8 @@ pub fn CompiledJsonSchemaFsm.is_complete(fsm: CompiledJsonSchemaFsm) -> bool {
             match lane.state {
                 .Done => { return true },
                 .InNumZero | .InNumInt | .InNumFrac | .InNumExp => {
-                    if lane_number_within_bounds(lane) {
+                    // Without the schema a union's bounds can't be checked; `is_complete_for_schema` does.
+                    if lane.num_union != SCHEMA_NODE_NONE || lane_number_in_own_bounds(lane) {
                         return true
                     }
                 },
@@ -4905,13 +4930,14 @@ priv fn finish_number_delim_compiled(
     ov_words: u32,
     ov_seen: [u64],
 ) {
-    if !lane_number_within_bounds(lane) {
+    if !lane_number_within_bounds(lane, schema) {
         lane.state = .Error
         return
     }
     lane.num_has_min = false
     lane.num_has_max = false
     lane.num_len = 0u32
+    lane.num_union = SCHEMA_NODE_NONE
     if is_ws(b) {
         lane.ws_run = 1u32
         lane.nl_run = if b == 10u8 { 1u32 } else { 0u32 }
@@ -5165,9 +5191,17 @@ priv fn step_lane_single_byte(
                         lane.num_excl_min = false
                         lane.num_excl_max = false
                         lane.num_len = 0u32
+                        lane.num_union = SCHEMA_NODE_NONE
                         let ntarget: SchemaType = if lane.num_int_only { .Integer } else { .Number }
                         let nbr = collect_matching_branches(schema, lane.active_node, ntarget)
-                        if nbr.1 > 0u32 {
+                        if nbr.1 > 1u32 {
+                            lane.num_union = lane.active_node
+                            // Set when every branch has bounds, so an overlong number stops here as it does for a single range.
+                            lane.num_has_min = true
+                            for k in 0u32..nbr.1 {
+                                if schema.nodes[nbr.0[k.to_u64()].to_u64()].bounds_idx == SCHEMA_NODE_NONE { lane.num_has_min = false }
+                            }
+                        } else if nbr.1 > 0u32 {
                             let nnd = schema.nodes[nbr.0[0].to_u64()]
                             if (nnd.kind == .Integer || nnd.kind == .Number)
                                 && nnd.bounds_idx != SCHEMA_NODE_NONE
@@ -5772,12 +5806,8 @@ pub fn CompiledJsonSchemaFsm.step_byte(
                     bi += 1u32
                 }
             } else if b == 45u8 || is_ascii_digit(b) {
-                // Several number branches: one lane each, so every branch keeps its own bounds.
-                let nums = collect_matching_branches(schema, fsm.lanes[lidx].active_node, .Number)
-                let num_lanes: u32 = if (tbits & (TYPE_BIT_INTEGER | TYPE_BIT_NUMBER)) == 0u32 { 0u32 } else if nums.1 > 1u32 { nums.1 } else { 1u32 }
-                for ni in 0u32..num_lanes {
+                if (tbits & (TYPE_BIT_INTEGER | TYPE_BIT_NUMBER)) != 0u32 {
                     let cand = clone_compiled_lane(fsm.lanes[lidx])
-                    if num_lanes > 1u32 { cand.active_node = nums.0[ni.to_u64()] }
                     let _ = step_lane_single_byte(
                         mut cand,
                         li,
