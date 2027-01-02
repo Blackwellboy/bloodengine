@@ -3422,10 +3422,16 @@ priv fn extract_inference_request(
     }
     if (cur.opt_field("seed") catch { std.json.Bad { .. } => .None }) is .Some(sc) {
         if (sc.kind() catch { std.json.Bad { .. } => .Null }) != .Null {
-            let sd = sc.as_u64() catch {
-                std.json.Bad { .. } => { return .Err(.InvalidRequest { param: "seed", message: "seed must be an unsigned integer" }) }
+            // The API allows any 64-bit integer. -1 means "no fixed seed", as other servers read it.
+            let neg = sc.as_i64() catch { std.json.Bad { .. } => 0i64 }
+            if neg < -1i64 {
+                ov.seed = .Some((neg + 9223372036854775807i64 + 1i64).to_u64())
+            } else if neg != -1i64 {
+                let sd = sc.as_u64() catch {
+                    std.json.Bad { .. } => { return .Err(.InvalidRequest { param: "seed", message: "seed must be a 64-bit integer" }) }
+                }
+                ov.seed = .Some(sd)
             }
-            ov.seed = .Some(sd)
         }
     }
 
@@ -4100,7 +4106,8 @@ priv fn extract_inference_request(
     let rep_pen_f64 = validated_sampling.repetition_penalty.to_f64()
     let freq_pen_f64 = validated_sampling.frequency_penalty.to_f64()
     let pres_pen_f64 = validated_sampling.presence_penalty.to_f64()
-    let seed = validated_sampling.seed ?? state.config.default_seed ?? fresh_request_seed()
+    // Each of several answers adds its number to the seed, so the top bit stays free.
+    let seed = (validated_sampling.seed ?? state.config.default_seed ?? fresh_request_seed()) & 9223372036854775807u64
 
     // Parse declared `tools` preserving full JSON schemas + declared property order + parameter schema types!
     let declared_tools: Vec<str> = []
