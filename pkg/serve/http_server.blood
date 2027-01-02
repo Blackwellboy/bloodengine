@@ -15578,7 +15578,7 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
                         greedy_live_indices.push(didx)
                         greedy_sids.push(rt.session_id)
                         greedy_last_toks.push(rt.last_tok)
-                        greedy_max_out.push(rt.eff_max_tokens - rt.emitted_tokens)
+                        greedy_max_out.push(if rt.parsed.speculative_decoding == .Some(false) { 1u32 } else { rt.eff_max_tokens - rt.emitted_tokens })
                     }
                     // Preserve the CPU repetition sampler's prompt-history semantics.
                     // Other supported sampling controls (min_p, presence/frequency

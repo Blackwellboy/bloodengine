@@ -2933,12 +2933,13 @@ priv struct TwoPlacesRun {
     shared_score_steps: u32,
     shared_draw_steps: u32,
     lone_steps: u32,
+    guessed: u32,
     good_replies: u32,
 }
 
 /// Chats of five tokens against an engine with `n_places` places. `sampling` is extra request JSON.
 priv fn run_chats_in_places(sampling: str, chats: u32, n_places: u32) -> TwoPlacesRun needs { std.sys.Net } fails { std.sys.IoError } {
-    let out = TwoPlacesRun { most_at_once: 0u32, started_when_full: 0u32, shared_token_steps: 0u32, shared_score_steps: 0u32, shared_draw_steps: 0u32, lone_steps: 0u32, good_replies: 0u32 }
+    let out = TwoPlacesRun { most_at_once: 0u32, started_when_full: 0u32, shared_token_steps: 0u32, shared_score_steps: 0u32, shared_draw_steps: 0u32, lone_steps: 0u32, guessed: 0u32, good_replies: 0u32 }
     let tok_json: [u8] = "{\"model\":{\"type\":\"BPE\",\"unk_token\":\"<unk>\",\"ignore_merges\":false,\"vocab\":{\"<unk>\":0,\"hi\":1,\"A\":2,\"B\":3,\"C\":4,\"D\":5},\"merges\":[]},\"added_tokens\":[{\"id\":99,\"content\":\"<|im_end|>\",\"special\":true}],\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false},\"decoder\":{\"type\":\"ByteLevel\"}}"
     let .Ok(tok) = parse_tokenizer_json(tok_json) else { assert false; return out }
     let st = HttpServerState.new(HttpServerConfig {
@@ -3019,7 +3020,7 @@ priv fn run_chats_in_places(sampling: str, chats: u32, n_places: u32) -> TwoPlac
                     } else {
                         toks.push(t)
                         let two = b == 0u64 && max_out[b] >= 2u32
-                        if two { toks.push(two_places_next(t)) }
+                        if two { toks.push(two_places_next(t)); out.guessed += 1u32 }
                         counts.push(if two { 2u32 } else { 1u32 })
                     }
                     b += 1u64
@@ -3089,6 +3090,13 @@ test "four chats on an engine with two places wait their turn and share every st
         assert greedy.started_when_full == 0u32
         assert greedy.shared_token_steps >= 4u32
         assert greedy.shared_score_steps == 0u32
+        assert greedy.guessed > 0u32
+
+        // A reply that asks for no guessing gets one token a step, also in company.
+        let plain = run_chats_in_places(",\"temperature\":0,\"speculative_decoding\":false", 4u32, 2u32)?
+        assert plain.good_replies == 4u32
+        assert plain.shared_token_steps >= 4u32
+        assert plain.guessed == 0u32
 
         // A reply with temperature must never go through the greedy step. Together it keeps the sampler it has alone,
         // so that a seed repeats: the engine's for a plain temperature, the server's for min_p.
