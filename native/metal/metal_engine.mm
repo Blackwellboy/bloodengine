@@ -25574,19 +25574,7 @@ kernel void be_m5_qmm_nax_64x64(
                     BE_ENC_TG(&hot_imp, MTLSizeMake((w.N + 7u) / 8u, M, 1), MTLSizeMake(256, 1, 1));
                 }
             } else if (w.kind == 20) {
-                if (M >= 2u && M <= 63u && !strict_m1_parity && w.bits == 2u &&
-                    (w.K & 31u) == 0u && (w.had_block == 32u || w.had_block == 0u) &&
-                    ff_ctx.has_nax && ff_ctx.p_jh2_bm16_nax != nil) {
-                    /* Wave 32B: 5.6 KiB GOLD M5 NAX BM=16 BN=64 BK=32 JANGH2 + Inline FWHT-32 (kills be_m_qmm_jangh_bm8 & be_m_fwht32_rows!) */
-                    struct { uint32_t M, N, K, wpr, do_fwht32, pad; } jp16 = {
-                        M, w.N, w.K, w.wpr, (w.had_block == 32u) ? 1u : 0u, 0u
-                    };
-                    BE_ENC_PSO(&hot_imp, ff_ctx.p_jh2_bm16_nax);
-                    BE_ENC_BUF(&hot_imp, w.w, 0, 0); BE_ENC_BUF(&hot_imp, w.s, 0, 1);
-                    BE_ENC_BUF(&hot_imp, x, x_off, 2); BE_ENC_BUF(&hot_imp, y, y_off, 3);
-                    BE_ENC_BYTES(&hot_imp, &jp16, sizeof(jp16), 4);
-                    BE_ENC_TG(&hot_imp, MTLSizeMake((w.N + 63u) / 64u, (M + 15u) / 16u, 1), MTLSizeMake(128, 1, 1));
-                } else if (!nax_eng.has_m5_nax && M >= 32u && (w.bits == 2u || w.bits == 3u) &&
+                if (!nax_eng.has_m5_nax && M >= 32u && (w.bits == 2u || w.bits == 3u) &&
                     (w.K & 31u) == 0u && (w.had_block == 32u || w.had_block == 0u) && gf_eng.p_m3_jh_rot_h8x8) {
                     /* Wave 12C: 128-Thread Metal 3 JANGH 32x64 Inline-H32 ROT_OUT (kills p_fwht32 + b_xhad DRAM pass!) */
                     struct { uint32_t M, N, K, bits, gs, wpr; float gm; uint32_t ak; } fp = {
@@ -25607,7 +25595,19 @@ kernel void be_m5_qmm_nax_64x64(
                     inv_i8(b_xhad);
                     xin = b_xhad; xin_off = 0;
                 }
-                if (M >= 64u && p_nax_coop && p_nax_f2bf && p_nax_deq_bf && b_nax_x && b_nax_w && w.K <= max_k_nax) {
+                if (M >= 2u && M <= 63u && !strict_m1_parity && w.bits == 2u &&
+                    (w.K & 31u) == 0u && (w.had_block == 32u || w.had_block == 0u) &&
+                    ff_ctx.has_nax && ff_ctx.p_jh2_bm16_nax != nil) {
+                    /* Sprint 33D: 12.6 KiB SILVER M5 NAX BM=16 BN=64 BK=64 LD=68 (0 BC, 2 KiB sLut, pre-rotated x -> 2.3x-2.5x!) */
+                    struct { uint32_t M, N, K, wpr, do_fwht32, ak; } jp16 = {
+                        M, w.N, w.K, w.wpr, 0u, 0u
+                    };
+                    BE_ENC_PSO(&hot_imp, ff_ctx.p_jh2_bm16_nax);
+                    BE_ENC_BUF(&hot_imp, w.w, 0, 0); BE_ENC_BUF(&hot_imp, w.s, 0, 1);
+                    BE_ENC_BUF(&hot_imp, xin, xin_off, 2); BE_ENC_BUF(&hot_imp, y, y_off, 3);
+                    BE_ENC_BYTES(&hot_imp, &jp16, sizeof(jp16), 4);
+                    BE_ENC_TG(&hot_imp, MTLSizeMake((w.N + 63u) / 64u, (M + 15u) / 16u, 1), MTLSizeMake(128, 1, 1));
+                } else if (M >= 64u && p_nax_coop && p_nax_f2bf && p_nax_deq_bf && b_nax_x && b_nax_w && w.K <= max_k_nax) {
                     if (!ac.hit_bf(xin, xin_off, M, w.K)) {
                         uint32_t nx = M * w.K, nx4 = (nx + 3u) >> 2u;
                         BE_ENC_PSO(&hot_imp, p_nax_f2bf);
@@ -25658,6 +25658,13 @@ kernel void be_m5_qmm_nax_64x64(
                     BE_ENC_BUF(&hot_imp, w.w, 0, 0); BE_ENC_BUF(&hot_imp, w.s, 0, 1);
                     BE_ENC_BUF(&hot_imp, xin, xin_off, 2); BE_ENC_BUF(&hot_imp, y, y_off, 3); BE_ENC_BYTES(&hot_imp, &gp, sizeof(gp), 4);
                     BE_ENC_TG(&hot_imp, MTLSizeMake((w.N + 3u) / 4u, (M + 7u) / 8u, 1), MTLSizeMake(128, 1, 1));
+                } else if (w.bits == 2u && (w.K & 15u) == 0u && ff_ctx.p_jh2_gemv_sol) {
+                    /* Sprint 33D: 2 KiB GOLD sLut + 6-row/SG uint2 JANGH2 GEMV (474-544 GB/s, 2.86x-3.10x, 0-ULP M=1==M=2..32!) */
+                    struct { uint32_t M, N, K, wpr, ak, pad; } j2p = { M, w.N, w.K, w.wpr, 0u, 0u };
+                    BE_ENC_PSO(&hot_imp, ff_ctx.p_jh2_gemv_sol);
+                    BE_ENC_BUF(&hot_imp, w.w, 0, 0); BE_ENC_BUF(&hot_imp, w.s, 0, 1);
+                    BE_ENC_BUF(&hot_imp, xin, xin_off, 2); BE_ENC_BUF(&hot_imp, y, y_off, 3); BE_ENC_BYTES(&hot_imp, &j2p, sizeof(j2p), 4);
+                    BE_ENC_TG(&hot_imp, MTLSizeMake((w.N + 23u) / 24u, M, 1), MTLSizeMake(128, 1, 1));
                 } else if (w.bits == 2u && (w.K & 15u) == 0u && fr_eng.p_gemv_jh2_fast) {
                     struct { uint32_t M, N, K, wpr, ak; } j2p = { M, w.N, w.K, w.wpr, 0u };
                     BE_ENC_PSO(&hot_imp, fr_eng.p_gemv_jh2_fast);
@@ -34491,7 +34498,9 @@ kernel void be_m5_qmm_nax_64x64(
                         BE_ENC_BUF(&hot_imp, b_norm, 0, 2); BE_ENC_BUF(&hot_imp, b_act, 0, 3); BE_ENC_BYTES(&hot_imp, &fgp, sizeof(fgp), 4);
                         BE_ENC_TG(&hot_imp, MTLSizeMake((ly.gate.N + 3u) / 4u, M, 1), MTLSizeMake(128, 1, 1));
                         inv_i8(b_act);
-                    } else if (can_fuse && ly.gate.kind == 20 && ly.gate.bits == 2u && (ly.gate.K & 31u) == 0u && fr_eng.p_fgu_jh2_fast) {
+                    } else if (can_fuse && ly.gate.kind == 20 && ly.gate.bits == 2u && (ly.gate.K & 31u) == 0u &&
+                               ly.gate.had_block == ly.up.had_block &&
+                               (ff_ctx.p_jh2_fgu_sol || fr_eng.p_fgu_jh2_fast)) {
                         id<MTLBuffer> xin = b_norm;
                         if (ly.gate.had_block == 32u) {
                             struct { uint32_t n, kind; } fp = { ly.gate.K, 0u };
@@ -34501,12 +34510,22 @@ kernel void be_m5_qmm_nax_64x64(
                             conc_barrier(enc);
                             xin = b_xhad;
                         }
-                        struct { uint32_t M, N, K, wpr, ak; } j2p = { M, ly.gate.N, ly.gate.K, ly.gate.wpr, cur_act };
-                        BE_ENC_PSO(&hot_imp, fr_eng.p_fgu_jh2_fast);
-                        BE_ENC_BUF(&hot_imp, ly.gate.w, 0, 0); BE_ENC_BUF(&hot_imp, ly.gate.s, 0, 1);
-                        BE_ENC_BUF(&hot_imp, ly.up.w, 0, 2);   BE_ENC_BUF(&hot_imp, ly.up.s, 0, 3);
-                        BE_ENC_BUF(&hot_imp, xin, 0, 4); BE_ENC_BUF(&hot_imp, b_act, 0, 5); BE_ENC_BYTES(&hot_imp, &j2p, sizeof(j2p), 6);
-                        BE_ENC_TG(&hot_imp, MTLSizeMake((ly.gate.N + 3u) / 4u, M, 1), MTLSizeMake(128, 1, 1));
+                        if (ff_ctx.p_jh2_fgu_sol) {
+                            /* Sprint 33D: 2 KiB GOLD sLut + 3G+3U/SG uint2 Fused JANGH2 Gate+Up+Act (579 GB/s, 3.00x!) */
+                            struct { uint32_t M, N, K, wpr, ak, pad; } j2p = { M, ly.gate.N, ly.gate.K, ly.gate.wpr, cur_act, 0u };
+                            BE_ENC_PSO(&hot_imp, ff_ctx.p_jh2_fgu_sol);
+                            BE_ENC_BUF(&hot_imp, ly.gate.w, 0, 0); BE_ENC_BUF(&hot_imp, ly.gate.s, 0, 1);
+                            BE_ENC_BUF(&hot_imp, ly.up.w, 0, 2);   BE_ENC_BUF(&hot_imp, ly.up.s, 0, 3);
+                            BE_ENC_BUF(&hot_imp, xin, 0, 4); BE_ENC_BUF(&hot_imp, b_act, 0, 5); BE_ENC_BYTES(&hot_imp, &j2p, sizeof(j2p), 6);
+                            BE_ENC_TG(&hot_imp, MTLSizeMake((ly.gate.N + 11u) / 12u, M, 1), MTLSizeMake(128, 1, 1));
+                        } else {
+                            struct { uint32_t M, N, K, wpr, ak; } j2p = { M, ly.gate.N, ly.gate.K, ly.gate.wpr, cur_act };
+                            BE_ENC_PSO(&hot_imp, fr_eng.p_fgu_jh2_fast);
+                            BE_ENC_BUF(&hot_imp, ly.gate.w, 0, 0); BE_ENC_BUF(&hot_imp, ly.gate.s, 0, 1);
+                            BE_ENC_BUF(&hot_imp, ly.up.w, 0, 2);   BE_ENC_BUF(&hot_imp, ly.up.s, 0, 3);
+                            BE_ENC_BUF(&hot_imp, xin, 0, 4); BE_ENC_BUF(&hot_imp, b_act, 0, 5); BE_ENC_BYTES(&hot_imp, &j2p, sizeof(j2p), 6);
+                            BE_ENC_TG(&hot_imp, MTLSizeMake((ly.gate.N + 3u) / 4u, M, 1), MTLSizeMake(128, 1, 1));
+                        }
                         inv_i8(b_act);
                     } else if (can_fuse && ly.gate.kind == 23u && ly.gate.had_block == ly.up.had_block &&
                                (ly.gate.K & 127u) == 0u &&
@@ -34907,6 +34926,36 @@ kernel void be_m5_qmm_nax_64x64(
                                 ac.set_i8(b_act, 0, M, ly.down.K, 2u, b_nax_xi8, b_nax_xsb);
                                 used_fgu_nax = true;
                             }
+                        } else if (M >= 2u && M <= 63u && !strict_m1_parity && ff_ctx.has_nax &&
+                                   ff_ctx.p_jh2_fgu_bm16_nax != nil &&
+                                   ly.gate.kind == 20u && ly.up.kind == 20u &&
+                                   ly.gate.bits == 2u && ly.up.bits == 2u &&
+                                   ly.gate.had_block == ly.up.had_block &&
+                                   (ly.gate.had_block == 32u || ly.gate.had_block == 0u) &&
+                                   !ly.gate.bias && !ly.up.bias && !ly.gate.signs && !ly.up.signs &&
+                                   ly.gate.N == ly.up.N && ly.gate.K == ly.up.K &&
+                                   (ly.gate.K & 31u) == 0u) {
+                            /* Sprint 33D: 7.6 KiB GOLD M5 NAX Fused Gate+Up+Act JANGH2 BM=16 (0 b_gate/b_up DRAM, 2.34x-2.49x!) */
+                            id<MTLBuffer> xin = b_norm;
+                            if (ly.gate.had_block == 32u) {
+                                struct { uint32_t n, kind; } fp = { ly.gate.K, 0u };
+                                BE_ENC_PSO(&hot_imp, p_fwht32);
+                                BE_ENC_BUF(&hot_imp, b_norm, 0, 0); BE_ENC_BUF(&hot_imp, b_xhad, 0, 1); BE_ENC_BYTES(&hot_imp, &fp, sizeof(fp), 2);
+                                BE_ENC_TG(&hot_imp, MTLSizeMake(ly.gate.K >> 5u, M, 1), MTLSizeMake(32, 1, 1));
+                                conc_barrier(enc);
+                                inv_i8(b_xhad);
+                                xin = b_xhad;
+                            }
+                            struct { uint32_t M, N, K, wpr, do_fwht32, ak; } fjp16 = {
+                                M, ly.gate.N, ly.gate.K, ly.gate.wpr, 0u, cur_act
+                            };
+                            BE_ENC_PSO(&hot_imp, ff_ctx.p_jh2_fgu_bm16_nax);
+                            BE_ENC_BUF(&hot_imp, ly.gate.w, 0, 0); BE_ENC_BUF(&hot_imp, ly.gate.s, 0, 1);
+                            BE_ENC_BUF(&hot_imp, ly.up.w, 0, 2);   BE_ENC_BUF(&hot_imp, ly.up.s, 0, 3);
+                            BE_ENC_BUF(&hot_imp, xin, 0, 4);       BE_ENC_BUF(&hot_imp, b_act, 0, 5);
+                            BE_ENC_BYTES(&hot_imp, &fjp16, sizeof(fjp16), 6);
+                            BE_ENC_TG(&hot_imp, MTLSizeMake((ly.gate.N + 31u) / 32u, (M + 15u) / 16u, 1), MTLSizeMake(64, 1, 1));
+                            inv_i8(b_act);
                         } else if (M >= 2u && M <= 63u && !strict_m1_parity && nax_eng.has_m5_nax &&
                                    nax_eng.p_nax_shared_gu_bm16 != nil &&
                                    ly.gate.kind == 4u && ly.up.kind == 4u &&

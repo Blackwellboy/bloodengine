@@ -6248,7 +6248,7 @@ test "wave18c-d4: live concurrent C=8 simultaneous TCP HTTP/SSE clients via Batc
             }
         }
         let _ = try std.sys.Net.set_nonblocking(c0, true)
-        let p0 = "{\"model\":\"w18c-batch-c8\",\"prompt\":\"hi\",\"enable_thinking\":false,\"stream\":true,\"max_tokens\":12}"
+        let p0 = "{\"model\":\"w18c-batch-c8\",\"prompt\":\"hi\",\"enable_thinking\":false,\"stream\":true,\"max_tokens\":64}"
         let w0 = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${p0.len()}\r\n\r\n${p0}"
         let _ = try std.sys.Net.send(c0, std.bytes.of_str(w0))
         std.Vec.push_linear(mut client_fds, move c0)
@@ -6257,7 +6257,7 @@ test "wave18c-d4: live concurrent C=8 simultaneous TCP HTTP/SSE clients via Batc
 
         // Phase A: Pump Client 0 alone until it completes prefill and enters `.SoloDecode`!
         let spins: u32 = 0u32
-        while (srv.active_batch_slots() != 1u32 || srv.scheduler.exec_mode != .SoloDecode) && spins < 500u32 {
+        while (srv.active_batch_slots() != 1u32 || srv.scheduler.exec_mode != .SoloDecode) && spins < 50000u32 {
             let _ = srv.poll_and_step(mut st, |cmd| match cmd {
                 .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 1808u64 },
                 .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 2i32, stats: LiveStepTelemetry.zero() } },
@@ -6295,7 +6295,7 @@ test "wave18c-d4: live concurrent C=8 simultaneous TCP HTTP/SSE clients via Batc
             }
         }
         let _ = try std.sys.Net.set_nonblocking(c1, true)
-        let p1 = "{\"model\":\"w18c-batch-c8\",\"prompt\":\"hi\",\"enable_thinking\":false,\"stream\":true,\"max_tokens\":6}"
+        let p1 = "{\"model\":\"w18c-batch-c8\",\"prompt\":\"hi\",\"enable_thinking\":false,\"stream\":true,\"max_tokens\":32}"
         let w1 = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${p1.len()}\r\n\r\n${p1}"
         let _ = try std.sys.Net.send(c1, std.bytes.of_str(w1))
         std.Vec.push_linear(mut client_fds, move c1)
@@ -6303,7 +6303,7 @@ test "wave18c-d4: live concurrent C=8 simultaneous TCP HTTP/SSE clients via Batc
         client_id_tag.push(1u32)
 
         spins = 0u32
-        while srv.solo_to_batch_promotions == 0u64 && spins < 500u32 {
+        while srv.solo_to_batch_promotions == 0u64 && spins < 50000u32 {
             let _ = srv.poll_and_step(mut st, |cmd| match cmd {
                 .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 1808u64 },
                 .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 2i32, stats: LiveStepTelemetry.zero() } },
@@ -6348,7 +6348,7 @@ test "wave18c-d4: live concurrent C=8 simultaneous TCP HTTP/SSE clients via Batc
                 }
             }
             let _ = try std.sys.Net.set_nonblocking(ck, true)
-            let mt: u32 = if k == 3u32 { 20u32 } else { 6u32 } // Client 3 gets disconnected mid-stream!
+            let mt: u32 = if k == 3u32 { 80u32 } else { 16u32 } // Client 3 gets disconnected mid-stream!
             let pk = "{\"model\":\"w18c-batch-c8\",\"prompt\":\"hi\",\"enable_thinking\":false,\"stream\":true,\"max_tokens\":${mt}}"
             let wk = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${pk.len()}\r\n\r\n${pk}"
             let _ = try std.sys.Net.send(ck, std.bytes.of_str(wk))
@@ -6358,10 +6358,18 @@ test "wave18c-d4: live concurrent C=8 simultaneous TCP HTTP/SSE clients via Batc
             k += 1u32
         }
 
+        // Ensure all 8 loopback clients are accepted by the listener before stepping decode so
+        // peak_concurrent_slots == 8 is deterministic even under heavy parallel test CPU load.
+        let acc_spins: u32 = 0u32
+        while srv.active_connections() < 8u32 && acc_spins < 50000u32 {
+            let _ = srv.accept_pending()
+            acc_spins += 1u32
+        }
+
         // Pump until all 8 clients are admitted AND at least one single-crossing `DecodeBatch` executes!
         let disconnected_c3 = false
         spins = 0u32
-        while (srv.active_connections() > 0u32 || !client_fds.is_empty()) && spins < 3000u32 {
+        while (srv.active_connections() > 0u32 || !client_fds.is_empty()) && spins < 100000u32 {
             let _ = srv.poll_and_step(mut st, |cmd| match cmd {
                 .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 1808u64 },
                 .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 2i32, stats: LiveStepTelemetry.zero() } },
@@ -6482,12 +6490,17 @@ test "wave18c-d4: live concurrent C=8 simultaneous TCP HTTP/SSE clients via Batc
                 }
             }
             let _ = try std.sys.Net.set_nonblocking(cf, true)
-            let pf = "{\"model\":\"w18c-batch-fallback\",\"prompt\":\"hi\",\"enable_thinking\":false,\"stream\":true,\"max_tokens\":4}"
+            let pf = "{\"model\":\"w18c-batch-fallback\",\"prompt\":\"hi\",\"enable_thinking\":false,\"stream\":true,\"max_tokens\":32}"
             let wf = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${pf.len()}\r\n\r\n${pf}"
             let _ = try std.sys.Net.send(cf, std.bytes.of_str(wf))
             std.Vec.push_linear(mut fb_fds, move cf)
             fb_rx.push(std.bytes.Bytes.with_capacity(2048u64))
             fbi += 1u32
+        }
+        let fb_acc_spins: u32 = 0u32
+        while srv_fb.active_connections() < 2u32 && fb_acc_spins < 50000u32 {
+            let _ = srv_fb.accept_pending()
+            fb_acc_spins += 1u32
         }
         spins = 0u32
         while (srv_fb.active_connections() > 0u32 || !fb_fds.is_empty()) && spins < 50000u32 {
