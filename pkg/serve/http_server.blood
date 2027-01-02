@@ -1634,6 +1634,9 @@ pub fn parse_http1_request(raw: [u8], remote_is_loopback: bool) -> Result<HttpRe
                         return .Err("invalid Content-Length header")
                     }
                 }
+                if content_length is .Some(prev_cl) && prev_cl != parsed_cl {
+                    return .Err("conflicting duplicate Content-Length headers")
+                }
                 content_length = .Some(parsed_cl)
             } else if kl == "transfer-encoding" {
                 if std.text.ascii_lower_str(v).contains("chunked") {
@@ -1643,6 +1646,9 @@ pub fn parse_http1_request(raw: [u8], remote_is_loopback: bool) -> Result<HttpRe
             headers.push((k, v))
         }
         li += 1u64
+    }
+    if is_chunked && content_length.is_some() {
+        return .Err("conflicting Content-Length and Transfer-Encoding headers")
     }
 
     let body: Vec<u8> = if is_chunked {
@@ -6186,6 +6192,9 @@ priv fn keep_alive_requests_immediate_unload(ka: str) -> bool {
 }
 
 priv fn apply_ollama_keep_alive_unload(mut state: HttpServerState, ka: str) {
+    if state.active_requests > 1u64 {
+        return
+    }
     if keep_alive_requests_immediate_unload(ka) {
         let mi: u64 = 0u64
         while mi < state.loaded_models.len() {
@@ -6201,6 +6210,9 @@ priv fn apply_ollama_keep_alive_unload_with(
     ka: str,
     on_engine: LiveEngineCmd -> LiveEngineReply,
 ) {
+    if state.active_requests > 1u64 {
+        return
+    }
     if keep_alive_requests_immediate_unload(ka) {
         let h = state.engine_handle
         apply_ollama_keep_alive_unload(mut state, ka)
@@ -9496,6 +9508,9 @@ priv fn handle_ollama_chat(
     // Ollama empty-messages `keep_alive: 0` immediate unload signal (`{"model":"...","keep_alive":0}`)!
     if parsed.messages.is_empty() && parsed.prompt_text.is_empty() {
         if keep_alive_requests_immediate_unload(keep_alive) {
+            if state.active_requests > 1u64 {
+                return json_response(409u16, "{\"error\":\"cannot unload model while other requests are active\"}")
+            }
             apply_ollama_keep_alive_unload_with(mut state, keep_alive, on_engine)
             let line = format_ollama_chat_ndjson(OllamaChatLine {
                 model: model,
@@ -9646,6 +9661,9 @@ priv fn handle_ollama_generate(
     let allow_stub = state.config.allow_stub_placeholders
 
     if parsed.prompt_text.is_empty() && keep_alive_requests_immediate_unload(keep_alive) {
+        if state.active_requests > 1u64 {
+            return json_response(409u16, "{\"error\":\"cannot unload model while other requests are active\"}")
+        }
         apply_ollama_keep_alive_unload_with(mut state, keep_alive, on_engine)
         let line = format_ollama_generate_ndjson(OllamaGenerateLine {
             model: model,
@@ -11365,12 +11383,18 @@ priv fn parse_header_body_framing(raw: [u8], hdr_end: u64) -> Result<(Option<u64
                     return .Err("invalid Content-Length header")
                 }
             }
+            if cl is .Some(prev_cl) && prev_cl != parsed {
+                return .Err("conflicting duplicate Content-Length headers")
+            }
             cl = .Some(parsed)
         } else if lower.starts_with("transfer-encoding:") {
             if lower.contains("chunked") {
                 chunked = true
             }
         }
+    }
+    if chunked && cl.is_some() {
+        return .Err("conflicting Content-Length and Transfer-Encoding headers")
     }
     .Ok((cl, chunked))
 }
@@ -15113,6 +15137,13 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
                         close_peer_at(mut srv, i, mut state, on_engine, false)
                         continue
                     }
+                } else if !prog
+                    && now_ns >= srv.peers[i].last_activity_ns
+                    && (now_ns - srv.peers[i].last_activity_ns) >= srv.keepalive_idle_timeout_ns
+                {
+                    close_peer_at(mut srv, i, mut state, on_engine, phase == .FlushingFinalStream)
+                    work += 1u32
+                    continue
                 }
             },
             .ActiveStream => {
@@ -15128,6 +15159,20 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
                     close_peer_at(mut srv, i, mut state, on_engine, true)
                     work += 1u32
                     continue
+                }
+                if srv.peers[i].tx_offset >= srv.peers[i].tx_buf.len() {
+                    // No unsent bytes buffered: keep clock fresh while waiting on long prefill/decode.
+                    srv.peers[i].last_activity_ns = now_ns
+                } else {
+                    let unsent_tx = srv.peers[i].tx_buf.len() - srv.peers[i].tx_offset
+                    let stalled = !prog
+                        && now_ns >= srv.peers[i].last_activity_ns
+                        && (now_ns - srv.peers[i].last_activity_ns) >= srv.keepalive_idle_timeout_ns
+                    if unsent_tx > 16_777_216u64 || stalled {
+                        close_peer_at(mut srv, i, mut state, on_engine, true)
+                        work += 1u32
+                        continue
+                    }
                 }
             },
         }
