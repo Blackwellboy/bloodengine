@@ -6188,6 +6188,9 @@ priv fn clamp_reasoning_tokens(
     completion_tokens: u32,
     budget_closed: bool,
 ) -> u32 {
+    if pipe.reasoning.provisional_reasoning_cleared {
+        return 0u32
+    }
     let out = if pipe.reasoning.reasoning_tokens_emitted > completion_tokens {
         completion_tokens
     } else {
