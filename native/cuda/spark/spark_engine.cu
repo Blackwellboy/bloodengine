@@ -10996,6 +10996,11 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
         }
     }
 
+#if defined(__CUDACC__)
+    /* The last working buffers took memory after Hy4.1's own last look: decide here whether its 8-bit copies stay. */
+    if (e->frontier_kind == 2u && e->hy41_rt != nullptr) e->hy41_rt->trim_short_row_aff8();
+#endif
+
     /* Bind SSD prefix snapshots to the loaded checkpoint, quant/KV mode, and TP split without rereading weights.
      * Supports dense, MoE, looped, hybrid (`ShortConv` / `GDN`), and all 6 frontier runtimes (`frontier_kind 1..6`).
      * Under kernel-stripped `host_loader.py` (`!__CUDACC__`), recurrent/frontier GPU kernels are stubbed out. */
