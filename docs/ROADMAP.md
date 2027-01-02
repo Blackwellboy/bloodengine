@@ -141,7 +141,7 @@ cmake --build native/cuda/build -j
 
 [Issue 109](https://github.com/jjang-ai/bloodengine/issues/109) and [issue 289](https://github.com/jjang-ai/bloodengine/issues/289) are good examples of a full report.
 
-If a Qwen2.5 model writes nonsense on a Spark, add `--kv-cache bf16` ([285](https://github.com/jjang-ai/bloodengine/issues/285)). A change that sets this by itself is in review ([307](https://github.com/jjang-ai/bloodengine/pull/307)).
+If a Qwen2.5 writes nonsense on a Spark, update first: older copies gave these models too small a chat memory ([285](https://github.com/jjang-ai/bloodengine/issues/285)). `--kv-cache bf16` helps there too.
 
 ### RTX 50 and RTX PRO 6000
 

@@ -10610,6 +10610,13 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
         fprintf(stderr, "Spark: BF16 cache for heads of %u values, the smaller caches need a multiple of 32\n", e->info.head_dim);
         e->opts.kv_mode = BE_KV_BF16;
     }
+    // Qwen2 and Qwen2.5 answer garbled with FP8 and cleanly with BF16 (#285), probably from the large bias on their keys.
+    // A 4-bit cache is only ever asked for by name, so it stays.
+    const char* kv_arch = strncmp(e->info.arch_name, "gguf:", 5) == 0 ? e->info.arch_name + 5 : e->info.arch_name;
+    if (!e->is_bert && e->frontier_kind == 0u && strncmp(kv_arch, "qwen2", 5) == 0 && e->opts.kv_mode == BE_KV_FP8_DEFAULT) {
+        fprintf(stderr, "Spark: BF16 cache for %s, FP8 is too coarse for its keys. It takes twice the memory\n", kv_arch);
+        e->opts.kv_mode = BE_KV_BF16;
+    }
 
     /* Allocate KV Cache for all causal attention layers */
     if (!e->is_bert && e->frontier_kind == 0u) {
@@ -14959,7 +14966,8 @@ static bool forward_batched_decode_slots(
     uint32_t B,
     bool compute_final_norm);
 
-/* Continuous Batched Ragged-KV FP8 Decode (B concurrent slots up to 64 using const __grid_constant__ SDPA!) */
+/* Continuous Batched Ragged-KV FP8 Decode (B concurrent slots up to 64 using const __grid_constant__ SDPA!).
+ * With another chat memory the slots take turns. */
 extern "C" int32_t be_engine_bench_batch(
     be_engine_t *e,
     uint32_t B,
@@ -14968,7 +14976,7 @@ extern "C" int32_t be_engine_bench_batch(
     int32_t *out_first_tokens,
     double *out_agg_tok_s)
 {
-    if (!e || e->is_bert || B == 0 || B > e->opts.max_batch_size || B > be_engine::kMaxSparkBatchSlots || e->opts.kv_mode != BE_KV_FP8_DEFAULT ||
+    if (!e || e->is_bert || B == 0 || B > e->opts.max_batch_size || B > be_engine::kMaxSparkBatchSlots ||
         !prompt_ids || prompt_len == 0 || prompt_len > e->max_m || prompt_len > e->opts.max_seq_len ||
         gen_steps > e->opts.max_seq_len - prompt_len) {
         return BE_ERR_INVALID_ARG;
@@ -15007,7 +15015,7 @@ extern "C" int32_t be_engine_bench_batch(
     }
 
     /* Run B-wide batched decode steps using ragged-KV FP8 SDPA (waves of <= 32 for B=33..64)! */
-    const bool batched = batch_decode_covers(e) && (B <= e->alloc_m_rows);
+    const bool batched = batch_decode_covers(e) && e->opts.kv_mode == BE_KV_FP8_DEFAULT && (B <= e->alloc_m_rows);
     auto t0 = std::chrono::steady_clock::now();
     for (uint32_t step = 0; step < gen_steps; ++step) {
         if (!batched) {
