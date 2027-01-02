@@ -23068,10 +23068,16 @@ kernel void be_m5_nax_bf16_coop(
                         ly.moe_gs   = bk;  ly.moe_dn_gs   = bk;
                         ly.moe_gu_wpr = moe_k; ly.moe_dn_wpr = moe_inter;
                         tot_bytes += (uint64_t)num_experts * (2u * e_wb + 2u * e_sc_cnt * 4u + (size_t)dn_nb * dn_kb * 4u);
-                    } else if (!sw_pref.empty() && ts.count(sw_pref + ".gate_up_proj.weight") && ts.count(sw_pref + ".gate_up_proj.scales") && !ts.count(sw_pref + ".gate_up_proj.biases")) {
-                        /* Gemma-4-26B-A4B / Hy4 Fused 3D MXFP4/NVFP4 experts.gate_up_proj [E, 2*I, K/8] + down_proj -> contiguous 3D MXFP4! */
-                        const auto& tw = ts.at(sw_pref + ".gate_up_proj.weight");
-                        const auto& ts_ = ts.at(sw_pref + ".gate_up_proj.scales");
+                    } else if (!sw_pref.empty() &&
+                               ((ts.count(sw_pref + ".gate_up_proj.weight") && ts.count(sw_pref + ".gate_up_proj.scales") && !ts.count(sw_pref + ".gate_up_proj.biases")) ||
+                                (ts.count(sw_pref + ".gate_up_proj.weight_packed") && ts.count(sw_pref + ".gate_up_proj.weight_scale") &&
+                                 ts.count(sw_pref + ".down_proj.weight_packed") && ts.count(sw_pref + ".down_proj.weight_scale")))) {
+                        /* Gemma-4-26B-A4B / Hy4 Fused 3D MXFP4/NVFP4 experts.gate_up_proj (.weight/.scales or .weight_packed/.weight_scale) + down_proj -> contiguous 3D MXFP4! */
+                        const bool is_ct_pk = ts.count(sw_pref + ".gate_up_proj.weight_packed") && ts.count(sw_pref + ".gate_up_proj.weight_scale");
+                        const auto& tw  = ts.at(sw_pref + (is_ct_pk ? ".gate_up_proj.weight_packed" : ".gate_up_proj.weight"));
+                        const auto& ts_ = ts.at(sw_pref + (is_ct_pk ? ".gate_up_proj.weight_scale"  : ".gate_up_proj.scales"));
+                        const auto& td  = ts.at(sw_pref + (is_ct_pk ? ".down_proj.weight_packed"    : ".down_proj.weight"));
+                        const auto& tsd = ts.at(sw_pref + (is_ct_pk ? ".down_proj.weight_scale"     : ".down_proj.scales"));
                         uint32_t gpr = (uint32_t)ts_.shape[2];
                         uint32_t gs = (gpr > 0u) ? (moe_k / gpr) : 32u;
                         bool is_nv = (gs == 16u || ts_.dtype == "F8_E4M3");
@@ -23092,8 +23098,8 @@ kernel void be_m5_nax_bf16_coop(
                             memcpy(gs_p + (size_t)ex * e_sb, rs_tmp.data(), e_sb);
                             memcpy(us_p + (size_t)ex * e_sb, rs_tmp.data() + e_sb, e_sb);
                         }
-                        ly.moe_dq   = load_mtl_buf_nocache(dev, ts.at(sw_pref + ".down_proj.weight"), tot_bytes);
-                        ly.moe_ds_b = load_mtl_buf_nocache(dev, ts.at(sw_pref + ".down_proj.scales"), tot_bytes);
+                        ly.moe_dq   = load_mtl_buf_nocache(dev, td, tot_bytes);
+                        ly.moe_ds_b = load_mtl_buf_nocache(dev, tsd, tot_bytes);
                         ly.moe_g_gm = [dev newBufferWithLength:(size_t)num_experts * 4 options:MTLResourceStorageModeShared];
                         ly.moe_u_gm = [dev newBufferWithLength:(size_t)num_experts * 4 options:MTLResourceStorageModeShared];
                         ly.moe_d_gm = [dev newBufferWithLength:(size_t)num_experts * 4 options:MTLResourceStorageModeShared];
