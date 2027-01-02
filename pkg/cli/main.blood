@@ -2367,7 +2367,10 @@ priv fn model_path_problem(model: str) -> Option<str> needs { std.sys.Fs } {
     for ent in entries {
         if ent.name == "config.json" || ent.name == "params.json" {
             has_config = true
-        } else if ent.name.ends_with(".safetensors") {
+        } else if ent.name.ends_with(".safetensors")
+            || ent.name.ends_with(".ds41j")
+            || ent.name.ends_with(".ds41")
+            || ent.name.ends_with(".bepack") {
             has_weights = true
         } else if ent.name.ends_with(".gguf") && (gguf.is_empty() || ent.name < gguf) {
             gguf = ent.name.clone()

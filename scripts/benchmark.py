@@ -262,6 +262,7 @@ def chat(base, prompt, max_tokens, request_timeout):
     # (ct - 1) intervals between ct generated tokens
     dec = ((ct - 1) / (last - first)) if (first is not None
                                         and last is not None
+                                        and last > first
                                         and ct > 1) else None
     pf = (pt / ttft) if (ttft and pt) else None
     return {"prompt_tok": pt, "compl_tok": ct, "ttft_s": ttft,

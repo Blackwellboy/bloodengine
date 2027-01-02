@@ -1111,3 +1111,13 @@ test "serve: weights that the index places in a subfolder are found" {
         assert model_path_problem(td.path()) is .None
     }
 }
+
+test "serve: a folder with config.json and pre-packed rank weights (.ds41j) is accepted" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("be-a6-ds41j-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        std.sys.write_text(td.join("config.json")?, "{}")?
+        std.sys.write_text(td.join("rank0.ds41j")?, "x")?
+        assert model_path_problem(td.path()) is .None
+    }
+}
