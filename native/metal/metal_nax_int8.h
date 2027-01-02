@@ -11833,6 +11833,285 @@ kernel void be_m_add_rmsnorm_h16(
         }
     }
 }
+
+/* ============================================================================
+ * Sprint 36C: Metal 3.2 Affine 4/6/8-bit M=1 SOL GEMV + Fused 2/3-Way Multi-Proj
+ *   - Universal M1-M5 (metal3.2), GOLD (0 B or 32 B TG SRAM), 0 B Alloca, MaxT=1024
+ *   - Coalesced 128-bit uint4 weight loads (b8/b4), zero-shift uchar4 b4 nibble unpack
+ *   - 4sg_2r (TG=128, 8 rows/TG, 0 B SRAM) + sk4_2r (TG=128, 4-SG split-K x 2 rows/TG, 32 B SRAM)
+ *   - 0-ULP M=1 == M=2..32 strict_m1_parity via identical grid.y=m execution!
+ * ============================================================================ */
+struct QmvSolAffP { uint M; uint N; uint K; uint bits; uint gs; uint wpr; uint act_kind; uint gs_shift; };
+struct QmvMulti2AffP { uint M; uint N0; uint N1; uint K; uint wpr; uint gs_shift; uint tg0; uint pad; };
+struct QmvMulti3AffP { uint M; uint N0; uint N1; uint N2; uint K; uint wpr; uint gs_shift; uint tg0; uint tg1; uint pad; };
+
+inline float mg_sol_dot_b8_16(uint4 pv, float4 xv0, float4 xv1, float4 xv2, float4 xv3, float xsum, float sc, float bi) {
+    float d = dot(xv0, float4(as_type<uchar4>(pv.x)))
+            + dot(xv1, float4(as_type<uchar4>(pv.y)))
+            + dot(xv2, float4(as_type<uchar4>(pv.z)))
+            + dot(xv3, float4(as_type<uchar4>(pv.w)));
+    return fma(sc, d, bi * xsum);
+}
+
+inline float mg_sol_dot_b4_16_ns(uint2 w2, float4 xe0, float4 xo0_s, float4 xe1, float4 xo1_s) {
+    uchar4 b0 = as_type<uchar4>(w2.x), b1 = as_type<uchar4>(w2.y);
+    return dot(float4(b0 & uchar4(0x0Fu)), xe0) + dot(float4(b0 & uchar4(0xF0u)), xo0_s)
+         + dot(float4(b1 & uchar4(0x0Fu)), xe1) + dot(float4(b1 & uchar4(0xF0u)), xo1_s);
+}
+
+inline float mg_sol_dot_b6_16(uint w0, uint w1, uint w2, float4 x0, float4 x1, float4 x2, float4 x3) {
+    return dot(float4(float(w0 & 63u), float((w0 >> 6u) & 63u), float((w0 >> 12u) & 63u), float((w0 >> 18u) & 63u)), x0)
+         + dot(float4(float((w0 >> 24u) & 63u), float((w0 >> 30u) | ((w1 & 15u) << 2u)), float((w1 >> 4u) & 63u), float((w1 >> 10u) & 63u)), x1)
+         + dot(float4(float((w1 >> 16u) & 63u), float((w1 >> 22u) & 63u), float((w1 >> 28u) | ((w2 & 3u) << 4u)), float((w2 >> 2u) & 63u)), x2)
+         + dot(float4(float((w2 >> 8u) & 63u), float((w2 >> 14u) & 63u), float((w2 >> 20u) & 63u), float((w2 >> 26u) & 63u)), x3);
+}
+
+template <uint BITS, uint K_STRIDE>
+inline float2 mg_sol_2r_loop(
+    device const uint *w0, device const uint16_t *s0, device const uint16_t *b0,
+    device const uint *w1, device const uint16_t *s1, device const uint16_t *b1,
+    device const float4 *x4, uint K, uint gsh, uint tid_k)
+{
+    float a0 = 0.0f, a1 = 0.0f;
+    if (BITS == 8u) {
+        uint k16_tot = K >> 4u;
+        device const uint4 *p0 = (device const uint4 *)w0;
+        device const uint4 *p1 = (device const uint4 *)w1;
+        for (uint k16 = tid_k; k16 < k16_tot; k16 += K_STRIDE) {
+            uint g = (k16 << 4u) >> gsh, xi = k16 << 2u;
+            uint4 v0 = p0[k16], v1 = p1[k16];
+            float sc0 = mg_bf16(s0[g]), bi0 = mg_bf16(b0[g]);
+            float sc1 = mg_bf16(s1[g]), bi1 = mg_bf16(b1[g]);
+            float4 xv0 = x4[xi], xv1 = x4[xi + 1u], xv2 = x4[xi + 2u], xv3 = x4[xi + 3u];
+            float4 xs4 = (xv0 + xv1) + (xv2 + xv3);
+            float sx = (xs4.x + xs4.y) + (xs4.z + xs4.w);
+            a0 += mg_sol_dot_b8_16(v0, xv0, xv1, xv2, xv3, sx, sc0, bi0);
+            a1 += mg_sol_dot_b8_16(v1, xv0, xv1, xv2, xv3, sx, sc1, bi1);
+        }
+    } else if (BITS == 4u) {
+        uint k32_tot = K >> 5u;
+        device const uint4 *p0 = (device const uint4 *)w0;
+        device const uint4 *p1 = (device const uint4 *)w1;
+        for (uint k32 = tid_k; k32 < k32_tot; k32 += K_STRIDE) {
+            uint g = (k32 << 5u) >> gsh, xi = k32 << 3u;
+            uint4 v0 = p0[k32], v1 = p1[k32];
+            float sc0 = mg_bf16(s0[g]), bi0 = mg_bf16(b0[g]);
+            float sc1 = mg_bf16(s1[g]), bi1 = mg_bf16(b1[g]);
+            float4 x0 = x4[xi], x1 = x4[xi + 1u], x2 = x4[xi + 2u], x3 = x4[xi + 3u];
+            float4 s = (x0 + x1) + (x2 + x3);
+            float sx = (s.x + s.y) + (s.z + s.w);
+            float4 xe0 = float4(x0.x, x0.z, x1.x, x1.z), xo0 = float4(x0.y, x0.w, x1.y, x1.w) * 0.0625f;
+            float4 xe1 = float4(x2.x, x2.z, x3.x, x3.z), xo1 = float4(x2.y, x2.w, x3.y, x3.w) * 0.0625f;
+            float d0 = mg_sol_dot_b4_16_ns(v0.xy, xe0, xo0, xe1, xo1);
+            float d1 = mg_sol_dot_b4_16_ns(v1.xy, xe0, xo0, xe1, xo1);
+            x0 = x4[xi + 4u]; x1 = x4[xi + 5u]; x2 = x4[xi + 6u]; x3 = x4[xi + 7u];
+            s = (x0 + x1) + (x2 + x3);
+            sx += (s.x + s.y) + (s.z + s.w);
+            xe0 = float4(x0.x, x0.z, x1.x, x1.z); xo0 = float4(x0.y, x0.w, x1.y, x1.w) * 0.0625f;
+            xe1 = float4(x2.x, x2.z, x3.x, x3.z); xo1 = float4(x2.y, x2.w, x3.y, x3.w) * 0.0625f;
+            d0 += mg_sol_dot_b4_16_ns(v0.zw, xe0, xo0, xe1, xo1);
+            d1 += mg_sol_dot_b4_16_ns(v1.zw, xe0, xo0, xe1, xo1);
+            a0 = fma(sc0, d0, fma(bi0, sx, a0));
+            a1 = fma(sc1, d1, fma(bi1, sx, a1));
+        }
+    } else {
+        uint k16_tot = K >> 4u;
+        for (uint k16 = tid_k; k16 < k16_tot; k16 += K_STRIDE) {
+            uint g = (k16 << 4u) >> gsh, xi = k16 << 2u, o = k16 * 3u;
+            uint p00 = w0[o], p01 = w0[o + 1u], p02 = w0[o + 2u];
+            uint p10 = w1[o], p11 = w1[o + 1u], p12 = w1[o + 2u];
+            float sc0 = mg_bf16(s0[g]), bi0 = mg_bf16(b0[g]);
+            float sc1 = mg_bf16(s1[g]), bi1 = mg_bf16(b1[g]);
+            float4 xv0 = x4[xi], xv1 = x4[xi + 1u], xv2 = x4[xi + 2u], xv3 = x4[xi + 3u];
+            float4 xs4 = (xv0 + xv1) + (xv2 + xv3);
+            float sx = (xs4.x + xs4.y) + (xs4.z + xs4.w);
+            a0 = fma(sc0, mg_sol_dot_b6_16(p00, p01, p02, xv0, xv1, xv2, xv3), fma(bi0, sx, a0));
+            a1 = fma(sc1, mg_sol_dot_b6_16(p10, p11, p12, xv0, xv1, xv2, xv3), fma(bi1, sx, a1));
+        }
+    }
+    return float2(a0, a1);
+}
+
+template <uint BITS>
+inline void mg_qmv_sol_4sg_core(
+    device const uint *w, device const uint16_t *s, device const uint16_t *b,
+    device const float *x, device float *y, constant QmvSolAffP &p, uint2 tgid, uint lane, uint sg)
+{
+    uint r0 = (tgid.x * 4u + sg) * 2u, m = tgid.y;
+    if (r0 >= p.N || m >= p.M) return;
+    uint r1 = min(r0 + 1u, p.N - 1u), gpr = p.K >> p.gs_shift;
+    float2 a = mg_sol_2r_loop<BITS, 32u>(
+        w + ulong(r0) * p.wpr, s + ulong(r0) * gpr, b + ulong(r0) * gpr,
+        w + ulong(r1) * p.wpr, s + ulong(r1) * gpr, b + ulong(r1) * gpr,
+        (device const float4 *)(x + ulong(m) * p.K), p.K, p.gs_shift, lane);
+    float y0 = simd_sum(a.x), y1 = simd_sum(a.y);
+    if (lane == 0u) {
+        y[ulong(m) * p.N + r0] = y0;
+        if (r0 + 1u < p.N) y[ulong(m) * p.N + r0 + 1u] = y1;
+    }
+}
+
+template <uint BITS>
+inline void mg_qmv_sol_sk4_core(
+    device const uint *w, device const uint16_t *s, device const uint16_t *b,
+    device const float *x, device float *y, constant QmvSolAffP &p,
+    uint2 tgid, uint tid, uint lane, uint sg, threadgroup float2 *sm)
+{
+    uint r0 = tgid.x * 2u, m = tgid.y;
+    if (r0 >= p.N || m >= p.M) return;
+    uint r1 = min(r0 + 1u, p.N - 1u), gpr = p.K >> p.gs_shift;
+    float2 a = mg_sol_2r_loop<BITS, 128u>(
+        w + ulong(r0) * p.wpr, s + ulong(r0) * gpr, b + ulong(r0) * gpr,
+        w + ulong(r1) * p.wpr, s + ulong(r1) * gpr, b + ulong(r1) * gpr,
+        (device const float4 *)(x + ulong(m) * p.K), p.K, p.gs_shift, tid);
+    float y0 = simd_sum(a.x), y1 = simd_sum(a.y);
+    if (lane == 0u) sm[sg] = float2(y0, y1);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float2 tot = (sm[0] + sm[1]) + (sm[2] + sm[3]);
+        y[ulong(m) * p.N + r0] = tot.x;
+        if (r0 + 1u < p.N) y[ulong(m) * p.N + r0 + 1u] = tot.y;
+    }
+}
+
+template <uint BITS>
+inline void mg_qmv_multi2_4sg_core(
+    device const uint *w0, device const uint16_t *s0, device const uint16_t *b0, device float *y0,
+    device const uint *w1, device const uint16_t *s1, device const uint16_t *b1, device float *y1,
+    device const float *x, constant QmvMulti2AffP &p, uint2 tgid, uint lane, uint sg)
+{
+    uint m = tgid.y;
+    if (m >= p.M) return;
+    bool is0 = (tgid.x < p.tg0);
+    uint ltg = is0 ? tgid.x : (tgid.x - p.tg0);
+    uint N_out = is0 ? p.N0 : p.N1;
+    uint r0 = (ltg * 4u + sg) * 2u;
+    if (r0 >= N_out) return;
+    uint r1 = min(r0 + 1u, N_out - 1u), gpr = p.K >> p.gs_shift;
+    device const uint *wp = is0 ? w0 : w1;
+    device const uint16_t *sp = is0 ? s0 : s1, *bp = is0 ? b0 : b1;
+    device float *yp = is0 ? y0 : y1;
+    float2 a = mg_sol_2r_loop<BITS, 32u>(
+        wp + ulong(r0) * p.wpr, sp + ulong(r0) * gpr, bp + ulong(r0) * gpr,
+        wp + ulong(r1) * p.wpr, sp + ulong(r1) * gpr, bp + ulong(r1) * gpr,
+        (device const float4 *)(x + ulong(m) * p.K), p.K, p.gs_shift, lane);
+    float v0 = simd_sum(a.x), v1 = simd_sum(a.y);
+    if (lane == 0u) {
+        yp[ulong(m) * N_out + r0] = v0;
+        if (r0 + 1u < N_out) yp[ulong(m) * N_out + r0 + 1u] = v1;
+    }
+}
+
+template <uint BITS>
+inline void mg_qmv_multi2_sk4_core(
+    device const uint *w0, device const uint16_t *s0, device const uint16_t *b0, device float *y0,
+    device const uint *w1, device const uint16_t *s1, device const uint16_t *b1, device float *y1,
+    device const float *x, constant QmvMulti2AffP &p,
+    uint2 tgid, uint tid, uint lane, uint sg, threadgroup float2 *sm)
+{
+    uint m = tgid.y;
+    if (m >= p.M) return;
+    bool is0 = (tgid.x < p.tg0);
+    uint ltg = is0 ? tgid.x : (tgid.x - p.tg0);
+    uint N_out = is0 ? p.N0 : p.N1;
+    uint r0 = ltg * 2u;
+    if (r0 >= N_out) return;
+    uint r1 = min(r0 + 1u, N_out - 1u), gpr = p.K >> p.gs_shift;
+    device const uint *wp = is0 ? w0 : w1;
+    device const uint16_t *sp = is0 ? s0 : s1, *bp = is0 ? b0 : b1;
+    device float *yp = is0 ? y0 : y1;
+    float2 a = mg_sol_2r_loop<BITS, 128u>(
+        wp + ulong(r0) * p.wpr, sp + ulong(r0) * gpr, bp + ulong(r0) * gpr,
+        wp + ulong(r1) * p.wpr, sp + ulong(r1) * gpr, bp + ulong(r1) * gpr,
+        (device const float4 *)(x + ulong(m) * p.K), p.K, p.gs_shift, tid);
+    float v0 = simd_sum(a.x), v1 = simd_sum(a.y);
+    if (lane == 0u) sm[sg] = float2(v0, v1);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float2 tot = (sm[0] + sm[1]) + (sm[2] + sm[3]);
+        yp[ulong(m) * N_out + r0] = tot.x;
+        if (r0 + 1u < N_out) yp[ulong(m) * N_out + r0 + 1u] = tot.y;
+    }
+}
+
+template <uint BITS>
+inline void mg_qmv_multi3_4sg_core(
+    device const uint *w0, device const uint16_t *s0, device const uint16_t *b0, device float *y0,
+    device const uint *w1, device const uint16_t *s1, device const uint16_t *b1, device float *y1,
+    device const uint *w2, device const uint16_t *s2, device const uint16_t *b2, device float *y2,
+    device const float *x, constant QmvMulti3AffP &p, uint2 tgid, uint lane, uint sg)
+{
+    uint m = tgid.y;
+    if (m >= p.M) return;
+    uint gx = tgid.x, ltg, N_out;
+    device const uint *wp; device const uint16_t *sp, *bp; device float *yp;
+    if (gx < p.tg0) { ltg = gx; N_out = p.N0; wp = w0; sp = s0; bp = b0; yp = y0; }
+    else if (gx < p.tg1) { ltg = gx - p.tg0; N_out = p.N1; wp = w1; sp = s1; bp = b1; yp = y1; }
+    else { ltg = gx - p.tg1; N_out = p.N2; wp = w2; sp = s2; bp = b2; yp = y2; }
+    uint r0 = (ltg * 4u + sg) * 2u;
+    if (r0 >= N_out) return;
+    uint r1 = min(r0 + 1u, N_out - 1u), gpr = p.K >> p.gs_shift;
+    float2 a = mg_sol_2r_loop<BITS, 32u>(
+        wp + ulong(r0) * p.wpr, sp + ulong(r0) * gpr, bp + ulong(r0) * gpr,
+        wp + ulong(r1) * p.wpr, sp + ulong(r1) * gpr, bp + ulong(r1) * gpr,
+        (device const float4 *)(x + ulong(m) * p.K), p.K, p.gs_shift, lane);
+    float v0 = simd_sum(a.x), v1 = simd_sum(a.y);
+    if (lane == 0u) {
+        yp[ulong(m) * N_out + r0] = v0;
+        if (r0 + 1u < N_out) yp[ulong(m) * N_out + r0 + 1u] = v1;
+    }
+}
+
+template <uint BITS>
+inline void mg_qmv_multi3_sk4_core(
+    device const uint *w0, device const uint16_t *s0, device const uint16_t *b0, device float *y0,
+    device const uint *w1, device const uint16_t *s1, device const uint16_t *b1, device float *y1,
+    device const uint *w2, device const uint16_t *s2, device const uint16_t *b2, device float *y2,
+    device const float *x, constant QmvMulti3AffP &p,
+    uint2 tgid, uint tid, uint lane, uint sg, threadgroup float2 *sm)
+{
+    uint m = tgid.y;
+    if (m >= p.M) return;
+    uint gx = tgid.x, ltg, N_out;
+    device const uint *wp; device const uint16_t *sp, *bp; device float *yp;
+    if (gx < p.tg0) { ltg = gx; N_out = p.N0; wp = w0; sp = s0; bp = b0; yp = y0; }
+    else if (gx < p.tg1) { ltg = gx - p.tg0; N_out = p.N1; wp = w1; sp = s1; bp = b1; yp = y1; }
+    else { ltg = gx - p.tg1; N_out = p.N2; wp = w2; sp = s2; bp = b2; yp = y2; }
+    uint r0 = ltg * 2u;
+    if (r0 >= N_out) return;
+    uint r1 = min(r0 + 1u, N_out - 1u), gpr = p.K >> p.gs_shift;
+    float2 a = mg_sol_2r_loop<BITS, 128u>(
+        wp + ulong(r0) * p.wpr, sp + ulong(r0) * gpr, bp + ulong(r0) * gpr,
+        wp + ulong(r1) * p.wpr, sp + ulong(r1) * gpr, bp + ulong(r1) * gpr,
+        (device const float4 *)(x + ulong(m) * p.K), p.K, p.gs_shift, tid);
+    float v0 = simd_sum(a.x), v1 = simd_sum(a.y);
+    if (lane == 0u) sm[sg] = float2(v0, v1);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float2 tot = (sm[0] + sm[1]) + (sm[2] + sm[3]);
+        yp[ulong(m) * N_out + r0] = tot.x;
+        if (r0 + 1u < N_out) yp[ulong(m) * N_out + r0 + 1u] = tot.y;
+    }
+}
+
+kernel void be_m_qmv_sol_aff_b4(device const uint *w [[buffer(0)]], device const uint16_t *s [[buffer(1)]], device const uint16_t *b [[buffer(2)]], device const float *x [[buffer(3)]], device float *y [[buffer(4)]], constant QmvSolAffP &p [[buffer(5)]], uint2 tgid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) { mg_qmv_sol_4sg_core<4u>(w, s, b, x, y, p, tgid, lane, sg); }
+kernel void be_m_qmv_sol_aff_b6(device const uint *w [[buffer(0)]], device const uint16_t *s [[buffer(1)]], device const uint16_t *b [[buffer(2)]], device const float *x [[buffer(3)]], device float *y [[buffer(4)]], constant QmvSolAffP &p [[buffer(5)]], uint2 tgid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) { mg_qmv_sol_4sg_core<6u>(w, s, b, x, y, p, tgid, lane, sg); }
+kernel void be_m_qmv_sol_aff_b8(device const uint *w [[buffer(0)]], device const uint16_t *s [[buffer(1)]], device const uint16_t *b [[buffer(2)]], device const float *x [[buffer(3)]], device float *y [[buffer(4)]], constant QmvSolAffP &p [[buffer(5)]], uint2 tgid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) { mg_qmv_sol_4sg_core<8u>(w, s, b, x, y, p, tgid, lane, sg); }
+kernel void be_m_qmv_sol_sk4_aff_b4(device const uint *w [[buffer(0)]], device const uint16_t *s [[buffer(1)]], device const uint16_t *b [[buffer(2)]], device const float *x [[buffer(3)]], device float *y [[buffer(4)]], constant QmvSolAffP &p [[buffer(5)]], uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) { threadgroup float2 sm[4]; mg_qmv_sol_sk4_core<4u>(w, s, b, x, y, p, tgid, tid, lane, sg, sm); }
+kernel void be_m_qmv_sol_sk4_aff_b6(device const uint *w [[buffer(0)]], device const uint16_t *s [[buffer(1)]], device const uint16_t *b [[buffer(2)]], device const float *x [[buffer(3)]], device float *y [[buffer(4)]], constant QmvSolAffP &p [[buffer(5)]], uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) { threadgroup float2 sm[4]; mg_qmv_sol_sk4_core<6u>(w, s, b, x, y, p, tgid, tid, lane, sg, sm); }
+kernel void be_m_qmv_sol_sk4_aff_b8(device const uint *w [[buffer(0)]], device const uint16_t *s [[buffer(1)]], device const uint16_t *b [[buffer(2)]], device const float *x [[buffer(3)]], device float *y [[buffer(4)]], constant QmvSolAffP &p [[buffer(5)]], uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) { threadgroup float2 sm[4]; mg_qmv_sol_sk4_core<8u>(w, s, b, x, y, p, tgid, tid, lane, sg, sm); }
+kernel void be_m_qmv_multi2_aff_b4(device const uint *w0 [[buffer(0)]], device const uint16_t *s0 [[buffer(1)]], device const uint16_t *b0 [[buffer(2)]], device float *y0 [[buffer(3)]], device const uint *w1 [[buffer(4)]], device const uint16_t *s1 [[buffer(5)]], device const uint16_t *b1 [[buffer(6)]], device float *y1 [[buffer(7)]], device const float *x [[buffer(8)]], constant QmvMulti2AffP &p [[buffer(9)]], uint2 tgid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) { mg_qmv_multi2_4sg_core<4u>(w0, s0, b0, y0, w1, s1, b1, y1, x, p, tgid, lane, sg); }
+kernel void be_m_qmv_multi2_aff_b6(device const uint *w0 [[buffer(0)]], device const uint16_t *s0 [[buffer(1)]], device const uint16_t *b0 [[buffer(2)]], device float *y0 [[buffer(3)]], device const uint *w1 [[buffer(4)]], device const uint16_t *s1 [[buffer(5)]], device const uint16_t *b1 [[buffer(6)]], device float *y1 [[buffer(7)]], device const float *x [[buffer(8)]], constant QmvMulti2AffP &p [[buffer(9)]], uint2 tgid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) { mg_qmv_multi2_4sg_core<6u>(w0, s0, b0, y0, w1, s1, b1, y1, x, p, tgid, lane, sg); }
+kernel void be_m_qmv_multi2_aff_b8(device const uint *w0 [[buffer(0)]], device const uint16_t *s0 [[buffer(1)]], device const uint16_t *b0 [[buffer(2)]], device float *y0 [[buffer(3)]], device const uint *w1 [[buffer(4)]], device const uint16_t *s1 [[buffer(5)]], device const uint16_t *b1 [[buffer(6)]], device float *y1 [[buffer(7)]], device const float *x [[buffer(8)]], constant QmvMulti2AffP &p [[buffer(9)]], uint2 tgid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) { mg_qmv_multi2_4sg_core<8u>(w0, s0, b0, y0, w1, s1, b1, y1, x, p, tgid, lane, sg); }
+kernel void be_m_qmv_multi2_sk4_aff_b4(device const uint *w0 [[buffer(0)]], device const uint16_t *s0 [[buffer(1)]], device const uint16_t *b0 [[buffer(2)]], device float *y0 [[buffer(3)]], device const uint *w1 [[buffer(4)]], device const uint16_t *s1 [[buffer(5)]], device const uint16_t *b1 [[buffer(6)]], device float *y1 [[buffer(7)]], device const float *x [[buffer(8)]], constant QmvMulti2AffP &p [[buffer(9)]], uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) { threadgroup float2 sm[4]; mg_qmv_multi2_sk4_core<4u>(w0, s0, b0, y0, w1, s1, b1, y1, x, p, tgid, tid, lane, sg, sm); }
+kernel void be_m_qmv_multi2_sk4_aff_b6(device const uint *w0 [[buffer(0)]], device const uint16_t *s0 [[buffer(1)]], device const uint16_t *b0 [[buffer(2)]], device float *y0 [[buffer(3)]], device const uint *w1 [[buffer(4)]], device const uint16_t *s1 [[buffer(5)]], device const uint16_t *b1 [[buffer(6)]], device float *y1 [[buffer(7)]], device const float *x [[buffer(8)]], constant QmvMulti2AffP &p [[buffer(9)]], uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) { threadgroup float2 sm[4]; mg_qmv_multi2_sk4_core<6u>(w0, s0, b0, y0, w1, s1, b1, y1, x, p, tgid, tid, lane, sg, sm); }
+kernel void be_m_qmv_multi2_sk4_aff_b8(device const uint *w0 [[buffer(0)]], device const uint16_t *s0 [[buffer(1)]], device const uint16_t *b0 [[buffer(2)]], device float *y0 [[buffer(3)]], device const uint *w1 [[buffer(4)]], device const uint16_t *s1 [[buffer(5)]], device const uint16_t *b1 [[buffer(6)]], device float *y1 [[buffer(7)]], device const float *x [[buffer(8)]], constant QmvMulti2AffP &p [[buffer(9)]], uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) { threadgroup float2 sm[4]; mg_qmv_multi2_sk4_core<8u>(w0, s0, b0, y0, w1, s1, b1, y1, x, p, tgid, tid, lane, sg, sm); }
+kernel void be_m_qmv_multi3_aff_b4(device const uint *w0 [[buffer(0)]], device const uint16_t *s0 [[buffer(1)]], device const uint16_t *b0 [[buffer(2)]], device float *y0 [[buffer(3)]], device const uint *w1 [[buffer(4)]], device const uint16_t *s1 [[buffer(5)]], device const uint16_t *b1 [[buffer(6)]], device float *y1 [[buffer(7)]], device const uint *w2 [[buffer(8)]], device const uint16_t *s2 [[buffer(9)]], device const uint16_t *b2 [[buffer(10)]], device float *y2 [[buffer(11)]], device const float *x [[buffer(12)]], constant QmvMulti3AffP &p [[buffer(13)]], uint2 tgid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) { mg_qmv_multi3_4sg_core<4u>(w0, s0, b0, y0, w1, s1, b1, y1, w2, s2, b2, y2, x, p, tgid, lane, sg); }
+kernel void be_m_qmv_multi3_aff_b6(device const uint *w0 [[buffer(0)]], device const uint16_t *s0 [[buffer(1)]], device const uint16_t *b0 [[buffer(2)]], device float *y0 [[buffer(3)]], device const uint *w1 [[buffer(4)]], device const uint16_t *s1 [[buffer(5)]], device const uint16_t *b1 [[buffer(6)]], device float *y1 [[buffer(7)]], device const uint *w2 [[buffer(8)]], device const uint16_t *s2 [[buffer(9)]], device const uint16_t *b2 [[buffer(10)]], device float *y2 [[buffer(11)]], device const float *x [[buffer(12)]], constant QmvMulti3AffP &p [[buffer(13)]], uint2 tgid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) { mg_qmv_multi3_4sg_core<6u>(w0, s0, b0, y0, w1, s1, b1, y1, w2, s2, b2, y2, x, p, tgid, lane, sg); }
+kernel void be_m_qmv_multi3_aff_b8(device const uint *w0 [[buffer(0)]], device const uint16_t *s0 [[buffer(1)]], device const uint16_t *b0 [[buffer(2)]], device float *y0 [[buffer(3)]], device const uint *w1 [[buffer(4)]], device const uint16_t *s1 [[buffer(5)]], device const uint16_t *b1 [[buffer(6)]], device float *y1 [[buffer(7)]], device const uint *w2 [[buffer(8)]], device const uint16_t *s2 [[buffer(9)]], device const uint16_t *b2 [[buffer(10)]], device float *y2 [[buffer(11)]], device const float *x [[buffer(12)]], constant QmvMulti3AffP &p [[buffer(13)]], uint2 tgid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) { mg_qmv_multi3_4sg_core<8u>(w0, s0, b0, y0, w1, s1, b1, y1, w2, s2, b2, y2, x, p, tgid, lane, sg); }
+kernel void be_m_qmv_multi3_sk4_aff_b4(device const uint *w0 [[buffer(0)]], device const uint16_t *s0 [[buffer(1)]], device const uint16_t *b0 [[buffer(2)]], device float *y0 [[buffer(3)]], device const uint *w1 [[buffer(4)]], device const uint16_t *s1 [[buffer(5)]], device const uint16_t *b1 [[buffer(6)]], device float *y1 [[buffer(7)]], device const uint *w2 [[buffer(8)]], device const uint16_t *s2 [[buffer(9)]], device const uint16_t *b2 [[buffer(10)]], device float *y2 [[buffer(11)]], device const float *x [[buffer(12)]], constant QmvMulti3AffP &p [[buffer(13)]], uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) { threadgroup float2 sm[4]; mg_qmv_multi3_sk4_core<4u>(w0, s0, b0, y0, w1, s1, b1, y1, w2, s2, b2, y2, x, p, tgid, tid, lane, sg, sm); }
+kernel void be_m_qmv_multi3_sk4_aff_b6(device const uint *w0 [[buffer(0)]], device const uint16_t *s0 [[buffer(1)]], device const uint16_t *b0 [[buffer(2)]], device float *y0 [[buffer(3)]], device const uint *w1 [[buffer(4)]], device const uint16_t *s1 [[buffer(5)]], device const uint16_t *b1 [[buffer(6)]], device float *y1 [[buffer(7)]], device const uint *w2 [[buffer(8)]], device const uint16_t *s2 [[buffer(9)]], device const uint16_t *b2 [[buffer(10)]], device float *y2 [[buffer(11)]], device const float *x [[buffer(12)]], constant QmvMulti3AffP &p [[buffer(13)]], uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) { threadgroup float2 sm[4]; mg_qmv_multi3_sk4_core<6u>(w0, s0, b0, y0, w1, s1, b1, y1, w2, s2, b2, y2, x, p, tgid, tid, lane, sg, sm); }
+kernel void be_m_qmv_multi3_sk4_aff_b8(device const uint *w0 [[buffer(0)]], device const uint16_t *s0 [[buffer(1)]], device const uint16_t *b0 [[buffer(2)]], device float *y0 [[buffer(3)]], device const uint *w1 [[buffer(4)]], device const uint16_t *s1 [[buffer(5)]], device const uint16_t *b1 [[buffer(6)]], device float *y1 [[buffer(7)]], device const uint *w2 [[buffer(8)]], device const uint16_t *s2 [[buffer(9)]], device const uint16_t *b2 [[buffer(10)]], device float *y2 [[buffer(11)]], device const float *x [[buffer(12)]], constant QmvMulti3AffP &p [[buffer(13)]], uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) { threadgroup float2 sm[4]; mg_qmv_multi3_sk4_core<8u>(w0, s0, b0, y0, w1, s1, b1, y1, w2, s2, b2, y2, x, p, tgid, tid, lane, sg, sm); }
 )MSL";
 
 /* ============================================================================
@@ -26738,6 +27017,19 @@ struct BeMetalNaxEngine {
     id<MTLComputePipelineState> p_m3_moe_gu_aff_bk64[9] = {nil};
     id<MTLComputePipelineState> p_m3_moe_dn_aff_bk64[9] = {nil};
     id<MTLComputePipelineState> p_m3_moe_gu_jt_h8x8 = nil;
+    /* Sprint 36C: Metal 3.2 Affine 4/6/8-bit M=1 SOL GEMV + Fused 2/3-Way Multi-Proj */
+    id<MTLComputePipelineState> p_qmv_sol_aff[9] = {nil};
+    id<MTLComputePipelineState> p_qmv_sol_sk4_aff[9] = {nil};
+    id<MTLComputePipelineState> p_qmv_multi2_aff[9] = {nil};
+    id<MTLComputePipelineState> p_qmv_multi2_sk4_aff[9] = {nil};
+    id<MTLComputePipelineState> p_qmv_multi3_aff[9] = {nil};
+    id<MTLComputePipelineState> p_qmv_multi3_sk4_aff[9] = {nil};
+
+    static inline bool prefer_qmv_sol_sk4(uint32_t N_tot, uint32_t K, uint32_t bits) {
+        if (N_tot <= 1024u) return (K >= ((bits == 4u) ? 1024u : 512u));
+        if (K >= 4096u) return true;
+        return (bits != 4u && K >= 2048u && N_tot >= 6144u);
+    }
 
     /* M5 Metal 4.0 NAX Hardware Pipelines */
     id<MTLComputePipelineState> p_nax_i8_64x64 = nil;
@@ -27020,6 +27312,24 @@ struct BeMetalNaxEngine {
         p_m3_moe_dn_aff_bk64[6] = mk_c("be_m3_moe_dn_aff_bk64_b6");
         p_m3_moe_dn_aff_bk64[8] = mk_c("be_m3_moe_dn_aff_bk64_b8");
         p_m3_moe_gu_jt_h8x8     = mk_c("be_m3_moe_gu_jt_h8x8");
+        p_qmv_sol_aff[4]        = mk_c("be_m_qmv_sol_aff_b4");
+        p_qmv_sol_aff[6]        = mk_c("be_m_qmv_sol_aff_b6");
+        p_qmv_sol_aff[8]        = mk_c("be_m_qmv_sol_aff_b8");
+        p_qmv_sol_sk4_aff[4]    = mk_c("be_m_qmv_sol_sk4_aff_b4");
+        p_qmv_sol_sk4_aff[6]    = mk_c("be_m_qmv_sol_sk4_aff_b6");
+        p_qmv_sol_sk4_aff[8]    = mk_c("be_m_qmv_sol_sk4_aff_b8");
+        p_qmv_multi2_aff[4]     = mk_c("be_m_qmv_multi2_aff_b4");
+        p_qmv_multi2_aff[6]     = mk_c("be_m_qmv_multi2_aff_b6");
+        p_qmv_multi2_aff[8]     = mk_c("be_m_qmv_multi2_aff_b8");
+        p_qmv_multi2_sk4_aff[4] = mk_c("be_m_qmv_multi2_sk4_aff_b4");
+        p_qmv_multi2_sk4_aff[6] = mk_c("be_m_qmv_multi2_sk4_aff_b6");
+        p_qmv_multi2_sk4_aff[8] = mk_c("be_m_qmv_multi2_sk4_aff_b8");
+        p_qmv_multi3_aff[4]     = mk_c("be_m_qmv_multi3_aff_b4");
+        p_qmv_multi3_aff[6]     = mk_c("be_m_qmv_multi3_aff_b6");
+        p_qmv_multi3_aff[8]     = mk_c("be_m_qmv_multi3_aff_b8");
+        p_qmv_multi3_sk4_aff[4] = mk_c("be_m_qmv_multi3_sk4_aff_b4");
+        p_qmv_multi3_sk4_aff[6] = mk_c("be_m_qmv_multi3_sk4_aff_b6");
+        p_qmv_multi3_sk4_aff[8] = mk_c("be_m_qmv_multi3_sk4_aff_b8");
 
         const char *no_nax_env = getenv("BE_EMULATE_NO_NAX");
         const bool force_no_nax = (no_nax_env && atoi(no_nax_env) != 0);
