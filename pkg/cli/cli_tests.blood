@@ -1153,3 +1153,45 @@ test "--backend takes any spelling of its names and refuses others" {
         assert wrong is .Err(w) && w.contains("mettal") && w.contains("vulkan")
     }
 }
+
+test "cli: --vision off sets BE_CFG_FLAG_VISION_OFF and --ple rejects unsupported values" {
+    provide { std.sys.Host } {
+        let r_voff = parse_run_config(["run", "--model", "/models/qwen4", "--vision", "off"], false)
+        assert r_voff.is_ok()
+        if r_voff is .Ok(c_voff) {
+            assert c_voff.vision == "off"
+            let rt_voff = build_metal_runtime_config(c_voff)
+            assert (rt_voff.flags & bloodengine.metal.BE_CFG_FLAG_VISION_OFF) != 0u32
+            assert (rt_voff.flags & bloodengine.metal.BE_CFG_FLAG_VISION_ON) == 0u32
+        }
+
+        let r_von = parse_run_config(["run", "--model", "/models/qwen4", "--vision", "on"], false)
+        assert r_von.is_ok()
+        if r_von is .Ok(c_von) {
+            let rt_von = build_metal_runtime_config(c_von)
+            assert (rt_von.flags & bloodengine.metal.BE_CFG_FLAG_VISION_ON) != 0u32
+            assert (rt_von.flags & bloodengine.metal.BE_CFG_FLAG_VISION_OFF) == 0u32
+        }
+
+        let r_vauto = parse_run_config(["run", "--model", "/models/qwen4", "--vision", "auto"], false)
+        assert r_vauto.is_ok()
+        if r_vauto is .Ok(c_vauto) {
+            let rt_vauto = build_metal_runtime_config(c_vauto)
+            assert (rt_vauto.flags & bloodengine.metal.BE_CFG_FLAG_VISION_ON) == 0u32
+            assert (rt_vauto.flags & bloodengine.metal.BE_CFG_FLAG_VISION_OFF) == 0u32
+        }
+
+        let r_vbad = parse_run_config(["run", "--model", "/models/qwen4", "--vision", "bogus"], false)
+        assert r_vbad.is_err()
+
+        let r_poff = parse_run_config(["run", "--model", "/models/qwen4", "--ple", "off"], false)
+        assert r_poff.is_err()
+
+        let r_pssd = parse_run_config(["run", "--model", "/models/qwen4", "--ple", "ssd"], false)
+        assert r_pssd.is_ok()
+        if r_pssd is .Ok(c_pssd) {
+            let rt_pssd = build_metal_runtime_config(c_pssd)
+            assert rt_pssd.ple_mode == bloodengine.metal.BE_PLE_MODE_SSD
+        }
+    }
+}

@@ -19430,13 +19430,15 @@ kernel void be_m5_nax_bf16_coop(
                     } else if (!mtl_gguf_skip_val(f, vt, (vt == 8) ? &sv : nullptr, &uv, &fv)) {
                         fclose(f); return 1;
                     }
-                    if (fi == 0u || !gu64.count(key)) {
-                        if (vt == 8) gstr[key] = sv;
-                        else if (vt == 6 || vt == 12) gf64[key] = fv;
-                        else if (vt == 9) { if (uv > 0u) gu64[key] = uv; }
-                        else { gu64[key] = uv; if (key == "general.alignment" && uv > 0) align = uv; }
-                    } else if (key == "general.alignment" && uv > 0) {
-                        align = uv;
+                    if (vt == 8) {
+                        if (fi == 0u || !gstr.count(key)) gstr[key] = sv;
+                    } else if (vt == 6 || vt == 12) {
+                        if (fi == 0u || !gf64.count(key)) gf64[key] = fv;
+                    } else if (vt == 9) {
+                        if ((fi == 0u || !gu64.count(key)) && uv > 0u) gu64[key] = uv;
+                    } else {
+                        if (fi == 0u || !gu64.count(key)) gu64[key] = uv;
+                        if (key == "general.alignment" && uv > 0) align = uv;
                     }
                 }
                 struct RT { std::string name; std::vector<uint64_t> dims; uint32_t gt; uint64_t rel; };
@@ -25310,6 +25312,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
         BeSuffixCopyDrafter suffix_copy;
         suffix_copy.reset();
         const uint64_t host_ram_early = be_host_physical_ram_bytes();
+        const bool gqa_splitkv_en = (getenv("BE_NO_GQA_SPLITKV") == nullptr || atoi(getenv("BE_NO_GQA_SPLITKV")) == 0);
         const uint32_t kv_cap_splits = 256u;
         const uint32_t split_cap_host = (host_ram_early <= 25ULL * 1024ULL * 1024ULL * 1024ULL) ? 64u : kv_cap_splits;
         /* Dynamic per-span block size helper (and static session ceiling for buffer sizing);
@@ -25338,8 +25341,26 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
             if (bs < min_bs) bs = ((min_bs + 63u) / 64u) * 64u;
             return bs;
         };
+        /* Core-count-aware split-KV planner for GQA-4/8 cooperative decode:
+         * saturates >= 6 TGs/GPU-core on both 40c M5 Max and 80c M5 Ultra while capping split count
+         * <= 128 when saturated so b_sdpa_split partial write/merge traffic stays 2x-4x smaller. */
+        auto choose_gqa_split_bs = [&](uint32_t eff_span, uint32_t grid_y_tgs, bool strict_parity) -> uint32_t {
+            if (strict_parity) return sdpa_split_bs;
+            const uint32_t gy = std::max<uint32_t>(1u, grid_y_tgs);
+            const uint32_t target_tgs = std::max<uint32_t>(128u, dev_gpu_cores * 6u);
+            uint32_t want_nsp = (target_tgs + gy - 1u) / gy;
+            const uint32_t max_useful_nsp = std::max<uint32_t>(1u, (eff_span + 63u) / 64u);
+            uint32_t eff_cap = sdpa_max_splits;
+            if (eff_cap > 128u && gy * 128u >= target_tgs) eff_cap = 128u;
+            want_nsp = std::max<uint32_t>(1u, std::min<uint32_t>(want_nsp, std::min<uint32_t>(eff_cap, max_useful_nsp)));
+            uint32_t bs = (eff_span / want_nsp) & ~63u;
+            if (bs < 64u) bs = 64u;
+            const uint32_t min_bs = (eff_span + sdpa_max_splits - 1u) / sdpa_max_splits;
+            if (bs < min_bs) bs = ((min_bs + 63u) / 64u) * 64u;
+            return bs;
+        };
         const uint32_t sdpa_max_m = std::max<uint32_t>(32u, max_batch);
-        id<MTLBuffer> b_sdpa_split = mtl_new_buffer_checked(dev, (size_t)sdpa_max_m * QH * sdpa_max_splits * (max_hd_ly + 4u) * 4u, MTLResourceStorageModeShared);
+        id<MTLBuffer> b_sdpa_split = mtl_new_buffer_checked(dev, (size_t)sdpa_max_m * QH * sdpa_max_splits * (max_hd_ly + 4u) * 4u, MTLResourceStorageModePrivate, "sdpa_split");
         id<MTLBuffer> b_tq4_parts = any_tq4_hm ? mtl_new_buffer_checked(dev, (size_t)sdpa_max_m * QH * BE_TQ4_SPLITK_MAX_BLOCKS * max_hd_ly * 4u, MTLResourceStorageModePrivate, "tq4_parts") : nil;
         id<MTLBuffer> b_tq4_sums  = any_tq4_hm ? mtl_new_buffer_checked(dev, (size_t)sdpa_max_m * QH * BE_TQ4_SPLITK_MAX_BLOCKS * 4u, MTLResourceStorageModePrivate, "tq4_sums") : nil;
         id<MTLBuffer> b_tq4_maxs  = any_tq4_hm ? mtl_new_buffer_checked(dev, (size_t)sdpa_max_m * QH * BE_TQ4_SPLITK_MAX_BLOCKS * 4u, MTLResourceStorageModePrivate, "tq4_maxs") : nil;
@@ -31418,6 +31439,26 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                         const bool attn_tiles_en = (getenv("BE_ATTN_TILES") == nullptr || atoi(getenv("BE_ATTN_TILES")) != 0);
                         const bool use_verify4 = !strict_m1_parity && attn_tiles_en && !is_tree && M >= 2u && nax_eng.p_sdpa_q8_verify4 &&
                                                  l_hd <= 256u && gqa >= 1u && gqa <= 16u && (QH == gqa * l_kvh);
+                        /* GQA-4/8 cooperative Q8-KV split-KV decode:
+                         * - For D<=128, barrier-free 4q4sg_d128 (LoopBar=0, 2.1 KiB TG SRAM) serves both GQA-4 and GQA-8
+                         *   without the 2-barrier/16-tok stall of TG-staged 8q4sg_d128.
+                         * - For D=256, TG-staged 8q4sg_d256 / 4q4sg_d256 engage at >=16K where KV DRAM savings dominate
+                         *   the inner-loop barrier cost (zero short-context 4K regression). */
+                        const uint32_t gate_span = strict_m1_parity ? start_pos : eff_span;
+                        const uint32_t gate_m = strict_m1_parity ? 1u : M;
+                        const uint32_t min_tgs_coop = std::max<uint32_t>(64u, dev_gpu_cores * 2u);
+                        id<MTLComputePipelineState> p_8q4sg =
+                            (gqa_splitkv_en && !is_tree && l_hd == 256u && gqa >= 8u && (gqa & 7u) == 0u && (QH == gqa * l_kvh) &&
+                             gate_span >= 16384u && ((gate_span / 64u) * (QH / 8u) * gate_m >= min_tgs_coop))
+                            ? nax_eng.p_sdpa_split_8q4sg_d256
+                            : nil;
+                        id<MTLComputePipelineState> p_4q4sg =
+                            (gqa_splitkv_en && p_8q4sg == nil && !is_tree && gqa >= 4u && (gqa & 3u) == 0u && (QH == gqa * l_kvh) &&
+                             ((l_hd <= 128u && gate_span >= 1024u && ((gate_span / 64u) * (QH / 4u) * gate_m >= min_tgs_coop || gate_span >= 2048u)) ||
+                              (l_hd == 256u && gate_span >= 16384u && ((gate_span / 64u) * (QH / 4u) * gate_m >= min_tgs_coop))))
+                            ? ((l_hd <= 128u) ? nax_eng.p_sdpa_split_4q4sg_d128
+                              : ((l_hd == 256u) ? nax_eng.p_sdpa_split_4q4sg_d256 : nil))
+                            : nil;
                         id<MTLComputePipelineState> p_2q4sg =
                             (!is_tree && gqa >= 2u && (gqa & 1u) == 0u && (QH == gqa * l_kvh))
                             ? ((l_hd <= 128u) ? nax_eng.p_sdpa_split_2q4sg_d128
@@ -31426,7 +31467,14 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                             : nil;
                         const bool use_gqa_split = nax_eng.p_sdpa_split_gqa_part && l_hd <= 256u &&
                                                    gqa >= 2u && gqa <= 16u && (QH == gqa * l_kvh);
-                        uint32_t bs = choose_sdpa_split_bs(eff_span, strict_m1_parity);
+                        uint32_t bs = 0u;
+                        if (!use_verify4 && p_8q4sg != nil) {
+                            bs = choose_gqa_split_bs(eff_span, (QH / 8u) * M, strict_m1_parity);
+                        } else if (!use_verify4 && p_4q4sg != nil) {
+                            bs = choose_gqa_split_bs(eff_span, (QH / 4u) * M, strict_m1_parity);
+                        } else {
+                            bs = choose_sdpa_split_bs(eff_span, strict_m1_parity);
+                        }
                         uint32_t nsp = std::max<uint32_t>(1u, std::min<uint32_t>(sdpa_max_splits, (eff_span + bs - 1u) / bs));
                         struct { uint32_t M, sp, qh, kvh, hd; float sc, cap; uint32_t win, hg, nsp, hs, bs, flags; } ssp = {
                             M, start_pos, QH, l_kvh, l_hd, l_attn_sc, attn_softcap, ly.window, has_ag ? 1u : 0u, nsp, has_sk, bs, 0u
@@ -31438,6 +31486,22 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                             BE_ENC_BUF(&hot_imp, ly.v_cache, kv_d_off, 3); BE_ENC_BUF(&hot_imp, ly.v_scale, kv_s_off, 4);
                             BE_ENC_BUF(&hot_imp, b_sdpa_split, 0, 5); BE_ENC_BYTES(&hot_imp, &ssp, sizeof(ssp), 6);
                             BE_ENC_TG(&hot_imp, MTLSizeMake(nsp, l_kvh, (M + 3u) / 4u), MTLSizeMake(gqa * 32u, 1, 1)); cnt_disp();
+                        } else if (p_8q4sg != nil) {
+                            BE_ENC_PSO(&hot_imp, p_8q4sg);
+                            BE_ENC_BUF(&hot_imp, b_q, 0, 0);
+                            BE_ENC_BUF(&hot_imp, ly.k_cache, kv_d_off, 1); BE_ENC_BUF(&hot_imp, ly.k_scale, kv_s_off, 2);
+                            BE_ENC_BUF(&hot_imp, ly.v_cache, kv_d_off, 3); BE_ENC_BUF(&hot_imp, ly.v_scale, kv_s_off, 4);
+                            BE_ENC_BUF(&hot_imp, b_sdpa_split, 0, 5); BE_ENC_BYTES(&hot_imp, &ssp, sizeof(ssp), 6);
+                            BE_ENC_BYTES(&hot_imp, &tm_ref, sizeof(tm_ref), 7);
+                            BE_ENC_TG(&hot_imp, MTLSizeMake(nsp, QH / 8u, M), MTLSizeMake(128, 1, 1)); cnt_disp();
+                        } else if (p_4q4sg != nil) {
+                            BE_ENC_PSO(&hot_imp, p_4q4sg);
+                            BE_ENC_BUF(&hot_imp, b_q, 0, 0);
+                            BE_ENC_BUF(&hot_imp, ly.k_cache, kv_d_off, 1); BE_ENC_BUF(&hot_imp, ly.k_scale, kv_s_off, 2);
+                            BE_ENC_BUF(&hot_imp, ly.v_cache, kv_d_off, 3); BE_ENC_BUF(&hot_imp, ly.v_scale, kv_s_off, 4);
+                            BE_ENC_BUF(&hot_imp, b_sdpa_split, 0, 5); BE_ENC_BYTES(&hot_imp, &ssp, sizeof(ssp), 6);
+                            BE_ENC_BYTES(&hot_imp, &tm_ref, sizeof(tm_ref), 7);
+                            BE_ENC_TG(&hot_imp, MTLSizeMake(nsp, QH / 4u, M), MTLSizeMake(128, 1, 1)); cnt_disp();
                         } else if (p_2q4sg != nil) {
                             BE_ENC_PSO(&hot_imp, p_2q4sg);
                             BE_ENC_BUF(&hot_imp, b_q, 0, 0);
@@ -45866,7 +45930,8 @@ BE_V2_EXPORT int32_t be_engine_v2_create_configured(
     push_arg("--direct-io",        (cfg->flags & BE_CFG_FLAG_DIRECT_IO)        ? "on" : "off");
     push_arg("--expert-lookahead", (cfg->flags & BE_CFG_FLAG_EXPERT_LOOKAHEAD) ? "on" : "off");
     push_arg("--metal-aot",        (cfg->flags & BE_CFG_FLAG_METAL_AOT)        ? "on" : "off");
-    if ((cfg->flags & BE_CFG_FLAG_VISION_ON) != 0u) push_arg("--vision", "on");
+    if ((cfg->flags & BE_CFG_FLAG_VISION_OFF) != 0u) push_arg("--vision", "off");
+    else if ((cfg->flags & BE_CFG_FLAG_VISION_ON) != 0u) push_arg("--vision", "on");
     if ((cfg->flags & BE_CFG_FLAG_SPEC_PARITY) != 0u) eng->arg_storage.push_back("--spec-parity");
 
     eng->worker = std::thread([eng]() {
