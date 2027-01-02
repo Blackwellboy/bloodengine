@@ -122,6 +122,7 @@ python3 scripts/server_test.py --model /path/to/Qwen3-1.7B-Q8_0.gguf
 |---|---|---|
 | `blood test` reports `refused` on Linux | Missing Clang 18+ in `PATH` | Install `clang-18` (or newer) and verify `clang --version` |
 | `libbloodengine_metal.dylib wasn't found` | Metal shared library not built | Run `./scripts/build_metal_lib.sh` (or pass `--engine-lib /path/to/libbloodengine_metal.dylib`) |
+| On a Mac the unpacked download hangs at the start without a message | macOS blocks files that came through a browser, and the program isn't notarized yet | `xattr -dr com.apple.quarantine <unpacked folder>`, the library needs it too. Downloads by `curl`, Homebrew or pip aren't marked |
 | `rsqrt` / `rsqrtf` CUDA compile error on Ubuntu 26.04 (glibc 2.43) | CUDA 13.0 header mismatch with glibc 2.43 | Use CUDA 13.2.1+ or see issue `#229` |
 | `not enough memory for scratch buffers` | Default `--max-batch 16` exceeds VRAM/RAM or another process holds GPU memory | Pass `--max-batch 1 --max-context 4096` and check `nvidia-smi` |
 | `discover` shows `llvmpipe` under Vulkan | Missing vendor ICD / Vulkan driver | Install `mesa-vulkan-drivers` (AMD/Intel on Debian/Ubuntu) or official vendor driver |
