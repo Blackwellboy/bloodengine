@@ -7,6 +7,15 @@
  * Copyright (c) 2026 Jinho Jang (jjang-ai)
  * Licensed under the MIT License.
  */
+#if defined(__linux__)
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
+#endif
+
 #include <math.h>
 #include <stddef.h>
 #include <stdio.h>
