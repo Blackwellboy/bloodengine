@@ -1116,6 +1116,8 @@ pub fn nfc_scalars(text: [u32]) -> Vec<u32> {
         nfc_push_apart(cp, mut apart)
     }
     // marks on one letter in their order, equal ones as they came
+    let marks: Vec<u32> = []
+    let place: Vec<u64> = []
     let i: u64 = 0u64
     while i < apart.len() {
         let rank = nfc_mark_order(apart[i])
@@ -1123,25 +1125,40 @@ pub fn nfc_scalars(text: [u32]) -> Vec<u32> {
             i += 1u64
             continue
         }
-        // One run of marks. Counted into its classes, because moving each mark by swaps takes minutes on 100,000 of them.
-        let ranks: Vec<u32> = [rank]
-        let sorted = true
+        // One run of marks. Most are in order already, and that costs no memory.
+        let last = rank
+        let in_order = true
         let end = i + 1u64
         while end < apart.len() {
             let next = nfc_mark_order(apart[end])
             if next == 0u32 { break }
-            sorted = sorted && ranks[ranks.len() - 1u64] <= next
-            ranks.push(next)
+            in_order = in_order && last <= next
+            last = next
             end += 1u64
         }
-        if !sorted {
-            let marks = apart.slice(i, end).clone()
-            let place: Vec<u64> = Vec.filled(257u64, 0u64)
-            for r in ranks { place[r.to_u64() + 1u64] += 1u64 }
+        if !in_order && end - i <= 32u64 {
+            for k in (i + 1u64)..end {
+                let at = k
+                while at > i && nfc_mark_order(apart[at - 1u64]) > nfc_mark_order(apart[at]) {
+                    let held = apart[at - 1u64]
+                    apart[at - 1u64] = apart[at]
+                    apart[at] = held
+                    at -= 1u64
+                }
+            }
+        } else if !in_order {
+            // A long run is counted into its classes: moving each mark by swaps takes minutes on 100,000 of them.
+            marks.clear()
+            place.clear()
+            for _ in 0u64..257u64 { place.push(0u64) }
+            for k in i..end {
+                marks.push(apart[k])
+                place[nfc_mark_order(apart[k]).to_u64() + 1u64] += 1u64
+            }
             for r in 1u64..257u64 { place[r] += place[r - 1u64] }
-            for k in 0u64..marks.len() {
-                let class = ranks[k].to_u64()
-                apart[i + place[class]] = marks[k]
+            for mark in marks {
+                let class = nfc_mark_order(mark).to_u64()
+                apart[i + place[class]] = mark
                 place[class] += 1u64
             }
         }
