@@ -268,6 +268,8 @@ struct Ling33Runtime {
     float* d_dsp_confs = nullptr;
     bool dsp_has_conf = false;
     float dsp_conf_thresh = 0.0f;
+    double last_draft_ms = 0.0;
+    std::chrono::steady_clock::time_point t_dsp0 = std::chrono::steady_clock::now();
 
     void init_toy() {}
     template <class... A> bool load(A&&...) { return false; }
