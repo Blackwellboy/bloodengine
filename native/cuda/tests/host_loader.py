@@ -192,6 +192,7 @@ struct Hy41Runtime {
     template <class... A> bool dfly_propose(A&&...) { return false; }
 };
 struct Ling33Runtime {
+    bool loaded = false;
     template <class... A> bool load(A&&...) { return false; }
     template <class... A> bool forward_rows(A&&...) { return false; }
     template <class... A> void reset_state(A&&...) {}
@@ -209,17 +210,22 @@ struct Ling33Runtime {
 };
 struct Ds41Runtime {
     bool loaded = false;
+    void* d_ctrl_i8_slab = nullptr;
+    void* d_dense_w4 = nullptr;
     bool supports_multi_slot() const { return false; }
     uint32_t max_batch_slots() const { return supports_multi_slot() ? 32u : 1u; }
+    bool has_native_vision() const { return false; }
     template <class... A> bool load(A&&...) { return false; }
     template <class... A> bool forward_rows(A&&...) { return false; }
     template <class... A> void reset_state(A&&...) {}
-    void free_gpu() {}
-    bool has_native_spec() const { return false; }
-    template <class... A> bool dspark_step(A&&...) { return false; }
     template <class... A> void reset_slot_state(A&&...) {}
     template <class... A> bool sync_slot_kv_from_solo(A&&...) { return true; }
     template <class... A> bool forward_batched_decode_slots(A&&...) { return false; }
+    template <class... A> bool run_lm_head_argmax(A&&...) { return false; }
+    template <class... A> bool encode_vision_forward_compat(A&&...) { return false; }
+    void free_gpu() {}
+    bool has_native_spec() const { return false; }
+    template <class... A> bool dspark_step(A&&...) { return false; }
     float dsp_ver_base_ms = 1.0f, dsp_ver_slope_ms = 1.0f, dsp_draft_ms_ema = 1.0f;
     bool seats_can_batch() const { return false; }
     uint64_t seat_bytes() const { return 0ULL; }

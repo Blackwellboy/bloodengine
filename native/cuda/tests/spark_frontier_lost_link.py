@@ -35,7 +35,8 @@ def slice_frontier_methods():
     l33 = (spark / "spark_frontier_ling33.cuh").read_text()
     l33_tail_start = l33.index("        /* 6. Single D2H readback of all n_slots draft tokens")
     l33_tail_end = l33.index("        return true;", l33_tail_start) + len("        return true;")
-    l33_tail = l33[l33_tail_start:l33_tail_end]
+    l33_tail = ("        double last_draft_ms = 0.0;\n        const auto t_dsp0 = std::chrono::steady_clock::now();\n"
+                + l33[l33_tail_start:l33_tail_end])
 
     ds_tail_start = ds.index("        /* 5. Single D2H readback of draft tokens")
     ds_tail_end = ds.index("        return !out_draft.empty();", ds_tail_start) + len("        return !out_draft.empty();")
