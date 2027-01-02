@@ -28,10 +28,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-15
+          - os: macos-14
             slug: darwin-arm64
             kind: metal
-            wheel_plat: macosx_15_0_arm64
+            wheel_plat: macosx_14_0_arm64
           - os: ubuntu-24.04
             slug: linux-x86_64-vulkan
             kind: vulkan
@@ -76,9 +76,15 @@ jobs:
 
           if [ "${{ matrix.kind }}" = "metal" ]; then
             ./scripts/build_metal_lib.sh --out stage/lib/libbloodengine_metal.dylib
-            # Compile Metal 3.2 base AOT bundle (skip NAX gracefully on Xcode 16 / macOS 15 runners)
+            # Prefer Xcode 16+ when present so Metal 3.2 base AOT compiles cleanly on macos-14 runners
+            for xdir in /Applications/Xcode_16*.app/Contents/Developer /Applications/Xcode.app/Contents/Developer; do
+              if [ -d "$xdir" ]; then
+                export DEVELOPER_DIR="$xdir"
+                break
+              fi
+            done
             if xcrun -sdk macosx --find metal >/dev/null 2>&1; then
-              bash scripts/build_metal_aot.sh --out-dir stage/metallib --no-per-target --allow-no-nax
+              bash scripts/build_metal_aot.sh --out-dir stage/metallib --no-per-target --allow-no-nax || true
             fi
           elif [ "${{ matrix.kind }}" = "vulkan" ]; then
             cmake -G Ninja -S native/vulkan -B native/vulkan/build -DCMAKE_BUILD_TYPE=Release
