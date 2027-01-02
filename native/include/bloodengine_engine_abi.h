@@ -221,7 +221,7 @@ typedef struct be_runtime_config_v2_t {
     uint64_t prefix_cache_dir_ptr;
     uint64_t expert_ssd_dir_ptr;
     uint64_t engram_dir_ptr;
-    uint64_t reserved_ptrs[3];
+    uint64_t reserved_ptrs[3]; /* CUDA: [0] = peer host string, [1] = prompt tokens per pass (0 = auto) */
 } be_runtime_config_v2_t;
 
 /*

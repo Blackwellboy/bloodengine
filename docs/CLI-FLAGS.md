@@ -45,7 +45,7 @@ parameters); temperature zero alone does not disable repetition penalties.
 | `--kv-cache <mode>` | `--kv` | `auto\|fp8\|int8\|bf16\|tq4\|fp4` | KV cache storage format |
 | `--weights <mode>` | `--bf12` | `auto\|native\|bf12\|mxfp8\|nvfp4` | Runtime weight packing (`bf12` = lossless 1.5 B/param BF16) |
 | `--vision <mode>` | `--vision` (bool) | `auto\|on\|off` | Enable/disable multimodal vision tower (`auto` loads if present, 0% text tax) |
-| `--prefill-chunk <N>` | — | `auto` or multiple of `256` | Prefill chunk tokens (`2048`/`4096`/`8192`) |
+| `--prefill-chunk <N>` | — | `auto` or `256` to `32768` | Prompt tokens read per pass on CUDA (`2048`/`4096`/`8192`); larger needs more memory. Not read by `run` and `serve` on Metal and Vulkan yet |
 
 ### Expert Offloading (Strata 3-Tier VRAM / RAM / SSD)
 | Canonical Flag | Env Override | Values / Default | Meaning |
