@@ -149,6 +149,8 @@ def instrument_frontiers(source):
 
     frontiers = r"""
 static void fl_test_lm_head(be_engine* e, const float*, uint32_t W);
+static bool spark_draw_rows(be_engine* e, const float* head_in, uint32_t W, uint32_t pos, int32_t* out);
+static bool spark_draw_one(be_engine* e, int32_t tok, uint32_t pos, int32_t* out);
 #define run_lm_head_argmax fl_test_lm_head
 #define cudaMemcpyAsync(a,b,n,k,s) (memcpy(a,b,n), cudaSuccess)
 
