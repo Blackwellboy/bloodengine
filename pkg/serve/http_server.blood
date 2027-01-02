@@ -6341,10 +6341,10 @@ priv fn effective_tool_defs_and_directive(
     (filtered, directive)
 }
 
-/// The own forms of Qwen4, Stego and Ling keep the thinking of earlier turns unless the request says otherwise, those
-/// of Hy4.1 and DeepSeek-V4.1 only when the prompt lists tools. The others drop it.
+/// The own forms of Qwen4, Stego, Ling and Muse keep the thinking of earlier turns unless the request says otherwise,
+/// those of Hy4.1 and DeepSeek-V4.1 only when the prompt lists tools. The others drop it.
 priv fn keeps_old_thinking(parsed: ParsedInferenceRequest, family: ChatTemplateFamily) -> bool {
-    parsed.preserve_thinking ?? (family == .Qwen4 || family == .Stego || family == .Ling33
+    parsed.preserve_thinking ?? (family == .Qwen4 || family == .Stego || family == .Ling33 || family == .MuseGlimmer
         || ((family == .Hy41 || family == .DeepSeekV41) && !effective_tool_defs_and_directive(parsed).0.is_empty()))
 }
 
@@ -6456,6 +6456,7 @@ priv fn prepare_rendered_prompt_plan(
         adaptive_thinking: parsed.adaptive_thinking,
         preserve_thinking: keeps_old_thinking(parsed, fam),
         tool_choice_directive: tc_directive,
+        schema_reply: parsed.compiled_schema.is_some(),
     }
 
     if !parsed.messages.is_empty() {
@@ -11039,6 +11040,7 @@ priv fn handle_apply_chat_template_rich(mut state: HttpServerState, req: HttpReq
         adaptive_thinking: parsed.adaptive_thinking,
         preserve_thinking: keeps_old_thinking(parsed, fam),
         tool_choice_directive: tc_directive,
+        schema_reply: parsed.compiled_schema.is_some(),
     }
     let rendered = ""
     let prefix_hex = ""

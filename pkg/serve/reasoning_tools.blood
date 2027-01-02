@@ -382,6 +382,8 @@ pub fn apply_no_think_assistant_prefill(prompt: str, syntax: ReasoningSyntax) ->
     // Some forms (Qwen4) already end in an empty thinking block of their own, without the newlines.
     if prefill.is_empty() || prompt.ends_with(prefill) || prompt.ends_with("<think></think>")
         || prompt.ends_with("<think:opensource></think:opensource>") || prompt.ends_with("<｜Assistant｜></think>")
+        // Muse with tools picks the recipient itself.
+        || (syntax == .MuseGlimmer && prompt.ends_with("<|start|>assistant"))
     {
         return prompt.clone()
     }
@@ -794,6 +796,8 @@ pub struct StreamingReasoningParser {
     pub provisional_reasoning_cleared: bool,
     pub inkling_state: InklingChannelState,
     pub muse_in_tool_recipient: bool = false,
+    /// The last message was `to=commentary`, so what follows starts on a new line.
+    pub muse_after_commentary: bool = false,
     pub visible_tool_open_tags: Vec<Vec<u8>>,
     pub visible_tool_close_tags: Vec<Vec<u8>>,
     pub active_visible_tool_close: Vec<u8>,
@@ -1409,6 +1413,14 @@ priv fn feed_muse_glimmer(
                     } else {
                         scan
                     }
+                    // A second message of the same turn opens with its own start mark.
+                    let opener: [u8] = "<|start|>assistant"
+                    if hdr_eff_pos >= opener.len() && parser.holdback[(hdr_eff_pos - opener.len())..hdr_eff_pos] == opener {
+                        hdr_eff_pos -= opener.len()
+                    }
+                    // While only part of it is there, a `t` inside the start mark looks like the `t` of `to=`.
+                    let open_tail = longest_suffix_matching_prefix(parser.holdback, "<|start|>assistant to=")
+                    if info.0 == 1u8 && n - open_tail < hdr_eff_pos { hdr_eff_pos = n - open_tail }
                     hdr_status = info.0
                     hdr_len = info.1
                     hdr_rec_len = info.2
@@ -1484,6 +1496,11 @@ priv fn feed_muse_glimmer(
                 let rec_start = leading_ws + 3u64
                 let total_consume = leading_ws + hdr_len
                 let rec = bytes_to_str_lossless(parser.holdback[rec_start..(rec_start + hdr_rec_len)])
+                if parser.muse_after_commentary && rec != "self" {
+                    push_slice_bytes(mut out_visible, if rec == "user" || rec == "commentary" { "\n\n" } else { "\n" })
+                    parser.muse_after_commentary = false
+                }
+                if rec == "commentary" { parser.muse_after_commentary = true }
                 if rec == "self" {
                     if parser.muse_in_tool_recipient {
                         push_slice_bytes(mut out_visible, eom_tag)
@@ -1494,6 +1511,7 @@ priv fn feed_muse_glimmer(
                     parser.saw_non_ws_reasoning = false
                     parser.state = .InReasoning
                 } else if rec == "user" || rec == "commentary" {
+                    // `commentary` is what the user reads before a call.
                     if parser.muse_in_tool_recipient {
                         push_slice_bytes(mut out_visible, eom_tag)
                         parser.muse_in_tool_recipient = false
@@ -1517,7 +1535,7 @@ priv fn feed_muse_glimmer(
                         parser.pending_think_ws.clear()
                         parser.provisional_reasoning_buf.clear()
                     }
-                    push_slice_bytes(mut out_visible, parser.holdback[leading_ws..total_consume])
+                    push_slice_bytes(mut out_visible, parser.holdback[hdr_tok_pos..total_consume])
                     shift_left_in_place(mut parser.holdback, total_consume)
                     parser.muse_in_tool_recipient = true
                     parser.state = .PostThink
@@ -1531,8 +1549,10 @@ priv fn feed_muse_glimmer(
                 // Hold a single trailing `' '` while streaming so `" to=self<|message|>"` / `" to=user<|message|>"`
                 // stays 100% invariant across 1-byte, 7-byte, and 1000-byte chunks!
                 let hb_space: u64 = if parser.holdback[n - 1u64] == 32u8 { 1u64 } else { 0u64 }
+                let hb_start = longest_suffix_matching_prefix(parser.holdback, "<|start|>assistant to=")
                 let m = if hb_eom > hb_stop { hb_eom } else { hb_stop }
-                if hb_space > m { hb_space } else { m }
+                let m2 = if hb_start > m { hb_start } else { m }
+                if hb_space > m2 { hb_space } else { m2 }
             } else {
                 0u64
             }
@@ -6128,6 +6148,21 @@ priv fn dispatch_completed_block(
                 }
             }
             emit_parsed_batch(mut parser, batch, rej, mut out_calls)
+        }
+        .HarmonyCommentary if body_str.contains("<atem:invoke") => {
+            // Muse's calls: `to=<name><|message|><atem:function_calls>..`.
+            let res = parse_namespaced_invoke_xml(
+                body_str,
+                XmlInvokeDelims {
+                    invoke_open: "<atem:invoke",
+                    invoke_close: "</atem:invoke>",
+                    param_open: "<atem:parameter",
+                    param_close: "</atem:parameter>",
+                },
+                false,
+                parser.tool_schemas,
+            )
+            emit_parsed_batch(mut parser, res.0, res.1, mut out_calls)
         }
         .HarmonyCommentary => {
             let with_hdr = if body_str.contains("to=") {

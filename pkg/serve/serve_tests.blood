@@ -4957,7 +4957,7 @@ test "wave17a-p0-templates: declared tools full JSON schemas, multi-turn tool_ca
 
     let st_muse = HttpServerState.new(HttpServerConfig { model_id: "muse/Muse-Glimmer", model_arch: "muse" })
     let b_muse = std.text.from_utf8_lossy(dispatch_http_request(mut st_muse, make_test_http_req(.Post, "/v1/chat/apply-template", rich_tools_payload, [], true)).body)
-    assert b_muse.contains("to=functions.get_weather<|message|>") && b_muse.contains("from=functions.get_weather<|message|>")
+    assert b_muse.contains("assistant to=get_weather<|message|><atem:function_calls>") && b_muse.contains("<|start|>tool get_weather<|message|><tool_output name=\\\"get_weather\\\">")
 
     // 6. Anthropic multi-turn `tool_use` + `tool_result` history + `"chat_template_kwargs": {"enable_thinking": false}` no-think prefill!
     let anth_hist_ctk = "{\"messages\":[{\"role\":\"user\",\"content\":\"Ping\"},{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"plan\"},{\"type\":\"tool_use\",\"id\":\"toolu_9\",\"name\":\"ping_host\",\"input\":{\"host\":\"127.0.0.1\"}}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_9\",\"content\":\"pong\"}]}],\"chat_template_kwargs\":{\"enable_thinking\":false}}"
@@ -7600,11 +7600,12 @@ test "wave18c-p5: .MuseGlimmer exact Jinja template, 6 new chat templates (GLM-4
     let muse_xhi = memo.render_incremental(.MuseGlimmer, muse_msgs, [], ChatRenderOptions { enable_thinking: true, reasoning_effort: .XHigh }).prompt
     let muse_off = memo.render_incremental(.MuseGlimmer, muse_msgs, [], ChatRenderOptions { enable_thinking: false, reasoning_effort: .None }).prompt
 
-    assert muse_low == "<|start|>system<|message|>Reasoning strength: 8<|eot|><|start|>user<|message|>Solve 2+2<|eot|><|start|>assistant to=self<|message|>"
-    assert muse_med == "<|start|>system<|message|>Reasoning strength: 32<|eot|><|start|>user<|message|>Solve 2+2<|eot|><|start|>assistant to=self<|message|>"
-    assert muse_hi == "<|start|>system<|message|>Reasoning strength: 256<|eot|><|start|>user<|message|>Solve 2+2<|eot|><|start|>assistant to=self<|message|>"
-    assert muse_xhi == "<|start|>system<|message|>Reasoning strength: 512<|eot|><|start|>user<|message|>Solve 2+2<|eot|><|start|>assistant to=self<|message|>"
-    assert muse_off == "<|start|>user<|message|>Solve 2+2<|eot|><|start|>assistant to=user<|message|>"
+    let muse_turns = "<|start|>user<|message|>Solve 2+2<|eot|><|start|>assistant"
+    for (p, strength) in [(muse_low, 8u32), (muse_med, 32u32), (muse_hi, 256u32), (muse_xhi, 512u32)] {
+        assert p.contains("\n\nReasoning strength: ${strength}.\n\n") && p.ends_with("<|eot|>${muse_turns}")
+    }
+    // The template has no "off": the lowest strength, and the answer starts at once.
+    assert muse_off.contains("\n\nReasoning strength: 8.\n\n") && muse_off.ends_with("<|eot|>${muse_turns} to=user<|message|>")
 
     // 2. All 6 newly added frontier chat template families (`GLM-4/5`, `Kimi K2/K3`, `Hy4.1`, `Ling-3.3`, `MiMo`, `MiniCPM`)!
     assert detect_chat_template_family("glm4", "zai-org/GLM-4.7") == .Glm4
