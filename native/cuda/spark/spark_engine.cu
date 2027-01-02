@@ -10583,6 +10583,13 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
         fprintf(stderr, "Spark: BF16 cache for heads of %u values, the smaller caches need a multiple of 32\n", e->info.head_dim);
         e->opts.kv_mode = BE_KV_BF16;
     }
+    // Qwen2 and Qwen2.5 answer garbled with FP8 and cleanly with BF16 (#285), probably from the large bias on their keys.
+    // A 4-bit cache is only ever asked for by name, so it stays.
+    const char* kv_arch = strncmp(e->info.arch_name, "gguf:", 5) == 0 ? e->info.arch_name + 5 : e->info.arch_name;
+    if (!e->is_bert && e->frontier_kind == 0u && strncmp(kv_arch, "qwen2", 5) == 0 && e->opts.kv_mode == BE_KV_FP8_DEFAULT) {
+        fprintf(stderr, "Spark: BF16 cache for %s, FP8 is too coarse for its keys. It takes twice the memory\n", kv_arch);
+        e->opts.kv_mode = BE_KV_BF16;
+    }
 
     /* Allocate KV Cache for all causal attention layers */
     if (!e->is_bert && e->frontier_kind == 0u) {

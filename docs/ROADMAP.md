@@ -131,7 +131,7 @@ cmake --build native/cuda/build -j
 
 [Issue 109](https://github.com/jjang-ai/bloodengine/issues/109) and [issue 289](https://github.com/jjang-ai/bloodengine/issues/289) are good examples of a full report.
 
-If a Qwen2.5 7B in `Q4_K_M` writes nonsense on a Spark, that's a known fault without a fix yet ([285](https://github.com/jjang-ai/bloodengine/issues/285)). Another model tells you more about your machine.
+If a Qwen2.5 writes nonsense on a Spark, update first: older copies gave these models too small a chat memory ([285](https://github.com/jjang-ai/bloodengine/issues/285)). `--kv-cache bf16` helps there too.
 
 ### RTX 50 and RTX PRO 6000
 
