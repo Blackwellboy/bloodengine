@@ -6832,6 +6832,9 @@ static bool forward_causal_internal(
             ok_f = e->ling33_rt->forward_rows(e, d_ids, h_ids, M, start_pos, d_start_pos, compute_logits);
         } else if (e->frontier_kind == 4u && e->ds41_rt) {
             ok_f = e->ds41_rt->forward_rows(e, d_ids, h_ids, M, start_pos, d_start_pos, compute_logits);
+            if (ok_f && !d_start_pos && e->ds41_rt->supports_multi_slot() && e->opts.max_batch_size > 1u) {
+                (void)e->ds41_rt->sync_slot_kv_from_solo(e, slot, start_pos, M, h_ids);
+            }
         } else if (e->frontier_kind == 5u && e->glm54_rt) {
             ok_f = e->glm54_rt->forward_rows(e, d_ids, h_ids, M, start_pos, d_start_pos, compute_logits);
         } else if (e->frontier_kind == 6u && e->kimi31_rt) {
@@ -11493,6 +11496,11 @@ static inline uint32_t spark_frontier_max_batch_slots(const be_engine* e) noexce
                 return 16u;
             }
             return 1u;
+        case 4u:
+            if (e->ds41_rt && e->ds41_rt->loaded && e->ds41_rt->supports_multi_slot()) {
+                return e->ds41_rt->max_batch_slots();
+            }
+            return 1u;
         default:
             return 1u;
     }
@@ -11547,6 +11555,11 @@ extern "C" int32_t be_engine_reset_slot_state(be_engine_t *e, uint32_t slot_idx)
     }
     if (e->frontier_kind == 2u && e->hy41_rt && e->hy41_rt->supports_multi_slot() && e->opts.max_batch_size > 1u) {
         e->hy41_rt->reset_slot_state(slot_idx);
+        e->slot_recurrent_pos[slot_idx] = 0u;
+        return BE_OK;
+    }
+    if (e->frontier_kind == 4u && e->ds41_rt && e->ds41_rt->supports_multi_slot() && e->opts.max_batch_size > 1u) {
+        e->ds41_rt->reset_slot_state(slot_idx, e->stream);
         e->slot_recurrent_pos[slot_idx] = 0u;
         return BE_OK;
     }
@@ -11672,6 +11685,14 @@ extern "C" int32_t be_engine_vision_forward(
     be_engine_t *e, const float *patch_feats, uint32_t num_patches,
     float *out_feats, uint32_t *out_dim, double *out_ms)
 {
+    if (e && e->frontier_kind == 4u && e->ds41_rt && e->ds41_rt->has_native_vision()) {
+        if (!patch_feats || num_patches == 0u || !out_feats) return BE_ERR_INVALID_ARG;
+        e->roce_fault = false;
+        if (!e->ds41_rt->encode_vision_forward_compat(e, patch_feats, num_patches, out_feats, out_dim, out_ms)) {
+            return e->roce_fault ? BE_ERR_COMM_FAILED : BE_ERR_DISPATCH_FAILED;
+        }
+        return BE_OK;
+    }
     if (!e || e->vis_layers.empty() || !patch_feats || num_patches == 0 || num_patches > e->max_m || !out_feats) return BE_ERR_INVALID_ARG;
     e->roce_fault = false;
     const uint32_t H = e->vis_hidden, I = e->vis_inter, nh = e->vis_heads, hd = e->vis_hd;
@@ -17303,8 +17324,11 @@ extern "C" int32_t be_engine_step_multi_slot_async(
     const bool hy41_batched_ok = (e->frontier_kind == 2u && e->hy41_rt &&
                                   e->hy41_rt->supports_multi_slot() &&
                                   num_reqs <= 16u);
+    const bool ds41_batched_ok = (e->frontier_kind == 4u && e->ds41_rt &&
+                                  e->ds41_rt->supports_multi_slot() &&
+                                  num_reqs <= e->ds41_rt->max_batch_slots());
     bool can_batched_decode = (num_reqs >= 1u) && (num_reqs <= e->alloc_m_rows) &&
-                              (hy41_batched_ok ||
+                              (hy41_batched_ok || ds41_batched_ok ||
                                (batch_decode_covers(e) && (e->opts.kv_mode == BE_KV_FP8_DEFAULT)));
     if (can_batched_decode) {
         uint64_t slot_mask[2] = { 0ULL, 0ULL };
@@ -17343,7 +17367,10 @@ extern "C" int32_t be_engine_step_multi_slot_async(
         const bool fwd_ok = hy41_batched_ok
             ? e->hy41_rt->forward_batched_decode_slots(
                   e, slot_ids, seq_lens, e->d_batch_tok_in, e->h_batch_tok_pin, num_reqs, true)
-            : forward_batched_decode_slots(e, slot_ids, seq_lens, e->d_batch_tok_in, num_reqs, true);
+            : (ds41_batched_ok
+                ? e->ds41_rt->forward_batched_decode_slots(
+                      e, slot_ids, seq_lens, e->d_batch_tok_in, e->h_batch_tok_pin, num_reqs, true)
+                : forward_batched_decode_slots(e, slot_ids, seq_lens, e->d_batch_tok_in, num_reqs, true));
         if (!fwd_ok) {
             return BE_ERR_COMM_FAILED;
         }
@@ -17658,8 +17685,11 @@ extern "C" int32_t be_engine_step_multi_slot_sampled(
     const bool hy41_batched_ok = (e->frontier_kind == 2u && e->hy41_rt &&
                                   e->hy41_rt->supports_multi_slot() &&
                                   num_slots <= 16u);
+    const bool ds41_batched_ok = (e->frontier_kind == 4u && e->ds41_rt &&
+                                  e->ds41_rt->supports_multi_slot() &&
+                                  num_slots <= e->ds41_rt->max_batch_slots());
     const bool can_batched_decode = (num_slots <= e->alloc_m_rows) &&
-                                    (hy41_batched_ok ||
+                                    (hy41_batched_ok || ds41_batched_ok ||
                                      (batch_decode_covers(e) && (e->opts.kv_mode == BE_KV_FP8_DEFAULT)));
     if (can_batched_decode) {
         uint32_t slot_ids[be_engine::kMaxSparkBatchSlots]{};
@@ -17672,7 +17702,10 @@ extern "C" int32_t be_engine_step_multi_slot_sampled(
         const bool fwd_ok = hy41_batched_ok
             ? e->hy41_rt->forward_batched_decode_slots(
                   e, slot_ids, seq_lens, e->d_batch_tok_in, e->h_batch_tok_pin, num_slots, true)
-            : forward_batched_decode_slots(e, slot_ids, seq_lens, e->d_batch_tok_in, num_slots, true);
+            : (ds41_batched_ok
+                ? e->ds41_rt->forward_batched_decode_slots(
+                      e, slot_ids, seq_lens, e->d_batch_tok_in, e->h_batch_tok_pin, num_slots, true)
+                : forward_batched_decode_slots(e, slot_ids, seq_lens, e->d_batch_tok_in, num_slots, true));
         if (!fwd_ok) {
             return BE_ERR_COMM_FAILED;
         }
