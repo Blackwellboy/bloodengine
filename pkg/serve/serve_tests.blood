@@ -5633,6 +5633,32 @@ test "inkling2 GGUF embedded tokenizer preserves O200k code and digit boundaries
     assert std.text.from_utf8_lossy(resp.body).contains("\"tokens\":[2,5,8]")
 }
 
+/// Merges alone can't tell: the name in `tokenizer.ggml.pre` decides which ones may run.
+test "GGUF tokenizer names other than qwen2 cut text as their models do" {
+    let cases: Vec<(str, Vec<i32>)> = [
+        ("llama-bpe", [2i32, 5i32, 8i32]),
+        ("minicpm5", [2i32, 5i32, 8i32]),
+        ("deepseek-v3", [2i32, 5i32, 8i32]),
+        ("gpt-4o", [2i32, 5i32, 8i32]),
+        ("qwen35", [2i32, 5i32, 6i32, 7i32]),
+        ("qwen4", [2i32, 5i32, 6i32, 7i32]),
+        ("Tekken", [2i32, 5i32, 6i32, 7i32]),
+        ("smollm", [0i32, 1i32, 3i32, 4i32, 6i32, 7i32]),
+    ]
+    for c in cases {
+        let st = HttpServerState.new(HttpServerConfig {
+            model_id: "synthetic-gguf", model_arch: "generic", prefix_cache_mode: "off",
+        })
+        assert st.attach_tokenizer_from_gguf_bytes(build_qwen2_pretokenizer_gguf(c.0)) == .Ok(())
+        assert st.tokenizers[0].encode("(a)\n20") == c.1
+    }
+    // Llama 3 takes a whole word that is a token, and has a start token unless the file says no.
+    let llama3 = bloodengine.core.gguf_pre_tokenizer("llama-bpe")
+    assert llama3.ignore_merges && llama3.add_bos == .Some(true)
+    let qwen2 = bloodengine.core.gguf_pre_tokenizer("qwen2")
+    assert !qwen2.ignore_merges && qwen2.add_bos.is_none()
+}
+
 test "wave18c-d1: standalone .gguf embedded tokenizer auto-attach powers /tokenize, /detokenize & /v1/chat/completions" {
     let gguf_bytes = build_w18c_minimal_gguf_v3()
 
