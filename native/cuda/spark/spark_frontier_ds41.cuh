@@ -18954,7 +18954,8 @@ struct Ds41Runtime {
             std::vector<int32_t> copied;
             const bool from_copy = copy_draft.propose(*history, copy_rows, k_avail, copied);
             const size_t sam_lim = std::min<size_t>(k_avail, static_cast<size_t>(copy_rows) - 1u);
-            const bool from_sam  = !from_copy && sam_probe(*history, nullptr, 0u, sam_lim, copied, true);
+            const bool from_sam  = !from_copy && sam_probe(*history, nullptr, 0u, sam_lim, copied, true) &&
+                                   copy_draft.trust.alone(static_cast<uint32_t>(copied.size()));
             if (from_copy || from_sam) {
                 /* The drafter reads its window of the last rows here; without it that window starts empty. */
                 dspark_sync_win_from_taps(e, pos);
@@ -18966,6 +18967,7 @@ struct Ds41Runtime {
                 if (!ok) return false;
                 out_drafted = static_cast<uint32_t>(copied.size());
                 if (from_copy) copy_draft.observe(out_accepted);
+                else copy_draft.trust.saw_alone(out_drafted, out_accepted);
                 return true;
             }
         }
@@ -18982,7 +18984,7 @@ struct Ds41Runtime {
             if (has_valid_hist && draft.size() < std::min<size_t>(k_avail, static_cast<size_t>(copy_rows) - 1u)) {
                 std::vector<int32_t> tail;
                 const size_t room = std::min<size_t>(k_avail, static_cast<size_t>(copy_rows) - 1u) - draft.size();
-                if (sam_probe(*history, draft.data(), draft.size(), room, tail, false) && !tail.empty()) {
+                if (sam_probe(*history, draft.data(), draft.size(), room, tail, false) && !tail.empty() && copy_draft.trust.tail()) {
                     draft.insert(draft.end(), tail.begin(), tail.end());
                 }
             }
@@ -19000,6 +19002,8 @@ struct Ds41Runtime {
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count());
             e->prof_mark(be_engine::PB_NONE);
             out_drafted = static_cast<uint32_t>(draft.size());
+            copy_draft.trust.saw_draft(dsp_k, std::min(out_accepted, dsp_k));
+            if (out_drafted > dsp_k) copy_draft.trust.saw_tail(out_drafted - dsp_k, out_accepted > dsp_k ? out_accepted - dsp_k : 0u);
             dsp_observe_step(dsp_k, std::min(out_accepted, dsp_k), draft_ms, ver_ms,
                              dsp_last_cap_draft || !had_synced_win, dsp_last_cap_verify);
             return true;

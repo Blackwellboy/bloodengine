@@ -98,6 +98,38 @@ int main() {
     e.propose(Ids(50, 5), 16, 9, d);
     e.propose(Ids(20, 6), 16, 9, d);
     for (int x : d) assert(x == 6);
+
+    // Short matches: dropped while they fail, back again when they hold, and trusted from the start in an edit.
+    using bloodengine::spark::CopyTrust;
+    CopyTrust t;
+    for (int i = 0; i < 40; ++i) t.saw_draft(5u, 4u);
+    assert(!t.alone(3u) && !t.alone(15u) && t.tail());
+    unsigned tried = 0;
+    for (int i = 0; i < 400; ++i) if (t.tail()) { ++tried; t.saw_tail(6u, 0u); }
+    printf("useless tails: tried %u of 400 times\n", tried);
+    assert(tried > 2u && tried < 40u);
+    for (int i = 0; i < 20; ++i) t.saw_alone(15u, 15u);
+    assert(t.alone(15u) && t.alone(3u));
+    t.reset();
+    for (int i = 0; i < 40; ++i) t.saw_draft(3u, 1u); /* a drafter that guesses badly */
+    assert(t.alone(6u));
+    t.saw_alone(0u, 0u); t.saw_tail(0u, 0u); t.saw_draft(0u, 0u);
+    CopyDraft u;
+    Ids twice = file, got;
+    twice.insert(twice.end(), file.begin(), file.begin() + 40);
+    for (int i = 0; i < 40; ++i) u.trust.saw_draft(5u, 4u);
+    assert(!u.trust.alone(8u));
+    u = CopyDraft();
+    for (int i = 0; i < 12; ++i) {
+        assert(u.propose(twice, 16, 99, got));
+        u.observe(unsigned(got.size()));
+        u.trust.saw_draft(5u, 4u);
+        twice.insert(twice.end(), file.begin() + (twice.size() - file.size()), file.begin() + (twice.size() - file.size()) + got.size() + 1);
+    }
+    assert(u.trust.alone(8u));
+    u.propose(text(300, 50000), 16, 99, got); /* another chat starts from nothing */
+    for (int i = 0; i < 40; ++i) u.trust.saw_draft(5u, 4u);
+    assert(!u.trust.alone(8u));
     puts("PASS");
 }
 """
@@ -107,6 +139,9 @@ src = (ROOT / "spark/spark_frontier_ds41.cuh").read_text()
 verify = src[src.index("void save_verify_snapshot("):src.index("bool verify_and_commit(")]
 assert "kDsparkMaxBlk" not in verify, "an 8-row limit is left in the check"
 assert verify.count("kVerifyMaxRows") >= 6
+step = src[src.index("const bool has_valid_hist ="):src.index("Clean 1-token AR fallback")]
+for call in ("trust.alone(", "trust.tail()", "trust.saw_alone(", "trust.saw_tail(", "trust.saw_draft("):
+    assert step.count(call) == 1, call + " is missing in the DeepSeek step"
 
 with TemporaryDirectory() as tmp:
     tmp = Path(tmp)
