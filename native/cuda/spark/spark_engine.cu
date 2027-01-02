@@ -8761,6 +8761,10 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
     auto cap_auto_context = [&](uint64_t trained) {
         if (auto_ctx && trained > 0 && trained < e->opts.max_seq_len) e->opts.max_seq_len = static_cast<uint32_t>(trained);
     };
+    // An automatic context is final only when the weights are in memory. What depends on it waits until then.
+    uint32_t graph_context = UINT32_MAX;       // Dynamic scaling: no recorded steps in a longer context.
+    uint32_t short_rope_context = UINT32_MAX;  // LongRoPE: a longer context takes the long factors.
+    std::vector<float> short_inv_freq;
     if (e->opts.max_batch_size == 0) e->opts.max_batch_size = 1;
     if (e->opts.tp_world_size == 0) e->opts.tp_world_size = 1;
     cudaStreamCreate(&e->stream);
@@ -8991,7 +8995,7 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                 gguf_dyn_ntk = true;
                 gguf_dyn_factor = factor;
                 gguf_orig_ctx = static_cast<uint32_t>(orig_c);
-                if (e->opts.max_seq_len > gguf_orig_ctx) e->can_graph_decode = false;
+                graph_context = gguf_orig_ctx;
             }
         }
         if (arch == "granite") {
@@ -9736,9 +9740,7 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                         base_rope_dyn_ntk      = true;
                         base_rope_dyn_factor   = static_cast<float>(factor);
                         base_rope_orig_max_pos = static_cast<uint32_t>(orig_pos);
-                        if (e->opts.max_seq_len > base_rope_orig_max_pos) {
-                            e->can_graph_decode = false;
-                        }
+                        graph_context = base_rope_orig_max_pos;
                     }
                     config_hash ^= 0x44594E4E544BULL;
                 } else if (rtype == "llama3") {
@@ -9769,14 +9771,21 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                     } else if (factor > 1.0 && orig > 1.0) {
                         base_rope_mscale = static_cast<float>(std::sqrt(1.0 + std::log(factor) / std::log(orig)));
                     }
-                    const JVal* farr = (e->opts.max_seq_len > static_cast<uint32_t>(orig) && rs_obj->get("long_factor"))
-                        ? rs_obj->get("long_factor") : rs_obj->get("short_factor");
-                    if (farr && farr->kind == JVal::JArr && farr->arr.size() == half_r) {
-                        custom_inv_freq.resize(half_r);
+                    auto inv_freq_with = [&](const JVal* farr) {
+                        std::vector<float> table;
+                        if (!farr || farr->kind != JVal::JArr || farr->arr.size() != half_r) return table;
+                        table.resize(half_r);
                         for (uint32_t p = 0; p < half_r; ++p) {
                             double inv = std::pow(static_cast<double>(base_theta), -static_cast<double>(2u * p) / static_cast<double>(eff_rdim));
-                            custom_inv_freq[p] = static_cast<float>(inv / farr->arr[p].num);
+                            table[p] = static_cast<float>(inv / farr->arr[p].num);
                         }
+                        return table;
+                    };
+                    custom_inv_freq = inv_freq_with(rs_obj->get("short_factor"));
+                    if (e->opts.max_seq_len > static_cast<uint32_t>(orig) && rs_obj->get("long_factor")) {
+                        short_rope_context = static_cast<uint32_t>(orig);
+                        short_inv_freq = std::move(custom_inv_freq);
+                        custom_inv_freq = inv_freq_with(rs_obj->get("long_factor"));
                     }
                 } else if (rtype == "yarn" || rtype == "deepseek_yarn") {
                     double factor = rs_obj->get_f64("factor", 40.0);
@@ -10578,6 +10587,15 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                         e->opts.max_seq_len, slots, static_cast<double>(per_token) * e->opts.max_seq_len / 1e9, fit);
                 e->opts.max_seq_len = fit;
             }
+        }
+        if (auto_ctx) e->max_m = std::min(e->max_m, std::max(e->opts.max_seq_len, 256u));
+        if (e->opts.max_seq_len > graph_context) e->can_graph_decode = false;
+        if (e->opts.max_seq_len > short_rope_context) {
+            config_hash ^= 0x4C4F4E47524F5045ULL;  // "LONGROPE": saved prompts turned with the short factors don't fit.
+        } else if (!short_inv_freq.empty()) {
+            for (auto& L : e->layers)
+                if (L.d_rope_inv_freq)
+                    cudaMemcpy(L.d_rope_inv_freq, short_inv_freq.data(), short_inv_freq.size() * sizeof(float), cudaMemcpyHostToDevice);
         }
         const size_t seq = e->opts.max_seq_len;
         for (auto& L : e->layers) {

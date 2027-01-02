@@ -30,20 +30,24 @@ SETUP = r"""
 CHECK = r"""
     size_t cache = 0;
     for (const auto& L : e->layers) cache += L.kv_layer_bytes;
-    printf("%u %zu\n", be_engine_context_tokens(e), cache);
+    const float* rope = e->layers[0].d_rope_inv_freq;
+    printf("%u %zu %u %d %g %llu\n", be_engine_context_tokens(e), cache, e->max_m, e->can_graph_decode, rope ? rope[3] : 0.0f,
+           static_cast<unsigned long long>(e->prefix_model));
 """
 
 with TemporaryDirectory() as directory:
     tmp = Path(directory)
     build_loader(tmp, CHECK, setup=SETUP, stubs=STUBS)
 
-    def context(path, named=0, free=1 << 40, kv=0, card=None):
+    def load(path, named=0, free=1 << 40, kv=0, card=None):
         env = dict(os.environ, CONTEXT=str(named), FREE_KB=str(free >> 10), KV=str(kv),
                    SPARK=str(int(card is None)), CARD=str(card or 0), BE_FAST_PAGES="0")
         p = subprocess.run([tmp / "loader", path], env=env, capture_output=True, text=True)
         assert p.returncode == 0, (p.returncode, p.stderr)
-        tokens, cache = map(int, p.stdout.split())
-        return tokens, cache
+        return [float(v) if "." in v or "e" in v else int(v) for v in p.stdout.split()]
+
+    def context(*args, **options):
+        return tuple(load(*args, **options)[:2])
 
     for trained, want in ((None, 32768), (131072, 32768), (4096, 4096), (1024, 1024)):
         path = tmp / f"st{trained}"
@@ -76,3 +80,33 @@ with TemporaryDirectory() as directory:
         assert context(path, free=0, kv=kv)[0] == 32768
         # On a PC the card's memory counts, not the machine's.
         assert context(path, card=full // 2, kv=kv)[0] == 8192
+
+    # What follows from the context follows the final one: pass size, rotations, recorded steps and the saved prompts' tag.
+    for scaling in (None, {"rope_type": "longrope", "short_factor": [1.0] * 16, "long_factor": [3.0] * 16},
+                    {"rope_type": "dynamic", "factor": 2.0}):
+        path = tmp / (scaling["rope_type"] if scaling else "plain")
+        path.mkdir()
+        cfg, weights = dense(3)
+        if scaling:
+            cfg.update(rope_scaling=scaling, original_max_position_embeddings=4096, max_position_embeddings=131072)
+        (path / "config.json").write_text(json.dumps(cfg))
+        shard(path / "model.safetensors", weights)
+        full = context(path)[1]
+        for free, tokens in ((1 << 40, 32768), (full // 2, 8192), (full // 4, 4096), (full // 8, 2048), (1 << 20, 2048)):
+            auto = load(path, free=free)
+            assert auto[0] == tokens and auto == load(path, named=tokens, free=free), (scaling, tokens, auto)
+    big, small = (load(tmp / "longrope", named=n) for n in (32768, 4096))
+    assert big[5] != small[5] and abs(small[4] / big[4] - 3) < 1e-4, (big, small)
+    assert load(tmp / "dynamic", named=8192)[3] == 0 and load(tmp / "dynamic", named=4096)[3] == 1
+
+    dyn = {"llama.context_length": pack("<II", 4, 131072), "llama.rope.scaling.orig_ctx_len": pack("<II", 4, 4096),
+           "llama.rope.scaling.type": pack("<IQ", 8, 7) + b"dynamic", "llama.rope.scaling.factor": pack("<If", 6, 2.0)}
+    path = tmp / "dynamic.gguf"
+    gguf(path, "llama", layers=1, **dyn)
+    full = context(path)[1]
+    for free, tokens, graph in ((1 << 40, 32768, 0), (full // 4, 4096, 1), (full // 8, 2048, 1)):
+        auto = load(path, free=free)
+        assert auto[:1] + auto[3:4] == [tokens, graph] and auto[:5] == load(path, named=tokens, free=free)[:5], auto
+
+    # A model trained for less than one pass gets passes of its own size.
+    assert load(tmp / "st1024")[2] == load(tmp / "st1024", named=1024)[2] == 1024
