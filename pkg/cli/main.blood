@@ -917,7 +917,11 @@ pub fn parse_run_config(args: Vec<str>, is_serve: bool) -> Result<CliRunConfig, 
             "--vision" => {
                 if has_next && !args[i + 1u64].starts_with("--") {
                     i += 1u64
-                    cfg.vision = args[i].clone()
+                    let vv = args[i]
+                    if vv != "auto" && vv != "on" && vv != "off" {
+                        return .Err("invalid value '${vv}' for --vision (expected auto|on|off)")
+                    }
+                    cfg.vision = vv.clone()
                 } else {
                     cfg.vision = "on"
                 }
@@ -1054,7 +1058,11 @@ pub fn parse_run_config(args: Vec<str>, is_serve: bool) -> Result<CliRunConfig, 
             "--ple" => {
                 if !has_next { return .Err("missing value for --ple") }
                 i += 1u64
-                cfg.ple = args[i].clone()
+                let pv = args[i]
+                if pv != "auto" && pv != "ssd" && pv != "vram" {
+                    return .Err("invalid value '${pv}' for --ple (expected auto|vram|ssd)")
+                }
+                cfg.ple = pv.clone()
             },
             "--ple-vram" => {
                 cfg.ple = "vram"
@@ -1360,6 +1368,7 @@ pub fn build_metal_runtime_config(cfg: CliRunConfig) -> bloodengine.metal.BeRunt
     if cfg.metal_aot { flags = flags | bloodengine.metal.BE_CFG_FLAG_METAL_AOT }
     if cfg.emulate_no_nax { flags = flags | bloodengine.metal.BE_CFG_FLAG_EMULATE_NO_NAX }
     if cfg.vision == "on" { flags = flags | bloodengine.metal.BE_CFG_FLAG_VISION_ON }
+    if cfg.vision == "off" { flags = flags | bloodengine.metal.BE_CFG_FLAG_VISION_OFF }
     if cfg.spec_parity { flags = flags | bloodengine.metal.BE_CFG_FLAG_SPEC_PARITY }
     if pure_ssd { flags = flags | bloodengine.metal.BE_CFG_FLAG_PURE_SSD_ZERO_RAM }
     if !cfg.ssd_async { flags = flags | CLI_CFG_FLAG_SSD_SYNC_FLUSH }

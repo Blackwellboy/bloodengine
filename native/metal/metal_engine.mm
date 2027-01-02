@@ -19430,13 +19430,15 @@ kernel void be_m5_nax_bf16_coop(
                     } else if (!mtl_gguf_skip_val(f, vt, (vt == 8) ? &sv : nullptr, &uv, &fv)) {
                         fclose(f); return 1;
                     }
-                    if (fi == 0u || !gu64.count(key)) {
-                        if (vt == 8) gstr[key] = sv;
-                        else if (vt == 6 || vt == 12) gf64[key] = fv;
-                        else if (vt == 9) { if (uv > 0u) gu64[key] = uv; }
-                        else { gu64[key] = uv; if (key == "general.alignment" && uv > 0) align = uv; }
-                    } else if (key == "general.alignment" && uv > 0) {
-                        align = uv;
+                    if (vt == 8) {
+                        if (fi == 0u || !gstr.count(key)) gstr[key] = sv;
+                    } else if (vt == 6 || vt == 12) {
+                        if (fi == 0u || !gf64.count(key)) gf64[key] = fv;
+                    } else if (vt == 9) {
+                        if ((fi == 0u || !gu64.count(key)) && uv > 0u) gu64[key] = uv;
+                    } else {
+                        if (fi == 0u || !gu64.count(key)) gu64[key] = uv;
+                        if (key == "general.alignment" && uv > 0) align = uv;
                     }
                 }
                 struct RT { std::string name; std::vector<uint64_t> dims; uint32_t gt; uint64_t rel; };
@@ -45928,7 +45930,8 @@ BE_V2_EXPORT int32_t be_engine_v2_create_configured(
     push_arg("--direct-io",        (cfg->flags & BE_CFG_FLAG_DIRECT_IO)        ? "on" : "off");
     push_arg("--expert-lookahead", (cfg->flags & BE_CFG_FLAG_EXPERT_LOOKAHEAD) ? "on" : "off");
     push_arg("--metal-aot",        (cfg->flags & BE_CFG_FLAG_METAL_AOT)        ? "on" : "off");
-    if ((cfg->flags & BE_CFG_FLAG_VISION_ON) != 0u) push_arg("--vision", "on");
+    if ((cfg->flags & BE_CFG_FLAG_VISION_OFF) != 0u) push_arg("--vision", "off");
+    else if ((cfg->flags & BE_CFG_FLAG_VISION_ON) != 0u) push_arg("--vision", "on");
     if ((cfg->flags & BE_CFG_FLAG_SPEC_PARITY) != 0u) eng->arg_storage.push_back("--spec-parity");
 
     eng->worker = std::thread([eng]() {
