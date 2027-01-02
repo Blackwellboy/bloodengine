@@ -94,6 +94,8 @@ priv const WRITE_STEPS_PER_PROMPT_PART: u32 = 4u32
 
 /// Maximum accepted tokens requested per live `LiveEngineCmd.Decode` speculative burst.
 pub const LIVE_SPECDEC_MAX_BURST_TOKENS: u32 = 16u32
+/// Most replies whose scores are asked for in one shared pass (`BE_STEP_BATCH_MAX_SLOTS`).
+pub const LIVE_BATCH_MAX_SCORE_SLOTS: u64 = 16u64
 
 /// Step-level telemetry returned by any live native backend implementing `LiveInferenceEngine`.
 @derive(Copy, Eq, Show)
@@ -304,12 +306,17 @@ pub struct LiveBatchSlotSampleParams {
 }
 
 /// Result of a single-crossing multi-slot batched decode across optional C ABI v2 `be_engine_v2_decode_batch_v2`
-/// or per-slot sampled `be_engine_v2_decode_batch_sampled_v2`.
+/// per-slot sampled `be_engine_v2_decode_batch_sampled_v2` or `be_engine_v2_step_batch`. Tokens: `tokens` holds every
+/// slot's tokens in order, `counts` how many each slot got (empty: one each). Scores (`vocab_cap > 0` in the command):
+/// `logits` is one equally long row per slot, its first `vocab_len` values being scores.
 @derive(Eq, Show)
 pub struct LiveDecodeBatchResult {
     pub supported: bool,
     pub ok: bool,
     pub tokens: Vec<i32>,
+    pub counts: Vec<u32> = [],
+    pub logits: Vec<f32> = [],
+    pub vocab_len: u32 = 0u32,
     pub stats: LiveStepTelemetry,
     pub sampled_supported: bool = false,
 }
@@ -355,11 +362,15 @@ pub enum LiveEngineCmd {
     ResetSession { engine_handle: u64, session_id: u64, unload_model: bool = false },
     PhysFootprint,
     EvalLogits { engine_handle: u64, session_id: u64, token_id: i32, vocab_cap: u32 },
+    /// `slot_params`: per-slot sampling. `max_out`: most tokens each slot can still take, for a greedy step that may
+    /// give several. `vocab_cap > 0` asks for scores instead of tokens.
     DecodeBatch {
         engine_handle: u64,
         session_ids: Vec<u64>,
         last_tokens: Vec<i32>,
         slot_params: Vec<LiveBatchSlotSampleParams>,
+        max_out: Vec<u32>,
+        vocab_cap: u32,
     },
 }
 
@@ -391,8 +402,8 @@ pub service LiveInferenceEngine default LiveInferenceEngine.Disabled {
         let _ = (engine_handle, session_id, token_id, vocab_cap)
         LiveLogitsResult.unsupported()
     }
-    fn decode_batch(engine_handle: u64, session_ids: [u64], last_tokens: [i32]) -> LiveDecodeBatchResult {
-        let _ = (engine_handle, session_ids, last_tokens)
+    fn decode_batch(engine_handle: u64, session_ids: [u64], last_tokens: [i32], max_out: [u32], vocab_cap: u32) -> LiveDecodeBatchResult {
+        let _ = (engine_handle, session_ids, last_tokens, max_out, vocab_cap)
         LiveDecodeBatchResult.unsupported()
     }
     fn decode_batch_sampled(
@@ -11025,11 +11036,11 @@ priv fn service_bridge_cmd(cmd: LiveEngineCmd) -> LiveEngineReply needs { LiveIn
         .EvalLogits { engine_handle, session_id, token_id, vocab_cap } => {
             .Logits { res: LiveInferenceEngine.eval_logits(engine_handle, session_id, token_id, vocab_cap) }
         },
-        .DecodeBatch { engine_handle, session_ids, last_tokens, slot_params } => {
+        .DecodeBatch { engine_handle, session_ids, last_tokens, slot_params, max_out, vocab_cap } => {
             if !slot_params.is_empty() {
                 .DecodeBatch { res: LiveInferenceEngine.decode_batch_sampled(engine_handle, session_ids, last_tokens, slot_params) }
             } else {
-                .DecodeBatch { res: LiveInferenceEngine.decode_batch(engine_handle, session_ids, last_tokens) }
+                .DecodeBatch { res: LiveInferenceEngine.decode_batch(engine_handle, session_ids, last_tokens, max_out, vocab_cap) }
             }
         },
     }
@@ -13511,6 +13522,9 @@ pub linear struct ConcurrentBatchServerLoop {
     pub total_batched_decode_steps: u64,
     pub single_crossing_batch_steps: u64,
     pub peak_concurrent_slots: u32,
+    /// The engine said it has no shared scores step: don't ask again every step.
+    pub no_shared_scores: bool,
+    pub no_shared_draws: bool,
     pub solo_to_batch_promotions: u64,
     /// The session whose prompt is read first in the next step, then those after it, then the older ones.
     next_prefill_session: u64,
@@ -13562,6 +13576,8 @@ pub fn ConcurrentBatchServerLoop.from_listener(
         total_batched_decode_steps: 0u64,
         single_crossing_batch_steps: 0u64,
         peak_concurrent_slots: 0u32,
+        no_shared_scores: false,
+        no_shared_draws: false,
         solo_to_batch_promotions: 0u64,
         next_prefill_session: 0u64,
         steps_since_part: WRITE_STEPS_PER_PROMPT_PART,
@@ -14735,7 +14751,9 @@ priv fn try_admit_streaming_request_into_batch(
     let full_hist = prompt_ids.view_of().to_vec()
     let kv_init = prompt_ids.view_of().to_vec()
     let try_fused_lp = use_live && wants_logprobs && can_use_fused_decode_logprobs(parsed, want_top_k) && backend_supports_fused_decode_logprobs(state.config)
-    let prefer_logits = use_live && (if try_fused_lp { false } else { should_prefer_eval_logits(parsed) })
+    // A repetition penalty also counts the prompt's words, which only the sampler here knows.
+    let prefer_logits = use_live && !try_fused_lp && (should_prefer_eval_logits_for_cfg(parsed, state.config)
+        || parsed.validated_sampling.repetition_penalty != 1.0f32)
     let init_comp_off: u64 = if req.path == "/v1/completions" && parsed.echo { parsed.prompt_text.len() } else { 0u64 }
     let p_seed = parsed.seed
     let rep_det = RepetitionLoopDetector.new()
@@ -14826,6 +14844,21 @@ priv fn try_admit_streaming_request_into_batch(
     })
     srv.peers[idx].phase = .ActiveStream
     true
+}
+
+priv fn batch_counts_match(res: LiveDecodeBatchResult, slots: u64) -> bool {
+    if res.counts.is_empty() {
+        return res.tokens.len() == slots
+    }
+    if res.counts.len() != slots {
+        return false
+    }
+    let total: u64 = 0u64
+    for c in res.counts {
+        if c == 0u32 { return false }
+        total += c.to_u64()
+    }
+    total == res.tokens.len()
 }
 
 priv fn sample_batch_slot_from_logits(
@@ -15510,6 +15543,7 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
         let greedy_live_indices: Vec<u64> = []
         let greedy_sids: Vec<u64> = []
         let greedy_last_toks: Vec<i32> = []
+        let greedy_max_out: Vec<u32> = []
         let all_live_indices: Vec<u64> = []
         let all_sids: Vec<u64> = []
         let all_last_toks: Vec<i32> = []
@@ -15536,19 +15570,21 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
                 let rt = srv.peers[didx].stream_opt[0]
                 if rt.use_live_engine && rt.has_first_tok && !rt.stopped_early && rt.emitted_tokens < rt.eff_max_tokens && !rt.wants_logprobs {
                     let greedy = rt.parsed.temperature <= 0.0 || rt.parsed.top_k == 1u32
-                    if !rt.try_logits_hook && greedy {
+                    let has_pen_i = rt.parsed.presence_penalty != 0.0
+                        || rt.parsed.frequency_penalty != 0.0
+                        || (rt.parsed.repetition_penalty != 0.0 && rt.parsed.repetition_penalty != 1.0)
+                    // The greedy step knows nothing of penalties.
+                    if !rt.try_logits_hook && greedy && !has_pen_i {
                         greedy_live_indices.push(didx)
                         greedy_sids.push(rt.session_id)
                         greedy_last_toks.push(rt.last_tok)
+                        greedy_max_out.push(rt.eff_max_tokens - rt.emitted_tokens)
                     }
                     // Preserve the CPU repetition sampler's prompt-history semantics.
                     // Other supported sampling controls (min_p, presence/frequency
                     // penalties) can still use the existing shared GPU step.
                     let cpu_repetition = rt.try_logits_hook && rt.parsed.validated_sampling.repetition_penalty != 1.0f32
                     if !cpu_repetition && !batch_slot_requires_cpu_eval_logits_for_cfg(rt.parsed, state.config) {
-                        let has_pen_i = rt.parsed.presence_penalty != 0.0
-                            || rt.parsed.frequency_penalty != 0.0
-                            || (rt.parsed.repetition_penalty != 0.0 && rt.parsed.repetition_penalty != 1.0)
                         if !greedy || rt.parsed.validated_sampling.min_p > 0.0 || has_pen_i {
                             any_non_greedy = true
                         }
@@ -15573,16 +15609,19 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
 
         let used_single_crossing = false
         let batched_out_tokens: Vec<i32> = []
+        let batched_out_counts: Vec<u32> = []
         if any_non_greedy && all_live_indices.len() >= 2u64 {
             match on_engine(.DecodeBatch {
                 engine_handle: state.engine_handle,
-                session_ids: all_sids,
-                last_tokens: all_last_toks,
-                slot_params: all_slot_params,
+                session_ids: all_sids.clone(),
+                last_tokens: all_last_toks.clone(),
+                slot_params: all_slot_params.clone(),
+                max_out: [],
+                vocab_cap: 0u32,
             }) {
                 .DecodeBatch { res } if res.supported && res.ok && res.sampled_supported && res.tokens.len() == all_live_indices.len() => {
                     used_single_crossing = true
-                    batch_live_indices = all_live_indices
+                    batch_live_indices = all_live_indices.clone()
                     batched_out_tokens = res.tokens
                     srv.single_crossing_batch_steps += 1u64
                 },
@@ -15595,18 +15634,107 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
                 session_ids: greedy_sids,
                 last_tokens: greedy_last_toks,
                 slot_params: [],
+                max_out: greedy_max_out,
+                vocab_cap: 0u32,
             }) {
-                .DecodeBatch { res } if res.supported && res.ok && res.tokens.len() == greedy_live_indices.len() => {
+                .DecodeBatch { res } if res.supported && res.ok && batch_counts_match(res, greedy_live_indices.len()) => {
                     used_single_crossing = true
-                    batch_live_indices = greedy_live_indices
+                    batch_live_indices = greedy_live_indices.clone()
                     batched_out_tokens = res.tokens
+                    batched_out_counts = res.counts
                     srv.single_crossing_batch_steps += 1u64
                 },
                 _ => {},
             }
         }
 
+        // Some engines take replies with a temperature and greedy ones in separate passes. Each reply keeps the
+        // sampler it has when alone, so a named seed gives the same text with or without company.
+        let drawn_indices: Vec<u64> = []
+        let drawn_tokens: Vec<i32> = []
+        let drawn_sids: Vec<u64> = []
+        let drawn_last_toks: Vec<i32> = []
+        let drawn_params: Vec<LiveBatchSlotSampleParams> = []
+        let ai: u64 = 0u64
+        while ai < all_live_indices.len() {
+            let didx = all_live_indices[ai]
+            if !srv.peers[didx].stream_opt[0].try_logits_hook && !greedy_live_indices.contains(didx)
+                && !(used_single_crossing && batch_live_indices.contains(didx))
+            {
+                drawn_indices.push(didx)
+                drawn_sids.push(all_sids[ai])
+                drawn_last_toks.push(all_last_toks[ai])
+                drawn_params.push(all_slot_params[ai])
+            }
+            ai += 1u64
+        }
+        if drawn_indices.len() >= 2u64 && drawn_indices.len() < all_live_indices.len() && !srv.no_shared_draws {
+            match on_engine(.DecodeBatch {
+                engine_handle: state.engine_handle,
+                session_ids: drawn_sids,
+                last_tokens: drawn_last_toks,
+                slot_params: drawn_params,
+                max_out: [],
+                vocab_cap: 0u32,
+            }) {
+                .DecodeBatch { res } if res.supported && res.ok && res.sampled_supported && res.tokens.len() == drawn_indices.len() => {
+                    drawn_tokens = res.tokens
+                    srv.single_crossing_batch_steps += 1u64
+                },
+                .DecodeBatch { res } if !res.supported => { srv.no_shared_draws = true },
+                _ => {},
+            }
+        }
+
+        // Replies with penalties, min_p or a schema choose their word here, from scores. Several of them
+        // share one pass as well; only the choosing is done one by one. What is over the size of a pass goes alone.
+        let score_live_indices: Vec<u64> = []
+        let score_sids: Vec<u64> = []
+        let score_last_toks: Vec<i32> = []
+        for didx in decode_peers {
+            if closed_now.contains(didx) || didx >= srv.peers.len() || srv.peers[didx].stream_opt.is_empty() { continue }
+            let rt = srv.peers[didx].stream_opt[0]
+            if rt.use_live_engine && rt.has_first_tok && !rt.stopped_early && rt.emitted_tokens < rt.eff_max_tokens
+                && rt.try_logits_hook && !rt.try_fused_logprobs && !greedy_live_indices.contains(didx)
+                && !(used_single_crossing && batch_live_indices.contains(didx))
+            {
+                if score_live_indices.len() >= LIVE_BATCH_MAX_SCORE_SLOTS { break }
+                score_live_indices.push(didx)
+                score_sids.push(rt.session_id)
+                score_last_toks.push(rt.last_tok)
+            }
+        }
+        let scores_shared = false
+        let shared_scores: Vec<f32> = []
+        let shared_row: u64 = 0u64
+        let shared_vocab: u64 = 0u64
+        if score_live_indices.len() >= 2u64 && !srv.no_shared_scores {
+            match on_engine(.DecodeBatch {
+                engine_handle: state.engine_handle,
+                session_ids: score_sids,
+                last_tokens: score_last_toks,
+                slot_params: [],
+                max_out: [],
+                vocab_cap: resolve_eval_logits_vocab_cap(state),
+            }) {
+                .DecodeBatch { res } if res.supported && res.ok && res.vocab_len > 0u32
+                    && res.logits.len() % score_live_indices.len() == 0u64
+                    && res.logits.len() / score_live_indices.len() >= res.vocab_len.to_u64() => {
+                    scores_shared = true
+                    shared_row = res.logits.len() / score_live_indices.len()
+                    shared_scores = res.logits
+                    shared_vocab = res.vocab_len.to_u64()
+                    srv.single_crossing_batch_steps += 1u64
+                },
+                .DecodeBatch { res } if !res.supported => { srv.no_shared_scores = true },
+                _ => {},
+            }
+        }
+
         let b_cursor: u64 = 0u64
+        let b_tok: u64 = 0u64
+        let s_cursor: u64 = 0u64
+        let d_cursor: u64 = 0u64
         for didx in decode_peers {
             if closed_now.contains(didx) || didx >= srv.peers.len() || srv.peers[didx].stream_opt.is_empty() {
                 continue
@@ -15618,10 +15746,46 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
 
             if used_single_crossing && b_cursor < batch_live_indices.len() && batch_live_indices[b_cursor] == didx {
                 let step_in = srv.peers[didx].stream_opt[0].last_tok
-                srv.peers[didx].stream_opt[0].kv_tokens.push(step_in)
-                let tok_id = batched_out_tokens[b_cursor]
+                let n_tok: u64 = if batched_out_counts.is_empty() { 1u64 } else { batched_out_counts[b_cursor].to_u64() }
+                let t_end = b_tok + n_tok
                 b_cursor += 1u64
-                if feed_batch_slot_token(mut state, mut srv.peers[didx].stream_opt[0], tok_id, .None, mut srv.peers[didx].tx_buf) {
+                srv.peers[didx].stream_opt[0].kv_tokens.push(step_in)
+                let kvi: u64 = b_tok
+                while kvi + 1u64 < t_end {
+                    srv.peers[didx].stream_opt[0].kv_tokens.push(batched_out_tokens[kvi])
+                    kvi += 1u64
+                }
+                let ti: u64 = b_tok
+                b_tok = t_end
+                while ti < t_end {
+                    if feed_batch_slot_token(mut state, mut srv.peers[didx].stream_opt[0], batched_out_tokens[ti], .None, mut srv.peers[didx].tx_buf) {
+                        emitted_this_tick += 1u32
+                    }
+                    if srv.peers[didx].stream_opt[0].stopped_early
+                        || srv.peers[didx].stream_opt[0].think_closer_due
+                        || srv.peers[didx].stream_opt[0].emitted_tokens >= srv.peers[didx].stream_opt[0].eff_max_tokens
+                    {
+                        break
+                    }
+                    ti += 1u64
+                }
+                srv.peers[didx].stream_opt[0].step_idx += 1u64
+            } else if d_cursor < drawn_tokens.len() && drawn_indices[d_cursor] == didx {
+                let chosen = drawn_tokens[d_cursor]
+                d_cursor += 1u64
+                srv.peers[didx].stream_opt[0].kv_tokens.push(srv.peers[didx].stream_opt[0].last_tok)
+                if feed_batch_slot_token(mut state, mut srv.peers[didx].stream_opt[0], chosen, .None, mut srv.peers[didx].tx_buf) {
+                    emitted_this_tick = 1u32
+                }
+                srv.peers[didx].stream_opt[0].step_idx += 1u64
+            } else if scores_shared && s_cursor < score_live_indices.len() && score_live_indices[s_cursor] == didx {
+                let row = shared_scores.slice(s_cursor * shared_row, s_cursor * shared_row + shared_vocab)
+                s_cursor += 1u64
+                srv.peers[didx].stream_opt[0].kv_tokens.push(srv.peers[didx].stream_opt[0].last_tok)
+                let (chosen, lp_o) = sample_batch_slot_from_logits(state, row, mut srv.peers[didx].stream_opt[0])
+                if chosen >= 0i32
+                    && feed_batch_slot_token(mut state, mut srv.peers[didx].stream_opt[0], chosen, lp_o, mut srv.peers[didx].tx_buf)
+                {
                     emitted_this_tick = 1u32
                 }
                 srv.peers[didx].stream_opt[0].step_idx += 1u64

@@ -220,6 +220,22 @@ struct Ds41Runtime {
     template <class... A> void reset_slot_state(A&&...) {}
     template <class... A> bool sync_slot_kv_from_solo(A&&...) { return true; }
     template <class... A> bool forward_batched_decode_slots(A&&...) { return false; }
+    float dsp_ver_base_ms = 1.0f, dsp_ver_slope_ms = 1.0f, dsp_draft_ms_ema = 1.0f;
+    bool seats_can_batch() const { return false; }
+    uint64_t seat_bytes() const { return 0ULL; }
+    uint64_t engram_cache_to_fill = 0u;
+    uint32_t copy_rows = 0u;
+    struct Copies {
+        template <class... A> bool propose(A&&...) { return false; }
+        template <class... A> void observe(A&&...) {}
+        float hit() const { return 1.0f; }
+    } no_copies;
+    Copies& seat_copy(uint32_t) { return no_copies; }
+    template <class... A> bool use_seat(A&&...) { return true; }
+    template <class... A> void reset_all_seats(A&&...) {}
+    template <class... A> bool dspark_propose(A&&...) { return false; }
+    template <class... A> bool forward_seats(A&&...) { return false; }
+    template <class... A> bool check_seats(A&&...) { return false; }
 };
 struct Glm54Runtime {
     template <class... A> bool load(A&&...) { return false; }
