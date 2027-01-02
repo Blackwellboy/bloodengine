@@ -90,6 +90,20 @@ test "a wrong tool call doesn't take the next one with it" {
     }
 }
 
+test "tags in the code of one call leave the next call alone" {
+    let good = "<tool_call>\n<function=edit>\n${param("path", "b.ts")}${param("text", "y")}</function>\n</tool_call>"
+    for c in ["a('</tool_call>')\nb('<tool_call>')", "'</tool_call>', '<tool_call>', '</tool_call>', '<tool_call>'", "a('<tool_call>')\nb('</tool_call>')", "a('</tool_call>')"] {
+        for step in [1u64, 7u64, 64u64, 100_000u64] {
+            let pipe = edit_parser("")
+            let first = "<tool_call>\n<function=edit>\n${param("path", "a.ts")}${param("text", c)}</function>\n</tool_call>\n"
+            let (_, calls) = read_pieces(mut pipe.tools, "${first}${good}", step, false)
+            assert calls.len() == 2u64
+            assert calls[0].arguments_json == "{\"path\":\"a.ts\",\"text\":${std.json.encode(c)}}"
+            assert calls[1].arguments_json == "{\"path\":\"b.ts\",\"text\":\"y\"}"
+        }
+    }
+}
+
 test "a call nobody can read is shown as text, and half a call is never handed on" {
     let p = param("path", "a.ts")
     // The value isn't closed, so the file would be cut short.

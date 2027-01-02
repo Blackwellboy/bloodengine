@@ -5720,6 +5720,16 @@ priv fn is_close_tag_in_qwen_value(hay: [u8], pos: u64) -> bool {
     !hay[0u64..end].ends_with(std.bytes.of_str("</function>")) && !hay[0u64..end].ends_with(std.bytes.of_str("</parameter>"))
 }
 
+/// Text that names `</tool_call>` may name `<tool_call>` after it. In the middle of a line that one is text too, and
+/// counting it as a nested call would take the real end away. Returns where to go on reading.
+priv fn after_opening_tag_in_line(hay: [u8], from: u64) -> u64 {
+    let .Some(open) = find_subslice_from(hay, std.bytes.of_str("<tool_call>"), from) else { return from }
+    if find_subslice_from(hay, std.bytes.of_str("</tool_call>"), from) is .Some(close) {
+        if close < open { return from }
+    }
+    if hay[open - 1u64] == 10u8 { from } else { open + 11u64 }
+}
+
 /// The first `</tool_call>` that isn't part of a value, else the first one.
 priv fn find_tool_call_end(body: str) -> Option<u64> {
     let first = opt_find(body, "</tool_call>")
@@ -5738,7 +5748,8 @@ priv fn find_close_for_active(kind: ActiveToolBlockKind, hay: [u8], start_at: u6
             let c1 = find_structural_close_tag(hay, std.bytes.of_str("<tool_call>"), std.bytes.of_str("</tool_call>"), start_at, qa)
             while c1 is .Some(p) {
                 if !is_close_tag_in_qwen_value(hay, p) { break }
-                c1 = find_structural_close_tag(hay, std.bytes.of_str("<tool_call>"), std.bytes.of_str("</tool_call>"), p + 12u64, qa)
+                let from = after_opening_tag_in_line(hay, p + 12u64)
+                c1 = find_structural_close_tag(hay, std.bytes.of_str("<tool_call>"), std.bytes.of_str("</tool_call>"), from, qa)
             }
             let c2 = find_subslice_from(hay, std.bytes.of_str("<|observation|>"), start_at)
             match (c1, c2) {
