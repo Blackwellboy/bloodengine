@@ -1871,7 +1871,7 @@ priv fn handle_cors_preflight(config: HttpServerConfig, req: HttpRequest, req_id
     let hdrs: Vec<(str, str)> = [
         ("X-Request-Id", req_id.clone()),
         ("Access-Control-Allow-Methods", "GET, HEAD, POST, DELETE, OPTIONS"),
-        ("Access-Control-Allow-Headers", "Authorization, Content-Type, X-API-Key, Anthropic-Version, X-Cache-Control, X-Cache-Group, X-Session-Key, X-Request-Id"),
+        ("Access-Control-Allow-Headers", "Authorization, Content-Type, X-API-Key, Anthropic-Version, Anthropic-Beta, Anthropic-Dangerous-Direct-Browser-Access, X-Stainless-Lang, X-Stainless-Package-Version, X-Stainless-OS, X-Stainless-Arch, X-Stainless-Runtime, X-Stainless-Runtime-Version, X-Stainless-Retry-Count, X-Stainless-Timeout, X-Cache-Control, X-Cache-Group, X-Session-Key, X-Request-Id"),
         ("Access-Control-Max-Age", "86400"),
     ]
     if !allow_origin.is_empty() {
