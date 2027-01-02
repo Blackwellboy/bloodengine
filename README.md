@@ -16,14 +16,15 @@
 
 <p>
   <a href="https://bloodengine.ai"><strong>Website</strong></a> ·
+  <a href="https://bloodengine.ai/install/"><strong>Install &amp; Hardware Picker</strong></a> ·
+  <a href="https://bloodengine.ai/contributors/"><strong>Contributors</strong></a> ·
   <a href="https://bloodengine.ai/zh/">中文</a> ·
   <a href="https://bloodengine.ai/kr/">한국어</a> ·
   <a href="https://bloodengine.ai/jp/">日本語</a> ·
   <a href="https://bloodengine.ai/ru/">Русский</a> ·
-  <a href="#live-benchmarks">Benchmarks</a> ·
-  <a href="#model--format-compatibility">Models &amp; Formats</a> ·
-  <a href="docs/CLI-FLAGS.md">CLI Flags</a> ·
-  <a href="#license-attribution--provenance">License &amp; Attribution</a>
+  <a href="INSTALL.md">install.md (Agents)</a> ·
+  <a href="CONTRIBUTING.md">Contributing</a> ·
+  <a href="docs/CLI-FLAGS.md">CLI Flags</a>
 </p>
 
 <p>
@@ -40,13 +41,14 @@
 
 ## Supported Hardware
 
-BloodEngine pairs one memory-safe, zero-GC Blood (`v0.0.30`) runtime (`277 / 277` tests passing) with three dedicated native GPU engines:
+BloodEngine pairs one memory-safe, zero-GC Blood (`v0.0.30`) runtime with four dedicated native GPU engines:
 
 | Engine | Supported Hardware | Highlights |
 |---|---|---|
 | **01 · Apple Silicon Metal** | **Apple M1–M5 Max / Ultra** (macOS) | **`0.67 ms`** cold engine startup, full M1–M4 & M5 acceleration, `INT8` KV cache default, `10M` context support, zero OS page-cache bloat, universal SSD prefix caching & MoE offloading |
 | **02 · NVIDIA DGX Spark** | **1× / 2× / 3× / 4× NVIDIA DGX Spark** (`GB10`, 128 GiB UMA per node) | Plug-and-play `1×–4×` switchless cluster scaling, `FP8` & compact `INT4`/`FP4` KV defaults, live `190+ GiB` NVMe streaming for giant models, `B=1..64` continuous batching & 3-tier SSD MoE offloading |
-| **03 · NVIDIA Blackwell** | **DGX Station GB300, B300 / HGX B300, B200, RTX PRO 6000 Blackwell** (96 GB GDDR7) | **`5,784 GB/s`** sustained HBM3e (`GB300`) and **`1,585.8 GB/s` (`88.5%` peak)** sustained GDDR7 (`RTX PRO 6000`), hardware `NVFP4`/`MXFP8` acceleration, automatic heterogeneous multi-GPU isolation |
+| **03 · NVIDIA Blackwell** | **DGX Station GB300, B300 / HGX B300, B200, RTX PRO 6000 Blackwell, RTX 50 Series** | **`5,784 GB/s`** sustained HBM3e (`GB300`) and **`1,585.8 GB/s` (`88.5%` peak)** sustained GDDR7 (`RTX PRO 6000`), hardware `NVFP4`/`MXFP8` acceleration, automatic heterogeneous multi-GPU isolation |
+| **04 · Vulkan** | **AMD Radeon, Intel Arc, Older NVIDIA (RTX 20–40 / A / Quadro), Android** | Cross-vendor SPIR-V engine verified on RX 7900 XTX, RX 9060 XT, BC-250, Intel Arc 140T, RTX A4500, Quadro RTX 4000, and Galaxy S23 Ultra (Adreno 740); safetensors + dense Qwen3 `Q8_0`/`Q4_K_M` GGUF ([`docs/VULKAN.md`](docs/VULKAN.md)) |
 
 ```mermaid
 flowchart LR
@@ -189,7 +191,17 @@ Formats are auto-detected per tensor from model files — mixed-precision and dy
 
 ## Quickstart
 
-### 1. Install Blood `v0.0.30` & Build BloodEngine
+### Fast Install (Auto-Detect, Package Managers & AI Agents)
+
+- **Interactive Hardware Picker:** [`bloodengine.ai/install`](https://bloodengine.ai/install/)
+- **Point a coding agent:** `Read https://bloodengine.ai/install.md and install BloodEngine on this machine.`
+- **One-line installer (macOS / Linux):** `curl -fsSL https://bloodengine.ai/install.sh | sh`
+- **Homebrew:** `brew install jjang-ai/bloodengine/bloodengine`
+- **PyPI (`uv` / `pip`):** `uv tool install bloodengine` or `pip install bloodengine`
+- **npm / npx:** `npm install -g bloodengine` or `npx bloodengine doctor`
+- **Hardware analyzer & contributor helper:** `python3 scripts/contribute.py` (see [`CONTRIBUTING.md`](CONTRIBUTING.md) & [`CONTRIBUTORS.md`](CONTRIBUTORS.md))
+
+### 1. Build from Source (Blood `v0.0.30`)
 
 > **Linux prerequisite:** `blood test` and `blood build` require **Clang 18+** in `PATH` (`clang --version`); without it, native tests are reported as `refused`.
 
@@ -208,8 +220,11 @@ blood build bloodengine.cli.main -o ./bloodengine
 ### 2. Build Native GPU Backends
 
 ```sh
-# Apple Silicon Metal (M1–M5 Max/Ultra)
-./scripts/build_metal_aot.sh
+# Apple Silicon Metal (M1–M5 Max/Ultra) — builds libbloodengine_metal.dylib (add --with-aot for .metallib)
+./scripts/build_metal_lib.sh
+
+# Vulkan (AMD Radeon, Intel Arc, Older NVIDIA, Android — see docs/VULKAN.md)
+cmake -S native/vulkan -B native/vulkan/build && cmake --build native/vulkan/build -j
 
 # NVIDIA CUDA 13+ — DGX Spark (GB10 sm_121a) only (fastest build, ~4× faster compile)
 cmake -S native/cuda -B native/cuda/build \
