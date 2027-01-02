@@ -85,7 +85,13 @@ def main() -> int:
     if not m_plain:
         print("FAIL: could not locate v2_slot0_stepped_plain", file=sys.stderr)
         return 1
-    plain = "FakeDraft mtp{ true, 3u }; bool v2_mtp_catch_up = false;\n        " + m_plain.group(0)
+    plain = "FakeDraft mtp{ true, 3u }; bool v2_mtp_catch_up = false, mtp_kv_gap = false;\n        " + m_plain.group(0)
+
+    m_mkvl = re.search(r"bag\.mkvl = .*?;", text)
+    resets = re.findall(r"v2_mtp_ready = true;.*", text)
+    if len(resets) != 3 or sum("mtp_kv_gap = false" in line for line in resets) != 2:
+        print("FAIL: a cold read must end the draft layer's gap", file=sys.stderr)
+        return 1
 
     m_eval = re.search(r"cur_op == BE_V2_OP_EVAL_LOGITS\)\s*\{(?P<body>.*?)cur_op == BE_V2_OP_DECODE_BATCH\)", text, re.S)
     if not m_eval or "v2_slot0_stepped_plain();" not in extract_if_block(m_eval.group("body"), "if (sl == 0u)"):
@@ -207,6 +213,25 @@ int main() {{
         if (v2_df_ready || !v2_mtp_catch_up || mtp.kv_len + 1u != v2_sess_pos) {{
             std::fprintf(stderr, "FAIL: DECODE_BATCH_SAMPLED fallback left v2_df_ready=%d v2_mtp_catch_up=%d mtp.kv_len=%u on slot 0\\n",
                          (int)v2_df_ready, (int)v2_mtp_catch_up, mtp.kv_len);
+            fail = 1;
+        }}
+    }}
+
+    // A draft layer with a gap drafts on, but its K/V isn't saved with the prompt.
+    {{
+        bool v2_df_ready = true, v2_mtp_ready = true;
+        uint32_t v2_sess_pos = 25u;
+        {plain}
+        struct {{ uint32_t mkvl = 9u; }} bag;
+        const uint32_t sl = 0u;
+        const bool save_mtp_kv = true;
+        mtp.kv_len = 24u;
+        {m_mkvl.group(0)}
+        const uint32_t before = bag.mkvl;
+        v2_slot0_stepped_plain();
+        {m_mkvl.group(0)}
+        if (before != 24u || bag.mkvl != 0u || !v2_mtp_catch_up) {{
+            std::fprintf(stderr, "FAIL: saved draft K/V length %u before and %u after a shared step\\n", before, bag.mkvl);
             fail = 1;
         }}
     }}

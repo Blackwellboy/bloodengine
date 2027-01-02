@@ -39553,11 +39553,12 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                 }
             }
         };
+        bool mtp_kv_gap = false; /* slot 0 took shared steps: the draft layer has no K/V for those rows */
         auto build_prefix_iovs = [&](uint32_t n_tok, uint32_t full_lo, PrefixScalarBag& bag, std::vector<be_ssd_iov_t>& iovs, uint32_t slot_id = 0u, bool save_mtp_kv = true) {
             iovs.clear();
             const uint32_t sl = (slot_id < max_batch) ? slot_id : 0u;
             bag.dkvl = (sl == 0u) ? df2.kv_len : 0u;
-            bag.mkvl = (sl == 0u && save_mtp_kv) ? mtp.kv_len : 0u;
+            bag.mkvl = (sl == 0u && save_mtp_kv && !mtp_kv_gap) ? mtp.kv_len : 0u; /* a gap isn't saved with the prompt */
             bag.ple_hh.clear();
             bag.hy_tails.clear();
             uint32_t n_ple = 0u, n_hy_engram = 0u;
@@ -39724,6 +39725,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                 }
             }
             if (mtp.loaded) mtp.kv_len = bag.mkvl;
+            mtp_kv_gap = false;
         };
         /* P0-8: Native NEON/SIMD NaN/Inf guard over KV scales/BF16, recurrent states, and MTP before SSD/RAM save! */
         auto prefix_state_is_finite = [&](uint32_t slot_id, uint32_t n_tok) -> bool {
@@ -41095,12 +41097,13 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
 
             BeMetalCertifiedSampler v2_cert_sampler;
             /* Slot 0 has taken a step that fed no drafter. DFlash and DSpark need every step's taps and stop until a prompt is
-             * read cold. The MTP layer needs the last hidden state: the next single step fetches it, then drafting goes on. */
+             * read cold. The MTP layer needs the last hidden state: the next single step fetches it, then drafting goes on.
+             * Its own K/V lacks the shared steps, which costs some guesses, so that K/V isn't saved until the next cold read. */
             auto v2_slot0_stepped_plain = [&]() {
                 v2_df_ready = false;
                 if (!mtp.loaded || !v2_mtp_ready) return;
                 mtp.kv_len = v2_sess_pos - 1u;
-                v2_mtp_catch_up = true;
+                v2_mtp_catch_up = mtp_kv_gap = true;
             };
             auto v2_ensure_cert_sampler = [&]() -> bool {
                 if (v2_cert_sampler.ready) return true;
@@ -41271,7 +41274,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                         v2_explicit_saved_this_turn = false;
                         v2_loaded_pfx_explicit = false;
                         v2_df_ready = true;
-                        v2_mtp_ready = true; v2_mtp_catch_up = false;
+                        v2_mtp_ready = true; v2_mtp_catch_up = mtp_kv_gap = false;
                         v2_sess_tokens.clear();
                         v2_staged_pfx.reset();
                         v2_staged_df_pfx.reset();
@@ -41559,7 +41562,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                         v2_save_pos = 0u;
                                         v2_last_lcp_saved_pos = 0u;
                                         v2_df_ready = true;
-                                        v2_mtp_ready = true; v2_mtp_catch_up = false;
+                                        v2_mtp_ready = true; v2_mtp_catch_up = mtp_kv_gap = false;
                                         v2_sess_tokens.clear();
                                         v2_staged_pfx.reset();
                                         v2_staged_df_pfx.reset();
