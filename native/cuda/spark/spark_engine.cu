@@ -14937,7 +14937,8 @@ static bool forward_batched_decode_slots(
     uint32_t B,
     bool compute_final_norm);
 
-/* Continuous Batched Ragged-KV FP8 Decode (B concurrent slots up to 64 using const __grid_constant__ SDPA!) */
+/* Continuous Batched Ragged-KV FP8 Decode (B concurrent slots up to 64 using const __grid_constant__ SDPA!).
+ * With another chat memory the slots take turns. */
 extern "C" int32_t be_engine_bench_batch(
     be_engine_t *e,
     uint32_t B,
@@ -14946,7 +14947,7 @@ extern "C" int32_t be_engine_bench_batch(
     int32_t *out_first_tokens,
     double *out_agg_tok_s)
 {
-    if (!e || e->is_bert || B == 0 || B > e->opts.max_batch_size || B > be_engine::kMaxSparkBatchSlots || e->opts.kv_mode != BE_KV_FP8_DEFAULT ||
+    if (!e || e->is_bert || B == 0 || B > e->opts.max_batch_size || B > be_engine::kMaxSparkBatchSlots ||
         !prompt_ids || prompt_len == 0 || prompt_len > e->max_m || prompt_len > e->opts.max_seq_len ||
         gen_steps > e->opts.max_seq_len - prompt_len) {
         return BE_ERR_INVALID_ARG;
@@ -14985,7 +14986,7 @@ extern "C" int32_t be_engine_bench_batch(
     }
 
     /* Run B-wide batched decode steps using ragged-KV FP8 SDPA (waves of <= 32 for B=33..64)! */
-    const bool batched = batch_decode_covers(e) && (B <= e->alloc_m_rows);
+    const bool batched = batch_decode_covers(e) && e->opts.kv_mode == BE_KV_FP8_DEFAULT && (B <= e->alloc_m_rows);
     auto t0 = std::chrono::steady_clock::now();
     for (uint32_t step = 0; step < gen_steps; ++step) {
         if (!batched) {
