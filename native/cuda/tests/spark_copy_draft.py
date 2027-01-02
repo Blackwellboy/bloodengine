@@ -113,6 +113,18 @@ int main() {
     t.reset();
     for (int i = 0; i < 40; ++i) t.saw_draft(3u, 1u); /* a drafter that guesses badly */
     assert(t.alone(6u));
+    // A limit above the start must not shut a match out for good: one try in a long while, and perfect ones stay.
+    t.reset();
+    for (int i = 0; i < 200; ++i) t.saw_draft(5u, 5u);
+    assert(!t.tail());
+    unsigned tails = 0, lone = 0, bad = 0;
+    for (int i = 0; i < 1000; ++i) if (t.tail()) { ++tails; t.saw_tail(6u, 6u); }
+    for (int i = 0; i < 1000; ++i) if (t.alone(15u)) { ++lone; t.saw_alone(15u, 15u); }
+    CopyTrust w;
+    for (int i = 0; i < 200; ++i) w.saw_draft(5u, 5u);
+    for (int i = 0; i < 1000; ++i) { if (w.tail()) { ++bad; w.saw_tail(6u, 0u); } if (w.alone(15u)) { ++bad; w.saw_alone(15u, 0u); } }
+    printf("behind a perfect drafter: %u tails, %u alone, %u useless ones in 1000\n", tails, lone, bad);
+    assert(tails > 950u && lone > 800u && bad > 2u && bad < 60u);
     t.saw_alone(0u, 0u); t.saw_tail(0u, 0u); t.saw_draft(0u, 0u);
     CopyDraft u;
     Ids twice = file, got;
@@ -130,6 +142,19 @@ int main() {
     u.propose(text(300, 50000), 16, 99, got); /* another chat starts from nothing */
     for (int i = 0; i < 40; ++i) u.trust.saw_draft(5u, 4u);
     assert(!u.trust.alone(8u));
+    // A later round that has to win 4 words is tried now and then too, and stays when it wins them.
+    for (unsigned won : {0u, 5u}) {
+        Rounds r;
+        unsigned rounds = 0;
+        for (int i = 0; i < 1000; ++i) {
+            const bool next = r.dsp_round_gain > 4.0f;
+            rounds += next;
+            r.dsp_last_rounds = next ? 2u : 1u;
+            r.dsp_observe_step(next ? 10u : 5u, next ? 5u + won : 5u, 20.0f, 46.5f);
+        }
+        printf("later rounds that win %u words: %u of 1000\n", won, rounds);
+        assert(won ? rounds > 800u : rounds > 2u && rounds < 60u);
+    }
     puts("PASS");
 }
 """
@@ -142,6 +167,15 @@ assert verify.count("kVerifyMaxRows") >= 6
 step = src[src.index("const bool has_valid_hist ="):src.index("Clean 1-token AR fallback")]
 for call in ("trust.alone(", "trust.tail()", "trust.saw_alone(", "trust.saw_tail(", "trust.saw_draft("):
     assert step.count(call) == 1, call + " is missing in the DeepSeek step"
+
+start = src.index("    void dsp_observe_step(")
+observe = src[start:src.index("\n    }\n", start) + 7]
+CODE = CODE.replace("int main() {", """
+struct Rounds {
+    uint32_t tp_ws = 1u, dsp_block_size = 5u, dsp_last_rounds = 1u, dsp_last_k = 0u;
+    bool dsp_has_conf = false;
+    float dsp_q_ema[16]{}, dsp_last_confs[16]{}, dsp_conf_bias = 0.0f, dsp_round_gain = 3.0f, dsp_draft_ms_ema = 2.6f, dsp_ver_base_ms = 15.5f, dsp_ver_slope_ms = 2.2f;
+""" + observe + "};\nint main() {").replace("#include <cassert>", "#include <cassert>\n#include <cmath>")
 
 with TemporaryDirectory() as tmp:
     tmp = Path(tmp)

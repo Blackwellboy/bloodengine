@@ -18756,7 +18756,8 @@ struct Ds41Runtime {
                 dsp_round_gain = 0.75f * dsp_round_gain + 0.25f * extra;
             }
         } else if (n_acc >= first) {
-            dsp_round_gain = std::min(3.0f, dsp_round_gain + 0.05f); /* so that it is tried again now and then */
+            /* So that it is tried again now and then, also where it has to win more than the 3 words it starts with. */
+            dsp_round_gain = std::min(10.0f, dsp_round_gain + (dsp_round_gain < 3.0f ? 0.05f : 0.01f));
         }
         constexpr float kAlpha = 0.25f;
         const uint32_t k_obs = std::min<uint32_t>(k_sent, 15u);

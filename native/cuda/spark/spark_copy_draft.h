@@ -49,9 +49,9 @@ private:
         return static_cast<float>(std::min(sent, kept)) / static_cast<float>(std::max(1u, sent));
     }
     static void mix(float& a, float v, float w) { a += w * (v - a); }
-    /* A refusal moves the share back towards its start, so that it is tried again now and then. */
+    /* A refusal raises the share, slower above its start, so that it is tried again now and then wherever the limit is. */
     static bool allow(float& q, float start, bool ok) {
-        if (!ok && q < start) q = std::min(start, q + 0.01f);
+        if (!ok) q = std::min(1.0f, q + (q < start ? 0.01f : 0.002f));
         return ok;
     }
     float draft_cost() const { return kCheck + kDraft + rows_; }
