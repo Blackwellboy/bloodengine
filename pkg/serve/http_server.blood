@@ -6186,6 +6186,9 @@ priv fn keep_alive_requests_immediate_unload(ka: str) -> bool {
 }
 
 priv fn apply_ollama_keep_alive_unload(mut state: HttpServerState, ka: str) {
+    if state.active_requests > 1u64 {
+        return
+    }
     if keep_alive_requests_immediate_unload(ka) {
         let mi: u64 = 0u64
         while mi < state.loaded_models.len() {
@@ -6201,6 +6204,9 @@ priv fn apply_ollama_keep_alive_unload_with(
     ka: str,
     on_engine: LiveEngineCmd -> LiveEngineReply,
 ) {
+    if state.active_requests > 1u64 {
+        return
+    }
     if keep_alive_requests_immediate_unload(ka) {
         let h = state.engine_handle
         apply_ollama_keep_alive_unload(mut state, ka)
@@ -9496,6 +9502,9 @@ priv fn handle_ollama_chat(
     // Ollama empty-messages `keep_alive: 0` immediate unload signal (`{"model":"...","keep_alive":0}`)!
     if parsed.messages.is_empty() && parsed.prompt_text.is_empty() {
         if keep_alive_requests_immediate_unload(keep_alive) {
+            if state.active_requests > 1u64 {
+                return json_response(409u16, "{\"error\":\"cannot unload model while other requests are active\"}")
+            }
             apply_ollama_keep_alive_unload_with(mut state, keep_alive, on_engine)
             let line = format_ollama_chat_ndjson(OllamaChatLine {
                 model: model,
@@ -9646,6 +9655,9 @@ priv fn handle_ollama_generate(
     let allow_stub = state.config.allow_stub_placeholders
 
     if parsed.prompt_text.is_empty() && keep_alive_requests_immediate_unload(keep_alive) {
+        if state.active_requests > 1u64 {
+            return json_response(409u16, "{\"error\":\"cannot unload model while other requests are active\"}")
+        }
         apply_ollama_keep_alive_unload_with(mut state, keep_alive, on_engine)
         let line = format_ollama_generate_ndjson(OllamaGenerateLine {
             model: model,
