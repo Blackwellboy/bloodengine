@@ -1634,6 +1634,9 @@ pub fn parse_http1_request(raw: [u8], remote_is_loopback: bool) -> Result<HttpRe
                         return .Err("invalid Content-Length header")
                     }
                 }
+                if content_length is .Some(prev_cl) && prev_cl != parsed_cl {
+                    return .Err("conflicting duplicate Content-Length headers")
+                }
                 content_length = .Some(parsed_cl)
             } else if kl == "transfer-encoding" {
                 if std.text.ascii_lower_str(v).contains("chunked") {
@@ -1643,6 +1646,9 @@ pub fn parse_http1_request(raw: [u8], remote_is_loopback: bool) -> Result<HttpRe
             headers.push((k, v))
         }
         li += 1u64
+    }
+    if is_chunked && content_length.is_some() {
+        return .Err("conflicting Content-Length and Transfer-Encoding headers")
     }
 
     let body: Vec<u8> = if is_chunked {
@@ -11377,12 +11383,18 @@ priv fn parse_header_body_framing(raw: [u8], hdr_end: u64) -> Result<(Option<u64
                     return .Err("invalid Content-Length header")
                 }
             }
+            if cl is .Some(prev_cl) && prev_cl != parsed {
+                return .Err("conflicting duplicate Content-Length headers")
+            }
             cl = .Some(parsed)
         } else if lower.starts_with("transfer-encoding:") {
             if lower.contains("chunked") {
                 chunked = true
             }
         }
+    }
+    if chunked && cl.is_some() {
+        return .Err("conflicting Content-Length and Transfer-Encoding headers")
     }
     .Ok((cl, chunked))
 }
