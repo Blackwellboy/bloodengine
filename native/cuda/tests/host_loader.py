@@ -120,9 +120,14 @@ struct Qwen4Runtime {
     template <class... A> bool generate_mtp_spec_sampled(A&&...) { return false; }
 };
 struct Hy41Runtime {
+    bool loaded = false;
+    bool supports_multi_slot() const { return false; }
     template <class... A> bool load(A&&...) { return false; }
     template <class... A> bool forward_rows(A&&...) { return false; }
     template <class... A> void reset_state(A&&...) {}
+    template <class... A> void reset_slot_state(A&&...) {}
+    template <class... A> bool sync_slot_kv_from_solo(A&&...) { return true; }
+    template <class... A> bool forward_batched_decode_slots(A&&...) { return false; }
     void free_gpu() {}
     bool has_native_spec() const { return false; }
     template <class... A> bool dfly_propose(A&&...) { return false; }
