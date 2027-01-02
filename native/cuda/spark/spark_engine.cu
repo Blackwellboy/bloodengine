@@ -13915,6 +13915,7 @@ extern "C" int32_t be_engine_generate(
             next_tok = e->h_out_pin[0];
             out_tokens[gen++] = next_tok;
             ++pos;
+            e->slot_recurrent_pos[0] = pos;
         }
     } else if (use_df2 && e->frontier_kind == 0u && rec_spec_ok) {
         /* Live 5-Layer DFlash2 Block-Diffusion + Prompt-Lookup Hybrid Speculative Decoding
@@ -14019,6 +14020,7 @@ extern "C" int32_t be_engine_generate(
                         return BE_ERR_DISPATCH_FAILED;
                     }
                     e->cur_launches += e->verify_graph_launches[W];
+                    e->slot_recurrent_pos[0] = pos + W;
                 } else {
                     if (!put_tokens(e, e->h_tok_pin, W)) return BE_ERR_DISPATCH_FAILED;
                     e->prof_in_verify = true;
@@ -14709,6 +14711,7 @@ extern "C" int32_t be_engine_generate(
                 if (e->graph_ready) {
                     if (cudaGraphLaunch(e->decode_exec, e->stream) != cudaSuccess) return BE_ERR_DISPATCH_FAILED;
                     e->cur_launches += e->graph_node_launches;
+                    e->slot_recurrent_pos[0] = pos + 1u;
                 } else {
                     if (!forward_causal_internal(e, e->d_tok_in, 1u, pos, nullptr, 0u, true)) return BE_ERR_COMM_FAILED;
                 }
@@ -15659,6 +15662,7 @@ extern "C" int32_t be_engine_decode_step_greedy(
                         return BE_ERR_DISPATCH_FAILED;
                     }
                     e->cur_launches += e->verify_graph_launches[W];
+                    e->slot_recurrent_pos[0] = pos + W;
                 } else {
                     if (!put_tokens(e, e->h_tok_pin, W)) return BE_ERR_DISPATCH_FAILED;
                     e->prof_in_verify = true;
@@ -16167,6 +16171,7 @@ extern "C" int32_t be_engine_decode_step_greedy(
                 return BE_ERR_DISPATCH_FAILED;
             }
             e->cur_launches += e->graph_node_launches;
+            e->slot_recurrent_pos[0] = pos + 1u;
         } else {
             if (!put_tokens(e, e->h_tok_pin, 1u)) return BE_ERR_DISPATCH_FAILED;
             if (!forward_causal_internal(e, e->d_tok_in, 1u, pos, nullptr, 0u, true, false, &cur_token)) {
@@ -16365,6 +16370,9 @@ static bool spark_forward_and_sample_slot(
                     cudaGraphLaunch(e->slot_greedy_execs[slot_idx], e->stream) != cudaSuccess) {
                     return false;
                 }
+                if (slot_idx < be_engine::kMaxSparkBatchSlots) {
+                    e->slot_recurrent_pos[slot_idx] = start_pos + 1u;
+                }
             } else {
                 if (!forward_causal_internal(e, d_toks, M, start_pos, nullptr, slot_idx, true, capture_taps, h_toks)) {
                     return false;
@@ -16413,6 +16421,9 @@ static bool spark_forward_and_sample_slot(
         if (e->slot_logits_graph_ready[slot_idx]) {
             ran = put_position(e, e->h_pos_pin) &&
                   (cudaGraphLaunch(e->slot_logits_execs[slot_idx], e->stream) == cudaSuccess);
+            if (ran && slot_idx < be_engine::kMaxSparkBatchSlots) {
+                e->slot_recurrent_pos[slot_idx] = start_pos + 1u;
+            }
         } else {
             ran = forward_causal_internal(e, d_toks, M, start_pos, nullptr, slot_idx, true, capture_taps, h_toks);
         }
