@@ -2215,6 +2215,28 @@ int32_t be_metal_v2_await_step(
     return BE_ERR_UNAVAILABLE;
 }
 
+int32_t be_metal_run_generate(
+    const uint8_t *model_path,
+    size_t model_path_len,
+    const int32_t *prompt_ids,
+    size_t prompt_len,
+    uint32_t max_new_tokens,
+    uint32_t kv_mode,
+    uint32_t flags,
+    int32_t *out_tokens,
+    size_t out_tokens_cap,
+    be_metal_infer_stats_t *out_stats
+) {
+    (void)model_path; (void)model_path_len; (void)prompt_ids; (void)prompt_len;
+    (void)max_new_tokens; (void)kv_mode; (void)flags;
+    (void)out_tokens; (void)out_tokens_cap;
+    if (out_stats) {
+        memset(out_stats, 0, sizeof(*out_stats));
+        out_stats->status = BE_ERR_UNAVAILABLE;
+    }
+    return BE_ERR_UNAVAILABLE;
+}
+
 int32_t be_metal_v2_eval_logits(
     uint64_t handle,
     uint64_t session_id,
