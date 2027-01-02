@@ -4497,6 +4497,40 @@ test "wave16d-p1: no-think assistant prefill, Muse Glimmer chunk-invariant strea
     assert m2_1 == ("deep thought", "Lead to the pathVisible reply")
     assert m2_7 == m2_1 && m2_1000 == m2_1
 
+    // White space that opens a reply without a header stays in front of it, however the text is cut.
+    let muse_ws = "\n\n       {\n\"capital\": \"Tokyo\", \"to\": 1}"
+    let w1: u64 = 1u64
+    while w1 < 12u64 {
+        assert run_reasoning_chunk_size(.MuseGlimmer, w1, muse_ws) == ("", muse_ws.clone())
+        w1 += 1u64
+    }
+    // Also when its end was held back until the reply was over, here as the start of a marker.
+    for tail in ["\n\n<", "\n\nHi <", " \n"] {
+        assert run_reasoning_chunk_size(.MuseGlimmer, 1u64, tail) == ("", tail.clone())
+        assert run_reasoning_chunk_size(.MuseGlimmer, 2u64, tail) == ("", tail.clone())
+        assert run_reasoning_chunk_size(.MuseGlimmer, 1000u64, tail) == ("", tail.clone())
+        let held = StreamingReasoningParser.new(.MuseGlimmer, .High, .Enabled, 1024u32, "", [])
+        let shown = held.feed(tail).visible_delta
+        shown.push(held.finish_with_stop_reason("stop").visible_delta)
+        assert shown == tail
+    }
+    // And when a stop word comes before any visible character.
+    for cut in [1u64, 2u64, 1000u64] {
+        let stopped = StreamingReasoningParser.new(.MuseGlimmer, .High, .Enabled, 1024u32, "", ["STOP"])
+        let raw = std.bytes.of_str("\n\nSTOP more")
+        let shown = ""
+        let at: u64 = 0u64
+        while at < raw.len() {
+            let end = if at + cut < raw.len() { at + cut } else { raw.len() }
+            shown.push(stopped.feed_bytes(raw[at..end]).visible_delta)
+            at = end
+        }
+        shown.push(stopped.finish_with_stop_reason("stop").visible_delta)
+        assert shown == "\n\n" && stopped.state == .StoppedBySequence
+    }
+    assert run_reasoning_chunk_size(.MuseGlimmer, 1u64, "\n\n to=self<|message|>deep to=user<|message|>\n Hi") == ("deep", "\n Hi")
+    assert run_reasoning_chunk_size(.MuseGlimmer, 2u64, "\n\n to=self<|message|>deep to=user<|message|>\n Hi") == ("deep", "\n Hi")
+
     // Explicit `<|message|` trailing-`>` hold under 1-byte streaming (never leaks `>` as content)!
     let mp_hold = StreamingReasoningParser.new(.MuseGlimmer, .High, .Enabled, 1024u32, "", [])
     let hd1 = mp_hold.feed(" to=user<|message|")
