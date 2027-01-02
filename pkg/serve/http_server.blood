@@ -13297,16 +13297,19 @@ priv fn chunked_body_exact_end_offset(raw: [u8], max_body_bytes: u64) -> Result<
             } else {
                 return .Err(.BadEncoding { message: "invalid hex digit in chunk size" })
             }
-            if chunk_sz > (std.u64.MAX >> 4u64) {
+            if chunk_sz > (cap >> 4u64) {
                 return .Err(.PayloadTooLarge)
             }
             chunk_sz = (chunk_sz << 4u64) | dig
+            if chunk_sz > cap {
+                return .Err(.PayloadTooLarge)
+            }
             hi += 1u64
         }
         pos = crlf + 2u64
         if chunk_sz == 0u64 {
             while true {
-                if pos + 2u64 > n {
+                if n - pos < 2u64 {
                     return .Ok(.None)
                 }
                 if raw[pos] == 13u8 && raw[pos + 1u64] == 10u8 {
@@ -13322,11 +13325,11 @@ priv fn chunked_body_exact_end_offset(raw: [u8], max_body_bytes: u64) -> Result<
                 pos = tr_end + 2u64
             }
         }
-        if decoded_total + chunk_sz > cap {
+        if chunk_sz > cap - decoded_total {
             return .Err(.PayloadTooLarge)
         }
         decoded_total += chunk_sz
-        if pos + chunk_sz + 2u64 > n {
+        if n - pos < 2u64 || chunk_sz > (n - pos - 2u64) {
             return .Ok(.None)
         }
         if raw[pos + chunk_sz] != 13u8 || raw[pos + chunk_sz + 1u64] != 10u8 {
