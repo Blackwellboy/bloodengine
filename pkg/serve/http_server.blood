@@ -15517,6 +15517,9 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
                             kvi += 1u64
                         }
                         srv.peers[didx].stream_opt[0].decode_us = srv.peers[didx].stream_opt[0].decode_us + dec.stats.ttft_or_step_us
+                        if dec.stats.phys_footprint_bytes > 0u64 {
+                            state.last_phys_footprint_bytes = dec.stats.phys_footprint_bytes
+                        }
                         state.total_specdec_steps += 1u64
                         state.total_specdec_accepted += dec.stats.specdec_accepted.to_u64()
                         let avg_acc = state.total_specdec_accepted.to_f64() / state.total_specdec_steps.to_f64()
