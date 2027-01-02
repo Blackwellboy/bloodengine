@@ -31138,6 +31138,12 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                         const bool attn_tiles_en = (getenv("BE_ATTN_TILES") == nullptr || atoi(getenv("BE_ATTN_TILES")) != 0);
                         const bool use_verify4 = !strict_m1_parity && attn_tiles_en && !is_tree && M >= 2u && nax_eng.p_sdpa_q8_verify4 &&
                                                  l_hd <= 256u && gqa >= 1u && gqa <= 16u && (QH == gqa * l_kvh);
+                        id<MTLComputePipelineState> p_2q4sg =
+                            (!is_tree && gqa >= 2u && (gqa & 1u) == 0u && (QH == gqa * l_kvh))
+                            ? ((l_hd <= 128u) ? nax_eng.p_sdpa_split_2q4sg_d128
+                              : ((l_hd == 256u) ? nax_eng.p_sdpa_split_2q4sg_d256
+                                : ((l_hd == 512u) ? nax_eng.p_sdpa_split_2q4sg_d512 : nil)))
+                            : nil;
                         const bool use_gqa_split = nax_eng.p_sdpa_split_gqa_part && l_hd <= 256u &&
                                                    gqa >= 2u && gqa <= 16u && (QH == gqa * l_kvh);
                         uint32_t bs = choose_sdpa_split_bs(eff_span, strict_m1_parity);
@@ -31152,6 +31158,14 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                             BE_ENC_BUF(&hot_imp, ly.v_cache, kv_d_off, 3); BE_ENC_BUF(&hot_imp, ly.v_scale, kv_s_off, 4);
                             BE_ENC_BUF(&hot_imp, b_sdpa_split, 0, 5); BE_ENC_BYTES(&hot_imp, &ssp, sizeof(ssp), 6);
                             BE_ENC_TG(&hot_imp, MTLSizeMake(nsp, l_kvh, (M + 3u) / 4u), MTLSizeMake(gqa * 32u, 1, 1)); cnt_disp();
+                        } else if (p_2q4sg != nil) {
+                            BE_ENC_PSO(&hot_imp, p_2q4sg);
+                            BE_ENC_BUF(&hot_imp, b_q, 0, 0);
+                            BE_ENC_BUF(&hot_imp, ly.k_cache, kv_d_off, 1); BE_ENC_BUF(&hot_imp, ly.k_scale, kv_s_off, 2);
+                            BE_ENC_BUF(&hot_imp, ly.v_cache, kv_d_off, 3); BE_ENC_BUF(&hot_imp, ly.v_scale, kv_s_off, 4);
+                            BE_ENC_BUF(&hot_imp, b_sdpa_split, 0, 5); BE_ENC_BYTES(&hot_imp, &ssp, sizeof(ssp), 6);
+                            BE_ENC_BYTES(&hot_imp, &tm_ref, sizeof(tm_ref), 7);
+                            BE_ENC_TG(&hot_imp, MTLSizeMake(nsp, QH / 2u, M), MTLSizeMake(128, 1, 1)); cnt_disp();
                         } else if (use_gqa_split) {
                             BE_ENC_PSO(&hot_imp, (is_tree && p_sdpa_tree_split_gqa) ? p_sdpa_tree_split_gqa : nax_eng.p_sdpa_split_gqa_part);
                             BE_ENC_BUF(&hot_imp, b_q, 0, 0);
@@ -31177,6 +31191,18 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                         BE_ENC_BUF(&hot_imp, b_attn, 0, 2); BE_ENC_BYTES(&hot_imp, &ssp, sizeof(ssp), 3);
                         BE_ENC_BUF(&hot_imp, sk_buf, 0, 4);
                         BE_ENC_TG(&hot_imp, MTLSizeMake(QH, M, 1), MTLSizeMake(128, 1, 1)); cnt_disp();
+                    } else if (!is_tree && l_hd <= 128u && (l_hd & 3u) == 0u &&
+                               nax_eng.p_sdpa_fast16sg_d128 != nil &&
+                               nax_eng.p_sdpa_fast16sg_d128.maxTotalThreadsPerThreadgroup >= 512u) {
+                        BE_ENC_PSO(&hot_imp, nax_eng.p_sdpa_fast16sg_d128);
+                        BE_ENC_BUF(&hot_imp, b_q, 0, 0);
+                        BE_ENC_BUF(&hot_imp, ly.k_cache, kv_d_off, 1); BE_ENC_BUF(&hot_imp, ly.k_scale, kv_s_off, 2);
+                        BE_ENC_BUF(&hot_imp, ly.v_cache, kv_d_off, 3); BE_ENC_BUF(&hot_imp, ly.v_scale, kv_s_off, 4);
+                        BE_ENC_BUF(&hot_imp, (has_ag ? b_ag : b_dummy), 0, 5);
+                        BE_ENC_BUF(&hot_imp, b_attn, 0, 6); BE_ENC_BYTES(&hot_imp, &sp, sizeof(sp), 7);
+                        BE_ENC_BYTES(&hot_imp, &tm_ref, sizeof(tm_ref), 8);
+                        BE_ENC_BUF(&hot_imp, sk_buf, 0, 9);
+                        BE_ENC_TG(&hot_imp, MTLSizeMake(QH, M, 1), MTLSizeMake(512, 1, 1)); cnt_disp();
                     } else if (l_hd <= 512u && (l_hd & 3u) == 0u && nax_eng.p_sdpa_fast4sg) {
                         BE_ENC_PSO(&hot_imp, (is_tree && p_sdpa_tree_exact) ? p_sdpa_tree_exact : nax_eng.p_sdpa_fast4sg);
                         BE_ENC_BUF(&hot_imp, b_q, 0, 0);
@@ -32667,11 +32693,23 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                             struct { uint32_t M, N, K, bits, gs, wpr, act_kind, gs_shift; } fgp = {
                                 1u, ly.shared_gate.N, ly.shared_gate.K, ly.shared_gate.bits, ly.shared_gate.gs, ly.shared_gate.wpr, sh_act, sgsh
                             };
-                            BE_ENC_PSO(&hot_imp, p_fgu_aff);
+                            const bool fgu_sol_ok = ((ly.shared_gate.K & 31u) == 0u) && (ly.shared_gate.gs >= 32u) &&
+                                                    (ly.shared_gate.bits == 4u || ly.shared_gate.bits == 6u || ly.shared_gate.bits == 8u);
+                            const bool fgu_sk4 = fgu_sol_ok && nax_eng.prefer_fgu_sol_sk4(ly.shared_gate.N, ly.shared_gate.K, ly.shared_gate.bits) &&
+                                                 (nax_eng.p_fgu_sol_sk4_aff[ly.shared_gate.bits] != nil);
+                            const bool fgu_4sg = fgu_sol_ok && !fgu_sk4 && (nax_eng.p_fgu_sol_aff[ly.shared_gate.bits] != nil);
+                            BE_ENC_PSO(&hot_imp, fgu_sk4 ? nax_eng.p_fgu_sol_sk4_aff[ly.shared_gate.bits]
+                                                         : (fgu_4sg ? nax_eng.p_fgu_sol_aff[ly.shared_gate.bits] : p_fgu_aff));
                             BE_ENC_BUF(&hot_imp, ly.shared_gate.w, 0, 0); BE_ENC_BUF(&hot_imp, ly.shared_gate.s, 0, 1); BE_ENC_BUF(&hot_imp, ly.shared_gate.b, 0, 2);
                             BE_ENC_BUF(&hot_imp, ly.shared_up.w, 0, 3);   BE_ENC_BUF(&hot_imp, ly.shared_up.s, 0, 4);   BE_ENC_BUF(&hot_imp, ly.shared_up.b, 0, 5);
                             BE_ENC_BUF(&hot_imp, b_norm, 0, 6); BE_ENC_BUF(&hot_imp, b_gate, 0, 7); BE_ENC_BYTES(&hot_imp, &fgp, sizeof(fgp), 8);
-                            BE_ENC_TG(&hot_imp, MTLSizeMake((ly.shared_gate.N + 3u) / 4u, 1, 1), MTLSizeMake(64, 1, 1)); cnt_disp();
+                            if (fgu_sk4) {
+                                BE_ENC_TG(&hot_imp, MTLSizeMake(ly.shared_gate.N, 1, 1), MTLSizeMake(128, 1, 1)); cnt_disp();
+                            } else if (fgu_4sg) {
+                                BE_ENC_TG(&hot_imp, MTLSizeMake((ly.shared_gate.N + 3u) / 4u, 1, 1), MTLSizeMake(128, 1, 1)); cnt_disp();
+                            } else {
+                                BE_ENC_TG(&hot_imp, MTLSizeMake((ly.shared_gate.N + 3u) / 4u, 1, 1), MTLSizeMake(64, 1, 1)); cnt_disp();
+                            }
                             g4_sh_fused = true;
                         } else if (g4_sh_fgu_m3 && fpi_eng.try_dispatch_fgu_m3(
                                        enc, g_use_conc, (uint32_t)ly.shared_gate.kind,
@@ -33899,11 +33937,23 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                 struct { uint32_t M, N, K, bits, gs, wpr, act_kind, gs_shift; } fgp = {
                                     1u, ly.shared_gate.N, ly.shared_gate.K, ly.shared_gate.bits, ly.shared_gate.gs, ly.shared_gate.wpr, cur_act, gsh
                                 };
-                                BE_ENC_PSO(&hot_imp, p_fgu_aff);
+                                const bool fgu_sol_ok = ((ly.shared_gate.K & 31u) == 0u) && (ly.shared_gate.gs >= 32u) &&
+                                                        (ly.shared_gate.bits == 4u || ly.shared_gate.bits == 6u || ly.shared_gate.bits == 8u);
+                                const bool fgu_sk4 = fgu_sol_ok && nax_eng.prefer_fgu_sol_sk4(ly.shared_gate.N, ly.shared_gate.K, ly.shared_gate.bits) &&
+                                                     (nax_eng.p_fgu_sol_sk4_aff[ly.shared_gate.bits] != nil);
+                                const bool fgu_4sg = fgu_sol_ok && !fgu_sk4 && (nax_eng.p_fgu_sol_aff[ly.shared_gate.bits] != nil);
+                                BE_ENC_PSO(&hot_imp, fgu_sk4 ? nax_eng.p_fgu_sol_sk4_aff[ly.shared_gate.bits]
+                                                             : (fgu_4sg ? nax_eng.p_fgu_sol_aff[ly.shared_gate.bits] : p_fgu_aff));
                                 BE_ENC_BUF(&hot_imp, ly.shared_gate.w, 0, 0); BE_ENC_BUF(&hot_imp, ly.shared_gate.s, 0, 1); BE_ENC_BUF(&hot_imp, ly.shared_gate.b, 0, 2);
                                 BE_ENC_BUF(&hot_imp, ly.shared_up.w, 0, 3);   BE_ENC_BUF(&hot_imp, ly.shared_up.s, 0, 4);   BE_ENC_BUF(&hot_imp, ly.shared_up.b, 0, 5);
                                 BE_ENC_BUF(&hot_imp, b_norm, 0, 6); BE_ENC_BUF(&hot_imp, b_gate, 0, 7); BE_ENC_BYTES(&hot_imp, &fgp, sizeof(fgp), 8);
-                                BE_ENC_TG(&hot_imp, MTLSizeMake((ly.shared_gate.N + 3u) / 4u, 1, 1), MTLSizeMake(64, 1, 1)); cnt_disp();
+                                if (fgu_sk4) {
+                                    BE_ENC_TG(&hot_imp, MTLSizeMake(ly.shared_gate.N, 1, 1), MTLSizeMake(128, 1, 1)); cnt_disp();
+                                } else if (fgu_4sg) {
+                                    BE_ENC_TG(&hot_imp, MTLSizeMake((ly.shared_gate.N + 3u) / 4u, 1, 1), MTLSizeMake(128, 1, 1)); cnt_disp();
+                                } else {
+                                    BE_ENC_TG(&hot_imp, MTLSizeMake((ly.shared_gate.N + 3u) / 4u, 1, 1), MTLSizeMake(64, 1, 1)); cnt_disp();
+                                }
                             } else {
                                 struct { uint32_t M, N, K, bits, gs, wpr, act_kind, gs_shift; } fgp = {
                                     1u, ly.shared_gate.N, ly.shared_gate.K, 0u, 0u, 0u, cur_act, 6u
@@ -35809,11 +35859,23 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                     if (can_fuse && ly.gate.kind == 4) {
                         uint32_t gsh = ly.gate.gs ? ctz_gs(ly.gate.gs) : 6u;
                         struct { uint32_t M, N, K, bits, gs, wpr, act_kind, gs_shift; } fgp = { M, ly.gate.N, ly.gate.K, ly.gate.bits, ly.gate.gs, ly.gate.wpr, cur_act, gsh };
-                        BE_ENC_PSO(&hot_imp, p_fgu_aff);
+                        const bool fgu_sol_ok = ((ly.gate.K & 31u) == 0u) && (ly.gate.gs >= 32u) &&
+                                                (ly.gate.bits == 4u || ly.gate.bits == 6u || ly.gate.bits == 8u);
+                        const bool fgu_sk4 = fgu_sol_ok && nax_eng.prefer_fgu_sol_sk4(ly.gate.N, ly.gate.K, ly.gate.bits) &&
+                                             (nax_eng.p_fgu_sol_sk4_aff[ly.gate.bits] != nil);
+                        const bool fgu_4sg = fgu_sol_ok && !fgu_sk4 && (nax_eng.p_fgu_sol_aff[ly.gate.bits] != nil);
+                        BE_ENC_PSO(&hot_imp, fgu_sk4 ? nax_eng.p_fgu_sol_sk4_aff[ly.gate.bits]
+                                                     : (fgu_4sg ? nax_eng.p_fgu_sol_aff[ly.gate.bits] : p_fgu_aff));
                         BE_ENC_BUF(&hot_imp, ly.gate.w, 0, 0); BE_ENC_BUF(&hot_imp, ly.gate.s, 0, 1); BE_ENC_BUF(&hot_imp, ly.gate.b, 0, 2);
                         BE_ENC_BUF(&hot_imp, ly.up.w, 0, 3);   BE_ENC_BUF(&hot_imp, ly.up.s, 0, 4);   BE_ENC_BUF(&hot_imp, ly.up.b, 0, 5);
                         BE_ENC_BUF(&hot_imp, b_norm, 0, 6); BE_ENC_BUF(&hot_imp, b_act, 0, 7); BE_ENC_BYTES(&hot_imp, &fgp, sizeof(fgp), 8);
-                        BE_ENC_TG(&hot_imp, MTLSizeMake((ly.gate.N + 3u) / 4u, M, 1), MTLSizeMake(64, 1, 1));
+                        if (fgu_sk4) {
+                            BE_ENC_TG(&hot_imp, MTLSizeMake(ly.gate.N, M, 1), MTLSizeMake(128, 1, 1));
+                        } else if (fgu_4sg) {
+                            BE_ENC_TG(&hot_imp, MTLSizeMake((ly.gate.N + 3u) / 4u, M, 1), MTLSizeMake(128, 1, 1));
+                        } else {
+                            BE_ENC_TG(&hot_imp, MTLSizeMake((ly.gate.N + 3u) / 4u, M, 1), MTLSizeMake(64, 1, 1));
+                        }
                         inv_i8(b_act);
                     } else if (can_fuse && ly.gate.kind == 2 && (ly.gate.K & 3u) == 0u) {
                         struct { uint32_t M, N, K, bits, gs, wpr, act_kind, gs_shift; } fgp = { M, ly.gate.N, ly.gate.K, 0u, 0u, 0u, cur_act, 6u };
