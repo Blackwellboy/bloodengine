@@ -18988,8 +18988,12 @@ kernel void be_m5_nax_bf16_coop(
                 fe_cfg.mode = engram_vram ? BE_ENGRAM_VRAM
                     : ((ram_budget_b > 0ULL || engram_mode == "ram" || engram_mode == "tier" || ple_mode == "tier")
                         ? BE_ENGRAM_TIER : BE_ENGRAM_SSD);
-                /* 512 B sector alignment for small Engram rows (<= 1024 B: Hy4.1 192 B, DS4.1 480 B, Qwen4 affine 64-80 B)! */
+                /* 16 KiB APFS gap coalescing on macOS (avoids 4 KiB syscall storms / +38 ms overhead!). */
+#ifdef __APPLE__
+                fe_cfg.coalesce_mode = (is_hy41 || is_ds41) ? BE_ENGRAM_COALESCE_GAP_16K : BE_ENGRAM_COALESCE_ADAPTIVE;
+#else
                 fe_cfg.coalesce_mode = (is_hy41 || is_ds41) ? BE_ENGRAM_COALESCE_512B : BE_ENGRAM_COALESCE_ADAPTIVE;
+#endif
                 fe_cfg.hot_cache_slots = BeEngramHotRowCache::kDefaultSlots64K;
                 fe_cfg.enable_shared_mmap = true;
                 fast_ple_reader.init(fe_cfg);
@@ -22426,7 +22430,10 @@ kernel void be_m5_qmm_nax_64x64(
             }
         }
         if (ple_ring_slot_bytes > 0u && !ssd_ple_layers.empty()) {
-            if (ple_uma_ring.init(dev, ple_ring_slot_bytes) == 0) {
+            const int ring_rc = (ssd_ple_layers.size() <= 4u)
+                ? ple_uma_ring.init_double_buffered(dev, ple_ring_slot_bytes, (uint32_t)ssd_ple_layers.size())
+                : ple_uma_ring.init(dev, ple_ring_slot_bytes);
+            if (ring_rc == 0) {
                 bool all_single_shard = true;
                 for (uint32_t slid : ssd_ple_layers) {
                     if (layers[slid].ple.shards.size() != 1u) { all_single_shard = false; break; }
@@ -39099,7 +39106,8 @@ kernel void be_m5_qmm_nax_64x64(
                     verify_spec_batch_exact(batch_toks, eff_k, pos, picks, acc, bonus_tok, false, can_fast_rec_replay, false,
                                             has_recurrent ? &rec_save_blits : nullptr);
                     dfly2.last_h_row = std::min<uint32_t>(acc, 15u);
-                    if (acc < eff_k && global_pool_ready && expert_lookahead) dual_lookahead.cancel_speculative();
+                    /* Preserve valid L+2 expert prefetches on partial accepts; only cancel on full reject. */
+                    if (acc == 0u && global_pool_ready && expert_lookahead) dual_lookahead.cancel_speculative();
                     if (acc < eff_k && has_recurrent) {
                         if (can_fast_rec_replay) replay_rec_fast(1u + acc, batch_toks);
                         else { restore_rec(); step_multi(batch_toks, 1u + acc, pos, false, nullptr, false, nullptr, nil, 0, nil, 0, false, false); }
