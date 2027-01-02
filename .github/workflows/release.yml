@@ -243,10 +243,23 @@ jobs:
           path: formula/
       - name: Update Formula/bloodengine.rb in jjang-ai/homebrew-bloodengine
         env:
+          TAP_SSH_KEY: ${{ secrets.HOMEBREW_TAP_SSH_KEY }}
           TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           TAG: ${{ needs.publish-release.outputs.tag }}
         run: |
-          git clone "https://x-access-token:${TAP_TOKEN}@github.com/jjang-ai/homebrew-bloodengine.git" tap
+          if [ -n "${TAP_SSH_KEY}" ]; then
+            mkdir -p ~/.ssh
+            printf '%s\n' "${TAP_SSH_KEY}" > ~/.ssh/hb_deploy_key
+            chmod 600 ~/.ssh/hb_deploy_key
+            ssh-keyscan -H github.com >> ~/.ssh/known_hosts
+            export GIT_SSH_COMMAND="ssh -i ~/.ssh/hb_deploy_key -o IdentitiesOnly=yes"
+            git clone "git@github.com:jjang-ai/homebrew-bloodengine.git" tap
+          elif [ -n "${TAP_TOKEN}" ]; then
+            git clone "https://x-access-token:${TAP_TOKEN}@github.com/jjang-ai/homebrew-bloodengine.git" tap
+          else
+            echo "error: set HOMEBREW_TAP_SSH_KEY or HOMEBREW_TAP_TOKEN secret" >&2
+            exit 1
+          fi
           mkdir -p tap/Formula
           cp formula/bloodengine.rb tap/Formula/bloodengine.rb
           cd tap
