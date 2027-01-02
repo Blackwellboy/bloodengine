@@ -75,7 +75,7 @@ What your computer can do for the project today. `main` runs models on Apple Sil
 | Intel Arc, cards or built-in | First small models, through Vulkan (tried on an Arc 140T with Linux). No Arc card of its own has been reported yet | The same: `V9`, `V6` | `V5` |
 | AMD Instinct, such as the MI210 | No, an engine for it is being planned ([283](https://github.com/jjang-ai/bloodengine/issues/283)) | `V9` first: the driver file shows whether Vulkan works on it | `X10` |
 | GTX 10, Tesla P100, RX 400, 500 and 5000, RX 640, older Quadro and Intel graphics | No, and not promised | `V9` helps to decide where support starts. Its card check is worth a try if the driver has Vulkan 1.1. Nobody has reported a P100 | |
-| Android phone | First small model, through Vulkan, on one Galaxy S23 Ultra ([242](https://github.com/jjang-ai/bloodengine/issues/242)) | `V9`, built in Termux. The program itself builds there too, since [259](https://github.com/jjang-ai/bloodengine/pull/259). On a Snapdragon, `discover` also finds the [NPU](HEXAGON.md) | |
+| Android phone | First small model, through Vulkan, on one Galaxy S23 Ultra ([242](https://github.com/jjang-ai/bloodengine/issues/242), speed to beat in [243](https://github.com/jjang-ai/bloodengine/issues/243)). Other phones: nobody has reported one yet | `V9`, built in Termux: [phone steps](VULKAN.md#on-an-android-phone). The program itself builds there too, since [259](https://github.com/jjang-ai/bloodengine/pull/259). On a Snapdragon, `discover` also finds the [NPU](HEXAGON.md) | `V4` `V5` |
 | PC or server without a graphics card, also an old one | No | [No-GPU jobs](#no-graphics-card): `T9` `T1` `T4` | `X2` |
 | Raspberry Pi, 64-bit system | No | `T9`; nobody has reported a build on one yet | `X2` |
 
