@@ -294,7 +294,9 @@ static uint64_t read_memavailable_kb() {
  * weight/KV slabs so weights land on contiguous high-order LPDDR5X pages (+10-12% decode BW), then
  * releases all decoys immediately on scope exit with zero net UMA overhead! */
 struct BeFastPageGuard {
+    static constexpr size_t kSlabBytes = 1ULL << 30;  /* 1 GiB decoy slabs */
     std::vector<void*> decoys;
+    uint64_t bytes() const { return decoys.size() * uint64_t{kSlabBytes}; }
     static uint64_t estimate_model_kb(const char* path, uint32_t tp_ws) {
         if (!path || !path[0]) return 0ULL;
         struct stat st{};
@@ -329,7 +331,6 @@ struct BeFastPageGuard {
         int is_uma = 0;
         if (cudaDeviceGetAttribute(&is_uma, cudaDevAttrIntegrated, 0) != cudaSuccess || !is_uma) return;
         constexpr uint64_t kKeepFreeKb = 24ULL << 20; /* Never drain below 24 GiB headroom after model weights */
-        constexpr size_t   kSlabBytes  = 1ULL << 30;  /* 1 GiB decoy slabs */
         constexpr int      kMaxSlabs   = 12;
         const uint64_t est_rank_kb = estimate_model_kb(model_path, tp_ws);
         const uint64_t init_avail_kb = read_memavailable_kb();
@@ -351,6 +352,23 @@ struct BeFastPageGuard {
         decoys.clear();
     }
 };
+
+/* Free memory for weights and caches: the machine's on a Spark, the card's own on a PC. 0 when unknown. */
+static uint64_t free_model_memory() {
+    int integrated = 0;
+    size_t free_bytes = 0, total = 0;
+    if (cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, 0) == cudaSuccess && integrated)
+        return read_memavailable_kb() * 1024ULL;
+    return cudaMemGetInfo(&free_bytes, &total) == cudaSuccess ? free_bytes : 0ULL;
+}
+
+/* Tokens a chat may hold when none were named: 32,768, less if the cache would take over half of the free memory. */
+static constexpr uint32_t kAutoContext = 32768u;
+static uint32_t auto_context(uint32_t context, uint64_t cache_bytes_per_token, uint64_t free_bytes) {
+    const uint64_t budget = free_bytes / 2u;
+    if (!free_bytes || !cache_bytes_per_token || context * cache_bytes_per_token <= budget) return context;
+    return std::min(context, std::max(2048u, static_cast<uint32_t>(budget / cache_bytes_per_token) & ~255u));
+}
 
 /* Persistent zero-page-cache O_DIRECT FD cache + reusable 4K-aligned staging buffer.
  * Eliminates thousands of open()/posix_memalign()/close() syscalls during multi-shard model load
@@ -8738,7 +8756,11 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
     std::unique_ptr<be_engine, decltype(&be_engine_free)> owner(new be_engine(), be_engine_free);
     auto* e = owner.get();
     e->opts = *opts;
-    if (e->opts.max_seq_len == 0) e->opts.max_seq_len = 2048;
+    const bool auto_ctx = e->opts.max_seq_len == 0;
+    if (auto_ctx) e->opts.max_seq_len = kAutoContext;
+    auto cap_auto_context = [&](uint64_t trained) {
+        if (auto_ctx && trained > 0 && trained < e->opts.max_seq_len) e->opts.max_seq_len = static_cast<uint32_t>(trained);
+    };
     if (e->opts.max_batch_size == 0) e->opts.max_batch_size = 1;
     if (e->opts.tp_world_size == 0) e->opts.tp_world_size = 1;
     cudaStreamCreate(&e->stream);
@@ -8955,6 +8977,7 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
         bool gguf_dyn_ntk = false;
         float gguf_dyn_factor = 1.0f;
         uint32_t gguf_orig_ctx = 0u;
+        if (ts.gguf_u64_kv.count(arch + ".context_length")) cap_auto_context(ts.gguf_u64_kv[arch + ".context_length"]);
         const std::string gguf_rst = ts.gguf_str_kv[arch + ".rope.scaling.type"];
         if (gguf_rst == "linear") {
             const float factor = static_cast<float>(ts.gguf_f64_kv[arch + ".rope.scaling.factor"]);
@@ -9408,6 +9431,7 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             fprintf(stderr, "Spark: invalid %s (%lld) in %s\n", field, static_cast<long long>(val), cfg_path.c_str());
             return BE_ERR_INVALID_ARG;
         };
+        cap_auto_context(static_cast<uint64_t>(std::max<int64_t>(cfg->get_i64("max_position_embeddings", 0), 0)));
         std::string mt = cfg->get_str("model_type", root_cfg.get_str("model_type", is_params_json ? "mistral5" : "llama"));
         snprintf(e->info.arch_name, sizeof(e->info.arch_name), "%s", mt.c_str());
         const bool is_mistral5_cfg =
@@ -10535,11 +10559,27 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
     /* Allocate KV Cache for all causal attention layers */
     if (!e->is_bert && e->frontier_kind == 0u) {
         const size_t slots = e->opts.max_batch_size;
-        const size_t seq = e->opts.max_seq_len;
         const size_t kvh = e->kv_heads_loc;
         const size_t hd = e->info.head_dim;
         const size_t gph = hd >> 5u;
         const size_t nloops = std::max(e->num_loops, 1u);
+        // Two Sparks must agree on the context, so only a single one fits it to its own free memory.
+        if (auto_ctx && e->opts.tp_world_size == 1u) {
+            const size_t per_head = e->opts.kv_mode == BE_KV_FP8_DEFAULT ? 2 * (hd + gph * 4)
+                                  : e->opts.kv_mode == BE_KV_BF16 ? 4 * hd : 2 * (gph * 16 + gph * 4);
+            size_t per_token = 0;
+            for (const auto& L : e->layers)
+                if (L.kind == LAYER_ATTN || L.kind == LAYER_MLA) per_token += nloops * slots * kvh * per_head;
+            const uint32_t fit = auto_context(e->opts.max_seq_len, per_token,
+                                              free_model_memory() + fast_page_guard.bytes());
+            if (fit < e->opts.max_seq_len) {
+                fprintf(stderr, "Spark: a context of %u tokens for %zu chats at once needs %.1f GB, more than half of the free memory: "
+                                "using %u tokens. --max-context or a smaller --max-batch change that.\n",
+                        e->opts.max_seq_len, slots, static_cast<double>(per_token) * e->opts.max_seq_len / 1e9, fit);
+                e->opts.max_seq_len = fit;
+            }
+        }
+        const size_t seq = e->opts.max_seq_len;
         for (auto& L : e->layers) {
             if (L.kind != LAYER_ATTN && L.kind != LAYER_MLA) continue;
             size_t elems = nloops * slots * seq * kvh * hd;
@@ -11528,6 +11568,10 @@ extern "C" uint32_t be_engine_max_batch_slots(const be_engine_t *e) {
     if (!e) return 0u;
     const uint32_t cap = spark_frontier_max_batch_slots(e);
     return std::min<uint32_t>(std::max<uint32_t>(e->opts.max_batch_size, 1u), cap);
+}
+
+extern "C" uint32_t be_engine_context_tokens(const be_engine_t *e) {
+    return e ? e->opts.max_seq_len : 0u;
 }
 
 extern "C" int32_t be_engine_reset_state(be_engine_t *e) {
