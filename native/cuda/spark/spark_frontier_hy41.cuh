@@ -2903,6 +2903,13 @@ struct Hy41Runtime {
 
     /* Writing (up to 16 rows) is faster on the 8-bit qkvl and o_proj, reading on their MXFP8 form, so one Spark keeps
      * both where memory allows. This drops the 8-bit ones again. */
+    bool has_short_row_aff8() const {
+        for (const auto& L : layers) {
+            if ((L.qkvl_dw.valid() && L.q_a_proj.kind == MAT_JANG_AFFINE) ||
+                (L.o_proj_dw.valid() && L.o_proj.kind == MAT_JANG_AFFINE)) return true;
+        }
+        return false;
+    }
     void free_short_row_aff8() {
         auto drop = [&](BeMatrix& m) { hy41_detach_pool_mat(m); m.free_gpu(); };
         for (auto& L : layers) {
