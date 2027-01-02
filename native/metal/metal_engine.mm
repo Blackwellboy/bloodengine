@@ -25532,7 +25532,19 @@ kernel void be_m5_qmm_nax_64x64(
                     BE_ENC_TG(&hot_imp, MTLSizeMake((w.N + 7u) / 8u, M, 1), MTLSizeMake(256, 1, 1));
                 }
             } else if (w.kind == 20) {
-                if (!nax_eng.has_m5_nax && M >= 32u && (w.bits == 2u || w.bits == 3u) &&
+                if (M >= 2u && M <= 63u && !strict_m1_parity && w.bits == 2u &&
+                    (w.K & 31u) == 0u && (w.had_block == 32u || w.had_block == 0u) &&
+                    ff_ctx.has_nax && ff_ctx.p_jh2_bm16_nax != nil) {
+                    /* Wave 32B: 5.6 KiB GOLD M5 NAX BM=16 BN=64 BK=32 JANGH2 + Inline FWHT-32 (kills be_m_qmm_jangh_bm8 & be_m_fwht32_rows!) */
+                    struct { uint32_t M, N, K, wpr, do_fwht32, pad; } jp16 = {
+                        M, w.N, w.K, w.wpr, (w.had_block == 32u) ? 1u : 0u, 0u
+                    };
+                    BE_ENC_PSO(&hot_imp, ff_ctx.p_jh2_bm16_nax);
+                    BE_ENC_BUF(&hot_imp, w.w, 0, 0); BE_ENC_BUF(&hot_imp, w.s, 0, 1);
+                    BE_ENC_BUF(&hot_imp, x, x_off, 2); BE_ENC_BUF(&hot_imp, y, y_off, 3);
+                    BE_ENC_BYTES(&hot_imp, &jp16, sizeof(jp16), 4);
+                    BE_ENC_TG(&hot_imp, MTLSizeMake((w.N + 63u) / 64u, (M + 15u) / 16u, 1), MTLSizeMake(128, 1, 1));
+                } else if (!nax_eng.has_m5_nax && M >= 32u && (w.bits == 2u || w.bits == 3u) &&
                     (w.K & 31u) == 0u && (w.had_block == 32u || w.had_block == 0u) && gf_eng.p_m3_jh_rot_h8x8) {
                     /* Wave 12C: 128-Thread Metal 3 JANGH 32x64 Inline-H32 ROT_OUT (kills p_fwht32 + b_xhad DRAM pass!) */
                     struct { uint32_t M, N, K, bits, gs, wpr; float gm; uint32_t ak; } fp = {
@@ -25723,14 +25735,20 @@ kernel void be_m5_qmm_nax_64x64(
                         }
                     }
                     if (rot_ok) {
-                        bool ok_direct = (M >= 128u)
-                            ? exl3_eng.encode_prefill_nax_bm128(enc, w.w, 0, xi8_use, 0, xsc_use, 0,
-                                                                b_exl3_yh, 0, M, w.K, N_pad, w.bits, w.gs, false)
-                            : exl3_eng.encode_prefill_nax_bm64(enc, w.w, 0, xi8_use, 0, xsc_use, 0,
-                                                               b_exl3_yh, 0, M, w.K, N_pad, w.bits, w.gs, false);
+                        const bool exl3_no_yh16 = (getenv("BE_EXL3_NO_YH16") != nullptr && atoi(getenv("BE_EXL3_NO_YH16")) != 0);
+                        const bool use_yh16 = (!exl3_no_yh16 && M >= 128u && exl3_eng.p_nax_prefill_bm128_f16 != nil);
+                        bool ok_direct = use_yh16
+                            ? exl3_eng.encode_prefill_nax_bm128_f16(enc, w.w, 0, xi8_use, 0, xsc_use, 0,
+                                                                    b_exl3_yh, 0, M, w.K, N_pad, w.bits, w.gs, false)
+                            : ((M >= 128u)
+                                ? exl3_eng.encode_prefill_nax_bm128(enc, w.w, 0, xi8_use, 0, xsc_use, 0,
+                                                                    b_exl3_yh, 0, M, w.K, N_pad, w.bits, w.gs, false)
+                                : exl3_eng.encode_prefill_nax_bm64(enc, w.w, 0, xi8_use, 0, xsc_use, 0,
+                                                                   b_exl3_yh, 0, M, w.K, N_pad, w.bits, w.gs, false));
                         if (ok_direct) {
                             conc_barrier(enc);
-                            if (exl3_eng.encode_fwht128_batched(enc, b_exl3_yh, 0, w.b, w.bias, y, y_off, M, w.N, N_pad, 1u, w.bias != nil, 1.0f)) {
+                            if (exl3_eng.encode_fwht128_batched(enc, b_exl3_yh, 0, w.b, w.bias, y, y_off, M, w.N, N_pad,
+                                                                use_yh16 ? 2u : 1u, w.bias != nil, use_yh16 ? 128.0f : 1.0f)) {
                                 bias_done = true;
                             }
                         }
@@ -26096,6 +26114,18 @@ kernel void be_m5_qmm_nax_64x64(
                 } else {
                     BE_ENC_TG(&hot_imp, MTLSizeMake((w.N + 31u) / 32u, (M + 31u) / 32u, 1), MTLSizeMake(128, 1, 1));
                 }
+            } else if (w.kind == 1 && M >= 8u && !strict_m1_parity && ff_ctx.p_f32_gemm_sg32 != nil) {
+                struct { uint32_t M, N, K, pad; } f32p = { M, w.N, w.K, 0u };
+                BE_ENC_PSO(&hot_imp, ff_ctx.p_f32_gemm_sg32);
+                BE_ENC_BUF(&hot_imp, w.w, 0, 0); BE_ENC_BUF(&hot_imp, x, x_off, 1); BE_ENC_BUF(&hot_imp, y, y_off, 2);
+                BE_ENC_BYTES(&hot_imp, &f32p, sizeof(f32p), 3);
+                BE_ENC_TG(&hot_imp, MTLSizeMake((w.N + 31u) / 32u, (M + 31u) / 32u, 1), MTLSizeMake(128, 1, 1));
+            } else if (w.kind == 1 && M <= 7u && w.N <= 512u && ff_ctx.p_f32_gemv_fast != nil) {
+                struct { uint32_t M, N, K, pad; } f32p = { M, w.N, w.K, 0u };
+                BE_ENC_PSO(&hot_imp, ff_ctx.p_f32_gemv_fast);
+                BE_ENC_BUF(&hot_imp, w.w, 0, 0); BE_ENC_BUF(&hot_imp, x, x_off, 1); BE_ENC_BUF(&hot_imp, y, y_off, 2);
+                BE_ENC_BYTES(&hot_imp, &f32p, sizeof(f32p), 3);
+                BE_ENC_TG(&hot_imp, MTLSizeMake(w.N, M, 1), MTLSizeMake(128, 1, 1));
             } else {
                 id<MTLComputePipelineState> pl = p_gbf;
                 NSUInteger tptg = 256;
@@ -34757,7 +34787,7 @@ kernel void be_m5_qmm_nax_64x64(
                         }
                     }
                     conc_barrier(enc);
-                    if (!did_down_already) enc_lin(enc, ly.down, b_act, 0, b_down, 0, M, (ly.down.signs != nil));
+                    if (!did_down_already) enc_lin(enc, ly.down, b_act, 0, b_down, 0, M, (ly.down.signs != nil) || (is_muse && ly.down.kind == 20u));
                     conc_barrier(enc);
                 }
 
