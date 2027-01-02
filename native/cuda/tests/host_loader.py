@@ -220,7 +220,6 @@ struct Ds41Runtime {
     template <class... A> void reset_slot_state(A&&...) {}
     template <class... A> bool sync_slot_kv_from_solo(A&&...) { return true; }
     template <class... A> bool forward_batched_decode_slots(A&&...) { return false; }
-    template <class... A> void run_lm_head_argmax(A&&...) {}
 };
 struct Glm54Runtime {
     template <class... A> bool load(A&&...) { return false; }

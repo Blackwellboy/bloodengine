@@ -332,6 +332,12 @@ struct Ds41Runtime {
     template <class... A> bool load(A&&...) { return false; }
     void reset_state(be_engine*) {}
     void free_gpu() { dspark_loaded = false; }
+    bool loaded = true;
+    bool supports_multi_slot() const { return false; }
+    uint32_t max_batch_slots() const { return 1u; }
+    template <class... A> void reset_slot_state(A&&...) {}
+    template <class... A> bool sync_slot_kv_from_solo(A&&...) { return false; }
+    template <class... A> bool forward_batched_decode_slots(A&&...) { return false; }
     bool has_native_spec() const { return dspark_loaded; }
     bool engram_is_ssd() const { return false; }
     void invalidate_fp8_x_cache(be_engine*) {}
