@@ -123,6 +123,7 @@ struct Qwen4Runtime {
     template <class... A> bool prepare_spec_rollback(A&&...) { return true; }
     template <class... A> bool generate_mtp_spec(A&&...) { return false; }
     template <class... A> bool generate_mtp_spec_sampled(A&&...) { return false; }
+    template <class... A> bool generate_dflash2_spec_step(A&&...) { return false; }
 };
 struct Hy41Runtime {
     bool loaded = false;

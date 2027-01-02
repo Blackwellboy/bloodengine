@@ -9007,8 +9007,9 @@ struct Qwen4Runtime {
         if (pending_inj) {
             launch_q4_mhc_inject_add(d_h_cur, d_inj_cur, d_o_buf, B, H, hc_count, e->stream);
             e->cur_launches++;
+            pending_inj = false;
         }
-        run_hc_collapse_ex(e, hc_final, d_h_cur, d_h_alt_ptr, nullptr, nullptr, false, e->d_norm, nullptr, B);
+        run_hc_collapse_ex(e, hc_final, d_h_cur, d_h_alt_ptr, nullptr, nullptr, pending_inj, e->d_norm, nullptr, B);
         if (d_final_norm != nullptr) {
             bloodengine::cuda_math::be_launch_pdl(
                 e->stream, dim3(B), dim3(256u), 0u, frontier_pdl_enabled(),
@@ -9034,7 +9035,7 @@ struct Qwen4Runtime {
         specdec_tpos_ws.destroy();
         free_gdn_presnap_replay();
         batch_state.free_gpu();
-        strata_pool.destroy();
+        strata_pool.close();
         strata_enabled = false;
         if (d_strata_slot_map) { cudaFree(d_strata_slot_map); d_strata_slot_map = nullptr; }
         if (d_strata_exp_y)    { cudaFree(d_strata_exp_y);    d_strata_exp_y    = nullptr; }

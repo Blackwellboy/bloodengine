@@ -25,6 +25,8 @@ HEAD = r"""
 #define __shared__ static
 #define __align__(n) __attribute__((aligned(n)))
 #define __ldg(p) (*(p))
+#define BE_PDL_ENTRY() ((void)0)
+#define BE_PDL_TAIL() ((void)0)
 struct uint2 { uint32_t x, y; }; struct uint4 { uint32_t x, y, z, w; };
 struct float2 { float x, y; }; struct float4 { float x, y, z, w; };
 static uint2 make_uint2(uint32_t a, uint32_t b) { return {a, b}; }

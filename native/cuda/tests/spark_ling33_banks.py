@@ -120,7 +120,7 @@ struct Model {
     }
 """ + section("    static constexpr uint32_t kL33MaxGraphM", "    int32_t* d_graph_pos") + section(
     "    struct AdaptiveCtrl", "    void destroy_dsp_graphs") + section(
-    "    bool dspark_propose(", "    void free_gpu()") + section(
+    "    bool dspark_propose(", "    /* -------- B=4..16 Continuous Batching") + section(
     "    bool forward_rows(be_engine*", "    /* =================================================") + r"""
     bool forward_rows_body(be_engine* e,const int* ids,unsigned M,unsigned start,const int* p,
                            bool,bool,bool record_step_snap,bool) {

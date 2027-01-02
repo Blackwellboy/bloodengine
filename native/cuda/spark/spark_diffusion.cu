@@ -4795,6 +4795,10 @@ struct DiffLtPlan {
     bool valid = false;
 };
 
+} // anonymous namespace
+
+namespace diff_ulysses_detail {
+
 /* Optional Ulysses Sequence-Parallel RoCEv2 hook for multi-Spark FLUX.2 / Wan 2.2 DiT
  * (resolved dynamically via dlsym when libbloodengine_cuda_spark is loaded; zero link coupling!) */
 struct DiffUlyssesRoceHooks {
@@ -4825,6 +4829,12 @@ struct DiffUlyssesRoceHooks {
         return allreduce_fn(roce_comm, d_buf, elems, stream) == 0;
     }
 };
+
+} // namespace diff_ulysses_detail
+
+namespace {
+
+using diff_ulysses_detail::DiffUlyssesRoceHooks;
 
 /* Persistent CUDA Graph DiT Step Runner (captures repeated DiT steps on a dedicated non-blocking stream!) */
 struct DiffStepGraphCache {

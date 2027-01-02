@@ -75,7 +75,7 @@ static float unpack_bf12_to_f32(uint32_t) { abort(); }
 ''' + cut(shared, "struct MoeGroups {", "\n};\n") \
     + cut(shared, "static __device__ __forceinline__ void moe_keep_best_groups(") \
     + cut(shared, "struct MoeRouteDesc {", "\n};\n") \
-    + cut(shared, "static __global__ __launch_bounds__(256, 1) void k_spark_moe_route(") \
+    + cut(shared, "static __global__ __launch_bounds__(256, 2) void k_spark_moe_route(") \
     + cut(engine, "static __global__ __launch_bounds__(256, 4) void k_eng_moe_fused_router_topk(") \
     + cut(engine, "static __global__ __launch_bounds__(256, 2) void k_eng_moe_route_batch(") \
     + cut(prefill, "__global__ __launch_bounds__(256, 3) void k_fp8pf_moe_topk_batch(") + r'''

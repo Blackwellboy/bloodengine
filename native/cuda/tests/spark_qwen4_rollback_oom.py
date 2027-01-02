@@ -311,6 +311,7 @@ struct Qwen4Runtime {
 
     template <class... A> bool load(A&&...) { return false; }
     template <class... A> bool generate_mtp_spec_sampled(A&&...) { return false; }
+    template <class... A> bool generate_dflash2_spec_step(A&&...) { return false; }
     bool has_native_spec() const { return loaded && mtp.loaded; }
 
     bool forward_rows(be_engine* e, const int32_t* d_ids, const int32_t*, uint32_t M,

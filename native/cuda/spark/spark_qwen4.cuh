@@ -3427,7 +3427,7 @@ __global__ __launch_bounds__(256, 2) void k_q4_gdn_tc_scan_f32(
             const uint16_t* qk_h = (lwarp < 2u) ? s_qh : s_kh;
             const uint16_t* qk_l = (lwarp < 2u) ? s_ql : s_kl;
             float acc_tc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-            #pragma unroll
+            #pragma unroll 1
             for (uint32_t k0 = 0u; k0 < 128u; k0 += 16u) {
                 uint32_t ah[4], al[4], bsh[2], bsl[2];
                 detail::gdn_load_bt(bsh, sh, LD_KEYS, n0, k0, lane);
@@ -3460,37 +3460,27 @@ __global__ __launch_bounds__(256, 2) void k_q4_gdn_tc_scan_f32(
         __syncthreads();
 
         const uint32_t n = s_n;
-        if (rows > 0u && lwarp == 0u) {
-            float acc[16];
-            #pragma unroll
-            for (uint32_t i = 0u; i < 16u; ++i) acc[i] = (lane < 16u) ? s_vs[sg][i][lane] : 0.0f;
-            #pragma unroll
+        if (rows > 0u && lwarp == 0u && lane < 16u) {
+            #pragma unroll 1
             for (uint32_t m = 0u; m < 16u; ++m) {
-                acc[m] = (m < n) ? acc[m] : 0.0f;
-                const float am = acc[m];
-                #pragma unroll
-                for (uint32_t i4 = 0u; i4 < 16u; i4 += 4u) {
-                    if (i4 + 3u > m) {
-                        const float4 x4 = *reinterpret_cast<const float4*>(&s_at[m][i4]);
-                        if (i4 + 0u > m) acc[i4 + 0u] = fmaf(-x4.x, am, acc[i4 + 0u]);
-                        if (i4 + 1u > m) acc[i4 + 1u] = fmaf(-x4.y, am, acc[i4 + 1u]);
-                        if (i4 + 2u > m) acc[i4 + 2u] = fmaf(-x4.z, am, acc[i4 + 2u]);
-                        if (i4 + 3u > m) acc[i4 + 3u] = fmaf(-x4.w, am, acc[i4 + 3u]);
-                    }
+                const float am = (m < n) ? s_vs[sg][m][lane] : 0.0f;
+                s_vs[sg][m][lane] = am;
+                for (uint32_t i = m + 1u; i < 16u; ++i) {
+                    s_vs[sg][i][lane] = fmaf(-s_at[m][i], am, s_vs[sg][i][lane]);
                 }
             }
-            if (lane < 16u) {
-                uint16_t* dh = su[sg].wy.dh;
-                uint16_t* dl = su[sg].wy.dl;
-                uint16_t* wh = su[sg].wy.wh;
-                uint16_t* wl = su[sg].wy.wl;
-                #pragma unroll
-                for (uint32_t i = 0u; i < 16u; i += 2u) {
-                    const float w0 = __fmul_rn(s_wdecay[i],      acc[i]);
-                    const float w1 = __fmul_rn(s_wdecay[i + 1u], acc[i + 1u]);
-                    detail::gdn_split2(acc[i], acc[i + 1u], dh, dl, lane * LD_TOK + i);
-                    detail::gdn_split2(w0,     w1,          wh, wl, lane * LD_TOK + i);
-                }
+            uint16_t* dh = su[sg].wy.dh;
+            uint16_t* dl = su[sg].wy.dl;
+            uint16_t* wh = su[sg].wy.wh;
+            uint16_t* wl = su[sg].wy.wl;
+            #pragma unroll 1
+            for (uint32_t i = 0u; i < 16u; i += 2u) {
+                const float a0 = s_vs[sg][i][lane];
+                const float a1 = s_vs[sg][i + 1u][lane];
+                const float w0 = __fmul_rn(s_wdecay[i],      a0);
+                const float w1 = __fmul_rn(s_wdecay[i + 1u], a1);
+                detail::gdn_split2(a0, a1, dh, dl, lane * LD_TOK + i);
+                detail::gdn_split2(w0, w1, wh, wl, lane * LD_TOK + i);
             }
         }
         __syncthreads();
@@ -3900,7 +3890,7 @@ inline cudaError_t launch_q4_gdn_conv_step_m1(
  *     (`rS0[32], rS1[32]`) and advancing all chunk rows in exact 0-ULP order of `k_q4_gdn_conv_step_m1`!
  *   - Optional `pre_conv_st` / `pre_state` fuses single-pre-snapshot capture at `m = 0` with ZERO
  *     extra kernel launch or global read, powering `-2.15 ms/verify` single-pre-snapshot replay! */
-__global__ __launch_bounds__(256, 2) void k_q4_gdn_conv_step_small_m(
+__global__ __launch_bounds__(256, 1) void k_q4_gdn_conv_step_small_m(
     const float* __restrict__ qkv_raw, /* [M, 2*H_k*D_k + H_v*D_v] PRE-conv */
     const float* __restrict__ conv_w,  /* [conv_dim, conv_k] */
     float* __restrict__ conv_st,       /* [conv_dim, conv_k - 1] updated in-place */
@@ -9087,7 +9077,7 @@ void k_q4_qsa_sparse_tc_prefill_pdl(
 
             if (valid_qh) {
                 float sc[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
-                #pragma unroll
+                #pragma unroll 1
                 for (uint32_t ks = 0u; ks < 16u; ++ks) {
                     const uint32_t c0 = ks * 16u + (t << 1u);
                     const uint32_t c1 = c0 + 8u;
@@ -9999,7 +9989,7 @@ __global__ __launch_bounds__(128, 2) void k_q4_qsa_bq16_sparse_tc_verify_pdl(
 
             if (valid_qh) {
                 float sc[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
-                #pragma unroll
+                #pragma unroll 1
                 for (uint32_t ks = 0u; ks < 16u; ++ks) {
                     const uint32_t c0 = ks * 16u + (t << 1u);
                     const uint32_t c1 = c0 + 8u;

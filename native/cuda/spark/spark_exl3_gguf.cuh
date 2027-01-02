@@ -8965,7 +8965,7 @@ inline cudaError_t launch_gguf_core_verify_mb(
         case 13u: return launch_gguf_dp4a_q5_k(w, x_q8, x_sc, x_sum, y, M, N, K, stream, enable_pdl);
         case 14u: return launch_gguf_dp4a_q6_k(w, x_q8, x_sc, y, M, N, K, stream, enable_pdl);
         case 8u:  return launch_gguf_dp4a_q8_0(w, x_q8, x_sc, y, M, N, K, stream, enable_pdl);
-        case 2u:  return launch_gguf_dp4a_q4_0(w, x_q8, x_sc, y, M, N, K, stream, enable_pdl);
+        case 2u:  return launch_gguf_dp4a_q4_0(w, x_q8, x_sc, x_sum, y, M, N, K, stream, enable_pdl);
         case 23u: return launch_gguf_dp4a_iq4_xs(w, x_q8, x_sc, y, M, N, K, stream, enable_pdl);
         case 20u: return launch_gguf_dp4a_iq4_nl(w, x_q8, x_sc, y, M, N, K, stream, enable_pdl);
         default:  return cudaErrorInvalidValue;
@@ -8977,17 +8977,18 @@ inline cudaError_t launch_gguf_ext_verify_mb(
     const int8_t* x_q8, const float* x_sc, const float* x_sum, float* y,
     uint32_t M, uint32_t N, uint32_t K, cudaStream_t stream = nullptr, bool enable_pdl = true)
 {
+    (void)iq_grids;
     if (M == 0u || M > 16u) return cudaErrorInvalidValue;
     switch (gguf_kind) {
         case 10u: return launch_gguf_dp4a_q2_k(w, x_q8, x_sc, x_sum, y, M, N, K, stream, enable_pdl);
         case 11u: return launch_gguf_dp4a_q3_k(w, x_q8, x_sc, y, M, N, K, stream, enable_pdl);
-        case 16u: return launch_gguf_dp4a_iq2_xxs(w, iq_grids, x_q8, x_sc, y, M, N, K, stream, enable_pdl);
-        case 17u: return launch_gguf_dp4a_iq2_xs(w, iq_grids, x_q8, x_sc, y, M, N, K, stream, enable_pdl);
-        case 18u: return launch_gguf_dp4a_iq3_xxs(w, iq_grids, x_q8, x_sc, y, M, N, K, stream, enable_pdl);
-        case 19u: return launch_gguf_dp4a_iq1_s(w, iq_grids, x_q8, x_sc, y, M, N, K, stream, enable_pdl);
-        case 21u: return launch_gguf_dp4a_iq3_s(w, iq_grids, x_q8, x_sc, y, M, N, K, stream, enable_pdl);
-        case 22u: return launch_gguf_dp4a_iq2_s(w, iq_grids, x_q8, x_sc, y, M, N, K, stream, enable_pdl);
-        case 29u: return launch_gguf_dp4a_iq1_m(w, iq_grids, x_q8, x_sc, y, M, N, K, stream, enable_pdl);
+        case 16u: return launch_gguf_dp4a_iq2_xxs(w, x_q8, x_sc, y, M, N, K, stream, enable_pdl);
+        case 17u: return launch_gguf_dp4a_iq2_xs(w, x_q8, x_sc, y, M, N, K, stream, enable_pdl);
+        case 18u: return launch_gguf_dp4a_iq3_xxs(w, x_q8, x_sc, y, M, N, K, stream, enable_pdl);
+        case 19u: return launch_gguf_dp4a_iq1_s(w, x_q8, x_sc, y, M, N, K, stream, enable_pdl);
+        case 21u: return launch_gguf_dp4a_iq3_s(w, x_q8, x_sc, y, M, N, K, stream, enable_pdl);
+        case 22u: return launch_gguf_dp4a_iq2_s(w, x_q8, x_sc, y, M, N, K, stream, enable_pdl);
+        case 29u: return launch_gguf_dp4a_iq1_m(w, x_q8, x_sc, y, M, N, K, stream, enable_pdl);
         case 34u: return launch_gguf_dp4a_tq1_0(w, x_q8, x_sc, y, M, N, K, stream, enable_pdl);
         case 35u: return launch_gguf_dp4a_tq2_0(w, x_q8, x_sc, y, M, N, K, stream, enable_pdl);
         case 40u: return launch_gguf_dp4a_q1_0(w, x_q8, x_sc, y, M, N, K, stream, enable_pdl);

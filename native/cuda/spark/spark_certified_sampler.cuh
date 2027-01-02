@@ -287,7 +287,9 @@ BE_CERT_HD uint64_t cert_philox4x32_10_u64(
     uint32_t c3 = static_cast<uint32_t>(req_id >> 32u) ^
                   (static_cast<uint32_t>(token_pos >> 32u) * 0x9E3779B9u);
 
+#if defined(__CUDACC__) || defined(__clang__)
     #pragma unroll
+#endif
     for (int r = 0; r < 10; ++r) {
         uint32_t hi0 = 0u, lo0 = 0u, hi1 = 0u, lo1 = 0u;
         cert_mulhilo32(kM0, c0, hi0, lo0);

@@ -1485,6 +1485,22 @@ inline constexpr float kTq2Codebook[4] = { -1.5104176f, -0.4527800f, 0.4527800f,
 inline constexpr float kTq2Thresh[3]   = { -0.9815988f,  0.0f,       0.9815988f };
 inline constexpr float kTq4MseGrid[6]  = { 0.70f, 0.78f, 0.85f, 0.90f, 0.95f, 1.00f };
 
+BE_QEXT_HD float tq2_codebook_lookup(uint32_t code) noexcept {
+    const float mag = ((code == 0u) || (code == 3u)) ? 1.5104176f : 0.4527800f;
+    return (code < 2u) ? -mag : mag;
+}
+
+BE_QEXT_HD float tq4_mse_grid_val(uint32_t mi) noexcept {
+    switch (mi) {
+        case 0u: return 0.70f;
+        case 1u: return 0.78f;
+        case 2u: return 0.85f;
+        case 3u: return 0.90f;
+        case 4u: return 0.95f;
+        default: return 1.00f;
+    }
+}
+
 /* Exact orthogonal Walsh-Hadamard Transform in-place over `n` = 64 or 128 elements (normalized by 1/sqrt(n)). */
 inline void wht_inplace_host(float* v, uint32_t n) {
     for (uint32_t h = 1u; h < n; h <<= 1u) {
@@ -1742,7 +1758,7 @@ __global__ __launch_bounds__(256, 2) void k_tq_wht_paged_kv_append(
                         if (amax > 1e-12f) {
                             #pragma unroll
                             for (uint32_t mi = 0u; mi < 6u; ++mi) {
-                                const float cand = qext_bf16_bits_to_f32(qext_f32_to_bf16_bits((amax * kTq4MseGrid[mi]) * (1.0f / 7.0f)));
+                                const float cand = qext_bf16_bits_to_f32(qext_f32_to_bf16_bits((amax * tq4_mse_grid_val(mi)) * (1.0f / 7.0f)));
                                 if (cand <= 0.0f) continue;
                                 const float inv_c = 1.0f / cand;
                                 const int qi = max(-8, min(7, __float2int_rn(v * inv_c)));
@@ -1858,7 +1874,7 @@ __global__ __launch_bounds__(256, 2) void k_tq2_tq4_paged_splitkv_decode_ragged(
                 if constexpr (BITS == 2u) {
                     const uint32_t word = qext_ld_nc_u32(kw + (g << 1u) + (lane >> 4u));
                     const uint32_t code = (word >> ((lane & 15u) * 2u)) & 3u;
-                    kv = kTq2Codebook[code] * ksc;
+                    kv = tq2_codebook_lookup(code) * ksc;
                 } else {
                     const uint32_t word = qext_ld_nc_u32(kw + (g << 2u) + (lane >> 3u));
                     const int32_t  q4   = static_cast<int32_t>((word >> ((lane & 7u) * 4u)) & 0x0Fu) - 8;
@@ -1880,7 +1896,7 @@ __global__ __launch_bounds__(256, 2) void k_tq2_tq4_paged_splitkv_decode_ragged(
                 if constexpr (BITS == 2u) {
                     const uint32_t word = qext_ld_nc_u32(vw + (g << 1u) + (lane >> 4u));
                     const uint32_t code = (word >> ((lane & 15u) * 2u)) & 3u;
-                    vv = kTq2Codebook[code] * vsc;
+                    vv = tq2_codebook_lookup(code) * vsc;
                 } else {
                     const uint32_t word = qext_ld_nc_u32(vw + (g << 2u) + (lane >> 3u));
                     const int32_t  q4   = static_cast<int32_t>((word >> ((lane & 7u) * 4u)) & 0x0Fu) - 8;
@@ -2194,23 +2210,29 @@ __global__ __launch_bounds__(256, 2) void k_flashmma_direct_fp8_d256_512(
             }
             __syncthreads();
 
-            /* Accumulate O += P * V_fp8 on-the-fly in FP32 registers (0 B KV16 scratch!) */
+            /* Accumulate O += P * V_fp8 on-the-fly in FP32 registers (0 B KV16 scratch, 0 spills at D=512!) */
             #pragma unroll
             for (uint32_t di = 0u; di < kDimsPerThread; ++di) {
                 const uint32_t col_d = tid + (di << 8u);
-                float v_col[16];
-                #pragma unroll
-                for (uint32_t c = 0u; c < 16u; ++c) {
-                    v_col[c] = qext_e4m3_byte_to_f32(s_kv[1][c][col_d]);
-                }
                 #pragma unroll
                 for (uint32_t r = 0u; r < 16u; ++r) {
-                    float acc = o_acc[r][di] * s_alpha[r];
+                    o_acc[r][di] *= s_alpha[r];
+                }
+                #pragma unroll 1
+                for (uint32_t c0 = 0u; c0 < 16u; c0 += 4u) {
+                    const float v0 = qext_e4m3_byte_to_f32(s_kv[1][c0 + 0u][col_d]);
+                    const float v1 = qext_e4m3_byte_to_f32(s_kv[1][c0 + 1u][col_d]);
+                    const float v2 = qext_e4m3_byte_to_f32(s_kv[1][c0 + 2u][col_d]);
+                    const float v3 = qext_e4m3_byte_to_f32(s_kv[1][c0 + 3u][col_d]);
                     #pragma unroll
-                    for (uint32_t c = 0u; c < 16u; ++c) {
-                        acc = fmaf(s_scores[r][c], v_col[c], acc);
+                    for (uint32_t r = 0u; r < 16u; ++r) {
+                        float acc = o_acc[r][di];
+                        acc = fmaf(s_scores[r][c0 + 0u], v0, acc);
+                        acc = fmaf(s_scores[r][c0 + 1u], v1, acc);
+                        acc = fmaf(s_scores[r][c0 + 2u], v2, acc);
+                        acc = fmaf(s_scores[r][c0 + 3u], v3, acc);
+                        o_acc[r][di] = acc;
                     }
-                    o_acc[r][di] = acc;
                 }
             }
             __syncthreads();
@@ -2390,23 +2412,25 @@ __global__ __launch_bounds__(256, 2) void k_mxfp8_batched_decode_l1na(
 
         for (uint32_t g = lane; g < g32_cnt; g += 32u) {
             const float sc = qext_ue8m0_to_f32(qext_ld_nc_u8(sr + g));
-            const uint4 p0 = qext_ld_nc_u4(wr4 + (g << 1u) + 0u);
-            const uint4 p1 = qext_ld_nc_u4(wr4 + (g << 1u) + 1u);
-            const uint32_t words[8] = { p0.x, p0.y, p0.z, p0.w, p1.x, p1.y, p1.z, p1.w };
             const uint32_t k0 = g << 5u;
-            #pragma unroll
-            for (uint32_t widx = 0u; widx < 8u; ++widx) {
-                const uint32_t ww = words[widx];
-                const float w0 = qext_e4m3_byte_to_f32(static_cast<uint8_t>( ww         & 0xFFu)) * sc;
-                const float w1 = qext_e4m3_byte_to_f32(static_cast<uint8_t>((ww >>  8u) & 0xFFu)) * sc;
-                const float w2 = qext_e4m3_byte_to_f32(static_cast<uint8_t>((ww >> 16u) & 0xFFu)) * sc;
-                const float w3 = qext_e4m3_byte_to_f32(static_cast<uint8_t>((ww >> 24u) & 0xFFu)) * sc;
-                const uint32_t col = k0 + (widx << 2u);
+            #pragma unroll 1
+            for (uint32_t half = 0u; half < 2u; ++half) {
+                const uint4 p = qext_ld_nc_u4(wr4 + (g << 1u) + half);
+                const uint32_t wv[4] = { p.x, p.y, p.z, p.w };
                 #pragma unroll
-                for (uint32_t u = 0u; u < 8u; ++u) {
-                    if (u < b_cnt) {
-                        const float4 xv = __ldg(reinterpret_cast<const float4*>(x + static_cast<size_t>(b0 + u) * K + col));
-                        acc[u] = fmaf(w0, xv.x, fmaf(w1, xv.y, fmaf(w2, xv.z, fmaf(w3, xv.w, acc[u]))));
+                for (uint32_t wi = 0u; wi < 4u; ++wi) {
+                    const uint32_t ww = wv[wi];
+                    const float w0 = qext_e4m3_byte_to_f32(static_cast<uint8_t>( ww         & 0xFFu)) * sc;
+                    const float w1 = qext_e4m3_byte_to_f32(static_cast<uint8_t>((ww >>  8u) & 0xFFu)) * sc;
+                    const float w2 = qext_e4m3_byte_to_f32(static_cast<uint8_t>((ww >> 16u) & 0xFFu)) * sc;
+                    const float w3 = qext_e4m3_byte_to_f32(static_cast<uint8_t>((ww >> 24u) & 0xFFu)) * sc;
+                    const uint32_t col = k0 + (half << 4u) + (wi << 2u);
+                    #pragma unroll
+                    for (uint32_t u = 0u; u < 8u; ++u) {
+                        if (u < b_cnt) {
+                            const float4 xv = __ldg(reinterpret_cast<const float4*>(x + static_cast<size_t>(b0 + u) * K + col));
+                            acc[u] = fmaf(w0, xv.x, fmaf(w1, xv.y, fmaf(w2, xv.z, fmaf(w3, xv.w, acc[u]))));
+                        }
                     }
                 }
             }
