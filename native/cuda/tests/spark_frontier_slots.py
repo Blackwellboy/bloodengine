@@ -43,24 +43,28 @@ def stateful(source):
     }""")
     source = source[:q] + runtime + source[end:]
 
-    # Hy4.1 with one chat memory, as in the real runtime, and the real runtime's own word on several slots.
-    real = (Path(__file__).resolve().parents[1] / "spark/spark_frontier_hy41.cuh").read_text(encoding="utf-8")
-    slots = re.search(r"bool supports_multi_slot\(\) const noexcept \{.*?\}", real, re.S).group()
-    h = source.index("struct Hy41Runtime {")
-    end = source.index("\n};", h)
-    hy = source[h:end].replace("bool supports_multi_slot() const { return false; }",
-                               "bool use_bf16_act = true; unsigned tp_ws = 1, state = 0;\n    " + slots)
-    hy = hy.replace("    bool loaded = false;", "    bool loaded = true;")
-    hy = hy.replace("template <class... A> bool forward_rows(A&&...) { return false; }", r"""
+    # Hy4.1 and DeepSeek V4.1 with one chat memory, as in the real runtimes, and each one's own word on several slots.
+    spark = Path(__file__).resolve().parents[1] / "spark"
+    for struct, file in (("Hy41Runtime", "spark_frontier_hy41.cuh"), ("Ds41Runtime", "spark_frontier_ds41.cuh")):
+        real = (spark / file).read_text(encoding="utf-8")
+        slots = re.search(r"bool supports_multi_slot\(\) const noexcept \{.*?\}", real, re.S).group()
+        slots = slots.replace("bloodengine::spark::ds41::kNumLayers", "40")
+        h = source.index(f"struct {struct} {{")
+        end = source.index("\n};", h)
+        rt = source[h:end].replace("bool supports_multi_slot() const { return false; }", slots)
+        rt = rt.replace("    bool loaded = false;", """    bool loaded = true, use_bf16_act = true, use_int4_mla_kv = false, strata_enabled = false;
+    unsigned tp_ws = 1, num_layers = 40, state = 0;""")
+        rt = rt.replace("template <class... A> bool forward_rows(A&&...) { return false; }", r"""
     template<class E> bool forward_rows(E* e, const int32_t* ids, const int32_t*, unsigned n,
                                        unsigned pos, const int32_t*, bool logits) {
         for (unsigned i = 0; i < n; ++i) state = (state * 3 + ids[i] + pos + i) % 137;
         if (logits) e->d_argmax[0] = state;
         return true;
     }""")
-    hy = hy.replace("void reset_state(A&&...) {}", "void reset_state(A&&...) { state = 0; }")
-    assert slots in hy and "state * 3" in hy and "state = 0; }" in hy
-    return source[:h] + hy + source[end:]
+        rt = rt.replace("void reset_state(A&&...) {}", "void reset_state(A&&...) { state = 0; }")
+        assert slots in rt and "state * 3" in rt and "state = 0; }" in rt and "loaded = true" in rt, struct
+        source = source[:h] + rt + source[end:]
+    return source
 
 
 CHECK = r"""
@@ -68,7 +72,7 @@ CHECK = r"""
     // The limit is reported, the requested option stays as the caller set it.
     assert(e->opts.max_batch_size == opts.max_batch_size);
     printf("slots %u\n", slots);
-    if (e->frontier_kind == 1 || e->frontier_kind == 2) {
+    if (e->frontier_kind == 1 || e->frontier_kind == 2 || e->frontier_kind == 4) {
         using IDs = std::vector<int32_t>;
         IDs prompts[] = {IDs(17, 3), IDs(137, 5), IDs(317, 7), IDs(4097, 9)};
         IDs words[4];
@@ -159,7 +163,7 @@ with TemporaryDirectory() as directory:
         assert r.returncode == 0, (model, r.returncode, r.stderr)
         return r.stdout.splitlines(), r.stderr
 
-    for chats in ("qwen4_moe", "hy_v4_flash"):
+    for chats in ("qwen4_moe", "hy_v4_flash", "deepseek_v41"):
         solo = []
         for u in range(4):
             lines, log = run(chats, 1, str(u))
@@ -177,7 +181,7 @@ with TemporaryDirectory() as directory:
                     assert pair[0] == pair[1], (u + 1, j + 1, pair)
             assert group[0] == "slots 1" and "active decode slot" in warning
 
-    for model in ("bailing_moe_v3", "deepseek_v41", "glm_loop", "kimi_k31", "mistral5"):
+    for model in ("bailing_moe_v3", "glm_loop", "kimi_k31", "mistral5"):
         assert run(model, 3)[0] == ["slots 1"], model
     for model in ("llama", "muse_glimmer"):
         assert run(model, 3)[0] == ["slots 3"], model

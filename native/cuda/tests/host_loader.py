@@ -208,12 +208,19 @@ struct Ling33Runtime {
     template <class... A> bool restore_recurrent_state(A&&...) { return true; }
 };
 struct Ds41Runtime {
+    bool loaded = false;
+    bool supports_multi_slot() const { return false; }
+    uint32_t max_batch_slots() const { return supports_multi_slot() ? 32u : 1u; }
     template <class... A> bool load(A&&...) { return false; }
     template <class... A> bool forward_rows(A&&...) { return false; }
     template <class... A> void reset_state(A&&...) {}
     void free_gpu() {}
     bool has_native_spec() const { return false; }
     template <class... A> bool dspark_step(A&&...) { return false; }
+    template <class... A> void reset_slot_state(A&&...) {}
+    template <class... A> bool sync_slot_kv_from_solo(A&&...) { return true; }
+    template <class... A> bool forward_batched_decode_slots(A&&...) { return false; }
+    template <class... A> void run_lm_head_argmax(A&&...) {}
 };
 struct Glm54Runtime {
     template <class... A> bool load(A&&...) { return false; }
