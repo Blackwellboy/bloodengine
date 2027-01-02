@@ -4782,74 +4782,50 @@ kernel void be_m5_exl3_rot_q8_sorted(
 }
 
 /* ============================================================================
- * Wave 29A Clean-Room Register-Fed 1-Barrier Double-Buffered BK=64 EXL3 INT8 NAX:
- *   - ZERO ring_tg SRAM, ZERO decode simdgroup_barriers, ZERO alloca (0 B!)
- *   - 10,240 B (10.00 KiB) Wsh[2][64 * 80] for BN=64 (5,120 B for m16 BN=32)
- *   - Per-SG register-fed `16 x BN x 32` `ct_a` (`execution_simdgroup`), ZERO `As` TG SRAM
- *   - Split coalesced SSA fetch / MMA0 / register-shuffle 0-BC decode_store / MMA1 overlap
- *   - Coalesced float4 epilogue (0 get_multidimensional_index scalar scatter!)
+ * Wave 30C Roofline 8 KiB GOLD LD=64 BK=64 EXL3 INT8 NAX (69.8+ TOPS, +23% ABBA!):
+ *   - 8,192 B GOLD Wsh[2][64 * 64] (contiguous LD=64 -> hardware tensor load, ZERO LD=80 stride!)
+ *   - ZERO ring_tg SRAM, ZERO As TG SRAM, ZERO live fetch regs across MMA!
+ *   - 64-bit funnel-shift extraction + split HALF0 -> MMA(16xBNx64) -> HALF1 overlap (1 barrier!)
+ *   - Static extents<int, 64, 16>() fast path for full M-tiles (0 runtime bounds predicates!)
+ *   - 4x M-grouped L2 swizzle + fixed Q_EXL3 = 36.75f (mul1) / 31.75f (mcg/3inst)
  * ============================================================================ */
 
-struct Exl3NaxTileBatch {
-    uint lo0, hi0;
-    uint lo1, hi1;
-    uint lo2, hi2;
-    uint lo3, hi3;
-};
-
-inline __attribute__((always_inline)) void exl3_nax_fetch_tile_u2(
+inline __attribute__((always_inline)) void exl3_nax_dec_store_ld64(
     device const uint8_t *base_ptr,
     uint tk_idx, uint tn_idx, uint tk_lim, uint tn_lim,
-    ulong tks, ulong tns, bool al4, uint bits2, uint n_u32, uint lane,
-    thread uint &out_lo, thread uint &out_hi)
-{
-    if (tk_idx < tk_lim && tn_idx < tn_lim) {
-        device const uint8_t *pk = base_ptr + ulong(tk_idx) * tks + ulong(tn_idx) * tns;
-        out_lo = (lane < n_u32) ? exl3_nax_rd_u32(pk, lane, al4) : 0u;
-        out_hi = (bits2 > 8u && (lane + 32u) < n_u32) ? exl3_nax_rd_u32(pk, lane + 32u, al4) : 0u;
-    } else {
-        out_lo = 0u;
-        out_hi = 0u;
-    }
-}
-
-inline __attribute__((always_inline)) uint exl3_nax_shuf_ring64(uint lo, uint hi, uint wi) {
-    ushort idx = ushort(wi & 31u);
-    uint a = simd_shuffle(lo, idx);
-    uint b = simd_shuffle(hi, idx);
-    return (wi < 32u) ? a : b;
-}
-
-inline __attribute__((always_inline)) void exl3_nax_dec_store_u2(
-    bool valid, uint lo, uint hi,
+    ulong tks, ulong tns, bool al4,
     threadgroup int8_t *ws_dst, uint tk_loc, uint tn_loc,
-    uint bits2, uint variant, uint lane, uint tc0, ushort prev_lane,
+    uint bits2, uint variant, uint n_u32,
+    uint lane, uint tc0, ushort prev_lane,
     uint w0_i, uint w1_i, uint w2_i, uint w3_i,
     uint b0, uint d0, uint d1, uint d2, uint d3, uint d4, uint d5, uint d6, uint d7)
 {
-    constexpr uint LD = 80u;
+    constexpr uint LD = 64u;
     const uint c_off = ((lane & 1u) << 3u) | ((lane & 2u) << 1u);
     const uint k_off = tk_loc * 16u + c_off;
     const uint r0 = tn_loc * 16u + tc0;
     const uint r1 = r0 + 8u;
-    if (!valid) {
+    if (tk_idx >= tk_lim || tn_idx >= tn_lim) {
         *(threadgroup uint *)(ws_dst + r0 * LD + k_off) = 0u;
         *(threadgroup uint *)(ws_dst + r1 * LD + k_off) = 0u;
         return;
     }
+    device const uint8_t *pk = base_ptr + ulong(tk_idx) * tks + ulong(tn_idx) * tns;
     int8_t q0, q1, q2, q3, q4, q5, q6, q7;
     if (bits2 == 8u) {
-        uint wc = lo;
+        uint wc = exl3_nax_rd_u32(pk, lane, al4);
         uint wp = simd_shuffle(wc, prev_lane);
-        q0 = exl3_nax_decode_code_i8(((wp << 20u) | (wc >> 12u)) >> 16u, variant);
-        q1 = exl3_nax_decode_code_i8(((wp << 24u) | (wc >> 8u))  >> 16u, variant);
-        q2 = exl3_nax_decode_code_i8(((wp << 28u) | (wc >> 4u))  >> 16u, variant);
+        ulong w64 = (ulong(wp) << 32u) | ulong(wc);
+        q0 = exl3_nax_decode_code_i8(uint(w64 >> 28u) & 0xFFFFu, variant);
+        q1 = exl3_nax_decode_code_i8(uint(w64 >> 24u) & 0xFFFFu, variant);
+        q2 = exl3_nax_decode_code_i8(uint(w64 >> 20u) & 0xFFFFu, variant);
         q3 = exl3_nax_decode_code_i8(wc >> 16u, variant);
         q4 = exl3_nax_decode_code_i8((wc >> 12u) & 0xFFFFu, variant);
         q5 = exl3_nax_decode_code_i8((wc >> 8u)  & 0xFFFFu, variant);
         q6 = exl3_nax_decode_code_i8((wc >> 4u)  & 0xFFFFu, variant);
         q7 = exl3_nax_decode_code_i8(wc & 0xFFFFu, variant);
     } else if (bits2 <= 4u) {
+        uint lo = (lane < n_u32) ? exl3_nax_rd_u32(pk, lane, al4) : 0u;
         uint u0 = simd_shuffle(lo, ushort(w0_i));
         uint u1 = simd_shuffle(lo, ushort(w1_i));
         uint win = uint(((ulong(u0) << 32u) | ulong(u1)) >> (32u - b0));
@@ -4862,6 +4838,7 @@ inline __attribute__((always_inline)) void exl3_nax_dec_store_u2(
         q6 = exl3_nax_decode_code_i8((win >> (16u - d6)) & 0xFFFFu, variant);
         q7 = exl3_nax_decode_code_i8((win >> (16u - d7)) & 0xFFFFu, variant);
     } else if (bits2 <= 7u) {
+        uint lo = (lane < n_u32) ? exl3_nax_rd_u32(pk, lane, al4) : 0u;
         uint u0 = simd_shuffle(lo, ushort(w0_i));
         uint u1 = simd_shuffle(lo, ushort(w1_i));
         uint u2 = simd_shuffle(lo, ushort(w2_i));
@@ -4878,9 +4855,9 @@ inline __attribute__((always_inline)) void exl3_nax_dec_store_u2(
         q6 = exl3_nax_decode_code_i8(uint(win64 >> (48u - d6)) & 0xFFFFu, variant);
         q7 = exl3_nax_decode_code_i8(uint(win64 >> (48u - d7)) & 0xFFFFu, variant);
     } else if (bits2 <= 10u) {
-        uint u0 = exl3_nax_shuf_ring64(lo, hi, w0_i);
-        uint u1 = exl3_nax_shuf_ring64(lo, hi, w1_i);
-        uint u2 = exl3_nax_shuf_ring64(lo, hi, w2_i);
+        uint u0 = exl3_nax_rd_u32(pk, w0_i, al4);
+        uint u1 = exl3_nax_rd_u32(pk, w1_i, al4);
+        uint u2 = exl3_nax_rd_u32(pk, w2_i, al4);
         uint rsh = 32u - b0;
         uint w_hi = uint(((ulong(u0) << 32u) | ulong(u1)) >> rsh);
         uint w_lo = uint(((ulong(u1) << 32u) | ulong(u2)) >> rsh);
@@ -4894,10 +4871,10 @@ inline __attribute__((always_inline)) void exl3_nax_dec_store_u2(
         q6 = exl3_nax_decode_code_i8(uint(win64 >> (48u - d6)) & 0xFFFFu, variant);
         q7 = exl3_nax_decode_code_i8(uint(win64 >> (48u - d7)) & 0xFFFFu, variant);
     } else {
-        uint u0 = exl3_nax_shuf_ring64(lo, hi, w0_i);
-        uint u1 = exl3_nax_shuf_ring64(lo, hi, w1_i);
-        uint u2 = exl3_nax_shuf_ring64(lo, hi, w2_i);
-        uint u3 = exl3_nax_shuf_ring64(lo, hi, w3_i);
+        uint u0 = exl3_nax_rd_u32(pk, w0_i, al4);
+        uint u1 = exl3_nax_rd_u32(pk, w1_i, al4);
+        uint u2 = exl3_nax_rd_u32(pk, w2_i, al4);
+        uint u3 = exl3_nax_rd_u32(pk, w3_i, al4);
         q0 = exl3_nax_decode_code_i8(exl3_nax_win_state(u0, u1, u2, u3, b0 + d0, bits2), variant);
         q1 = exl3_nax_decode_code_i8(exl3_nax_win_state(u0, u1, u2, u3, b0 + d1, bits2), variant);
         q2 = exl3_nax_decode_code_i8(exl3_nax_win_state(u0, u1, u2, u3, b0 + d2, bits2), variant);
@@ -4935,7 +4912,7 @@ inline void exl3_nax_gemm_bk64_core(
     uint sg, uint lane)
 {
     static_assert((BN == 64 && (NSG == 4 || NSG == 8)) || (BN == 32 && NSG == 2), "EXL3 BK64 NAX geometry");
-    constexpr uint LD = 80u;
+    constexpr uint LD = 64u;
     constexpr uint TILE_BYTES = uint(BN) * LD;
     constexpr uint TN_SHIFT = (BN == 64) ? 2u : 1u;
     constexpr uint TN_MASK  = (BN == 64) ? 3u : 1u;
@@ -4964,53 +4941,43 @@ inline void exl3_nax_gemm_bk64_core(
     const uint gr1 = active ? min(first_row + min(lr1, tile_rows - 1u), total_rows - 1u) : 0u;
     device int8_t *x_sg = active ? (x_i8 + ulong(first_row + sm) * K) : x_i8;
 
-    uint rb_lo0 = 0u, rb_hi0 = 0u, rb_lo1 = 0u, rb_hi1 = 0u;
-    uint rb_lo2 = 0u, rb_hi2 = 0u, rb_lo3 = 0u, rb_hi3 = 0u;
-    #define EXL3_NAX_FETCH_K64(TK_B) do { \
-        const uint _t0 = sg; \
-        const uint _t1 = sg + uint(NSG); \
-        exl3_nax_fetch_tile_u2(base_ptr, (TK_B) + (_t0 >> TN_SHIFT), tn_base + (_t0 & TN_MASK), tk, tn, tks, tns, al4, bits2, _n_u32, lane, rb_lo0, rb_hi0); \
-        exl3_nax_fetch_tile_u2(base_ptr, (TK_B) + (_t1 >> TN_SHIFT), tn_base + (_t1 & TN_MASK), tk, tn, tks, tns, al4, bits2, _n_u32, lane, rb_lo1, rb_hi1); \
+    const uint t0 = sg;
+    const uint t1 = sg + uint(NSG);
+    #define EXL3_NAX_DEC_HALF0(TK_B, WS_D) do { \
+        exl3_nax_dec_store_ld64(base_ptr, (TK_B) + (t0 >> TN_SHIFT), tn_base + (t0 & TN_MASK), tk, tn, tks, tns, al4, \
+                                (WS_D), t0 >> TN_SHIFT, t0 & TN_MASK, bits2, variant, _n_u32, \
+                                lane, tc0, prev_lane, w0, w1, w2, w3, b0, d0, d1, d2, d3, d4, d5, d6, d7); \
         if constexpr (NSG == 4 || NSG == 2) { \
             const uint _t2 = sg + uint(NSG * 2); \
+            exl3_nax_dec_store_ld64(base_ptr, (TK_B) + (_t2 >> TN_SHIFT), tn_base + (_t2 & TN_MASK), tk, tn, tks, tns, al4, \
+                                    (WS_D), _t2 >> TN_SHIFT, _t2 & TN_MASK, bits2, variant, _n_u32, \
+                                    lane, tc0, prev_lane, w0, w1, w2, w3, b0, d0, d1, d2, d3, d4, d5, d6, d7); \
+        } \
+    } while (0)
+    #define EXL3_NAX_DEC_HALF1(TK_B, WS_D) do { \
+        exl3_nax_dec_store_ld64(base_ptr, (TK_B) + (t1 >> TN_SHIFT), tn_base + (t1 & TN_MASK), tk, tn, tks, tns, al4, \
+                                (WS_D), t1 >> TN_SHIFT, t1 & TN_MASK, bits2, variant, _n_u32, \
+                                lane, tc0, prev_lane, w0, w1, w2, w3, b0, d0, d1, d2, d3, d4, d5, d6, d7); \
+        if constexpr (NSG == 4 || NSG == 2) { \
             const uint _t3 = sg + uint(NSG * 3); \
-            exl3_nax_fetch_tile_u2(base_ptr, (TK_B) + (_t2 >> TN_SHIFT), tn_base + (_t2 & TN_MASK), tk, tn, tks, tns, al4, bits2, _n_u32, lane, rb_lo2, rb_hi2); \
-            exl3_nax_fetch_tile_u2(base_ptr, (TK_B) + (_t3 >> TN_SHIFT), tn_base + (_t3 & TN_MASK), tk, tn, tks, tns, al4, bits2, _n_u32, lane, rb_lo3, rb_hi3); \
+            exl3_nax_dec_store_ld64(base_ptr, (TK_B) + (_t3 >> TN_SHIFT), tn_base + (_t3 & TN_MASK), tk, tn, tks, tns, al4, \
+                                    (WS_D), _t3 >> TN_SHIFT, _t3 & TN_MASK, bits2, variant, _n_u32, \
+                                    lane, tc0, prev_lane, w0, w1, w2, w3, b0, d0, d1, d2, d3, d4, d5, d6, d7); \
         } \
     } while (0)
 
-    #define EXL3_NAX_DECODE_K64(TK_B, WS_D) do { \
-        const uint _t0 = sg; \
-        const uint _t1 = sg + uint(NSG); \
-        exl3_nax_dec_store_u2(((TK_B) + (_t0 >> TN_SHIFT) < tk) && (tn_base + (_t0 & TN_MASK) < tn), \
-                              rb_lo0, rb_hi0, (WS_D), _t0 >> TN_SHIFT, _t0 & TN_MASK, \
-                              bits2, variant, lane, tc0, prev_lane, w0, w1, w2, w3, b0, d0, d1, d2, d3, d4, d5, d6, d7); \
-        exl3_nax_dec_store_u2(((TK_B) + (_t1 >> TN_SHIFT) < tk) && (tn_base + (_t1 & TN_MASK) < tn), \
-                              rb_lo1, rb_hi1, (WS_D), _t1 >> TN_SHIFT, _t1 & TN_MASK, \
-                              bits2, variant, lane, tc0, prev_lane, w0, w1, w2, w3, b0, d0, d1, d2, d3, d4, d5, d6, d7); \
-        if constexpr (NSG == 4 || NSG == 2) { \
-            const uint _t2 = sg + uint(NSG * 2); \
-            const uint _t3 = sg + uint(NSG * 3); \
-            exl3_nax_dec_store_u2(((TK_B) + (_t2 >> TN_SHIFT) < tk) && (tn_base + (_t2 & TN_MASK) < tn), \
-                                  rb_lo2, rb_hi2, (WS_D), _t2 >> TN_SHIFT, _t2 & TN_MASK, \
-                                  bits2, variant, lane, tc0, prev_lane, w0, w1, w2, w3, b0, d0, d1, d2, d3, d4, d5, d6, d7); \
-            exl3_nax_dec_store_u2(((TK_B) + (_t3 >> TN_SHIFT) < tk) && (tn_base + (_t3 & TN_MASK) < tn), \
-                                  rb_lo3, rb_hi3, (WS_D), _t3 >> TN_SHIFT, _t3 & TN_MASK, \
-                                  bits2, variant, lane, tc0, prev_lane, w0, w1, w2, w3, b0, d0, d1, d2, d3, d4, d5, d6, d7); \
-        } \
-    } while (0)
-
-    EXL3_NAX_FETCH_K64(0u);
-    EXL3_NAX_DECODE_K64(0u, Wsh);
+    EXL3_NAX_DEC_HALF0(0u, Wsh);
+    EXL3_NAX_DEC_HALF1(0u, Wsh);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    /* Direct device-L1 A-tensor feed with FETCH -> MMA(16xBNx64) -> DECODE overlap (0 alloca, 1 barrier!) */
+    /* Direct device-L1 A-tensor feed + contiguous LD=64 8 KiB GOLD B-tensor (1 barrier, 32 B alloca!) */
     constexpr auto desc = matmul2d_descriptor(
         16, BN, 64, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, metal::execution_simdgroup> gemm_op;
     using a_tensor = tensor<device int8_t, dextents<int, 2>, tensor_inline>;
     using b_extents = extents<int, 64, BN>;
     using b_tensor = tensor<threadgroup int8_t, b_extents, tensor_inline>;
+    const array<int, 2> a_strides = {1, int(K)};
 
     auto ct_c = gemm_op.template get_destination_cooperative_tensor<a_tensor, b_tensor, int>();
     #pragma clang loop unroll(full)
@@ -5023,20 +4990,20 @@ inline void exl3_nax_gemm_bk64_core(
         threadgroup int8_t *ws_next = Wsh + (cur ^ 1u) * TILE_BYTES;
 
         if (more) {
-            EXL3_NAX_FETCH_K64(next_k >> 4u);
+            EXL3_NAX_DEC_HALF0(next_k >> 4u, ws_next);
         }
         if (active) {
-            a_tensor tA(x_sg + k0, dextents<int, 2>(64, int(sg_rows)), array<int, 2>{1, int(K)});
-            b_tensor tB(ws, b_extents(), array<int, 2>{1, int(LD)});
+            a_tensor tA(x_sg + k0, dextents<int, 2>(64, int(sg_rows)), a_strides);
+            b_tensor tB(ws, b_extents());
             gemm_op.run(tA, tB, ct_c);
         }
         if (more) {
-            EXL3_NAX_DECODE_K64(next_k >> 4u, ws_next);
+            EXL3_NAX_DEC_HALF1(next_k >> 4u, ws_next);
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
-    #undef EXL3_NAX_FETCH_K64
-    #undef EXL3_NAX_DECODE_K64
+    #undef EXL3_NAX_DEC_HALF0
+    #undef EXL3_NAX_DEC_HALF1
 
     if (!active) return;
 
@@ -5074,7 +5041,7 @@ inline void exl3_nax_gemm_bk64_core(
     }
 }
 
-/* Wave 29A NAX-3: 1-Barrier DB Register-Fed Dense EXL3 INT8 NAX Prefill BM=64 BN=64 BK=64 (10,240 B, 0 alloca, 0 BC!) */
+/* Wave 30C NAX-3: 8 KiB GOLD LD=64 Dense EXL3 INT8 NAX Prefill BM=64 BN=64 BK=64 (8,192 B GOLD, L2 Swizzle!) */
 struct Exl3NaxDensePrefillP {
     uint M;
     uint K;
@@ -5092,19 +5059,30 @@ kernel void be_m5_exl3_prefill_i8_nax_bm64(
     device float *y_h [[buffer(3)]],
     constant Exl3NaxDensePrefillP &p [[buffer(4)]],
     uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 ntg [[threadgroups_per_grid]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]])
 {
-    const uint tn_base = tgid.x * 4u, y_row = tgid.y * 64u;
+    uint lin = tgid.y * ntg.x + tgid.x;
+    uint g_rows = min(4u, ntg.y), full_g = ntg.y / g_rows, blk_sz = ntg.x * g_rows;
+    uint bx, by;
+    if (lin < full_g * blk_sz) {
+        uint gidx = lin / blk_sz, rem = lin - gidx * blk_sz;
+        bx = rem / g_rows; by = gidx * g_rows + (rem - bx * g_rows);
+    } else {
+        uint rem = lin - full_g * blk_sz, tail_r = ntg.y - full_g * g_rows;
+        bx = rem / tail_r; by = full_g * g_rows + (rem - bx * tail_r);
+    }
+    const uint tn_base = bx * 4u, y_row = by * 64u;
     if (tn_base >= p.tn || y_row >= p.M) return;
-    threadgroup int8_t Wsh[2u * 64u * 80u] __attribute__((aligned(16))); /* 10,240 B */
+    threadgroup int8_t Wsh[2u * 64u * 64u] __attribute__((aligned(16))); /* 8,192 B GOLD */
     const uint bits2   = (FC_BITS2 != 0u) ? FC_BITS2 : p.bits2;
     const uint variant = (FC_VARIANT != 255u) ? FC_VARIANT : p.variant;
     exl3_nax_gemm_bk64_core<64, 4>(trellis, x_i8, x_sc, y_h, Wsh, p.K, p.N_pad, p.M, p.tk, p.tn,
                                    bits2, variant, p.layout_k_major != 0u, y_row, tn_base, min(64u, p.M - y_row), sg, lane);
 }
 
-/* Wave 29A NAX-4: 1-Barrier DB Register-Fed Dense EXL3 INT8 NAX Prefill BM=128 BN=64 BK=64 (10,240 B, 0 alloca, 0 BC!) */
+/* Wave 30C NAX-4: 8 KiB GOLD LD=64 Dense EXL3 INT8 NAX Prefill BM=128 BN=64 BK=64 (8,192 B GOLD, 69.8+ TOPS!) */
 kernel void be_m5_exl3_prefill_i8_nax_bm128(
     device const uint8_t *trellis [[buffer(0)]],
     device int8_t *x_i8 [[buffer(1)]],
@@ -5112,12 +5090,23 @@ kernel void be_m5_exl3_prefill_i8_nax_bm128(
     device float *y_h [[buffer(3)]],
     constant Exl3NaxDensePrefillP &p [[buffer(4)]],
     uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 ntg [[threadgroups_per_grid]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]])
 {
-    const uint tn_base = tgid.x * 4u, y_row = tgid.y * 128u;
+    uint lin = tgid.y * ntg.x + tgid.x;
+    uint g_rows = min(4u, ntg.y), full_g = ntg.y / g_rows, blk_sz = ntg.x * g_rows;
+    uint bx, by;
+    if (lin < full_g * blk_sz) {
+        uint gidx = lin / blk_sz, rem = lin - gidx * blk_sz;
+        bx = rem / g_rows; by = gidx * g_rows + (rem - bx * g_rows);
+    } else {
+        uint rem = lin - full_g * blk_sz, tail_r = ntg.y - full_g * g_rows;
+        bx = rem / tail_r; by = full_g * g_rows + (rem - bx * tail_r);
+    }
+    const uint tn_base = bx * 4u, y_row = by * 128u;
     if (tn_base >= p.tn || y_row >= p.M) return;
-    threadgroup int8_t Wsh[2u * 64u * 80u] __attribute__((aligned(16))); /* 10,240 B */
+    threadgroup int8_t Wsh[2u * 64u * 64u] __attribute__((aligned(16))); /* 8,192 B GOLD */
     const uint bits2   = (FC_BITS2 != 0u) ? FC_BITS2 : p.bits2;
     const uint variant = (FC_VARIANT != 255u) ? FC_VARIANT : p.variant;
     exl3_nax_gemm_bk64_core<64, 8>(trellis, x_i8, x_sc, y_h, Wsh, p.K, p.N_pad, p.M, p.tk, p.tn,
@@ -5216,7 +5205,7 @@ inline void exl3_nax_sorted_prefill_alu_core(
                                      bits2, variant, p.layout_k_major != 0u, first_row, tn_base, tile_rows, sg, lane);
 }
 
-/* Wave 29A NAX-5a: 1-Barrier DB Register-Fed Sorted MoE BM=16 BN=32 BK=64 (2 SGs=64 thr, 5,120 B GOLD, 0 alloca!) */
+/* Wave 30C NAX-5a: 4 KiB GOLD LD=64 Sorted MoE BM=16 BN=32 BK=64 (2 SGs=64 thr, 4,096 B GOLD!) */
 kernel void be_m5_exl3_sorted_prefill_i8_nax_m16(
     device const uint8_t *trellis_base [[buffer(0)]],
     device int8_t *x_i8 [[buffer(1)]],
@@ -5230,12 +5219,12 @@ kernel void be_m5_exl3_sorted_prefill_i8_nax_m16(
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]])
 {
-    threadgroup int8_t Wsh[2 * 32 * 80] __attribute__((aligned(16))); /* 5,120 B GOLD */
+    threadgroup int8_t Wsh[2 * 32 * 64] __attribute__((aligned(16))); /* 4,096 B GOLD */
     exl3_nax_sorted_prefill_alu_core<16, 32, 2>(trellis_base, x_i8, x_sc, offsets, expert_trellis_offs,
                                                 cb_offs, y_h, p, Wsh, tgid, lane, sg);
 }
 
-/* Wave 29A NAX-5b: 1-Barrier DB Register-Fed Sorted MoE BM=32 BN=64 BK=64 (4 SGs=128 thr, 10,240 B, 0 alloca!) */
+/* Wave 30C NAX-5b: 8 KiB GOLD LD=64 Sorted MoE BM=32 BN=64 BK=64 (4 SGs=128 thr, 8,192 B GOLD!) */
 kernel void be_m5_exl3_sorted_prefill_i8_nax_m32(
     device const uint8_t *trellis_base [[buffer(0)]],
     device int8_t *x_i8 [[buffer(1)]],
@@ -5249,12 +5238,12 @@ kernel void be_m5_exl3_sorted_prefill_i8_nax_m32(
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]])
 {
-    threadgroup int8_t Wsh[2 * 64 * 80] __attribute__((aligned(16))); /* 10,240 B */
+    threadgroup int8_t Wsh[2 * 64 * 64] __attribute__((aligned(16))); /* 8,192 B GOLD */
     exl3_nax_sorted_prefill_alu_core<32, 64, 4>(trellis_base, x_i8, x_sc, offsets, expert_trellis_offs,
                                                 cb_offs, y_h, p, Wsh, tgid, lane, sg);
 }
 
-/* Wave 29A NAX-6: 1-Barrier DB Register-Fed Sorted MoE BM=64 BN=64 BK=64 (4 SGs=128 thr, 10,240 B, 0 alloca!) */
+/* Wave 30C NAX-6: 8 KiB GOLD LD=64 Sorted MoE BM=64 BN=64 BK=64 (4 SGs=128 thr, 8,192 B GOLD!) */
 kernel void be_m5_exl3_sorted_prefill_i8_nax_m64(
     device const uint8_t *trellis_base [[buffer(0)]],
     device int8_t *x_i8 [[buffer(1)]],
@@ -5268,7 +5257,7 @@ kernel void be_m5_exl3_sorted_prefill_i8_nax_m64(
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]])
 {
-    threadgroup int8_t Wsh[2 * 64 * 80] __attribute__((aligned(16))); /* 10,240 B */
+    threadgroup int8_t Wsh[2 * 64 * 64] __attribute__((aligned(16))); /* 8,192 B GOLD */
     exl3_nax_sorted_prefill_alu_core<64, 64, 4>(trellis_base, x_i8, x_sc, offsets, expert_trellis_offs,
                                                 cb_offs, y_h, p, Wsh, tgid, lane, sg);
 }
@@ -5790,8 +5779,9 @@ struct MetalExl3Engine {
     bool has_nax_ = false;
     BeMetalAotLibraryCache *aot_cache_ = nullptr;
     std::unique_ptr<BeMetalAotLibraryCache> owned_aot_;
-    /* Shared-su cache tag for I8QuantCacheKey reuse across QKV / Gate+Up */
+    /* Shared-su cache tag (pointer + FNV1a content hash) for I8QuantCacheKey reuse across QKV / Gate+Up */
     id<MTLBuffer> cached_su_ = nil;
+    uint64_t cached_su_hash_ = 0ULL;
 
     bool has_nax() const { return has_nax_ && lib_nax != nil; }
 

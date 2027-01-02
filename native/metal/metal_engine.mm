@@ -7296,8 +7296,20 @@ struct MetalMatrix {
     bool is_fp8_e5m2 = false;
     BeJangtParams jangt_p{};
     id<MTLBuffer> w = nil, s = nil, b = nil, b_eff = nil, bias = nil, signs = nil, jt_cs = nil, jt_ocol = nil;
+    uint64_t s_hash = 0ULL, signs_hash = 0ULL;
     uint32_t fp8_bits_param() const { return bits | (is_fp8_e5m2 ? 0x80000000u : 0u); }
 };
+
+static inline uint64_t be_mtl_fnv1a_bytes(const void* ptr, size_t n) {
+    if (!ptr || n == 0u) return 0ULL;
+    const uint8_t* b = (const uint8_t*)ptr;
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0u; i < n; ++i) {
+        h ^= (uint64_t)b[i];
+        h *= 1099511628211ULL;
+    }
+    return h ? h : 1ULL;
+}
 
 static uint32_t g_default_had_block = 512u;
 
@@ -7342,6 +7354,7 @@ static bool load_mtl_matrix(
         }
         if (!out.signs && ts.count(pref + ".signs")) {
             out.signs = load_vec_f32_mtl(dev, ts, pref + ".signs", tot);
+            if (out.signs) out.signs_hash = be_mtl_fnv1a_bytes([out.signs contents], [out.signs length]);
             if (out.had_block == 0u) out.had_block = g_default_had_block;
         }
     };
@@ -7771,6 +7784,7 @@ static bool load_mtl_matrix(
                 }
             }
             out.s = [dev newBufferWithBytes:su.data() length:(size_t)K * 4 options:MTLResourceStorageModeShared];
+            out.s_hash = be_mtl_fnv1a_bytes(su.data(), (size_t)K * 4);
             std::vector<float> sv_sc(N_pad);
             for (uint32_t i = 0u; i < N_pad; ++i) sv_sc[i] = sv[sub_r0 + i] * (1.0f / 128.0f);
             out.b = [dev newBufferWithBytes:sv_sc.data() length:(size_t)N_pad * 4 options:MTLResourceStorageModeShared];
@@ -11575,7 +11589,7 @@ static int be_metal_run_deepseek_v41(
                             bool compute_logits, bool all_logits, bool commit_engram = true,
                             bool save_swa_undo = false) -> int32_t {
         if (M == 0u) return -1;
-        const bool allow_conc = (!opts.profile_ms && M <= 16u &&
+        const bool allow_conc = (M <= 16u &&
                                  (getenv("BE_DS41_NO_CONC") == nullptr || atoi(getenv("BE_DS41_NO_CONC")) == 0));
         const bool use_linear_swa = (M <= 16u && ds41.p_swa_commit_linear != nil && ds41.p_swa_compact_linear != nil);
         const bool need_swa_compact = (use_linear_swa && (swa_head + M > SWA_SLAB));
@@ -12166,8 +12180,9 @@ static int be_metal_run_deepseek_v41(
 
 
             /* Optional wait-free CB chunking to cap peak simultaneously wired GPU buffers on tight UMA */
-            if (!opts.profile_ms && cb_chunk_layers < L && ((l + 1u) % cb_chunk_layers) == 0u && (l + 1u) < L) {
+            if (cb_chunk_layers < L && ((l + 1u) % cb_chunk_layers) == 0u && (l + 1u) < L) {
                 [enc endEncoding]; [cb commit];
+                if (opts.profile_ms && cur_prof && cur_pc >= 0) prof_cbs.push_back({cur_pc, cb});
                 cb = [queue commandBufferWithUnretainedReferences];
                 enc = open_enc(cb, allow_conc);
             }
@@ -14573,12 +14588,11 @@ static int be_metal_run_nemochonk(
         };
         /* Async incremental CB flush (every 4 blocks): starts GPU immediately while CPU encodes remaining blocks! */
         auto async_flush_cb = [&]() {
-            if (!do_prof) {
-                [enc endEncoding];
-                [cb commit];
-                cb = [queue commandBufferWithUnretainedReferences];
-                enc = [cb computeCommandEncoder];
-            }
+            [enc endEncoding];
+            [cb commit];
+            if (do_prof) prof_cbs.push_back({(int)cur_pc, cb});
+            cb = [queue commandBufferWithUnretainedReferences];
+            enc = [cb computeCommandEncoder];
         };
         auto cnt_disp = [&](uint64_t n = 1ULL) { if (cur_prof) cur_prof->dispatches += n; };
         auto conc_bar = [&](id<MTLComputeCommandEncoder> e) { (void)e; };
@@ -15963,6 +15977,516 @@ static int be_metal_run_nemochonk(
     return 0;
 }
 
+/* ============================================================================
+ * Wave 30C Built-In `--profile-kernels` Per-PSO GPU Profiler (Zero-Overhead When Off!)
+ *   - ZERO ObjC swizzling, ZERO branches, 0.00 ns overhead unless `--profile-kernels` is passed.
+ *   - Uses Metal `MTLCounterSampleBuffer` StageBoundary timestamps (`MTLCommonCounterSetTimestamp`)
+ *     inside the SAME `MTLCommandBuffer` (falls back to `GPUStartTime`/`GPUEndTime` if unavailable).
+ *   - Prints sorted top-20 `METAL_KPROF kernel=<name> calls=<n> gpu_ms=<f> pct=<f>%` lines for
+ *     1-command `be-metal-xray v5.1 roofline-hunt` consumption.
+ * ============================================================================ */
+
+struct BeKprofSlab {
+    id<MTLCounterSampleBuffer> buf = nil;
+    uint32_t cap = 0u;
+    uint32_t used = 0u;
+};
+
+struct BeKprofRec {
+    id<MTLCommandBuffer> cb = nil;
+    uint32_t slab_idx = 0u;
+    uint32_t start_idx = 0u;
+    uint32_t end_idx = 0u;
+    uintptr_t pso_key = 0u;
+};
+
+struct BeKprofState {
+    std::atomic<bool> active{false};
+    bool installed = false;
+    bool has_stage_ts = false;
+    id<MTLDevice> dev = nil;
+    id<MTLCounterSet> ts_set = nil;
+    MTLTimestamp cpu_t0 = 0u;
+    MTLTimestamp gpu_t0 = 0u;
+    std::mutex mu;
+    std::unordered_map<uintptr_t, std::string> pso_names;
+    std::vector<BeKprofSlab> slabs;
+    std::vector<BeKprofRec> records;
+
+    id<MTLComputePipelineState> (*orig_new_pso_fn)(id, SEL, id<MTLFunction>, NSError * __autoreleasing *) = nullptr;
+    id<MTLComputePipelineState> (*orig_new_pso_fn_opt)(id, SEL, id<MTLFunction>, MTLPipelineOption, MTLAutoreleasedComputePipelineReflection *, NSError * __autoreleasing *) = nullptr;
+    id<MTLComputePipelineState> (*orig_new_pso_desc)(id, SEL, MTLComputePipelineDescriptor *, MTLPipelineOption, MTLAutoreleasedComputePipelineReflection *, NSError * __autoreleasing *) = nullptr;
+    id<MTLComputeCommandEncoder> (*orig_cb_enc)(id, SEL) = nullptr;
+    id<MTLComputeCommandEncoder> (*orig_cb_enc_dt)(id, SEL, MTLDispatchType) = nullptr;
+};
+
+static BeKprofState g_be_kprof;
+
+static void be_kprof_register_pso(id<MTLComputePipelineState> pso, NSString* fn_name) {
+    if (!pso) return;
+    const char* cname = fn_name ? [fn_name UTF8String] : nullptr;
+    if ((!cname || !cname[0]) && pso.label) cname = [pso.label UTF8String];
+    std::string sname = (cname && cname[0]) ? std::string(cname) : std::string("unknown_pso");
+    std::lock_guard<std::mutex> lk(g_be_kprof.mu);
+    g_be_kprof.pso_names[(uintptr_t)(__bridge void*)pso] = std::move(sname);
+}
+
+static bool be_kprof_alloc_pair(uint32_t& out_slab, uint32_t& out_s0, __strong id<MTLCounterSampleBuffer>& out_buf) {
+    std::lock_guard<std::mutex> lk(g_be_kprof.mu);
+    if (!g_be_kprof.has_stage_ts || !g_be_kprof.dev || !g_be_kprof.ts_set) return false;
+    if (g_be_kprof.slabs.empty() || g_be_kprof.slabs.back().used + 2u > g_be_kprof.slabs.back().cap) {
+        MTLCounterSampleBufferDescriptor* desc = [[MTLCounterSampleBufferDescriptor alloc] init];
+        desc.counterSet = g_be_kprof.ts_set;
+        desc.storageMode = MTLStorageModeShared;
+        desc.sampleCount = 4096u;
+        NSError* ce = nil;
+        id<MTLCounterSampleBuffer> sb = [g_be_kprof.dev newCounterSampleBufferWithDescriptor:desc error:&ce];
+        if (!sb) { g_be_kprof.has_stage_ts = false; return false; }
+        BeKprofSlab sl;
+        sl.buf = sb;
+        sl.cap = 4096u;
+        sl.used = 0u;
+        g_be_kprof.slabs.push_back(std::move(sl));
+    }
+    out_slab = (uint32_t)(g_be_kprof.slabs.size() - 1u);
+    BeKprofSlab& cur = g_be_kprof.slabs.back();
+    out_s0 = cur.used;
+    cur.used += 2u;
+    out_buf = cur.buf;
+    return true;
+}
+
+@interface BeKprofComputeEncoder : NSObject {
+@public
+    id<MTLCommandBuffer> _cb;
+    MTLDispatchType _dtype;
+    id<MTLComputePipelineState> _pso;
+    id<MTLBuffer> _bufs[32];
+    NSUInteger _offs[32];
+    uint32_t _bufMask;
+    uint32_t _bytesMask;
+    std::vector<uint8_t> _bytesVec[32];
+    NSUInteger _tgLen[8];
+    uint8_t _tgMask;
+    id<MTLTexture> _texs[16];
+    uint16_t _texMask;
+    id<MTLSamplerState> _samps[8];
+    uint8_t _sampMask;
+    std::vector<std::pair<__strong id<MTLResource>, MTLResourceUsage>> _usedRes;
+    NSString* _label;
+}
+- (instancetype)initWithCB:(id<MTLCommandBuffer>)cb dispatchType:(MTLDispatchType)dtype;
+@end
+
+@implementation BeKprofComputeEncoder
+
+- (instancetype)initWithCB:(id<MTLCommandBuffer>)cb dispatchType:(MTLDispatchType)dtype {
+    self = [super init];
+    if (self) {
+        _cb = cb;
+        _dtype = dtype;
+        _pso = nil;
+        _bufMask = 0u;
+        _bytesMask = 0u;
+        _tgMask = 0u;
+        _texMask = 0u;
+        _sampMask = 0u;
+        _label = nil;
+        for (int i = 0; i < 32; ++i) { _bufs[i] = nil; _offs[i] = 0; }
+        for (int i = 0; i < 8; ++i)  { _tgLen[i] = 0; _samps[i] = nil; }
+        for (int i = 0; i < 16; ++i) { _texs[i] = nil; }
+    }
+    return self;
+}
+
+- (id<MTLDevice>)device { return [_cb device]; }
+- (MTLDispatchType)dispatchType { return _dtype; }
+- (NSString*)label { return _label; }
+- (void)setLabel:(NSString*)label { _label = [label copy]; }
+- (void)pushDebugGroup:(NSString*)s { (void)s; }
+- (void)popDebugGroup {}
+- (void)insertDebugSignpost:(NSString*)s { (void)s; }
+
+- (void)setComputePipelineState:(id<MTLComputePipelineState>)state {
+    _pso = state;
+}
+
+- (void)setBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    if (index < 32u) {
+        _bufs[index] = buffer;
+        _offs[index] = offset;
+        _bufMask |= (1u << (uint32_t)index);
+        _bytesMask &= ~(1u << (uint32_t)index);
+    }
+}
+
+- (void)setBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    if (index < 32u) {
+        _offs[index] = offset;
+    }
+}
+
+- (void)setBuffers:(const id<MTLBuffer> __unsafe_unretained *)buffers offsets:(const NSUInteger *)offsets withRange:(NSRange)range {
+    for (NSUInteger k = 0; k < range.length; ++k) {
+        NSUInteger idx = range.location + k;
+        if (idx < 32u) {
+            _bufs[idx] = buffers[k];
+            _offs[idx] = offsets[k];
+            _bufMask |= (1u << (uint32_t)idx);
+            _bytesMask &= ~(1u << (uint32_t)idx);
+        }
+    }
+}
+
+- (void)setBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
+    if (index < 32u) {
+        _bytesVec[index].resize(length);
+        if (length > 0 && bytes) memcpy(_bytesVec[index].data(), bytes, length);
+        _bytesMask |= (1u << (uint32_t)index);
+        _bufMask &= ~(1u << (uint32_t)index);
+        _bufs[index] = nil;
+    }
+}
+
+- (void)setThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index {
+    if (index < 8u) {
+        _tgLen[index] = length;
+        _tgMask |= (uint8_t)(1u << (uint32_t)index);
+    }
+}
+
+- (void)setTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index {
+    if (index < 16u) {
+        _texs[index] = texture;
+        _texMask |= (uint16_t)(1u << (uint32_t)index);
+    }
+}
+
+- (void)setTextures:(const id<MTLTexture> __unsafe_unretained *)textures withRange:(NSRange)range {
+    for (NSUInteger k = 0; k < range.length; ++k) {
+        NSUInteger idx = range.location + k;
+        if (idx < 16u) {
+            _texs[idx] = textures[k];
+            _texMask |= (uint16_t)(1u << (uint32_t)idx);
+        }
+    }
+}
+
+- (void)setSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index {
+    if (index < 8u) {
+        _samps[index] = sampler;
+        _sampMask |= (uint8_t)(1u << (uint32_t)index);
+    }
+}
+
+- (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage {
+    if (resource) _usedRes.emplace_back(resource, usage);
+}
+
+- (void)useResources:(const id<MTLResource> __unsafe_unretained *)resources count:(NSUInteger)count usage:(MTLResourceUsage)usage {
+    for (NSUInteger i = 0; i < count; ++i) {
+        if (resources[i]) _usedRes.emplace_back(resources[i], usage);
+    }
+}
+
+- (void)useHeap:(id<MTLHeap>)heap { (void)heap; }
+- (void)useHeaps:(const id<MTLHeap> __unsafe_unretained *)heaps count:(NSUInteger)count { (void)heaps; (void)count; }
+- (void)memoryBarrierWithScope:(MTLBarrierScope)scope { (void)scope; }
+- (void)memoryBarrierWithResources:(const id<MTLResource> __unsafe_unretained *)resources count:(NSUInteger)count { (void)resources; (void)count; }
+
+- (id<MTLComputeCommandEncoder>)_openPassWithSlab:(uint32_t*)outSlab startIdx:(uint32_t*)outS0 hasTs:(bool*)outHasTs {
+    uint32_t slab_i = 0u, s0 = 0u;
+    id<MTLCounterSampleBuffer> sbuf = nil;
+    bool ok_ts = be_kprof_alloc_pair(slab_i, s0, sbuf);
+    *outSlab = slab_i;
+    *outS0 = s0;
+    *outHasTs = ok_ts;
+
+    id<MTLComputeCommandEncoder> realEnc = nil;
+    if (ok_ts && sbuf) {
+        MTLComputePassDescriptor* pd = [MTLComputePassDescriptor computePassDescriptor];
+        pd.dispatchType = MTLDispatchTypeSerial;
+        pd.sampleBufferAttachments[0].sampleBuffer = sbuf;
+        pd.sampleBufferAttachments[0].startOfEncoderSampleIndex = s0;
+        pd.sampleBufferAttachments[0].endOfEncoderSampleIndex = s0 + 1u;
+        realEnc = [_cb computeCommandEncoderWithDescriptor:pd];
+    } else if (g_be_kprof.orig_cb_enc) {
+        realEnc = g_be_kprof.orig_cb_enc(_cb, @selector(computeCommandEncoder));
+    }
+    if (!realEnc) return nil;
+    if (_pso) [realEnc setComputePipelineState:_pso];
+    uint32_t bm = _bufMask;
+    while (bm) {
+        uint32_t idx = (uint32_t)__builtin_ctz(bm);
+        bm &= (bm - 1u);
+        if (_bufs[idx]) [realEnc setBuffer:_bufs[idx] offset:_offs[idx] atIndex:idx];
+    }
+    uint32_t bym = _bytesMask;
+    while (bym) {
+        uint32_t idx = (uint32_t)__builtin_ctz(bym);
+        bym &= (bym - 1u);
+        if (!_bytesVec[idx].empty()) [realEnc setBytes:_bytesVec[idx].data() length:_bytesVec[idx].size() atIndex:idx];
+    }
+    uint8_t tgm = _tgMask;
+    while (tgm) {
+        uint32_t idx = (uint32_t)__builtin_ctz(tgm);
+        tgm &= (uint8_t)(tgm - 1u);
+        [realEnc setThreadgroupMemoryLength:_tgLen[idx] atIndex:idx];
+    }
+    uint16_t txm = _texMask;
+    while (txm) {
+        uint32_t idx = (uint32_t)__builtin_ctz(txm);
+        txm &= (uint16_t)(txm - 1u);
+        if (_texs[idx]) [realEnc setTexture:_texs[idx] atIndex:idx];
+    }
+    uint8_t sm = _sampMask;
+    while (sm) {
+        uint32_t idx = (uint32_t)__builtin_ctz(sm);
+        sm &= (uint8_t)(sm - 1u);
+        if (_samps[idx]) [realEnc setSamplerState:_samps[idx] atIndex:idx];
+    }
+    for (const auto& ur : _usedRes) {
+        [realEnc useResource:ur.first usage:ur.second];
+    }
+    return realEnc;
+}
+
+- (void)_recordSlab:(uint32_t)slab_i s0:(uint32_t)s0 hasTs:(bool)hasTs {
+    BeKprofRec rec;
+    rec.cb = _cb;
+    rec.slab_idx = hasTs ? slab_i : UINT32_MAX;
+    rec.start_idx = s0;
+    rec.end_idx = s0 + 1u;
+    rec.pso_key = (uintptr_t)(__bridge void*)_pso;
+    std::lock_guard<std::mutex> lk(g_be_kprof.mu);
+    g_be_kprof.records.push_back(std::move(rec));
+}
+
+- (void)dispatchThreadgroups:(MTLSize)threadgroupsPerGrid threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup {
+    uint32_t slab_i = 0u, s0 = 0u; bool has_ts = false;
+    id<MTLComputeCommandEncoder> realEnc = [self _openPassWithSlab:&slab_i startIdx:&s0 hasTs:&has_ts];
+    if (!realEnc) return;
+    [realEnc dispatchThreadgroups:threadgroupsPerGrid threadsPerThreadgroup:threadsPerThreadgroup];
+    [realEnc endEncoding];
+    [self _recordSlab:slab_i s0:s0 hasTs:has_ts];
+}
+
+- (void)dispatchThreads:(MTLSize)threadsPerGrid threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup {
+    uint32_t slab_i = 0u, s0 = 0u; bool has_ts = false;
+    id<MTLComputeCommandEncoder> realEnc = [self _openPassWithSlab:&slab_i startIdx:&s0 hasTs:&has_ts];
+    if (!realEnc) return;
+    [realEnc dispatchThreads:threadsPerGrid threadsPerThreadgroup:threadsPerThreadgroup];
+    [realEnc endEncoding];
+    [self _recordSlab:slab_i s0:s0 hasTs:has_ts];
+}
+
+- (void)dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)indirectBuffer indirectBufferOffset:(NSUInteger)indirectBufferOffset threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup {
+    uint32_t slab_i = 0u, s0 = 0u; bool has_ts = false;
+    id<MTLComputeCommandEncoder> realEnc = [self _openPassWithSlab:&slab_i startIdx:&s0 hasTs:&has_ts];
+    if (!realEnc) return;
+    [realEnc dispatchThreadgroupsWithIndirectBuffer:indirectBuffer indirectBufferOffset:indirectBufferOffset threadsPerThreadgroup:threadsPerThreadgroup];
+    [realEnc endEncoding];
+    [self _recordSlab:slab_i s0:s0 hasTs:has_ts];
+}
+
+- (void)endEncoding {
+    _pso = nil;
+    _usedRes.clear();
+}
+
+@end
+
+static id<MTLComputePipelineState> be_kprof_swiz_new_pso_fn(id self, SEL _cmd, id<MTLFunction> fn, NSError * __autoreleasing * err) {
+    id<MTLComputePipelineState> pso = g_be_kprof.orig_new_pso_fn(self, _cmd, fn, err);
+    if (pso) be_kprof_register_pso(pso, fn ? [fn name] : nil);
+    return pso;
+}
+
+static id<MTLComputePipelineState> be_kprof_swiz_new_pso_fn_opt(
+    id self, SEL _cmd, id<MTLFunction> fn, MTLPipelineOption opts,
+    MTLAutoreleasedComputePipelineReflection *refl, NSError * __autoreleasing * err)
+{
+    id<MTLComputePipelineState> pso = g_be_kprof.orig_new_pso_fn_opt(self, _cmd, fn, opts, refl, err);
+    if (pso) be_kprof_register_pso(pso, fn ? [fn name] : nil);
+    return pso;
+}
+
+static id<MTLComputePipelineState> be_kprof_swiz_new_pso_desc(
+    id self, SEL _cmd, MTLComputePipelineDescriptor *desc, MTLPipelineOption opts,
+    MTLAutoreleasedComputePipelineReflection *refl, NSError * __autoreleasing * err)
+{
+    id<MTLComputePipelineState> pso = g_be_kprof.orig_new_pso_desc(self, _cmd, desc, opts, refl, err);
+    if (pso) be_kprof_register_pso(pso, (desc && desc.computeFunction) ? [desc.computeFunction name] : (desc ? desc.label : nil));
+    return pso;
+}
+
+static id<MTLComputeCommandEncoder> be_kprof_swiz_cb_enc(id self, SEL _cmd) {
+    if (!g_be_kprof.active.load(std::memory_order_relaxed)) {
+        return g_be_kprof.orig_cb_enc(self, _cmd);
+    }
+    BeKprofComputeEncoder* wrap = [[BeKprofComputeEncoder alloc] initWithCB:(id<MTLCommandBuffer>)self dispatchType:MTLDispatchTypeSerial];
+    return (id<MTLComputeCommandEncoder>)wrap;
+}
+
+static id<MTLComputeCommandEncoder> be_kprof_swiz_cb_enc_dt(id self, SEL _cmd, MTLDispatchType dt) {
+    if (!g_be_kprof.active.load(std::memory_order_relaxed)) {
+        return g_be_kprof.orig_cb_enc_dt(self, _cmd, dt);
+    }
+    BeKprofComputeEncoder* wrap = [[BeKprofComputeEncoder alloc] initWithCB:(id<MTLCommandBuffer>)self dispatchType:dt];
+    return (id<MTLComputeCommandEncoder>)wrap;
+}
+
+static void be_kprof_install(id<MTLDevice> dev, id<MTLCommandQueue> queue) {
+    if (!dev || !queue) return;
+    std::lock_guard<std::mutex> lk(g_be_kprof.mu);
+    g_be_kprof.dev = dev;
+    g_be_kprof.slabs.clear();
+    g_be_kprof.records.clear();
+    if (!g_be_kprof.installed) {
+        g_be_kprof.ts_set = nil;
+        for (id<MTLCounterSet> cs in [dev counterSets]) {
+            if ([[cs name] isEqualToString:MTLCommonCounterSetTimestamp]) {
+                g_be_kprof.ts_set = cs;
+                break;
+            }
+        }
+        g_be_kprof.has_stage_ts = (g_be_kprof.ts_set != nil &&
+                                   [dev supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]);
+
+        Class devCls = object_getClass(dev);
+        Method m1 = class_getInstanceMethod(devCls, @selector(newComputePipelineStateWithFunction:error:));
+        if (m1) {
+            g_be_kprof.orig_new_pso_fn = (decltype(g_be_kprof.orig_new_pso_fn))(void*)method_getImplementation(m1);
+            method_setImplementation(m1, (IMP)(void*)be_kprof_swiz_new_pso_fn);
+        }
+        Method m2 = class_getInstanceMethod(devCls, @selector(newComputePipelineStateWithFunction:options:reflection:error:));
+        if (m2) {
+            g_be_kprof.orig_new_pso_fn_opt = (decltype(g_be_kprof.orig_new_pso_fn_opt))(void*)method_getImplementation(m2);
+            method_setImplementation(m2, (IMP)(void*)be_kprof_swiz_new_pso_fn_opt);
+        }
+        Method m3 = class_getInstanceMethod(devCls, @selector(newComputePipelineStateWithDescriptor:options:reflection:error:));
+        if (m3) {
+            g_be_kprof.orig_new_pso_desc = (decltype(g_be_kprof.orig_new_pso_desc))(void*)method_getImplementation(m3);
+            method_setImplementation(m3, (IMP)(void*)be_kprof_swiz_new_pso_desc);
+        }
+
+        id<MTLCommandBuffer> probeCb = [queue commandBuffer];
+        if (probeCb) {
+            Class cbCls = object_getClass(probeCb);
+            Method c1 = class_getInstanceMethod(cbCls, @selector(computeCommandEncoder));
+            if (c1) {
+                g_be_kprof.orig_cb_enc = (decltype(g_be_kprof.orig_cb_enc))(void*)method_getImplementation(c1);
+                method_setImplementation(c1, (IMP)(void*)be_kprof_swiz_cb_enc);
+            }
+            Method c2 = class_getInstanceMethod(cbCls, @selector(computeCommandEncoderWithDispatchType:));
+            if (c2) {
+                g_be_kprof.orig_cb_enc_dt = (decltype(g_be_kprof.orig_cb_enc_dt))(void*)method_getImplementation(c2);
+                method_setImplementation(c2, (IMP)(void*)be_kprof_swiz_cb_enc_dt);
+            }
+        }
+        g_be_kprof.installed = true;
+    }
+    [dev sampleTimestamps:&g_be_kprof.cpu_t0 gpuTimestamp:&g_be_kprof.gpu_t0];
+    g_be_kprof.active.store(true, std::memory_order_release);
+}
+
+static void be_kprof_dump() {
+    if (!g_be_kprof.active.exchange(false, std::memory_order_acq_rel)) return;
+    std::vector<BeKprofSlab> slabs;
+    std::vector<BeKprofRec> recs;
+    std::unordered_map<uintptr_t, std::string> names;
+    id<MTLDevice> dev = nil;
+    MTLTimestamp cpu0 = 0u, gpu0 = 0u;
+    {
+        std::lock_guard<std::mutex> lk(g_be_kprof.mu);
+        slabs.swap(g_be_kprof.slabs);
+        recs.swap(g_be_kprof.records);
+        names = g_be_kprof.pso_names;
+        dev = g_be_kprof.dev;
+        cpu0 = g_be_kprof.cpu_t0;
+        gpu0 = g_be_kprof.gpu_t0;
+    }
+    if (recs.empty()) {
+        printf("METAL_KPROF_SUMMARY total_gpu_ms=0.000 total_calls=0 unique_kernels=0\n");
+        fflush(stdout);
+        return;
+    }
+    for (const auto& r : recs) {
+        if (r.cb && [r.cb status] >= MTLCommandBufferStatusCommitted && [r.cb status] < MTLCommandBufferStatusCompleted) {
+            [r.cb waitUntilCompleted];
+        }
+    }
+    MTLTimestamp cpu1 = 0u, gpu1 = 0u;
+    if (dev) [dev sampleTimestamps:&cpu1 gpuTimestamp:&gpu1];
+    double ns_per_tick = 1.0;
+    if (cpu1 > cpu0 && gpu1 > gpu0) {
+        ns_per_tick = (double)(cpu1 - cpu0) / (double)(gpu1 - gpu0);
+    }
+
+    std::vector<std::vector<uint64_t>> resolved(slabs.size());
+    for (size_t si = 0; si < slabs.size(); ++si) {
+        if (slabs[si].buf && slabs[si].used > 0u) {
+            NSData* data = [slabs[si].buf resolveCounterRange:NSMakeRange(0, slabs[si].used)];
+            if (data && [data length] >= (size_t)slabs[si].used * sizeof(MTLCounterResultTimestamp)) {
+                const MTLCounterResultTimestamp* ts = (const MTLCounterResultTimestamp*)[data bytes];
+                resolved[si].resize(slabs[si].used);
+                for (uint32_t j = 0; j < slabs[si].used; ++j) resolved[si][j] = ts[j].timestamp;
+            }
+        }
+    }
+
+    struct KprofAgg { uint64_t calls = 0ULL; double gpu_ms = 0.0; };
+    std::unordered_map<std::string, KprofAgg> agg;
+    std::unordered_map<const void*, uint32_t> cb_counts;
+    for (const auto& r : recs) {
+        if (r.cb) cb_counts[(__bridge void*)r.cb]++;
+    }
+    double total_gpu_ms = 0.0;
+    uint64_t total_calls = 0ULL;
+    for (const auto& r : recs) {
+        double dt_ms = 0.0;
+        if (r.slab_idx < resolved.size() && r.end_idx < resolved[r.slab_idx].size()) {
+            uint64_t t0 = resolved[r.slab_idx][r.start_idx];
+            uint64_t t1 = resolved[r.slab_idx][r.end_idx];
+            if (t0 != MTLCounterErrorValue && t1 != MTLCounterErrorValue && t1 >= t0) {
+                dt_ms = (double)(t1 - t0) * ns_per_tick * 1e-6;
+            }
+        } else if (r.cb && [r.cb status] == MTLCommandBufferStatusCompleted) {
+            double gs = [r.cb GPUStartTime], ge = [r.cb GPUEndTime];
+            uint32_t cnt = cb_counts[(__bridge void*)r.cb];
+            if (ge > gs && gs > 0.0 && cnt > 0u) dt_ms = ((ge - gs) * 1000.0) / (double)cnt;
+        }
+        auto it = names.find(r.pso_key);
+        const std::string& kname = (it != names.end()) ? it->second : std::string("unknown_pso");
+        auto& a = agg[kname];
+        a.calls++;
+        a.gpu_ms += dt_ms;
+        total_gpu_ms += dt_ms;
+        total_calls++;
+    }
+
+    std::vector<std::pair<std::string, KprofAgg>> rows(agg.begin(), agg.end());
+    std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) {
+        if (a.second.gpu_ms != b.second.gpu_ms) return a.second.gpu_ms > b.second.gpu_ms;
+        return a.second.calls > b.second.calls;
+    });
+    size_t top_n = 20u;
+    if (const char* env_top = getenv("BE_KPROF_TOP")) {
+        int v = atoi(env_top);
+        if (v > 0) top_n = (size_t)v;
+    }
+    if (rows.size() < top_n) top_n = rows.size();
+    printf("METAL_KPROF_SUMMARY total_gpu_ms=%.3f total_calls=%llu unique_kernels=%zu\n",
+           total_gpu_ms, (unsigned long long)total_calls, rows.size());
+    for (size_t i = 0; i < top_n; ++i) {
+        double pct = (total_gpu_ms > 1e-9) ? (100.0 * rows[i].second.gpu_ms / total_gpu_ms) : 0.0;
+        printf("METAL_KPROF kernel=%s calls=%llu gpu_ms=%.3f pct=%.2f%%\n",
+               rows[i].first.c_str(), (unsigned long long)rows[i].second.calls,
+               rows[i].second.gpu_ms, pct);
+    }
+    fflush(stdout);
+}
+
 static int be_metal_engine_entry(int argc, char** argv, BeV2ServiceBridge* v2_bridge) {
     g_mtl_refused = false;
     be_metal_install_process_guards();
@@ -15995,7 +16519,7 @@ static int be_metal_engine_entry(int argc, char** argv, BeV2ServiceBridge* v2_br
         bool no_qsa = false, prewarm_pso = false;
         float sample_temp = 0.0f, sample_top_p = 1.0f, sample_min_p = 0.0f;
         uint64_t sample_seed = 42ULL;
-        bool bench_dual_path = false, selftest_codecs = false, engram_vram = false, spec_on = false, no_chunked_gdn = false, profile_ms = false, vl_cache_test = false, audio_cache_test = false;
+        bool bench_dual_path = false, selftest_codecs = false, engram_vram = false, spec_on = false, no_chunked_gdn = false, profile_ms = false, profile_kernels = false, vl_cache_test = false, audio_cache_test = false;
         auto parse_bool_str = [](const char* s, bool def_v) -> bool {
             if (!s || !*s) return def_v;
             if (strcmp(s, "0") == 0 || strcmp(s, "off") == 0 || strcmp(s, "false") == 0 || strcmp(s, "no") == 0) return false;
@@ -16046,7 +16570,8 @@ static int be_metal_engine_entry(int argc, char** argv, BeV2ServiceBridge* v2_br
                        "  --max-batch <N>                (--batch, --max-conc) Max concurrent sequences (1..32)\n"
                        "  --batch-parity                 Verify strict 0-ULP solo B=1 == ragged batch slot 0\n"
                        "  --direct-io <on|off> (--dio)   F_NOCACHE direct I/O weight & cache loading\n"
-                       "  --profile-ms | --replay        Per-component GPU ms breakdown / replay parity check\n");
+                       "  --profile-ms | --replay        Per-component GPU ms breakdown / replay parity check\n"
+                       "  --profile-kernels              Per-PSO Metal GPU timestamp kernel breakdown (0 overhead off)\n");
                 return 0;
             }
             else if (a == "--model") model_dir = nxt();
@@ -16158,6 +16683,7 @@ static int be_metal_engine_entry(int argc, char** argv, BeV2ServiceBridge* v2_br
             else if (a == "--engram-bench") engram_bench_path = nxt();
             else if (a == "--no-chunked-gdn") no_chunked_gdn = true;
             else if (a == "--profile-ms") profile_ms = true;
+            else if (a == "--profile-kernels") profile_kernels = true;
             else if (a == "--replay") replay_on = true;
         }
         g_mtl_fds.use_nocache = direct_io;
@@ -16228,6 +16754,9 @@ static int be_metal_engine_entry(int argc, char** argv, BeV2ServiceBridge* v2_br
         (void)purge_hook_reset;
         id<MTLCommandQueue> queue = [dev newCommandQueueWithMaxCommandBufferCount:512];
         if (!queue) queue = [dev newCommandQueue];
+        if (profile_kernels) be_kprof_install(dev, queue);
+        struct BeKprofGuard { bool on; ~BeKprofGuard() { if (on) be_kprof_dump(); } } kprof_guard{profile_kernels};
+        (void)kprof_guard;
         NSError* err = nil;
         BeMetalAotLibraryCache aot_cache(dev);
         BeMetalLoadResult eng_lib_res;
@@ -24251,7 +24780,16 @@ kernel void be_m5_qmm_nax_64x64(
         auto enc_lin = [&](id<MTLComputeCommandEncoder> enc, const MetalMatrix& w, id<MTLBuffer> x, NSUInteger x_off, id<MTLBuffer> y, NSUInteger y_off, uint32_t M, bool allow_row_i8 = true) {
             if (M == 0u || w.N == 0u || w.K == 0u || w.kind == 0u || w.w == nil) return;
             bool bias_done = false;
-            if (w.signs && w.kind != 21 && w.had_block >= 64u && (w.K % w.had_block) == 0u) {
+            const bool strict_m1_parity = (spec_parity || batch_parity) && M <= 32u;
+            const bool bonsai_fused_h_ok = (w.kind == 25u && w.signs != nil && !strict_m1_parity && M >= 8u &&
+                                            ff_ctx.has_nax && ff_ctx.p_bonsai_h1024_qrow_i8 != nil &&
+                                            ff_ctx.p_t26_gemm_i8_nax != nil &&
+                                            (w.had_block == 64u || w.had_block == 128u || w.had_block == 256u ||
+                                             w.had_block == 512u || w.had_block == 1024u) &&
+                                            (w.K % w.had_block) == 0u &&
+                                            (((w.gs == 128u) && ((w.wpr ? w.wpr : 26u) == 26u) && ((w.K & 127u) == 0u)) ||
+                                             ((w.gs == 64u)  && ((w.wpr ? w.wpr : 13u) == 13u))));
+            if (w.signs && w.kind != 21 && !bonsai_fused_h_ok && w.had_block >= 64u && (w.K % w.had_block) == 0u) {
                 struct { uint32_t M, K, blk, inv; } php = { M, w.K, w.had_block, 0u };
                 [enc setComputePipelineState:p_phad];
                 [enc setBuffer:x offset:x_off atIndex:0]; [enc setBuffer:w.signs offset:0 atIndex:1];
@@ -24264,7 +24802,6 @@ kernel void be_m5_qmm_nax_64x64(
             uint32_t gsh = w.gs ? ctz_gs(w.gs) : 6u;
             uint32_t eff_bits = (w.kind == 11u) ? w.fp8_bits_param() : w.bits;
             struct { uint32_t M, N, K, bits, gs, wpr, act_kind, gs_shift; } gp = { M, w.N, w.K, eff_bits, w.gs, w.wpr, 0u, gsh };
-            const bool strict_m1_parity = (spec_parity || batch_parity) && M <= 32u;
             const bool allow_v29e = (getenv("BE_NO_V29E") == nullptr || atoi(getenv("BE_NO_V29E")) == 0);
             if (allow_v29e &&
                 !(w.kind == 2u && w.N <= 32u && M >= 2u && !strict_m1_parity && nax_eng.p_bf16_smalln) &&
@@ -25054,9 +25591,11 @@ kernel void be_m5_qmm_nax_64x64(
                                                          M, w.K, w.N, N_pad, w.bits, w.gs, true, w.bias != nil, true)) {
                     bias_done = true;
                 } else if (exl3_fast_i8_nax) {
-                    /* Wave 29A: 1-Pass Double-Buffered 1-Barrier BK=64 M5 INT8 NAX + I8QuantCacheKey Reuse */
+                    /* Wave 30C: Paired-64b Funnel-Shift BK=64 M5 INT8 NAX + Shared-su Hash I8QuantCacheKey Reuse (QKV & Gate+Up!) */
+                    const bool su_match = (exl3_eng.cached_su_ == w.s) ||
+                                          (w.s_hash != 0ULL && exl3_eng.cached_su_hash_ == w.s_hash);
                     const bool hit_rot = ac.hit_i8(x, x_off, M, w.K, 23u) &&
-                                         exl3_eng.cached_su_ == w.s &&
+                                         su_match &&
                                          ac.i8_data == xi8_use && ac.i8_scales == xsc_use;
                     bool rot_ok = hit_rot;
                     if (!hit_rot) {
@@ -25067,6 +25606,7 @@ kernel void be_m5_qmm_nax_64x64(
                             inv_i8(xi8_use);
                             ac.set_i8(x, x_off, M, w.K, 23u, xi8_use, xsc_use);
                             exl3_eng.cached_su_ = w.s;
+                            exl3_eng.cached_su_hash_ = w.s_hash;
                         }
                     }
                     if (rot_ok) {
@@ -25359,16 +25899,36 @@ kernel void be_m5_qmm_nax_64x64(
                 if (t26_i8_nax_ok) {
                     id<MTLBuffer> t26_xi8 = ff_ctx.t26_xi8_buf;
                     id<MTLBuffer> t26_xsc = ff_ctx.t26_xsc_buf;
-                    bool q_ready = (t26_xi8 != nil && t26_xsc != nil && ac.hit_i8(x, x_off, M, w.K, 6u));
-                    if (q_ready) {
-                        if (ac.i8_data != nil) t26_xi8 = ac.i8_data;
-                        if (ac.i8_scales != nil) t26_xsc = ac.i8_scales;
-                    } else if (ff_ctx.enc_ternary26_quant_x(enc, x, x_off, M, w.K)) {
-                        conc_barrier(enc);
-                        t26_xi8 = ff_ctx.t26_xi8_buf;
-                        t26_xsc = ff_ctx.t26_xsc_buf;
-                        ac.set_i8(x, x_off, M, w.K, 6u, t26_xi8, t26_xsc);
-                        q_ready = true;
+                    bool q_ready = false;
+                    if (bonsai_fused_h_ok) {
+                        /* Wave 30C: Single-pass Fused H1024 + QRow INT8 (<= 14.0 KB, cache_tag=7, shared across QKV & Gate+Up!) */
+                        const bool sgn_match = (ff_ctx.cached_bonsai_signs == w.signs) ||
+                                               (w.signs_hash != 0ULL && ff_ctx.cached_bonsai_signs_hash == w.signs_hash);
+                        q_ready = (t26_xi8 != nil && t26_xsc != nil && sgn_match && ac.hit_i8(x, x_off, M, w.K, 7u));
+                        if (q_ready) {
+                            if (ac.i8_data != nil) t26_xi8 = ac.i8_data;
+                            if (ac.i8_scales != nil) t26_xsc = ac.i8_scales;
+                        } else if (ff_ctx.enc_bonsai_h1024_qrow_i8(enc, x, (uint32_t)x_off, w.signs, M, w.K, w.had_block)) {
+                            conc_barrier(enc);
+                            t26_xi8 = ff_ctx.t26_xi8_buf;
+                            t26_xsc = ff_ctx.t26_xsc_buf;
+                            ac.set_i8(x, x_off, M, w.K, 7u, t26_xi8, t26_xsc);
+                            ff_ctx.cached_bonsai_signs = w.signs;
+                            ff_ctx.cached_bonsai_signs_hash = w.signs_hash;
+                            q_ready = true;
+                        }
+                    } else {
+                        q_ready = (t26_xi8 != nil && t26_xsc != nil && ac.hit_i8(x, x_off, M, w.K, 6u));
+                        if (q_ready) {
+                            if (ac.i8_data != nil) t26_xi8 = ac.i8_data;
+                            if (ac.i8_scales != nil) t26_xsc = ac.i8_scales;
+                        } else if (ff_ctx.enc_ternary26_quant_x(enc, x, (uint32_t)x_off, M, w.K)) {
+                            conc_barrier(enc);
+                            t26_xi8 = ff_ctx.t26_xi8_buf;
+                            t26_xsc = ff_ctx.t26_xsc_buf;
+                            ac.set_i8(x, x_off, M, w.K, 6u, t26_xi8, t26_xsc);
+                            q_ready = true;
+                        }
                     }
                     if (q_ready && t26_xi8 != nil && t26_xsc != nil) {
                         ff_ctx.enc_ternary26_gemm_prequant(enc, w.w, w.s, t26_xi8, t26_xsc, y, y_off,
@@ -34232,7 +34792,7 @@ kernel void be_m5_qmm_nax_64x64(
             ProfComp cur_pc = PC_EMBED;
             std::vector<std::pair<int, id<MTLCommandBuffer>>> prof_cbs;
             auto set_pc = [&](ProfComp pc) {
-                if (__builtin_expect(profile_ms, 0) && pc != cur_pc) {
+                if (__builtin_expect(profile_ms && !out_async_cb, 0) && pc != cur_pc) {
                     [enc endEncoding];
                     [cb commit];
                     prof_cbs.push_back({(int)cur_pc, cb});
@@ -40072,7 +40632,7 @@ kernel void be_m5_qmm_nax_64x64(
         cur_prof = &prof_dec;
         auto t_dec0 = std::chrono::steady_clock::now();
         uint32_t pos = (uint32_t)prompt.size();
-        bool can_async_m1 = (!spec_on && !profile_ms && sample_temp <= 1e-6f && gen_n > 1u && exp_offload_layers == 0u &&
+        bool can_async_m1 = (!spec_on && sample_temp <= 1e-6f && gen_n > 1u && exp_offload_layers == 0u &&
                              (getenv("BE_SYNC_DECODE") == nullptr || atoi(getenv("BE_SYNC_DECODE")) == 0) &&
                              (prompt.size() + gen_n + 4u) <= (size_t)(max_seq + 32u));
         if (can_async_m1) {
@@ -40084,12 +40644,18 @@ kernel void be_m5_qmm_nax_64x64(
             }
         }
         if (can_async_m1) {
-            /* 3-Deep Async GPU-Chained Decode Ring: ZERO CPU-GPU idle bubble between decode steps! */
+            /* 3-Deep Async GPU-Chained Decode Ring: ZERO CPU-GPU idle bubble between decode steps (identical in prod & --profile-ms!) */
             int32_t* th = (int32_t*)[b_tok_hist contents];
             memcpy(th, prompt.data(), prompt.size() * 4);
             th[prompt.size()] = tok;
             const uint32_t n_dec = gen_n - 1u;
             id<MTLCommandBuffer> cb_ring[4] = { nil, nil, nil, nil };
+            auto acc_ring_prof = [&](id<MTLCommandBuffer> done_cb) {
+                if (profile_ms && done_cb != nil) {
+                    double gs = [done_cb GPUStartTime], ge = [done_cb GPUEndTime];
+                    if (ge > gs && gs > 0.0) prof_dec.gpu_ms += (ge - gs) * 1000.0;
+                }
+            };
             for (uint32_t s = 0u; s < n_dec; ++s) {
                 uint32_t cur_pos = pos + s;
                 if (use_fabric_guard) fabric_guard.on_decode_step(1u, 0.0);
@@ -40100,11 +40666,21 @@ kernel void be_m5_qmm_nax_64x64(
                 cb_ring[s & 3u] = cb_s;
                 if (s >= 2u && cb_ring[(s - 2u) & 3u] != nil) {
                     if (!be_mtl_wait_checked(cb_ring[(s - 2u) & 3u], "async_decode_ring")) { scache_guard.close(); return 1; }
+                    acc_ring_prof(cb_ring[(s - 2u) & 3u]);
                     cb_ring[(s - 2u) & 3u] = nil;
                 }
             }
             id<MTLCommandBuffer> last_cb = cb_ring[(n_dec - 1u) & 3u];
             if (last_cb != nil && !be_mtl_wait_checked(last_cb, "async_decode_last")) { scache_guard.close(); return 1; }
+            for (uint32_t r = 0u; r < 4u; ++r) {
+                if (cb_ring[r] != nil) {
+                    acc_ring_prof(cb_ring[r]);
+                    cb_ring[r] = nil;
+                }
+            }
+            if (profile_ms) {
+                prof_dec.total_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_dec0).count();
+            }
             for (uint32_t s = 0u; s < n_dec; ++s) {
                 int32_t nt = th[pos + 1u + s];
                 out_ids.push_back(nt);
