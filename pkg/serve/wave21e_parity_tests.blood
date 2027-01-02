@@ -2822,6 +2822,17 @@ priv fn long_then_short_reads(first_len: u64, shorts: u32, words: u32) -> Vec<(u
             let _ = try std.sys.Net.send(c, std.bytes.of_str(wire))
             std.Vec.push_linear(mut fds, move c)
             sent += 1u32
+            let want_peers = srv.peers.len() + 1u64
+            let wait_dl = std.perf.now_ns() + 1_000_000_000u64
+            while srv.peers.len() < want_peers && std.perf.now_ns() < wait_dl {
+                let _ = srv.accept_pending()
+            }
+            if srv.peers.len() >= want_peers {
+                let pi = srv.peers.len() - 1u64
+                while srv.peers[pi].rx_buf.len() < wire.len() && std.perf.now_ns() < wait_dl {
+                    let _ = w21e_recv_nb(srv.peer_fds.view_linear()[pi], mut srv.peers[pi].rx_buf)
+                }
+            }
         }
         let _ = srv.poll_and_step(mut st, |cmd| match cmd {
             .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2109u64 },
