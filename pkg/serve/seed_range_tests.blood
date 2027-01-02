@@ -68,6 +68,8 @@ test "several pictures from a seed at the top of the range are answered" {
     let st = HttpServerState.new(HttpServerConfig { model_id: "Qwen/Qwen3-8B", model_arch: "qwen3", max_context: 8192u32 })
     let top = dispatch_http_request(mut st, make_test_http_req(.Post, "/v1/images/generations", "{\"prompt\":\"cat\",\"n\":2,\"seed\":18446744073709551615}", [], true))
     assert top.status == 200u16
+    // The first picture keeps its seed, as it does in the "seeds" list; the next one starts again from 0.
+    assert std.text.from_utf8_lossy(top.body).contains("\"seeds\":[18446744073709551615,0]")
     let plain = dispatch_http_request(mut st, make_test_http_req(.Post, "/v1/images/generations", "{\"prompt\":\"cat\",\"n\":2,\"seed\":7}", [], true))
     assert plain.status == 200u16
 }
