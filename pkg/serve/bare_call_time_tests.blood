@@ -1,0 +1,16 @@
+namespace bloodengine.serve
+
+// The parser reads a pending call again on every token. This one once took time with the cube of its length:
+// 2 KB held the whole server for seconds.
+test "a long call in Mistral's bare form does not hold up the server" {
+    let tp = StreamingToolParser.new(true)
+    tp.set_bare_json_array_fallback(true)
+    tp.set_allowed_tool_names(["write_file"])
+    let t0 = std.perf.now_ns()
+    let _ = tp.feed("[{\"name\":\"write_file\",\"arguments\":{\"text\":\"")
+    for _ in 0u32..1024u32 { let _ = tp.feed("abc ") }
+    let d = tp.feed("\"}}]")
+    assert d.tool_calls.len() == 1u64 && d.tool_calls[0].name == "write_file"
+    assert d.tool_calls[0].arguments_json.len() > 4096u64
+    assert std.perf.now_ns() - t0 < 2000000000u64
+}
