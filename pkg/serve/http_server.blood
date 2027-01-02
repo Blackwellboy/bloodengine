@@ -1899,6 +1899,9 @@ priv struct ParsedInferenceRequest {
     prompt_text: str,
     prompts: Vec<str>,
     messages: Vec<ChatMessage>,
+    has_messages: bool = false,
+    has_prompt: bool = false,
+    has_input: bool = false,
     instructions: str,
     previous_response_id: str,
     store: bool,
@@ -2412,11 +2415,33 @@ priv fn append_parsed_chat_message_from_cursor(
     mut messages: Vec<ChatMessage>,
     mut prompt_text: str,
     prompt_sep: str,
+    require_role: bool,
 ) -> Result<(), TypedApiError> {
     if (mc.kind() catch { std.json.Bad { .. } => .Null }) != .Object {
-        return .Ok(())
+        return .Err(.InvalidRequest { param: "messages", message: "each message must be a JSON object" })
     }
-    let role = mc.str_or("role", "user") catch { std.json.Bad { .. } => "user" }
+    let role = match mc.opt_field("role") catch { std.json.Bad { .. } => .None } {
+        .Some(rc) => {
+            if (rc.kind() catch { std.json.Bad { .. } => .Null }) != .Str {
+                return .Err(.InvalidRequest { param: "messages.role", message: "message role must be a string" })
+            }
+            let rs = rc.as_str() catch {
+                std.json.Bad { .. } => {
+                    return .Err(.InvalidRequest { param: "messages.role", message: "message role must be a string" })
+                }
+            }
+            if rs.trim().is_empty() {
+                return .Err(.InvalidRequest { param: "messages.role", message: "message role must not be empty" })
+            }
+            rs
+        },
+        .None => {
+            if require_role {
+                return .Err(.InvalidRequest { param: "messages.role", message: "message role is required" })
+            }
+            "user"
+        },
+    }
     let msg_name = json_str_or_empty(mc, "name")
     let msg_tc_id = match mc.opt_str("tool_call_id") catch { std.json.Bad { .. } => .None } {
         .Some(s) if !s.is_empty() => s,
@@ -2478,8 +2503,10 @@ priv fn append_parsed_chat_message_from_cursor(
         } else if ck == .Object {
             let empty_b: [u8] = ""
             std.text.from_utf8_lossy(cc.raw() catch { std.json.Bad { .. } => empty_b })
-        } else {
+        } else if ck == .Null {
             ""
+        } else {
+            return .Err(.InvalidRequest { param: "messages.content", message: "message content must be a string, array, object, or null" })
         }
         let non_arr_parts: Vec<ChatContentPart> = []
         if ollama_media_cnt > 0u32 {
@@ -3231,7 +3258,8 @@ priv fn extract_inference_request(
     }
     let include_usage = false
     if (cur.opt_field("stream_options") catch { std.json.Bad { .. } => .None }) is .Some(so) {
-        if (so.kind() catch { std.json.Bad { .. } => .Null }) == .Object {
+        let sok = so.kind() catch { std.json.Bad { .. } => .Null }
+        if sok == .Object {
             if (so.opt_field("include_usage") catch { std.json.Bad { .. } => .None }) is .Some(iuc) {
                 let iuk = iuc.kind() catch { std.json.Bad { .. } => .Null }
                 if iuk == .Bool {
@@ -3240,6 +3268,8 @@ priv fn extract_inference_request(
                     return .Err(.InvalidRequest { param: "stream_options.include_usage", message: "include_usage must be a boolean" })
                 }
             }
+        } else if sok != .Null {
+            return .Err(.InvalidRequest { param: "stream_options", message: "stream_options must be an object" })
         }
     }
 
@@ -4240,6 +4270,9 @@ priv fn extract_inference_request(
     let prompt_text = ""
     let prompts: Vec<str> = []
     let messages: Vec<ChatMessage> = []
+    let has_messages = false
+    let has_prompt = false
+    let has_input = false
 
     if !instructions.is_empty() {
         messages.push(ChatMessage { role: "system", content: instructions.clone() })
@@ -4255,10 +4288,12 @@ priv fn extract_inference_request(
     if (cur.opt_field("prompt") catch { std.json.Bad { .. } => .None }) is .Some(pc) {
         let pk = pc.kind() catch { std.json.Bad { .. } => .Null }
         if pk == .Str {
+            has_prompt = true
             let p = json_as_str_or_empty(pc)
             prompt_text = p.clone()
             prompts.push(p)
         } else if pk == .Array {
+            has_prompt = true
             let pit = pc
             while true {
                 let .Some(el) = (pit.next_elem() catch { std.json.Bad { .. } => .None }) else { break }
@@ -4268,6 +4303,8 @@ priv fn extract_inference_request(
                     prompts.push(ps)
                 }
             }
+        } else if pk != .Null {
+            return .Err(.InvalidRequest { param: "prompt", message: "prompt must be a string or array" })
         }
         // Ollama `/api/generate` top-level `images: ["<base64>", ...]` attachment!
         if (cur.opt_field("images") catch { std.json.Bad { .. } => .None }) is .Some(top_imgs) {
@@ -4300,10 +4337,12 @@ priv fn extract_inference_request(
     } else if (cur.opt_field("input") catch { std.json.Bad { .. } => .None }) is .Some(ic) {
         let ik = ic.kind() catch { std.json.Bad { .. } => .Null }
         if ik == .Str {
+            has_input = true
             let inp = json_as_str_or_empty(ic)
             prompt_text = inp.clone()
             messages.push(ChatMessage { role: "user", content: inp })
         } else if ik == .Array {
+            has_input = true
             let iit = ic
             while true {
                 let .Some(el) = (iit.next_elem() catch { std.json.Bad { .. } => .None }) else { break }
@@ -4383,7 +4422,7 @@ priv fn extract_inference_request(
                             }
                         }
                     } else {
-                        append_parsed_chat_message_from_cursor(el, mut messages, mut prompt_text, "\n")?
+                        append_parsed_chat_message_from_cursor(el, mut messages, mut prompt_text, "\n", false)?
                     }
                 }
             }
@@ -4393,12 +4432,13 @@ priv fn extract_inference_request(
     }
 
     if (cur.opt_field("messages") catch { std.json.Bad { .. } => .None }) is .Some(msgs_cur) {
+        has_messages = true
         if (msgs_cur.kind() catch { std.json.Bad { .. } => .Null }) == .Array {
             let m_it = msgs_cur
             while true {
                 let elem = m_it.next_elem() catch { std.json.Bad { .. } => .None }
                 let .Some(mc) = elem else { break }
-                append_parsed_chat_message_from_cursor(mc, mut messages, mut prompt_text, " ")?
+                append_parsed_chat_message_from_cursor(mc, mut messages, mut prompt_text, " ", true)?
             }
         }
     }
@@ -4432,6 +4472,9 @@ priv fn extract_inference_request(
         prompt_text: prompt_text,
         prompts: prompts,
         messages: messages,
+        has_messages: has_messages,
+        has_prompt: has_prompt,
+        has_input: has_input,
         instructions: instructions,
         previous_response_id: previous_response_id,
         store: store,
@@ -8384,6 +8427,9 @@ priv fn handle_chat_completions(
         .Ok(v) => v,
         .Err(e) => { return error_door_response(.OpenAi, e) },
     }
+    if !parsed.has_messages && !parsed.has_prompt {
+        return error_door_response(.OpenAi, .InvalidRequest { param: "messages", message: "messages is required" })
+    }
     apply_cache_headers_to_parsed(req, mut parsed)
     let model = if parsed.model.is_empty() { state.config.model_id.clone() } else { parsed.model.clone() }
     let stream = parsed.stream
@@ -8735,6 +8781,9 @@ priv fn handle_responses(
         .Ok(v) => v,
         .Err(e) => { return error_door_response(.Responses, e) },
     }
+    if !parsed.has_input && !parsed.has_messages && parsed.previous_response_id.is_empty() {
+        return error_door_response(.Responses, .InvalidRequest { param: "input", message: "input is required" })
+    }
     apply_cache_headers_to_parsed(req, mut parsed)
 
     let delta_input_msgs: Vec<ChatMessage> = Vec.with_capacity(parsed.messages.len())
@@ -9004,6 +9053,9 @@ priv fn handle_completions(
         .Ok(v) => v,
         .Err(e) => { return error_door_response(.OpenAi, e) },
     }
+    if !parsed.has_prompt {
+        return error_door_response(.OpenAi, .InvalidRequest { param: "prompt", message: "prompt is required" })
+    }
     apply_cache_headers_to_parsed(req, mut parsed)
     let model = if parsed.model.is_empty() { state.config.model_id.clone() } else { parsed.model.clone() }
     let stream = parsed.stream
@@ -9231,6 +9283,9 @@ priv fn handle_anthropic_messages(
     let parsed = match extract_inference_request(state, req.body, false) {
         .Ok(v) => v,
         .Err(e) => { return error_door_response(.Anthropic, e) },
+    }
+    if !parsed.has_messages && !parsed.has_prompt {
+        return error_door_response(.Anthropic, .InvalidRequest { param: "messages", message: "messages is required" })
     }
     apply_cache_headers_to_parsed(req, mut parsed)
     let has_cache_control = json_body_declares_cache_control(req.body)
@@ -10554,7 +10609,7 @@ priv fn handle_probe_next_token(
                         let it = mc
                         while true {
                             let .Some(el) = (it.next_elem() catch { std.json.Bad { .. } => .None }) else { break }
-                            append_parsed_chat_message_from_cursor(el, mut msgs, mut p_acc, "\n")
+                            append_parsed_chat_message_from_cursor(el, mut msgs, mut p_acc, "\n", true)
                         }
                     }
                     prompt_text = p_acc
@@ -11799,6 +11854,15 @@ priv fn try_stream_live_tcp_request(
     let parsed = match extract_inference_request(state, req.body, is_ollama) {
         .Ok(v) => v,
         .Err(_) => { return false },
+    }
+    if (req.path == "/v1/chat/completions" || req.path == "/v1/messages") && !parsed.has_messages && !parsed.has_prompt {
+        return false
+    }
+    if req.path == "/v1/completions" && !parsed.has_prompt {
+        return false
+    }
+    if req.path == "/v1/responses" && !parsed.has_input && !parsed.has_messages && parsed.previous_response_id.is_empty() {
+        return false
     }
     if !parsed.stream || parsed.n > 1u32 || parsed.best_of > 1u32 {
         return false
@@ -14487,6 +14551,15 @@ priv fn try_admit_streaming_request_into_batch(
     let parsed = match extract_inference_request(state, req.body, is_ollama) {
         .Ok(v) => v,
         .Err(_) => { return false },
+    }
+    if (req.path == "/v1/chat/completions" || req.path == "/v1/messages") && !parsed.has_messages && !parsed.has_prompt {
+        return false
+    }
+    if req.path == "/v1/completions" && !parsed.has_prompt {
+        return false
+    }
+    if req.path == "/v1/responses" && !parsed.has_input && !parsed.has_messages && parsed.previous_response_id.is_empty() {
+        return false
     }
     if !parsed.stream || parsed.n > 1u32 || parsed.best_of > 1u32 {
         return false
