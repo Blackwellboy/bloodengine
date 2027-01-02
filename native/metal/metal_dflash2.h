@@ -3500,7 +3500,7 @@ public:
         if (fixed_w > 0u) return std::max<uint32_t>(2u, std::min<uint32_t>(fixed_w, tree.count));
         if (parked_ar_left_ > 0) return 1u;
         const uint32_t max_w = std::min<uint32_t>(tree.count, 32u);
-        if (spec_cycles_ < 2u) return std::min<uint32_t>(max_w, 16u);
+        if (spec_cycles_ < 2u) return std::min<uint32_t>(max_w, 8u);
 
         double est_ar = ar_ms_;
         if (est_ar <= 0.0) {
@@ -4102,7 +4102,7 @@ struct BeMetalDFlash2Drafter {
         uint64_t wt = 0;
         const bool quant_trunk_q8 = (getenv("BE_DF2_BF16") == nullptr || atoi(getenv("BE_DF2_BF16")) == 0);
         const bool quant_mlp_q4   = (getenv("BE_DF2_MLP_Q4") != nullptr && atoi(getenv("BE_DF2_MLP_Q4")) != 0);
-        const bool quant_fc_q8    = (getenv("BE_DF2_FC_Q8") != nullptr && atoi(getenv("BE_DF2_FC_Q8")) != 0);
+        const bool quant_fc_q8    = (getenv("BE_DF2_FC_Q8") != nullptr) ? (atoi(getenv("BE_DF2_FC_Q8")) != 0) : quant_trunk_q8;
         auto q_bf16_mat = [&](MetalMatrix& m, uint32_t bits) {
             if (!quant_trunk_q8 || m.kind != 2u || !m.w || (m.K & 63u) != 0u || m.N == 0u) return;
             const uint32_t gs = 64u, gpr = m.K / gs, wpr = (bits == 4u) ? (m.K / 8u) : (m.K / 4u);
@@ -4225,7 +4225,9 @@ struct BeMetalDFlash2Drafter {
             load_mtl_matrix(dev, dts, lp + ".mlp.gate_proj", inter_size, hidden_size, L.gate_proj, wt, 0u, false);
             load_mtl_matrix(dev, dts, lp + ".mlp.up_proj",   inter_size, hidden_size, L.up_proj,   wt, 0u, false);
             load_mtl_matrix(dev, dts, lp + ".mlp.down_proj", hidden_size, inter_size, L.down_proj, wt, 0u, false);
-            q8_bf16_mat(L.q_proj); q8_bf16_mat(L.o_proj);
+            q8_bf16_mat(L.q_proj); q8_bf16_mat(L.k_proj); q8_bf16_mat(L.v_proj); q8_bf16_mat(L.o_proj);
+            if (L.attn_conv_proj.w) q8_bf16_mat(L.attn_conv_proj);
+            if (L.mlp_conv_proj.w)  q8_bf16_mat(L.mlp_conv_proj);
             uint32_t mlp_bits = quant_mlp_q4 ? 4u : 8u;
             q_bf16_mat(L.gate_proj, mlp_bits); q_bf16_mat(L.up_proj, mlp_bits); q_bf16_mat(L.down_proj, mlp_bits);
             size_t kv_bytes = (size_t)kv_heads * kv_cap * head_dim * 2u;
