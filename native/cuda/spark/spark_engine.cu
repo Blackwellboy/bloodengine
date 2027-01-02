@@ -11040,6 +11040,10 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
     if (e->frontier_kind == 4u && e->ds41_rt != nullptr && e->ds41_rt->d_ctrl_i8_slab != nullptr) {
         model ^= 0x4938445334314938ULL; /* "I8DS41I8" */
     }
+    /* Same for a Qwen4 whose BF16 weights were changed to fewer bits at load. */
+    if (e->frontier_kind == 1u && e->qwen4_rt != nullptr && e->qwen4_rt->dense_bits != 0u) {
+        model ^= 0x5157454E34445700ULL ^ e->qwen4_rt->dense_bits;
+    }
 #endif
     for (const auto& entry : ts.dio.fds) {
         const auto& file = entry.second;
