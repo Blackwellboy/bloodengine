@@ -1,16 +1,16 @@
 {
   "schema_version": 1,
   "repository": "jjang-ai/bloodengine",
-  "generated_at": "2027-01-02T08:47:40Z",
+  "generated_at": "2027-01-02T09:20:08Z",
   "latest_release": "v0.1.0-beta.1",
   "excluded_coowners": [
     "jjang-ai",
     "Blackwellboy"
   ],
   "stats": {
-    "contributor_count": 16,
-    "total_merged_prs": 25,
-    "total_reports": 36,
+    "contributor_count": 17,
+    "total_merged_prs": 26,
+    "total_reports": 39,
     "release_count": 1,
     "hardware_category_count": 9
   },
@@ -19,13 +19,13 @@
       "id": "vulkan",
       "group": "hardware",
       "label": "Vulkan",
-      "count": 7
+      "count": 8
     },
     {
       "id": "amd",
       "group": "hardware",
       "label": "AMD Radeon",
-      "count": 3
+      "count": 4
     },
     {
       "id": "intel",
@@ -73,7 +73,7 @@
       "id": "serving-api",
       "group": "area",
       "label": "Serving & API",
-      "count": 7
+      "count": 8
     },
     {
       "id": "formats-quant",
@@ -119,7 +119,7 @@
       "published_at": "2027-01-02",
       "url": "https://github.com/jjang-ai/bloodengine/commits/main",
       "prerelease": true,
-      "contributor_count": 14
+      "contributor_count": 15
     },
     {
       "tag": "v0.1.0-beta.1",
@@ -323,6 +323,183 @@
       ]
     },
     {
+      "login": "mdobro",
+      "name": "Michael Dobrowolski",
+      "avatar_url": "/assets/avatars/mdobro.jpg",
+      "profile_url": "https://github.com/mdobro",
+      "pr_count": 3,
+      "open_pr_count": 3,
+      "report_count": 9,
+      "total_contributions": 12,
+      "releases": [
+        "next"
+      ],
+      "release_count": 1,
+      "first_release": "next",
+      "latest_release": "next",
+      "latest_date": "2027-01-02",
+      "categories": [
+        "vulkan",
+        "android",
+        "dgx-spark",
+        "blackwell",
+        "apple-m1-m3",
+        "windows",
+        "serving-api",
+        "formats-quant",
+        "specdec-cache",
+        "benchmarks-qa"
+      ],
+      "hardware_chips": [
+        "Galaxy S23 Ultra (Adreno 740)",
+        "RTX 5070 Ti",
+        "Apple M2 Pro"
+      ],
+      "summary": "First Android Vulkan verification (Galaxy S23 Ultra), native Windows NVIDIA build work, Apple M2 Pro & RTX 5070 Ti benchmarks, server smoke test, and Spark GGUF fixes.",
+      "items": [
+        {
+          "kind": "issue",
+          "number": 270,
+          "title": "Plan: Hexagon NPU engine for Snapdragon phones",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/270",
+          "release": "next",
+          "categories": [
+            "android"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "issue",
+          "number": 243,
+          "title": "V9: Galaxy S23 Ultra (Adreno 740), Android 16, llama.cpp speed and vulkaninfo",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/243",
+          "release": "next",
+          "categories": [
+            "vulkan",
+            "android",
+            "benchmarks-qa"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "issue",
+          "number": 242,
+          "title": "V3: Galaxy S23 Ultra (Adreno 740), Android 16",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/242",
+          "release": "next",
+          "categories": [
+            "vulkan",
+            "android"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "issue",
+          "number": 235,
+          "title": "T6: benchmark figures for RTX 5070 Ti (Windows and WSL) and M2 Pro",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/235",
+          "release": "next",
+          "categories": [
+            "blackwell",
+            "apple-m1-m3",
+            "windows",
+            "benchmarks-qa"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "issue",
+          "number": 230,
+          "title": "A repeated question gets a different answer with the prompt cache on",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/230",
+          "release": "next",
+          "categories": [
+            "specdec-cache"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "issue",
+          "number": 182,
+          "title": "spark: Qwen4 is slow on cards it doesn't fit (16 GB): keep busy experts on the card, the rest in RAM",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/182",
+          "release": "next",
+          "categories": [
+            "dgx-spark"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "pr",
+          "number": 173,
+          "title": "spark: GGUF prompts over 16 tokens no longer read stale input",
+          "url": "https://github.com/jjang-ai/bloodengine/pull/173",
+          "release": "next",
+          "categories": [
+            "dgx-spark",
+            "formats-quant"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "issue",
+          "number": 162,
+          "title": "X3: native Windows build, NVIDIA cards first",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/162",
+          "release": "next",
+          "categories": [
+            "windows"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "pr",
+          "number": 151,
+          "title": "tests: check the chat server with a small real model (T3)",
+          "url": "https://github.com/jjang-ai/bloodengine/pull/151",
+          "release": "next",
+          "categories": [
+            "benchmarks-qa"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "issue",
+          "number": 150,
+          "title": "T3: server test with a tiny real model",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/150",
+          "release": "next",
+          "categories": [
+            "serving-api",
+            "benchmarks-qa"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "pr",
+          "number": 148,
+          "title": "serve: say why chat is off and how to fix it (A6)",
+          "url": "https://github.com/jjang-ai/bloodengine/pull/148",
+          "release": "next",
+          "categories": [
+            "serving-api"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "issue",
+          "number": 146,
+          "title": "A6: clear start-up errors",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/146",
+          "release": "next",
+          "categories": [
+            "serving-api"
+          ],
+          "date": "2027-01-02"
+        }
+      ]
+    },
+    {
       "login": "afterhours84",
       "name": "screenrot",
       "avatar_url": "/assets/avatars/afterhours84.jpg",
@@ -478,180 +655,14 @@
       ]
     },
     {
-      "login": "mdobro",
-      "name": "Michael Dobrowolski",
-      "avatar_url": "/assets/avatars/mdobro.jpg",
-      "profile_url": "https://github.com/mdobro",
-      "pr_count": 3,
-      "open_pr_count": 3,
-      "report_count": 8,
-      "total_contributions": 11,
-      "releases": [
-        "next"
-      ],
-      "release_count": 1,
-      "first_release": "next",
-      "latest_release": "next",
-      "latest_date": "2027-01-02",
-      "categories": [
-        "vulkan",
-        "android",
-        "dgx-spark",
-        "blackwell",
-        "apple-m1-m3",
-        "windows",
-        "serving-api",
-        "formats-quant",
-        "specdec-cache",
-        "benchmarks-qa"
-      ],
-      "hardware_chips": [
-        "Galaxy S23 Ultra (Adreno 740)",
-        "RTX 5070 Ti",
-        "Apple M2 Pro"
-      ],
-      "summary": "First Android Vulkan verification (Galaxy S23 Ultra), native Windows NVIDIA build work, Apple M2 Pro & RTX 5070 Ti benchmarks, server smoke test, and Spark GGUF fixes.",
-      "items": [
-        {
-          "kind": "issue",
-          "number": 243,
-          "title": "V9: Galaxy S23 Ultra (Adreno 740), Android 16, llama.cpp speed and vulkaninfo",
-          "url": "https://github.com/jjang-ai/bloodengine/issues/243",
-          "release": "next",
-          "categories": [
-            "vulkan",
-            "android",
-            "benchmarks-qa"
-          ],
-          "date": "2027-01-02"
-        },
-        {
-          "kind": "issue",
-          "number": 242,
-          "title": "V3: Galaxy S23 Ultra (Adreno 740), Android 16",
-          "url": "https://github.com/jjang-ai/bloodengine/issues/242",
-          "release": "next",
-          "categories": [
-            "vulkan",
-            "android"
-          ],
-          "date": "2027-01-02"
-        },
-        {
-          "kind": "issue",
-          "number": 235,
-          "title": "T6: benchmark figures for RTX 5070 Ti (Windows and WSL) and M2 Pro",
-          "url": "https://github.com/jjang-ai/bloodengine/issues/235",
-          "release": "next",
-          "categories": [
-            "blackwell",
-            "apple-m1-m3",
-            "windows",
-            "benchmarks-qa"
-          ],
-          "date": "2027-01-02"
-        },
-        {
-          "kind": "issue",
-          "number": 230,
-          "title": "A repeated question gets a different answer with the prompt cache on",
-          "url": "https://github.com/jjang-ai/bloodengine/issues/230",
-          "release": "next",
-          "categories": [
-            "specdec-cache"
-          ],
-          "date": "2027-01-02"
-        },
-        {
-          "kind": "issue",
-          "number": 182,
-          "title": "spark: Qwen4 is slow on cards it doesn't fit (16 GB): keep busy experts on the card, the rest in RAM",
-          "url": "https://github.com/jjang-ai/bloodengine/issues/182",
-          "release": "next",
-          "categories": [
-            "dgx-spark"
-          ],
-          "date": "2027-01-02"
-        },
-        {
-          "kind": "pr",
-          "number": 173,
-          "title": "spark: GGUF prompts over 16 tokens no longer read stale input",
-          "url": "https://github.com/jjang-ai/bloodengine/pull/173",
-          "release": "next",
-          "categories": [
-            "dgx-spark",
-            "formats-quant"
-          ],
-          "date": "2027-01-02"
-        },
-        {
-          "kind": "issue",
-          "number": 162,
-          "title": "X3: native Windows build, NVIDIA cards first",
-          "url": "https://github.com/jjang-ai/bloodengine/issues/162",
-          "release": "next",
-          "categories": [
-            "windows"
-          ],
-          "date": "2027-01-02"
-        },
-        {
-          "kind": "pr",
-          "number": 151,
-          "title": "tests: check the chat server with a small real model (T3)",
-          "url": "https://github.com/jjang-ai/bloodengine/pull/151",
-          "release": "next",
-          "categories": [
-            "benchmarks-qa"
-          ],
-          "date": "2027-01-02"
-        },
-        {
-          "kind": "issue",
-          "number": 150,
-          "title": "T3: server test with a tiny real model",
-          "url": "https://github.com/jjang-ai/bloodengine/issues/150",
-          "release": "next",
-          "categories": [
-            "serving-api",
-            "benchmarks-qa"
-          ],
-          "date": "2027-01-02"
-        },
-        {
-          "kind": "pr",
-          "number": 148,
-          "title": "serve: say why chat is off and how to fix it (A6)",
-          "url": "https://github.com/jjang-ai/bloodengine/pull/148",
-          "release": "next",
-          "categories": [
-            "serving-api"
-          ],
-          "date": "2027-01-02"
-        },
-        {
-          "kind": "issue",
-          "number": 146,
-          "title": "A6: clear start-up errors",
-          "url": "https://github.com/jjang-ai/bloodengine/issues/146",
-          "release": "next",
-          "categories": [
-            "serving-api"
-          ],
-          "date": "2027-01-02"
-        }
-      ]
-    },
-    {
       "login": "Gavinbombay",
       "name": "Gavinbombay",
       "avatar_url": "/assets/avatars/gavinbombay.jpg",
       "profile_url": "https://github.com/Gavinbombay",
-      "pr_count": 1,
-      "open_pr_count": 6,
+      "pr_count": 2,
+      "open_pr_count": 5,
       "report_count": 3,
-      "total_contributions": 4,
+      "total_contributions": 5,
       "releases": [
         "next"
       ],
@@ -669,6 +680,17 @@
       ],
       "summary": "Intel Arc 140T Linux Vulkan verification, Vulkan V5 shader optimization roadmap, and Mesa lavapipe CI planning.",
       "items": [
+        {
+          "kind": "pr",
+          "number": 258,
+          "title": "ci(vulkan): add Mesa lavapipe CI workflow for native/vulkan changes (#202)",
+          "url": "https://github.com/jjang-ai/bloodengine/pull/258",
+          "release": "next",
+          "categories": [
+            "vulkan"
+          ],
+          "date": "2027-01-02"
+        },
         {
           "kind": "pr",
           "number": 234,
@@ -914,6 +936,60 @@
       ]
     },
     {
+      "login": "Defilan",
+      "name": "Defilan",
+      "avatar_url": "/assets/avatars/defilan.jpg",
+      "profile_url": "https://github.com/Defilan",
+      "pr_count": 0,
+      "open_pr_count": 0,
+      "report_count": 2,
+      "total_contributions": 2,
+      "releases": [
+        "next"
+      ],
+      "release_count": 1,
+      "first_release": "next",
+      "latest_release": "next",
+      "latest_date": "2027-01-02",
+      "categories": [
+        "vulkan",
+        "amd",
+        "serving-api"
+      ],
+      "hardware_chips": [
+        "AMD Strix Halo",
+        "AMD Radeon 8060S"
+      ],
+      "summary": "AMD Strix Halo, AMD Radeon 8060S — run, serve, and A4 app checks on AMD Strix Halo (Radeon 8060S), Ubuntu 26.04 Linux",
+      "items": [
+        {
+          "kind": "issue",
+          "number": 273,
+          "title": "V6: run, serve, and A4 app checks on AMD Strix Halo (Radeon 8060S), Ubuntu 26.04 Linux",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/273",
+          "release": "next",
+          "categories": [
+            "vulkan",
+            "amd",
+            "serving-api"
+          ],
+          "date": "2027-01-02"
+        },
+        {
+          "kind": "issue",
+          "number": 271,
+          "title": "V9: AMD Strix Halo (Ryzen AI Max+ 395 / Radeon 8060S, 128 GB UMA), Ubuntu 26.04 Linux",
+          "url": "https://github.com/jjang-ai/bloodengine/issues/271",
+          "release": "next",
+          "categories": [
+            "vulkan",
+            "amd"
+          ],
+          "date": "2027-01-02"
+        }
+      ]
+    },
+    {
       "login": "qybyt",
       "name": "qybyt",
       "avatar_url": "/assets/avatars/qybyt.png",
@@ -1118,7 +1194,7 @@
       "avatar_url": "/assets/avatars/ajaeger74.jpg",
       "profile_url": "https://github.com/AJaeger74",
       "pr_count": 0,
-      "open_pr_count": 0,
+      "open_pr_count": 1,
       "report_count": 1,
       "total_contributions": 1,
       "releases": [
