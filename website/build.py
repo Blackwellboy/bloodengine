@@ -26,7 +26,7 @@ from typing import Any
 
 LOCALES = ["en", "zh", "kr", "jp", "ru"]
 ROUTES = ["", "install", "contributors", "contribute"]
-ASSET_VER = "15"
+ASSET_VER = "16"
 BASE_URL = "https://bloodengine.ai"
 
 LOGO_SVG = """<svg class="brand-mark" viewBox="0 0 64 64" fill="none" aria-hidden="true">
@@ -635,16 +635,14 @@ def render_home_main(t: dict[str, str], contrib_data: dict[str, Any]) -> str:
                   <tr><td><span class="b-model">Muse-Glimmer-1.5-30B (JANGH2)</span><span class="b-sub">52L Dense · Switchless CX-7 RoCEv2</span></td><td class="num">4x</td><td class="num b-cy">5,914 tok/s</td><td class="num b-hi">55.7 tok/s</td><td class="num b-hot">408.8 (DFlash2)</td><td>7.3x SpecDec speedup</td></tr>
                   <tr><td><span class="b-model">Hy4.1-Flash (NVFP4 + 119G Engram)</span><span class="b-sub">42L 512E LatentMoE · 20.8s parallel load</span></td><td class="num">2x</td><td class="num b-cy">4,826 tok/s</td><td class="num b-hi">37.6 tok/s</td><td class="num b-hot">95.3 (DFly2.1)</td><td>71/71 0-ULP PASS</td></tr>
                   <tr><td><span class="b-model">Qwen4-35B-A3B (JANGHT2.3 / GGUF / EXL3)</span><span class="b-sub">256E Hybrid GDN+QSA · Quad-Format</span></td><td class="num">1x</td><td class="num b-cy">2,930 tok/s</td><td class="num b-hi">62.3–72.1 tok/s</td><td class="num b-hot">75.6–97.7 (MTP)</td><td>UD-IQ2_M 72.1 AR / 97.7 MTP</td></tr>
-                  <tr><td><span class="b-model">Ling-3.3-Flash (JANGT1.5)</span><span class="b-sub">72L 512E KDA+MLA · 3-node open chain</span></td><td class="num">3x</td><td class="num b-cy">953 tok/s</td><td class="num b-hi">20.7 tok/s</td><td class="num b-hot">56.7 (DSpark)</td><td>Zero switch required (98.1% acc)</td></tr>
                   <tr><td><span class="b-model">DeepSeek-V4.1-Flash (JANGHT1.4 + 190G SSD)</span><span class="b-sub">40L 384E · io_uring NVMe Engram</span></td><td class="num">1x</td><td class="num b-cy">1,405 tok/s</td><td class="num b-hi">22.5–34.0 tok/s</td><td class="num b-hot">38.8–54.0 (DSpark)</td><td>0.04 MB OS page-cache delta</td></tr>
+                  <tr class="bench-row-extra"><td><span class="b-model">Ling-3.3-Flash (JANGT1.5)</span><span class="b-sub">72L 512E KDA+MLA · 3-node open chain</span></td><td class="num">3x</td><td class="num b-cy">953 tok/s</td><td class="num b-hi">20.7 tok/s</td><td class="num b-hot">56.7 (DSpark)</td><td>Zero switch required</td></tr>
                   <tr class="bench-row-extra"><td><span class="b-model">Mistral-5-Nano-95B-A7B (Strata 24G NVMe)</span><span class="b-sub">Live Strata SSD expert offload</span></td><td class="num">1x</td><td class="num b-cy">2,306 tok/s</td><td class="num b-hi">25.5 tok/s</td><td class="num b-hot">34.6–46.9 (MTP)</td><td>99.6% of full-VRAM speed</td></tr>
-                  <tr class="bench-row-extra"><td><span class="b-model">LFM2.5-8B-A1B (GGUF Q4_K_M)</span><span class="b-sub">32E MoE · Expert-Grouped FP8 TC</span></td><td class="num">1x</td><td class="num b-cy">3,666 tok/s</td><td class="num b-hi">151.2 tok/s</td><td class="num b-hot">155.6 tok/s</td><td>16.5x prefill speedup</td></tr>
-                  <tr class="bench-row-extra"><td><span class="b-model">Kimi-K3.1-Pro (406 GB on 1x 128G Spark)</span><span class="b-sub">93L 896E · Strata NVMe + DFlash2</span></td><td class="num">1x</td><td class="num b-cy">117.8x Q8 PF</td><td class="num">24/24 0-ULP</td><td class="num b-hot">AR == DFlash2</td><td>0.38 MB page delta (read_amp 1.0001)</td></tr>
                 </tbody>
               </table>
             </div>
             <div class="bench-foot">
-              <span>Live serve batching on 1x Spark 30B: C=1 11.7 -> C=8 51.3 (4.39x) -> C=16 73.6 tok/s (6.30x).</span>
+              <span>Live serve batching (30B): C=1 11.7 -> C=8 51.3 -> C=16 73.6 tok/s. <a href="https://github.com/jjang-ai/bloodengine/blob/main/docs/RESULTS.md" target="_blank" rel="noopener noreferrer" style="color:var(--crimson-2);text-decoration:underline">Full tables in docs/RESULTS.md</a></span>
               <button class="chip-btn" type="button" data-bench-expand data-more-label="{e(t['bench_show_all'])}" data-less-label="{e(t['bench_show_less'])}">{e(t["bench_show_all"])}</button>
             </div>
           </div>
@@ -658,18 +656,16 @@ def render_home_main(t: dict[str, str], contrib_data: dict[str, Any]) -> str:
                 </thead>
                 <tbody>
                   <tr><td><span class="b-model">MiniCPM5-2B (MLX / GGUF Q8_0)</span><span class="b-sub">Dense 2B · Q8_0 INT8 KV Default</span></td><td class="num b-cy">12,606 tok/s</td><td class="num b-hi">180.0 tok/s</td><td class="num b-hot">305.0 SD / B=8 748.4</td><td>80,703 tok/s warm prefix · M3 208.0/s</td></tr>
-                  <tr><td><span class="b-model">Qwen4-35B-A3B (JANG_6M / JANGHT2.3)</span><span class="b-sub">256E Hybrid GDN+QSA + SSD PLE</span></td><td class="num b-cy">5,596 tok/s</td><td class="num b-hi">103.2–112.6 tok/s</td><td class="num b-hot">166.7–202.6 (DFlash2)</td><td>23.5 ms warm SSD TTFT · 24.8K 4T RAM</td></tr>
-                  <tr><td><span class="b-model">OLMoE-1B-7B (GGUF Q4_K_M)</span><span class="b-sub">64E Sparse MoE · 31-Codec GPU GGUF</span></td><td class="num b-cy">6,906 tok/s</td><td class="num b-hi">342.7 tok/s</td><td class="num">—</td><td>60-140x GGUF MoE prefill across 21 codecs</td></tr>
-                  <tr><td><span class="b-model">Gemma-4-26B-A4B (OCP MXFP4)</span><span class="b-sub">128E Parallel MoE · Sprint 36A</span></td><td class="num b-cy">2,196 tok/s</td><td class="num b-hi">132.2 tok/s</td><td class="num b-hot">B=4 211.1 / B=8 294.8</td><td>132.5 tok/s on Metal 3.2 (24/24 exact)</td></tr>
-                  <tr><td><span class="b-model">DeepSeek-V2-Lite (4-bit MLA)</span><span class="b-sub">64E MoE + Tiled Absorbed FlashMLA</span></td><td class="num b-cy">4,008 tok/s</td><td class="num b-hi">216.2 tok/s</td><td class="num b-hot">B=8 526.8 tok/s</td><td>2.11x faster 32K MLA · M3 142.6/s</td></tr>
-                  <tr class="bench-row-extra"><td><span class="b-model">Gemma-4-E2B (4-bit + 12L Audio Conformer)</span><span class="b-sub">Native 16 kHz Omnimodal Speech</span></td><td class="num b-cy">8,654 tok/s</td><td class="num b-hi">201.3 tok/s</td><td class="num b-hot">164.3x Audio RTFx</td><td>48/48 M5==M3 verbatim audio parity</td></tr>
-                  <tr class="bench-row-extra"><td><span class="b-model">Bonsai-2.5-27B (1.75-bit Ternary26 NAX)</span><span class="b-sub">64L GDN + FWHT-1024</span></td><td class="num b-cy">935–1,250 tok/s</td><td class="num b-hi">37.8 tok/s</td><td class="num b-hot">4.98x vs M3 PF</td><td>48/48 0-ULP Native MTP parity</td></tr>
-                  <tr class="bench-row-extra"><td><span class="b-model">Qwen3-4B (EXL3 / NVFP4 / MXFP8 / IQ4_XS)</span><span class="b-sub">Multi-format native GPU kernels</span></td><td class="num b-cy">5,550–7,970 tok/s</td><td class="num b-hi">79.3–158.0 tok/s</td><td class="num b-hot">EXL3 412 GB/s</td><td>M3 Q8_0 Direct-X +17.5% pp2048 (#235)</td></tr>
+                  <tr><td><span class="b-model">Qwen4-35B-A3B (JANG_6M / JANGHT2.3)</span><span class="b-sub">256E Hybrid GDN+QSA + SSD PLE</span></td><td class="num b-cy">5,596 tok/s</td><td class="num b-hi">103.2–112.6 tok/s</td><td class="num b-hot">166.7–202.6 (DFlash2)</td><td>23.5 ms warm SSD TTFT</td></tr>
+                  <tr><td><span class="b-model">OLMoE-1B-7B (GGUF Q4_K_M)</span><span class="b-sub">64E Sparse MoE · 31-Codec GPU GGUF</span></td><td class="num b-cy">6,906 tok/s</td><td class="num b-hi">342.7 tok/s</td><td class="num">—</td><td>60-140x GGUF MoE prefill</td></tr>
+                  <tr><td><span class="b-model">Gemma-4-26B-A4B (OCP MXFP4)</span><span class="b-sub">128E Parallel MoE</span></td><td class="num b-cy">2,196 tok/s</td><td class="num b-hi">132.2 tok/s</td><td class="num b-hot">B=4 211.1 / B=8 294.8</td><td>132.5 tok/s on Metal 3.2</td></tr>
+                  <tr class="bench-row-extra"><td><span class="b-model">DeepSeek-V2-Lite (4-bit MLA)</span><span class="b-sub">64E MoE + Tiled Absorbed FlashMLA</span></td><td class="num b-cy">4,008 tok/s</td><td class="num b-hi">216.2 tok/s</td><td class="num b-hot">B=8 526.8 tok/s</td><td>2.11x faster 32K MLA · M3 142.6/s</td></tr>
+                  <tr class="bench-row-extra"><td><span class="b-model">Qwen3-4B (EXL3 / NVFP4 / MXFP8 / IQ4_XS)</span><span class="b-sub">Multi-format native GPU kernels</span></td><td class="num b-cy">5,550–7,970 tok/s</td><td class="num b-hi">79.3–158.0 tok/s</td><td class="num b-hot">EXL3 412 GB/s</td><td>M3 Q8_0 Direct-X +17.5% pp2048</td></tr>
                 </tbody>
               </table>
             </div>
             <div class="bench-foot">
-              <span>0.67 ms dual-target AOT startup · 0.0 MiB RAM growth across 50+ turns on pure-SSD MFlashKV.</span>
+              <span>0.67 ms dual-target AOT startup · 0.0 MiB RAM growth on SSD MFlashKV. <a href="https://github.com/jjang-ai/bloodengine/blob/main/docs/RESULTS.md" target="_blank" rel="noopener noreferrer" style="color:var(--crimson-2);text-decoration:underline">Full tables in docs/RESULTS.md</a></span>
               <button class="chip-btn" type="button" data-bench-expand data-more-label="{e(t['bench_show_all'])}" data-less-label="{e(t['bench_show_less'])}">{e(t["bench_show_all"])}</button>
             </div>
           </div>
@@ -685,17 +681,16 @@ def render_home_main(t: dict[str, str], contrib_data: dict[str, Any]) -> str:
                   <tr><td><span class="b-model">Sustained BF16 Memory Bandwidth</span><span class="b-sub">split5 PDL streaming GEMV</span></td><td class="num b-hi">1,585.8 GB/s (88.5%)</td><td class="num b-cy">5,784 GB/s HBM3e</td><td>0-ULP M=1==4==8==16</td></tr>
                   <tr><td><span class="b-model">Hardware Block-Scaled Tensor Cores</span><span class="b-sub">OMMA.SF NVFP4 &amp; QMMA.SF MXFP8</span></td><td class="num b-hot">144.7 / 99.6 TF/s</td><td class="num">20/20 live PASS</td><td>Odd shapes (137x317) exact</td></tr>
                   <tr><td><span class="b-model">Zero-Sync Strided MoE (2,048 routes)</span><span class="b-sub">CUDA-Graph capturable + TC overflow</span></td><td class="num b-hi">196.1 us (2.71x)</td><td class="num b-cy">119.4 us</td><td>Zero PCIe sync round-trips</td></tr>
-                  <tr><td><span class="b-model">Compact 4-Bit Output Head (M=4 MTP)</span><span class="b-sub">[65536, 2048] GDDR7 quantized head</span></td><td class="num b-hi">69.4 us (2.48x)</td><td class="num">67.7 us (BF16)</td><td>Auto SKU dispatch</td></tr>
-                  <tr><td><span class="b-model">Community Live RTX 5080 &amp; PRO 6000 Serve</span><span class="b-sub">Full server_test.py &amp; Qwen4-35B EXL3</span></td><td class="num b-hot">~84 tok/s (RTX 5080)</td><td class="num">Full E2E in job N3</td><td>Issues #229, #231, #235, #241</td></tr>
+                  <tr><td><span class="b-model">Community Live RTX 5080 &amp; PRO 6000 Serve</span><span class="b-sub">Full server_test.py &amp; Qwen4-35B EXL3</span></td><td class="num b-hot">~84 tok/s (RTX 5080)</td><td class="num">Full E2E in job N3</td><td>Issues #229, #231, #235, #241, #261</td></tr>
                 </tbody>
               </table>
             </div>
             <div class="bench-foot">
-              <span>20/20 kernel suites PASS on both GB300 &amp; RTX PRO 6000; 256/256 0-ULP AR==MTP parity.</span>
+              <span>20/20 kernel suites PASS on both GB300 &amp; RTX PRO 6000. <a href="https://github.com/jjang-ai/bloodengine/blob/main/docs/RESULTS.md" target="_blank" rel="noopener noreferrer" style="color:var(--crimson-2);text-decoration:underline">Full tables in docs/RESULTS.md</a></span>
             </div>
           </div>
 
-          <!-- Vulkan (NEW 4th Engine!) -->
+          <!-- Vulkan (4th Engine) -->
           <div class="bench-panel" data-bench-panel="vulkan">
             <div class="bench-table-wrap">
               <table class="bench-table">
@@ -703,17 +698,15 @@ def render_home_main(t: dict[str, str], contrib_data: dict[str, Any]) -> str:
                   <tr><th>Real Hardware Tested</th><th>OS &amp; Driver</th><th>Models Verified</th><th>Community Issue / PR</th></tr>
                 </thead>
                 <tbody>
-                  <tr><td><span class="b-model">AMD Radeon RX 7900 XTX</span><span class="b-sub">RDNA 3 discrete GPU</span></td><td>Windows 11 (VS + MinGW)</td><td class="b-hi">All ops + Qwen2.5-0.5B + Qwen3-0.6B</td><td>Issue #178 (@ywageeh)</td></tr>
-                  <tr><td><span class="b-model">AMD Radeon RX 9060 XT (16 GB)</span><span class="b-sub">RDNA 4 discrete GPU</span></td><td>Windows 11</td><td class="b-hi">All native Vulkan checks PASS</td><td>Issues #255, #256 (@qybyt)</td></tr>
-                  <tr><td><span class="b-model">Intel Arc 140T (Arrow Lake-P)</span><span class="b-sub">Integrated Arc GPU</span></td><td>Ubuntu 26.04 Linux</td><td class="b-hi">All ops + Qwen2 + Qwen3-1.7B serve</td><td>Issue #201 / PR #234 (@Gavinbombay)</td></tr>
-                  <tr><td><span class="b-model">AMD BC-250 &amp; NVIDIA RTX A4500</span><span class="b-sub">RDNA 2 + Ampere</span></td><td>Linux (Mesa / NVIDIA)</td><td class="b-hi">All ops + Qwen2 exact parity</td><td>Issue #157 (@stamsam)</td></tr>
-                  <tr><td><span class="b-model">NVIDIA Quadro RTX 4000</span><span class="b-sub">Turing workstation GPU</span></td><td>Windows 11</td><td class="b-hi">All Vulkan checks PASS</td><td>Issues #198, #225 (@Kostastakis)</td></tr>
-                  <tr><td><span class="b-model">Samsung Galaxy S23 Ultra (Adreno 740)</span><span class="b-sub">Mobile phone via Termux</span></td><td>Android 16</td><td class="b-hi">First mobile Vulkan model run PASS</td><td>Issues #242, #243 (@mdobro)</td></tr>
+                  <tr><td><span class="b-model">AMD Radeon RX 7900 XTX &amp; RX 9060 XT</span><span class="b-sub">RDNA 3 &amp; RDNA 4 discrete GPUs</span></td><td>Windows 11</td><td class="b-hi">All ops + Qwen2.5 + Qwen3-0.6B</td><td>#178 (@ywageeh), #255 (@qybyt)</td></tr>
+                  <tr><td><span class="b-model">Intel Arc 140T (Arrow Lake-P)</span><span class="b-sub">Integrated Arc GPU</span></td><td>Ubuntu 26.04 Linux</td><td class="b-hi">All ops + Qwen2 + Qwen3-1.7B serve</td><td>#201 / PR #234 (@Gavinbombay)</td></tr>
+                  <tr><td><span class="b-model">AMD BC-250, RTX A4500 &amp; Quadro RTX 4000</span><span class="b-sub">RDNA 2, Ampere &amp; Turing</span></td><td>Linux &amp; Windows 11</td><td class="b-hi">All ops + Qwen2 exact parity</td><td>#157 (@stamsam), #198 (@Kostastakis)</td></tr>
+                  <tr><td><span class="b-model">Samsung Galaxy S23 Ultra (Adreno 740)</span><span class="b-sub">Mobile phone via Termux</span></td><td>Android 16</td><td class="b-hi">First mobile Vulkan model run PASS</td><td>#242, #243 (@mdobro)</td></tr>
                 </tbody>
               </table>
             </div>
             <div class="bench-foot">
-              <span>Honest status: Vulkan is correctness-first today (supports safetensors + Qwen3 Q8_0/Q4_K_M GGUF); V5 speed shaders are actively landing.</span>
+              <span>Honest status: Vulkan is correctness-first today (safetensors + Qwen3 Q8_0/Q4_K_M GGUF); V5 speedups active. <a href="https://github.com/jjang-ai/bloodengine/blob/main/docs/VULKAN.md" target="_blank" rel="noopener noreferrer" style="color:var(--crimson-2);text-decoration:underline">docs/VULKAN.md</a></span>
             </div>
           </div>
 
@@ -725,16 +718,15 @@ def render_home_main(t: dict[str, str], contrib_data: dict[str, Any]) -> str:
                   <tr><th>Modality / Core Subsystem</th><th class="num">Apple M5 Max</th><th class="num">DGX Spark GB10</th><th>Supported Families</th></tr>
                 </thead>
                 <tbody>
-                  <tr><td><span class="b-model">Image Generation &amp; Edit</span><span class="b-sub">28-39x faster MFLUX-Q4 load</span></td><td class="num b-hi">57.6 / 143.7 ms/step</td><td class="num b-cy">240.2 ms/step</td><td>FLUX.1/2/3, Z-Image, Qwen-Image, Ideogram-4, ERNIE</td></tr>
-                  <tr><td><span class="b-model">3D Video Generation (T2V &amp; I2V)</span><span class="b-sub">Single-CB WanVAE3D + LoRA</span></td><td class="num b-hi">24.2 / 129.2 ms/step</td><td class="num b-cy">49.2 ms/step</td><td>Wan 2.1 (1.3B / 14B) T2V &amp; Image-to-Video</td></tr>
+                  <tr><td><span class="b-model">Image &amp; 3D Video Generation</span><span class="b-sub">28-39x MFLUX-Q4 load · WanVAE3D</span></td><td class="num b-hi">57.6 / 24.2 ms/step</td><td class="num b-cy">240.2 / 49.2 ms/step</td><td>FLUX.1/2/3, Z-Image, Qwen-Image, Wan 2.1</td></tr>
                   <tr><td><span class="b-model">Speech STT &amp; Streaming TTS</span><span class="b-sub">Long-form &gt;30s STT + EN/KR TTS</span></td><td class="num b-hi">323.7x STT / 63.7x TTS</td><td class="num b-cy">39.0x Parakeet</td><td>Moonshine, Parakeet-TDT, Whisper, Gemma-4, Kokoro</td></tr>
                   <tr><td><span class="b-model">Embeddings, Rerankers &amp; Decision</span><span class="b-sub">Zero-DRAM encoder path</span></td><td class="num b-hi">152.8K tok/s (BGE)</td><td class="num b-cy">4x Vision Bcast</td><td>BGE, DeBERTa-v3, ModernBERT, AIguard-PII, System One</td></tr>
-                  <tr><td><span class="b-model">Blood v0.0.30 Zero-Alloc Control Plane</span><span class="b-sub">444 tests · @budget(0,0) · SoA</span></td><td class="num b-hi">1.13–79.07 ns</td><td class="num b-cy">C=1..16 / B=1..64</td><td>5-Door HTTP+SSE, NEON trie, JSON Schema FSM</td></tr>
+                  <tr><td><span class="b-model">Blood v0.0.30 Zero-Alloc Runtime</span><span class="b-sub">444 tests · @budget(0,0) · SoA</span></td><td class="num b-hi">1.13–79.07 ns</td><td class="num b-cy">C=1..16 / B=1..64</td><td>5-Door HTTP+SSE, NEON trie, JSON Schema FSM</td></tr>
                 </tbody>
               </table>
             </div>
             <div class="bench-foot">
-              <span>All hot tables use 64B @derive(std.SoA) layout, linear struct DMA handles, and advisory memory planning (blocks_load == false).</span>
+              <span>All hot tables use 64B @derive(std.SoA) layout and advisory memory planning. <a href="https://github.com/jjang-ai/bloodengine/blob/main/docs/RESULTS.md" target="_blank" rel="noopener noreferrer" style="color:var(--crimson-2);text-decoration:underline">Full tables in docs/RESULTS.md</a></span>
             </div>
           </div>
         </div>
