@@ -34754,6 +34754,23 @@ kernel void be_m5_qmm_nax_64x64(
                             BE_ENC_TG(&hot_imp, MTLSizeMake((ly.gate.N + 31u) / 32u, (M + 15u) / 16u, 1), MTLSizeMake(128, 1, 1));
                             inv_i8(b_act);
                         } else if ((getenv("BE_NO_V29E") == nullptr || atoi(getenv("BE_NO_V29E")) == 0) &&
+                                   !nax_eng.has_m5_nax && M >= 17u && !strict_m1_parity &&
+                                   (ly.gate.kind == 4u || ly.gate.kind == 11u || ly.gate.kind == 22u ||
+                                    ly.gate.kind == 2u || ly.gate.kind == 3u) &&
+                                   ly.up.kind == ly.gate.kind &&
+                                   !ly.gate.bias && !ly.up.bias && !ly.gate.signs && !ly.up.signs &&
+                                   ly.gate.N == ly.up.N && ly.gate.K == ly.up.K &&
+                                   ly.gate.bits == ly.up.bits && ly.gate.gs == ly.up.gs &&
+                                   ly.gate.is_fp8_e5m2 == ly.up.is_fp8_e5m2 &&
+                                   fpi_eng.try_dispatch_fgu_m3(enc, g_use_conc, (uint32_t)ly.gate.kind,
+                                                               ly.gate.N, ly.gate.K, ly.gate.bits, ly.gate.gs, ly.gate.wpr,
+                                                               ly.gate.is_fp8_e5m2, cur_act,
+                                                               ly.gate.w, ly.gate.s, ly.gate.b,
+                                                               ly.up.w, ly.up.s, ly.up.b,
+                                                               b_norm, 0, b_act, 0, M, /*allow_x_cache=*/true)) {
+                            inv_i8(b_act);
+                            used_fgu_nax = true;
+                        } else if ((getenv("BE_NO_V29E") == nullptr || atoi(getenv("BE_NO_V29E")) == 0) &&
                                    (ly.gate.kind == 2u || ly.gate.kind == 3u) && ly.up.kind == ly.gate.kind &&
                                    !ly.gate.bias && !ly.up.bias && !ly.gate.signs && !ly.up.signs &&
                                    ly.gate.N == ly.up.N && ly.gate.K == ly.up.K &&
