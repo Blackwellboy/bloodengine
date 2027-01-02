@@ -33,12 +33,14 @@ static void used(const void* w, const void* x) { inputs[w] = x; }
 namespace bloodengine::spark::gguf_dp4a {
 template <class... A> static void quant(const float* x, void* q, A...) { held[q] = x; }
 template <class... A> static void one(const void* w, const void* q, A...) { used(w, held[q]); }
+template <class... A> static void fp4(const void* w, const void*, bool, float, const void* q, A...) { used(w, held[q]); }
 template <class... A> static void two(const void* g, const void* u, const void* q, A...) { used(g, held[q]); used(u, held[q]); }
 static const float* joined;
 template <class... A> static void fused4(const void* g, const void* u, const void* q, const void*, const void*, std::nullptr_t, void* act, A...) { two(g, u, q); held[act] = joined; }
 template <class... A> static void fused6(const void* g, const void* u, const void* q, const void*, std::nullptr_t, void* act, A...) { two(g, u, q); held[act] = joined; }
 }
 #define launch_gguf_quant_x_q8_g32 quant
+#define launch_fp4_micro_dp4a fp4
 #define launch_gguf_dp4a_q4_k one
 #define launch_gguf_dp4a_q5_k one
 #define launch_gguf_dp4a_q6_k one
@@ -64,10 +66,10 @@ static int check() {
     e->xq8_max_k = e->act_q8_max_k = 4096;
     e->info.top_k = 3;
     bloodengine::spark::gguf_dp4a::joined = act;
-    const MatKind kinds[] = {MAT_GGUF_Q4_K, MAT_GGUF_Q5_K, MAT_GGUF_Q6_K, MAT_GGUF_Q4_0, MAT_GGUF_Q8_0, MAT_GGUF_IQ4_NL, MAT_GGUF_Q3_K};
-    const char* names[] = {"Q4_K", "Q5_K", "Q6_K", "Q4_0", "Q8_0", "IQ4_NL", "Q3_K"};
+    const MatKind kinds[] = {MAT_GGUF_Q4_K, MAT_GGUF_Q5_K, MAT_GGUF_Q6_K, MAT_GGUF_Q4_0, MAT_GGUF_Q8_0, MAT_GGUF_IQ4_NL, MAT_GGUF_Q3_K, MAT_FP4_MICRO};
+    const char* names[] = {"Q4_K", "Q5_K", "Q6_K", "Q4_0", "Q8_0", "IQ4_NL", "Q3_K", "NVFP4"};
     int cases = 0, bad = 0;
-    for (uint32_t act_kind : {0u, 1u}) for (int g = 0; g < 7; ++g) for (int u = 0; u < 7; ++u) for (int d = 0; d < 7; ++d) {
+    for (uint32_t act_kind : {0u, 1u}) for (int g = 0; g < 8; ++g) for (int u = 0; u < 8; ++u) for (int d = 0; d < 8; ++d) {
         CausalLayer L{};
         L.exp_gate.resize(3); L.exp_up.resize(3); L.exp_down.resize(3);
         for (int ex = 0; ex < 3; ++ex) {
