@@ -25518,6 +25518,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                 ac.bf_buf = nil; ac.bf_off = 0; ac.bf_M = 0; ac.bf_K = 0;
             }
             fpi_eng.invalidate_x_cache(buf);
+            gf_eng.invalidate_x_cache(buf);
         };
         const bool allow_fullk_i8 = (getenv("BE_FULLK_I8") == nullptr || atoi(getenv("BE_FULLK_I8")) != 0);
         const bool allow_fullk_down = (getenv("BE_FULLK_DOWN") != nullptr && atoi(getenv("BE_FULLK_DOWN")) != 0);
@@ -30028,6 +30029,16 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                         (ly.q.bits == 4u || ly.q.bits == 6u || ly.q.bits == 8u) &&
                         (ly.q.K & 31u) == 0u && ly.q.gs >= 32u && (ly.q.gs & (ly.q.gs - 1u)) == 0u &&
                         nax_eng.p_qmv_multi2_aff[ly.q.bits] != nil && nax_eng.p_qmv_multi2_sk4_aff[ly.q.bits] != nil);
+                    const bool can_m1_qkv_q8_0 = (!can_m1_qkv_aff && !can_m1_qk_aff && !is_shared_kv && (M == 1u || strict_m1_parity) && !qkv_xhad && !ly.k_eq_v && !ly.has_valres && !fa_h16_qkv_chk &&
+                        ly.q.kind == 7u && ly.k.kind == 7u && ly.v.kind == 7u &&
+                        !ly.q.bias && !ly.k.bias && !ly.v.bias &&
+                        ly.q.w != nil && ly.k.w != nil && ly.v.w != nil &&
+                        ly.q.K == ly.k.K && ly.q.K == ly.v.K && (ly.q.K & 31u) == 0u &&
+                        gf_eng.p_qmv_multi3_q8_0 != nil);
+                    const bool can_m1_qk_q8_0 = (!can_m1_qkv_q8_0 && !can_m1_qkv_aff && !can_m1_qk_aff && !is_shared_kv && (M == 1u || strict_m1_parity) && !qkv_xhad && ly.k_eq_v && !fa_h16_qkv_chk &&
+                        ly.q.kind == 7u && ly.k.kind == 7u && !ly.q.bias && !ly.k.bias &&
+                        ly.q.w != nil && ly.k.w != nil && ly.q.K == ly.k.K && (ly.q.K & 31u) == 0u &&
+                        gf_eng.p_qmv_multi2_q8_0 != nil);
                     const bool can_exl3_fused_qkv = (!is_shared_kv && M == 1u && !ly.k_eq_v && !ly.has_valres &&
                         ly.q.kind == 23u && ly.k.kind == 23u && ly.v.kind == 23u &&
                         !ly.q.signs && !ly.k.signs && !ly.v.signs && (ly.q.K & 127u) == 0u &&
@@ -30087,6 +30098,38 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                         BE_ENC_BUF(&hot_imp, ly.q.w, 0, 0); BE_ENC_BUF(&hot_imp, ly.q.s, 0, 1); BE_ENC_BUF(&hot_imp, ly.q.b, 0, 2); BE_ENC_BUF(&hot_imp, q_dst, 0, 3);
                         BE_ENC_BUF(&hot_imp, ly.k.w, 0, 4); BE_ENC_BUF(&hot_imp, ly.k.s, 0, 5); BE_ENC_BUF(&hot_imp, ly.k.b, 0, 6); BE_ENC_BUF(&hot_imp, b_k, 0, 7);
                         BE_ENC_BUF(&hot_imp, b_norm, 0, 8); BE_ENC_BYTES(&hot_imp, &mp2, sizeof(mp2), 9);
+                        BE_ENC_TG(&hot_imp, MTLSizeMake(tg_tot, M, 1), MTLSizeMake(128, 1, 1)); cnt_disp();
+                        inv_i8(q_dst); inv_i8(b_k);
+                    } else if (can_m1_qkv_q8_0) {
+                        const uint32_t n_tot = ly.q.N + ly.k.N + ly.v.N;
+                        const bool use_sk4 = !strict_m1_parity && (ly.q.K >= 1024u) && (n_tot <= 8192u) && (gf_eng.p_qmv_multi3_sk4_q8_0 != nil);
+                        const uint32_t rpt = use_sk4 ? 2u : 16u;
+                        const uint32_t tg0 = (ly.q.N + rpt - 1u) / rpt;
+                        const uint32_t tg1 = tg0 + (ly.k.N + rpt - 1u) / rpt;
+                        const uint32_t tg_tot = tg1 + (ly.v.N + rpt - 1u) / rpt;
+                        struct { uint32_t M, N0, N1, N2, K, tg0, tg1, pad; } mp3 = {
+                            M, ly.q.N, ly.k.N, ly.v.N, ly.q.K, tg0, tg1, 0u
+                        };
+                        BE_ENC_PSO(&hot_imp, (use_sk4 ? gf_eng.p_qmv_multi3_sk4_q8_0 : gf_eng.p_qmv_multi3_q8_0));
+                        BE_ENC_BUF(&hot_imp, ly.q.w, 0, 0); BE_ENC_BUF(&hot_imp, q_dst, 0, 1);
+                        BE_ENC_BUF(&hot_imp, ly.k.w, 0, 2); BE_ENC_BUF(&hot_imp, b_k, 0, 3);
+                        BE_ENC_BUF(&hot_imp, ly.v.w, 0, 4); BE_ENC_BUF(&hot_imp, b_v, 0, 5);
+                        BE_ENC_BUF(&hot_imp, b_norm, 0, 6); BE_ENC_BYTES(&hot_imp, &mp3, sizeof(mp3), 7);
+                        BE_ENC_TG(&hot_imp, MTLSizeMake(tg_tot, M, 1), MTLSizeMake(128, 1, 1)); cnt_disp();
+                        inv_i8(q_dst); inv_i8(b_k); inv_i8(b_v);
+                    } else if (can_m1_qk_q8_0) {
+                        const uint32_t n_tot = ly.q.N + ly.k.N;
+                        const bool use_sk4 = !strict_m1_parity && (ly.q.K >= 1024u) && (n_tot <= 8192u) && (gf_eng.p_qmv_multi2_sk4_q8_0 != nil);
+                        const uint32_t rpt = use_sk4 ? 2u : 16u;
+                        const uint32_t tg0 = (ly.q.N + rpt - 1u) / rpt;
+                        const uint32_t tg_tot = tg0 + (ly.k.N + rpt - 1u) / rpt;
+                        struct { uint32_t M, N0, N1, K, tg0, pad; } mp2 = {
+                            M, ly.q.N, ly.k.N, ly.q.K, tg0, 0u
+                        };
+                        BE_ENC_PSO(&hot_imp, (use_sk4 ? gf_eng.p_qmv_multi2_sk4_q8_0 : gf_eng.p_qmv_multi2_q8_0));
+                        BE_ENC_BUF(&hot_imp, ly.q.w, 0, 0); BE_ENC_BUF(&hot_imp, q_dst, 0, 1);
+                        BE_ENC_BUF(&hot_imp, ly.k.w, 0, 2); BE_ENC_BUF(&hot_imp, b_k, 0, 3);
+                        BE_ENC_BUF(&hot_imp, b_norm, 0, 4); BE_ENC_BYTES(&hot_imp, &mp2, sizeof(mp2), 5);
                         BE_ENC_TG(&hot_imp, MTLSizeMake(tg_tot, M, 1), MTLSizeMake(128, 1, 1)); cnt_disp();
                         inv_i8(q_dst); inv_i8(b_k);
                     } else if (can_exl3_fused_qkv &&
@@ -35778,6 +35821,13 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                         ff_ctx.enc_ternary26_fgu(enc, ly.gate.w, ly.gate.s, ly.up.w, ly.up.s, b_norm, b_act,
                                                  M, ly.gate.N, ly.gate.K, ly.gate.gs, BE_FF_T26_MODE_T5B, (ly.gate.bits == 1u), cur_act);
                         inv_i8(b_act);
+                    } else if (can_fuse && ly.gate.kind == 7 && (ly.gate.K & 31u) == 0u && gf_eng.p_fgu_q8_0_fast) {
+                        struct { uint32_t M, N, K, bits, gs, wpr; float gm; uint32_t ak; } fgp = { M, ly.gate.N, ly.gate.K, 7u, 32u, 0u, 1.0f, cur_act };
+                        BE_ENC_PSO(&hot_imp, gf_eng.p_fgu_q8_0_fast);
+                        BE_ENC_BUF(&hot_imp, ly.gate.w, 0, 0); BE_ENC_BUF(&hot_imp, ly.up.w, 0, 1);
+                        BE_ENC_BUF(&hot_imp, b_norm, 0, 2); BE_ENC_BUF(&hot_imp, b_act, 0, 3); BE_ENC_BYTES(&hot_imp, &fgp, sizeof(fgp), 4);
+                        BE_ENC_TG(&hot_imp, MTLSizeMake((ly.gate.N + 3u) / 4u, M, 1), MTLSizeMake(128, 1, 1));
+                        inv_i8(b_act);
                     } else if (can_fuse && ly.gate.kind == 8 && (ly.gate.K & 255u) == 0u && gf_eng.p_fgu_q4k_fast) {
                         struct { uint32_t M, N, K, bits, gs, wpr; float gm; uint32_t ak; } fgp = { M, ly.gate.N, ly.gate.K, 8u, 256u, 0u, 1.0f, cur_act };
                         BE_ENC_PSO(&hot_imp, gf_eng.p_fgu_q4k_fast);
@@ -36286,6 +36336,17 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                                                ly.gate.w, ly.gate.s, ly.gate.b,
                                                                ly.up.w, ly.up.s, ly.up.b,
                                                                b_norm, 0, b_act, 0, M, /*allow_x_cache=*/true)) {
+                            inv_i8(b_act);
+                            used_fgu_nax = true;
+                        } else if ((getenv("BE_NO_V29E") == nullptr || atoi(getenv("BE_NO_V29E")) == 0) &&
+                                   !nax_eng.has_m5_nax && M >= 17u && !strict_m1_parity &&
+                                   ly.gate.kind == 7u && ly.up.kind == 7u &&
+                                   !ly.gate.bias && !ly.up.bias && !ly.gate.signs && !ly.up.signs &&
+                                   ly.gate.N == ly.up.N && ly.gate.K == ly.up.K &&
+                                   gf_eng.try_dispatch_fgu_m3_q8_0(enc, g_use_conc,
+                                                                   ly.gate.N, ly.gate.K, cur_act,
+                                                                   ly.gate.w, ly.up.w,
+                                                                   b_norm, 0, b_act, 0, M, /*allow_x_cache=*/true)) {
                             inv_i8(b_act);
                             used_fgu_nax = true;
                         } else if ((getenv("BE_NO_V29E") == nullptr || atoi(getenv("BE_NO_V29E")) == 0) &&
