@@ -8886,6 +8886,14 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             if (!e->qwen4_rt->load(e, ts, nullptr, empty_cfg, mpath, true, tot_bytes, kv_tot)) {
                 return BE_ERR_IO_FAILED;
             }
+        } else if (arch == "nemochonk" || arch == "mistral5" || arch == "mistral_5") {
+            JVal empty_cfg{};
+            e->frontier_kind = 7u;
+            e->can_graph_decode = false;
+            e->mistral5_rt = new Mistral5Runtime();
+            if (!e->mistral5_rt->load(e, ts, nullptr, empty_cfg, mpath, false, tot_bytes, kv_tot)) {
+                return BE_ERR_IO_FAILED;
+            }
         } else {
         // Only layouts with adjacent rotary pairs in separate attn_q/attn_k tensors.
         // HF Mistral and Mixtral also use "llama". Llama 4, Qwen, Gemma and Phi do not.
