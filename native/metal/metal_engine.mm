@@ -8013,6 +8013,46 @@ static bool load_mtl_matrix(
         return true;
     }
 
+    /* 3a. Symmetric GPTQ-Int4 (.qweight + .scales without .qzeros -> implicit zero_point = 8) */
+    if (ts.count(pref + ".qweight") && !ts.count(pref + ".qzeros") && ts.count(pref + ".scales")) {
+        const auto& tqw = ts.at(pref + ".qweight");
+        const auto& tsc = ts.at(pref + ".scales");
+        if (tqw.shape.size() >= 2 && tsc.shape.size() >= 2 && tsc.shape[0] > 0 && tsc.shape[1] >= sub_r0 + N &&
+            (K % tsc.shape[0]) == 0 && tqw.shape[0] * 8ULL == K && tqw.shape[1] == tsc.shape[1]) {
+            std::vector<uint8_t> rqw(tqw.len), rsc(tsc.len);
+            if (!g_mtl_fds.read_at(tqw.file, tqw.off, rqw.data(), tqw.len) ||
+                !g_mtl_fds.read_at(tsc.file, tsc.off, rsc.data(), tsc.len)) return false;
+            const uint32_t* qw = (const uint32_t*)rqw.data();
+            uint32_t tot_N = (uint32_t)tsc.shape[1], tot_G = (uint32_t)tsc.shape[0];
+            out.kind = 4; out.bits = 4u; out.gs = K / tot_G; out.wpr = K / 8u;
+            size_t wb = (size_t)N * out.wpr * 4, sc_cnt = (size_t)N * tot_G;
+            out.w = [dev newBufferWithLength:wb options:MTLResourceStorageModeShared];
+            out.s = [dev newBufferWithLength:sc_cnt * 2 options:MTLResourceStorageModeShared];
+            out.b = [dev newBufferWithLength:sc_cnt * 2 options:MTLResourceStorageModeShared];
+            uint32_t* dw = (uint32_t*)[out.w contents];
+            memset(dw, 0, wb);
+            uint16_t* ds = (uint16_t*)[out.s contents];
+            uint16_t* db = (uint16_t*)[out.b contents];
+            for (uint32_t r = 0; r < N; ++r) {
+                uint32_t n = sub_r0 + r;
+                uint32_t* drow = dw + (size_t)r * out.wpr;
+                for (uint32_t c = 0; c < K; ++c) {
+                    uint32_t q4 = (qw[(size_t)(c >> 3u) * tot_N + n] >> ((c & 7u) * 4u)) & 0xFu;
+                    drow[c >> 3u] |= (q4 << ((c & 7u) * 4u));
+                }
+                for (uint32_t g = 0; g < tot_G; ++g) {
+                    float sc = mtl_elem_to_f32(rsc.data(), tsc.dtype, (size_t)g * tot_N + n);
+                    ds[(size_t)r * tot_G + g] = mtl_f32_to_bf16(sc);
+                    db[(size_t)r * tot_G + g] = mtl_f32_to_bf16(-sc * 8.0f);
+                }
+            }
+            tot += wb + sc_cnt * 4;
+            if (out.gs == 64u) out.b_eff = mtl_build_beff_bf16(dev, out.s, out.b, sc_cnt, 4u, tot);
+            attach_bias();
+            return true;
+        }
+    }
+
     std::string wn = ts.count(pref + ".weight") ? (pref + ".weight") : pref;
     auto it = ts.find(wn);
     if (it == ts.end()) return false;
@@ -8050,9 +8090,39 @@ static bool load_mtl_matrix(
         }
     }
 
-    /* 4. Block / Per-Channel FP8 (F8_E4M3 & F8_E5M2 + .weight_scale / .weight_scale_inv) */
-    if ((tw.dtype == "F8_E4M3" || tw.dtype == "F8_E5M2") && (ts.count(pref + ".weight_scale_inv") || ts.count(pref + ".weight_scale"))) {
-        std::string sn = ts.count(pref + ".weight_scale_inv") ? (pref + ".weight_scale_inv") : (pref + ".weight_scale");
+    /* 3d. Direct Signed INT8 W8A8/W8A16 (.weight I8 + .scales / .weight_scale_inv / .scale -> kind=27 direct int8_t!) */
+    if (tw.dtype == "I8" && (ts.count(pref + ".scales") || ts.count(pref + ".weight_scale_inv") || ts.count(pref + ".scale"))) {
+        std::string sn = ts.count(pref + ".scales") ? (pref + ".scales")
+                       : (ts.count(pref + ".weight_scale_inv") ? (pref + ".weight_scale_inv") : (pref + ".scale"));
+        const auto& ts_ = ts.at(sn);
+        uint64_t sc_tot = 1u;
+        for (uint64_t d : ts_.shape) sc_tot *= d;
+        if (sc_tot == 1u || sc_tot == tw.shape[0]) {
+            size_t wb = (size_t)N * K;
+            out.w = mtl_new_buffer_checked(dev, wb, MTLResourceStorageModeShared, "i8_dir_w");
+            if (!out.w || !g_mtl_fds.read_at(tw.file, tw.off + (uint64_t)sub_r0 * K, [out.w contents], wb)) return false;
+            std::vector<uint8_t> rs(ts_.len);
+            if (!g_mtl_fds.read_at(ts_.file, ts_.off, rs.data(), ts_.len)) return false;
+            out.s = mtl_new_buffer_checked(dev, (size_t)N * 4u, MTLResourceStorageModeShared, "i8_dir_s");
+            if (!out.s) return false;
+            float* ds = (float*)[out.s contents];
+            for (uint32_t r = 0u; r < N; ++r) {
+                ds[r] = mtl_elem_to_f32(rs.data(), ts_.dtype, (sc_tot == 1u) ? 0u : (size_t)(sub_r0 + r));
+            }
+            out.kind = 27; out.bits = 8u; out.gs = K; out.wpr = K;
+            tot += wb + (size_t)N * 4u;
+            attach_bias();
+            return true;
+        }
+    }
+
+    /* 4. Block / Per-Channel FP8 (F8_E4M3 & F8_E5M2 + .weight_scale / .weight_scale_inv / .scales / .scale_inv) */
+    if ((tw.dtype == "F8_E4M3" || tw.dtype == "F8_E5M2") &&
+        (ts.count(pref + ".weight_scale_inv") || ts.count(pref + ".weight_scale") ||
+         ts.count(pref + ".scale_inv") || ts.count(pref + ".scales"))) {
+        std::string sn = ts.count(pref + ".weight_scale_inv") ? (pref + ".weight_scale_inv")
+                       : (ts.count(pref + ".weight_scale") ? (pref + ".weight_scale")
+                       : (ts.count(pref + ".scale_inv") ? (pref + ".scale_inv") : (pref + ".scales")));
         const auto& ts_ = ts.at(sn);
         uint32_t tot_N = (uint32_t)tw.shape[0];
         uint32_t s_rows = (ts_.shape.size() >= 1) ? (uint32_t)ts_.shape[0] : 1u;
@@ -8378,6 +8448,7 @@ struct MetalLayer {
 
 #include "metal_exl3.h"
 #include "metal_gguf_fp4.h"
+#include "metal_base_fp_int.h"
 #include "metal_mla_frontier.h"
 #include "metal_dflash2.h"
 #include "metal_mtp.h"
@@ -9115,7 +9186,8 @@ struct BeMetalFrontierLinCtx {
     id<MTLDevice> dev = nil;
     id<MTLCommandQueue> queue = nil;
     BeMetalNaxEngine* nax_eng = nullptr;
-    MetalGgufFp4Engine gf_eng;
+    mutable MetalGgufFp4Engine gf_eng;
+    mutable BeMetalFpIntEngine fpi_eng;
     id<MTLBuffer> b_iq_grids = nil;
     id<MTLBuffer> b_dummy = nil;
     id<MTLBuffer> b_nax_xi8 = nil;
@@ -9146,6 +9218,7 @@ struct BeMetalFrontierLinCtx {
             return [dev newComputePipelineStateWithFunction:fn error:&pe];
         };
         gf_eng.init(dev, nax_eng && nax_eng->has_m5_nax, aot);
+        fpi_eng.init(dev, nax_eng && nax_eng->has_m5_nax, aot);
         b_iq_grids = [dev newBufferWithBytes:&kBeHostIqGrids length:sizeof(BeIqGrids) options:MTLResourceStorageModeShared];
         b_dummy    = [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
         memset([b_dummy contents], 0, 256);
@@ -9228,6 +9301,25 @@ struct BeMetalFrontierLinCtx {
         const uint32_t eff_bits = (w.kind == 11u) ? w.fp8_bits_param() : w.bits;
         struct { uint32_t M, N, K, bits, gs, wpr, act_kind, gs_shift; } gp = { M, w.N, w.K, eff_bits, w.gs, w.wpr, 0u, gsh };
         bool bias_done = false;
+
+        /* Wave 29E: 1-pass zero-b_nax_w NAX & M3 + 0-ULP Verify16 for Base FP/INT & ALL 24 GGUF codecs */
+        const bool allow_v29e = (getenv("BE_NO_V29E") == nullptr || atoi(getenv("BE_NO_V29E")) == 0);
+        if (allow_v29e && w_off == 0 && s_off == 0 && b_off == 0) {
+            if (fpi_eng.try_dispatch_linear(enc, /*is_conc=*/false, (uint32_t)w.kind, w.N, w.K, w.bits, w.gs, w.wpr,
+                                            w.global_mult, w.is_fp8_e5m2, w.w, w.s, w.b, w.bias,
+                                            x, x_off, y, y_off, M, strict_m1, /*allow_row_i8=*/true, &bias_done) ||
+                gf_eng.try_dispatch_gguf_linear_v29e(enc, /*is_conc=*/false, (uint32_t)w.kind, w.bits, w.N, w.K,
+                                                     w.w, b_iq_grids, w.bias, x, x_off, y, y_off,
+                                                     M, strict_m1, /*allow_row_i8=*/true, &bias_done)) {
+                if (w.bias && !bias_done) {
+                    struct { uint32_t M, N; } bp = { M, w.N };
+                    [enc setComputePipelineState:p_bias];
+                    [enc setBuffer:y offset:y_off atIndex:0]; [enc setBuffer:w.bias offset:0 atIndex:1]; [enc setBytes:&bp length:sizeof(bp) atIndex:2];
+                    [enc dispatchThreads:MTLSizeMake(M * w.N, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
+                return;
+            }
+        }
 
         /* Single-pass zero-DRAM-weight-staging M5 NAX INT8 (Affine gs=64 & large MXFP8/FP8/FP4/GGUF, SfI8Policy::Auto!) */
         const bool can_nax_aff1 = (!strict_m1 && M >= 32u && M <= max_m && w.K <= max_k && w.kind == 4u &&
@@ -15844,6 +15936,7 @@ static int be_metal_engine_entry(int argc, char** argv, BeV2ServiceBridge* v2_br
             else if (a == "--weights") weights_mode = nxt();
             else if (a == "--bf12") weights_mode = "bf12";
             else if (a == "--vision") vision_mode = has_val() ? nxt() : "on";
+            else if (a == "--no-vision" || a == "--without-mmproj") vision_mode = "off";
             else if (a == "--image") image_path = nxt();
             else if (a == "--audio") audio_path = nxt();
             else if (a == "--audio-cache-test") audio_cache_test = true;
@@ -18122,6 +18215,9 @@ kernel void be_m5_nax_bf16_coop(
         int32_t audio_start_tok = 256000, audio_end_tok = 256001;
         uint32_t gph = 2;
 
+        bool gguf_use_hf_loader = false;
+        std::string gguf_hf_cfg_txt;
+        std::string gguf_hf_cfg_dir;
         if (is_gguf) {
             /* Discover single-file or multi-shard GGUF (*-00001-of-0000N.gguf) */
             std::vector<std::string> gguf_files;
@@ -18242,6 +18338,82 @@ kernel void be_m5_nax_bf16_coop(
                 };
                 return be_metal_run_deepseek_v41(dev, queue, lib, &aot_cache, &nax_eng, ts, nullptr, nullptr, fopts, v2_bridge);
             }
+            /* Wave 29E: Sidecar/Canonical-HF GGUF bridge (hy_v4_flash/hy41, ernie5_5_moe, glm5-next/glm5_next,
+             * gemma4, qwen4exp, stego GGUFs retaining HF graph config & canonical model.layers.* or blk.N.* aliases) */
+            {
+                const bool want_hf_gguf =
+                    (arch == "hy_v4_flash" || arch == "hy41" || arch == "ernie5_5_moe" ||
+                     arch == "glm5-next" || arch == "glm5_next" || arch == "qwen4exp" ||
+                     arch == "gemma4" || arch == "stego" ||
+                     ts.count("model.layers.0.input_layernorm.weight") > 0u);
+                if (want_hf_gguf) {
+                    if (gstr.count("general.config_json") && !gstr["general.config_json"].empty()) {
+                        gguf_hf_cfg_txt = gstr["general.config_json"];
+                    } else if (gstr.count(arch + ".config_json") && !gstr[arch + ".config_json"].empty()) {
+                        gguf_hf_cfg_txt = gstr[arch + ".config_json"];
+                    } else if (gstr.count("huggingface.config_json") && !gstr["huggingface.config_json"].empty()) {
+                        gguf_hf_cfg_txt = gstr["huggingface.config_json"];
+                    } else {
+                        size_t sl = model_dir.rfind('/');
+                        gguf_hf_cfg_dir = (sl != std::string::npos) ? model_dir.substr(0u, sl) : ".";
+                        if (FILE* scf = fopen((gguf_hf_cfg_dir + "/config.json").c_str(), "rb")) {
+                            fseek(scf, 0, SEEK_END); long scsz = ftell(scf); fseek(scf, 0, SEEK_SET);
+                            if (scsz > 0) { gguf_hf_cfg_txt.resize((size_t)scsz); fread(gguf_hf_cfg_txt.data(), 1, (size_t)scsz, scf); }
+                            fclose(scf);
+                        }
+                    }
+                    if (!gguf_hf_cfg_txt.empty()) {
+                        /* Alias standard llama.cpp GGUF tensor names onto canonical HF paths when present */
+                        auto alias_gguf = [&](const std::string& from, const std::string& to) {
+                            if (ts.count(from) && !ts.count(to)) ts[to] = ts[from];
+                        };
+                        alias_gguf("token_embd.weight", "model.embed_tokens.weight");
+                        alias_gguf("output_norm.weight", "model.norm.weight");
+                        alias_gguf("output.weight", "lm_head.weight");
+                        std::vector<std::pair<std::string, TensorInfo>> extra_aliases;
+                        for (const auto& kv : ts) {
+                            const std::string& nm = kv.first;
+                            if (nm.rfind("blk.", 0) != 0) continue;
+                            size_t dot = nm.find('.', 4u);
+                            if (dot == std::string::npos) continue;
+                            std::string lidx = nm.substr(4u, dot - 4u);
+                            std::string rest = nm.substr(dot + 1u);
+                            std::string pfx = "model.layers." + lidx + ".";
+                            std::string dst;
+                            if (rest == "attn_norm.weight") dst = pfx + "input_layernorm.weight";
+                            else if (rest == "ffn_norm.weight") dst = pfx + "post_attention_layernorm.weight";
+                            else if (rest == "attn_q.weight") dst = pfx + "self_attn.q_proj.weight";
+                            else if (rest == "attn_k.weight") dst = pfx + "self_attn.k_proj.weight";
+                            else if (rest == "attn_v.weight") dst = pfx + "self_attn.v_proj.weight";
+                            else if (rest == "attn_output.weight") dst = pfx + "self_attn.o_proj.weight";
+                            else if (rest == "attn_q_a.weight") dst = pfx + "self_attn.q_a_proj.weight";
+                            else if (rest == "attn_q_a_norm.weight") dst = pfx + "self_attn.q_a_layernorm.weight";
+                            else if (rest == "attn_q_b.weight") dst = pfx + "self_attn.q_b_proj.weight";
+                            else if (rest == "attn_kv_a_mqa.weight") dst = pfx + "self_attn.kv_a_proj_with_mqa.weight";
+                            else if (rest == "attn_kv_a_norm.weight") dst = pfx + "self_attn.kv_a_layernorm.weight";
+                            else if (rest == "attn_kv_b.weight") dst = pfx + "self_attn.kv_b_proj.weight";
+                            else if (rest == "ffn_gate.weight") dst = pfx + "mlp.gate_proj.weight";
+                            else if (rest == "ffn_up.weight") dst = pfx + "mlp.up_proj.weight";
+                            else if (rest == "ffn_down.weight") dst = pfx + "mlp.down_proj.weight";
+                            else if (rest == "ffn_gate_inp.weight") dst = pfx + "mlp.gate.weight";
+                            else if (rest == "exp_probs_b.bias") dst = pfx + "mlp.gate.e_score_correction_bias";
+                            else if (rest == "ffn_gate_exps.weight") dst = pfx + "mlp.switch_mlp.gate_proj.weight";
+                            else if (rest == "ffn_up_exps.weight") dst = pfx + "mlp.switch_mlp.up_proj.weight";
+                            else if (rest == "ffn_down_exps.weight") dst = pfx + "mlp.switch_mlp.down_proj.weight";
+                            else if (rest == "ffn_gate_shexp.weight") dst = pfx + "mlp.shared_experts.gate_proj.weight";
+                            else if (rest == "ffn_up_shexp.weight") dst = pfx + "mlp.shared_experts.up_proj.weight";
+                            else if (rest == "ffn_down_shexp.weight") dst = pfx + "mlp.shared_experts.down_proj.weight";
+                            else if (rest == "ssm_a") dst = pfx + "self_attn.A_log";
+                            else if (rest == "ssm_dt.bias") dst = pfx + "self_attn.dt_bias";
+                            if (!dst.empty() && !ts.count(dst)) extra_aliases.emplace_back(std::move(dst), kv.second);
+                        }
+                        for (auto& al : extra_aliases) ts[al.first] = std::move(al.second);
+                        gguf_use_hf_loader = true;
+                        printf("METAL_GGUF_HF_GRAPH arch=%s tensors=%zu\n", arch.c_str(), ts.size());
+                    }
+                }
+            }
+            if (!gguf_use_hf_loader) {
             mt = "gguf:" + arch;
             L   = (uint32_t)gu64[arch + ".block_count"];
             H   = (uint32_t)gu64[arch + ".embedding_length"];
@@ -18267,9 +18439,9 @@ kernel void be_m5_nax_bf16_coop(
                 moe_norm_topk = (gu64[arch + ".expert_weights_norm"] != 0u);
             } else if (arch == "olmoe") {
                 moe_norm_topk = false;
-            } else if (arch == "deepseek2") {
+            } else if (arch == "deepseek2" || arch == "mistral4") {
                 /* Match HF DeepseekV2Config.norm_topk_prob=False default for softmax V2/V2-Lite;
-                 * sigmoid/noaux_tc models (DeepSeek-V3/R1/GLM-4.7-Flash) set g_gate_fn==2 or exp_probs_b.bias. */
+                 * sigmoid/noaux_tc models (DeepSeek-V3/R1/GLM-4.7-Flash/Mistral-4) set g_gate_fn==2 or exp_probs_b.bias. */
                 moe_norm_topk = (g_gate_fn == 2u) || g_has_exp_bias;
             }
             uint32_t g_sc_k = gu64[arch + ".shortconv.l_cache"] ? (uint32_t)gu64[arch + ".shortconv.l_cache"] : 3u;
@@ -18479,7 +18651,7 @@ kernel void be_m5_nax_bf16_coop(
                     }
                 }
             }
-            const bool is_gguf_gemma = (arch == "gemma2" || arch == "gemma3" || arch == "gemma3n");
+            const bool is_gguf_gemma = (arch == "gemma2" || arch == "gemma3" || arch == "gemma3n" || arch == "gemma4" || arch == "stego");
             if (arch == "gpt-oss" || arch == "gptoss" || arch == "gpt_oss") mlp_act = 5u;
             else if (arch == "ergo") mlp_act = 6u;
             if (gf64.count(arch + ".embedding_scale")) emb_scale = (float)gf64[arch + ".embedding_scale"];
@@ -18555,17 +18727,26 @@ kernel void be_m5_nax_bf16_coop(
             const bool paired_bias = !gguf_nope && is_arch({ "llama", "mistral3", "granite", "granite_swa", "granitemoe", "granitehybrid",
                 "llama-embed", "arcee", "smollm3", "nanbeige", "cogvlm", "chameleon", "deci", "deepseek", "llada", "eagle3",
                 "nemotron_h", "nemotron_h_moe" });
-            const bool paired_qk = !gguf_nope && (paired_bias || is_arch({ "arctic", "baichuan", "internlm2", "minicpm", "olmo", "xverse",
-                "bailingmoe", "bailingmoe2", "bailingmoe3", "muse-glimmer", "muse_glimmer" }));
+            bool paired_qk = !gguf_nope && (paired_bias || is_arch({ "arctic", "baichuan", "internlm2", "minicpm", "olmo", "xverse",
+                "bailing", "bailing2", "bailingmoe", "bailingmoe2", "bailingmoe3", "muse-glimmer", "muse_glimmer", "qwen4exp", "mistral4" }));
+            if (!gguf_nope) {
+                if (gstr.count(arch + ".rope.type")) {
+                    if (gstr[arch + ".rope.type"] == "norm") paired_qk = true;
+                    else if (gstr[arch + ".rope.type"] == "neox") paired_qk = false;
+                } else if (gu64.count(arch + ".rope.interleaved")) {
+                    paired_qk = (gu64[arch + ".rope.interleaved"] != 0ULL);
+                }
+            }
             auto split_pairs = [&](id<MTLBuffer> buf, uint32_t heads, size_t row_b) {
-                if (!buf || heads == 0u || (HD & 1u) != 0u) return;
+                uint32_t rdim = (rope_dim > 0u && rope_dim <= HD && (rope_dim & 1u) == 0u) ? rope_dim : HD;
+                if (!buf || heads == 0u || (rdim & 1u) != 0u) return;
                 uint8_t* rows = (uint8_t*)[buf contents];
-                std::vector<uint8_t> head_rows((size_t)HD * row_b);
+                std::vector<uint8_t> head_rows((size_t)rdim * row_b);
                 for (uint32_t h = 0u; h < heads; ++h) {
                     uint8_t* dst = rows + (size_t)h * HD * row_b;
                     memcpy(head_rows.data(), dst, head_rows.size());
-                    for (uint32_t r = 0u; r < HD; ++r) {
-                        const size_t from = (size_t)(r % (HD / 2u)) * 2u + r / (HD / 2u);
+                    for (uint32_t r = 0u; r < rdim; ++r) {
+                        const size_t from = (size_t)(r % (rdim / 2u)) * 2u + r / (rdim / 2u);
                         memcpy(dst + (size_t)r * row_b, head_rows.data() + from * row_b, row_b);
                     }
                 }
@@ -18677,9 +18858,15 @@ kernel void be_m5_nax_bf16_coop(
                     kv_bytes += cst_b + sst_b;
                     ly.no_mlp = !(ts.count(lp + ".ffn_gate.weight") || ts.count(lp + ".ffn_up.weight") || ts.count(lp + ".ffn_gate_inp.weight"));
                 } else if (mla_kv_lora > 0u && ts.count(lp + ".attn_kv_a_mqa.weight")) {
-                    /* GGUF MLA (DeepSeek-V2/V3/R1, GLM-4.7-Flash): Absorbed Latent MLA directly from GGUF! */
+                    /* GGUF MLA (DeepSeek-V2/V3/R1, GLM-4.7-Flash, Mistral-4, Kimi-K2): Absorbed Latent MLA directly from GGUF! */
                     ly.kind = 3;
-                    ly.rope_interleaved = (arch == "deepseek2" || arch == "deepseek" || arch == "glm4moe_lite");
+                    ly.rope_interleaved = (arch == "deepseek2" || arch == "deepseek" || arch == "glm4moe_lite" || arch == "mistral4");
+                    if (gstr.count(arch + ".rope.type")) {
+                        if (gstr[arch + ".rope.type"] == "norm") ly.rope_interleaved = true;
+                        else if (gstr[arch + ".rope.type"] == "neox") ly.rope_interleaved = false;
+                    } else if (gu64.count(arch + ".rope.interleaved")) {
+                        ly.rope_interleaved = (gu64[arch + ".rope.interleaved"] != 0ULL);
+                    }
                     if (mla_q_lora > 0u && ts.count(lp + ".attn_q_a.weight")) {
                         load_mtl_matrix(dev, ts, lp + ".attn_q_a", mla_q_lora, H, ly.q_a, tot_bytes);
                         ly.q_a_norm = load_vec_f32_mtl(dev, ts, lp + ".attn_q_a_norm.weight", tot_bytes);
@@ -18922,13 +19109,20 @@ kernel void be_m5_nax_bf16_coop(
                     return 1;
                 }
             }
-        } else {
-            /* Parse config.json (or Mistral-5 params.json fallback) */
-            FILE* cf = fopen((model_dir + "/config.json").c_str(), "rb");
-            if (!cf) cf = fopen((model_dir + "/params.json").c_str(), "rb");
-            if (!cf) { fprintf(stderr, "Cannot open config.json or params.json\n"); return 1; }
-            fseek(cf, 0, SEEK_END); long csz = ftell(cf); fseek(cf, 0, SEEK_SET);
-            std::string ctxt(csz, '\0'); fread(ctxt.data(), 1, csz, cf); fclose(cf);
+            } /* end if (!gguf_use_hf_loader) */
+        }
+        if (!is_gguf || gguf_use_hf_loader) {
+            /* Parse config.json (or Mistral-5 params.json / embedded GGUF HF sidecar config) */
+            std::string ctxt;
+            if (gguf_use_hf_loader && !gguf_hf_cfg_txt.empty()) {
+                ctxt = std::move(gguf_hf_cfg_txt);
+            } else {
+                FILE* cf = fopen((model_dir + "/config.json").c_str(), "rb");
+                if (!cf) cf = fopen((model_dir + "/params.json").c_str(), "rb");
+                if (!cf) { fprintf(stderr, "Cannot open config.json or params.json\n"); return 1; }
+                fseek(cf, 0, SEEK_END); long csz = ftell(cf); fseek(cf, 0, SEEK_SET);
+                ctxt.assign((size_t)csz, '\0'); fread(ctxt.data(), 1, (size_t)csz, cf); fclose(cf);
+            }
             JVal rcfg; JParser jp{ ctxt.data(), ctxt.size(), 0 };
             if (!jp.pval(rcfg)) { fprintf(stderr, "Bad config.json\n"); return 1; }
             const JVal* cfg = rcfg.get("text_config") ? rcfg.get("text_config")
@@ -19277,7 +19471,8 @@ kernel void be_m5_nax_bf16_coop(
                 }
             }
 
-            /* Index safetensors shards (P0-M16: NULL-check opendir/fopen & cap header <= 256 MiB!) */
+            /* Index safetensors shards (skip when ts already populated from GGUF sidecar/HF-graph!) */
+            if (!gguf_use_hf_loader) {
             DIR* dp = opendir(model_dir.c_str());
             if (!dp) {
                 fprintf(stderr, "METAL_LOAD_ERR: cannot open model directory '%s' (%s)\n", model_dir.c_str(), strerror(errno));
@@ -19327,6 +19522,7 @@ kernel void be_m5_nax_bf16_coop(
                     ts[kv.first] = std::move(ti);
                 }
             }
+            } /* end if (!gguf_use_hf_loader) */
 
             if (is_ds41 || mt == "deepseek_v41_text") {
                 const std::string ds_ssd_dir = (prefix_cache_mode == "ram" || prefix_cache_mode == "off") ? std::string() : ssd_cache_dir;
@@ -22999,6 +23195,8 @@ kernel void be_m5_qmm_nax_64x64(
         exl3_eng.init(dev, nax_eng.has_m5_nax, metal_aot_on ? &aot_cache : nullptr);
         MetalGgufFp4Engine gf_eng;
         gf_eng.init(dev, nax_eng.has_m5_nax, metal_aot_on ? &aot_cache : nullptr);
+        BeMetalFpIntEngine fpi_eng;
+        fpi_eng.init(dev, nax_eng.has_m5_nax, metal_aot_on ? &aot_cache : nullptr);
         /* Pre-warm GGUF MoE FC PSOs once at load time across ALL 22 GGUF codecs (gt up to 39 = MXFP4, 0 ms first-turn pause!) */
         {
             uint64_t warmed_gu = 0ULL, warmed_dn = 0ULL;
@@ -23544,14 +23742,18 @@ kernel void be_m5_qmm_nax_64x64(
             return false; /* Superseded by 1-pass zero-b_nax_w can_1pass_jangh */
         };
         const bool allow_fullk_gf_dn = (getenv("BE_FULLK_GF_DOWN") != nullptr && atoi(getenv("BE_FULLK_GF_DOWN")) != 0);
+        const bool legacy_2pass_gf = (getenv("BE_LEGACY_2PASS_GF") != nullptr && atoi(getenv("BE_LEGACY_2PASS_GF")) != 0);
         auto can_fullk_gf = [&](const MetalMatrix& w, uint32_t M, bool allow_row_i8 = true) -> bool {
+            if (!legacy_2pass_gf) return false;
             if ((spec_parity || batch_parity) && M <= 32u) return false;
             if (!allow_fullk_i8 || M < 8u || !nax_eng.has_m5_nax || !nax_eng.p_nax_quant_x_row_i8 ||
                 !nax_eng.p_nax_i8_fullk_coop_2x || !b_nax_xi8 || !b_nax_w || !b_x_row_sc || !b_w_row_sc ||
                 w.K > max_k_nax || w.N < 256u || w.K < 256u) return false;
             if (!allow_row_i8 && (!allow_fullk_gf_dn || w.K > 32768u)) return false;
             if (w.kind == 17u) return ((w.K & 31u) == 0u) && (gf_eng.p_deq_fp4_row_i8 != nil);
-            if (w.kind == 11u || w.kind == 22u) return ((w.K & 31u) == 0u) && (gf_eng.p_deq_fp8_row_i8 != nil);
+            if (w.kind == 11u || w.kind == 22u) {
+                return (M >= 128u) && ((uint64_t)w.N * (uint64_t)w.K >= 4194304ull) && ((w.K & 31u) == 0u) && (gf_eng.p_deq_fp8_row_i8 != nil);
+            }
             if (w.kind == 5u || w.kind == 6u || w.kind == 7u || w.kind == 12u || w.kind == 13u || w.kind == 14u)
                 return ((w.K & 31u) == 0u) && (gf_eng.p_deq_gguf_row_i8[w.kind] != nil);
             if (w.kind == 8u || w.kind == 9u || w.kind == 10u || w.kind == 15u || w.kind == 16u)
@@ -23587,7 +23789,7 @@ kernel void be_m5_qmm_nax_64x64(
                 [enc setBuffer:w.w offset:0 atIndex:0]; [enc setBuffer:w.s offset:0 atIndex:1];
                 [enc setBuffer:dst_w offset:dst_w_off atIndex:2]; [enc setBuffer:dst_sc offset:0 atIndex:3];
                 [enc setBytes:&dp length:sizeof(dp) atIndex:4];
-            } else if (w.kind == 11u || w.kind == 22u) {
+            } else if ((w.kind == 11u || w.kind == 22u) && ((uint64_t)w.N * (uint64_t)w.K >= 4194304ull)) {
                 uint32_t b_p = (w.kind == 11u) ? w.fp8_bits_param() : w.bits;
                 struct { uint32_t n0, nc, N, K, bits, gs, wpr; float gm; } dp = { n0, nc, w.N, w.K, b_p, w.gs, (uint32_t)w.kind, 1.0f };
                 [enc setComputePipelineState:gf_eng.p_deq_fp8_row_i8];
@@ -23674,6 +23876,27 @@ kernel void be_m5_qmm_nax_64x64(
             uint32_t eff_bits = (w.kind == 11u) ? w.fp8_bits_param() : w.bits;
             struct { uint32_t M, N, K, bits, gs, wpr, act_kind, gs_shift; } gp = { M, w.N, w.K, eff_bits, w.gs, w.wpr, 0u, gsh };
             const bool strict_m1_parity = (spec_parity || batch_parity) && M <= 32u;
+            const bool allow_v29e = (getenv("BE_NO_V29E") == nullptr || atoi(getenv("BE_NO_V29E")) == 0);
+            if (allow_v29e &&
+                !(w.kind == 2u && w.N <= 32u && M >= 2u && !strict_m1_parity && nax_eng.p_bf16_smalln) &&
+                !(w.kind == 2u && M <= 8u && is_hy41_model)) {
+                if (fpi_eng.try_dispatch_linear(enc, g_use_conc, (uint32_t)w.kind, w.N, w.K, w.bits, w.gs, w.wpr,
+                                                w.global_mult, w.is_fp8_e5m2, w.w, w.s, w.b, w.bias,
+                                                x, x_off, y, y_off, M, strict_m1_parity, allow_row_i8, &bias_done) ||
+                    gf_eng.try_dispatch_gguf_linear_v29e(enc, g_use_conc, (uint32_t)w.kind, w.bits, w.N, w.K,
+                                                         w.w, b_iq_grids, w.bias, x, x_off, y, y_off,
+                                                         M, strict_m1_parity, allow_row_i8, &bias_done)) {
+                    if (w.bias && !bias_done) {
+                        conc_barrier(enc);
+                        struct { uint32_t M, N; } bp = { M, w.N };
+                        [enc setComputePipelineState:p_bias];
+                        [enc setBuffer:y offset:y_off atIndex:0]; [enc setBuffer:w.bias offset:0 atIndex:1]; [enc setBytes:&bp length:sizeof(bp) atIndex:2];
+                        [enc dispatchThreads:MTLSizeMake(M * w.N, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    }
+                    inv_i8(y);
+                    return;
+                }
+            }
             const bool simd_eligible = (M >= 17u) && !strict_m1_parity && (w.kind == 2u || w.kind == 3u || w.kind == 4u || w.kind == 11u || w.kind == 17u || w.kind == 22u);
             if (M >= 16u && !strict_m1_parity && nax_eng.has_m5_nax && w.kind == 2u && w.N <= 32u &&
                 (w.K & 31u) == 0u && w.K <= max_k_nax && b_nax_x != nil &&
@@ -28463,8 +28686,16 @@ kernel void be_m5_qmm_nax_64x64(
                     gf_eng.get_m5_moe_dn_gguf(moe_dn_gt) != nil &&
                     gf_eng.p_moe_gguf_unsort_comb != nil;
                 const bool has_moe_bias = (ly.moe_g_bias != nil || ly.moe_u_bias != nil || ly.moe_d_bias != nil);
+                const bool can_moe_fpi_fp4_bias =
+                    has_moe_bias && ly.is_moe && !ly.is_g4_parallel_moe && !ly.moe_offloaded && !ly.moe_non_gated_relu2 &&
+                    (M >= 8u) && !strict_m1_parity && !is_tree && fpi_eng.has_m5_nax &&
+                    ly.moe_kind == 17u && ly.moe_dn_kind == 17u &&
+                    (moe_k & 31u) == 0u && (ly.moe_inter & 31u) == 0u &&
+                    b_moe_ids_bat && b_moe_sdn && b_moe_act_f32 &&
+                    nax_eng.p_moe_rt_bat && nax_eng.p_moe_sort_plan && nax_eng.p_moe_unsort_comb &&
+                    fpi_eng.p_nax_moe_gu_fp4 != nil && fpi_eng.p_nax_moe_dn_fp4 != nil;
                 const bool can_grouped_nax =
-                    !has_moe_bias && (can_moe_gguf_nax_bm64 ||
+                    can_moe_fpi_fp4_bias || (!has_moe_bias && (can_moe_gguf_nax_bm64 ||
                     (ly.is_moe && !ly.is_g4_parallel_moe && !ly.moe_offloaded && !ly.moe_non_gated_relu2 &&
                     (M >= 8u) && !strict_m1_parity && !is_tree && nax_eng.has_m5_nax &&
                     nax_eng.p_moe_rt_bat && nax_eng.p_moe_sort_plan &&
@@ -28472,7 +28703,7 @@ kernel void be_m5_qmm_nax_64x64(
                     b_moe_ids_bat && b_moe_act_i8 && b_moe_sdn &&
                     num_experts <= 512u && top_k <= 32u && (moe_k & 31u) == 0u && (ly.moe_inter & 31u) == 0u &&
                     (moe_nax_kind_ok(ly.moe_kind, moe_k) || (ly.moe_kind == 21u && nax_eng.p_nax_moe_jt_rot && (moe_k & 127u) == 0u)) &&
-                    moe_nax_kind_ok(ly.moe_dn_kind, ly.moe_inter)));
+                    moe_nax_kind_ok(ly.moe_dn_kind, ly.moe_inter))));
 
                 const uint32_t moe_d_bits = ly.moe_dn_bits ? ly.moe_dn_bits : ly.moe_bits;
                 const uint32_t moe_d_gs   = ly.moe_dn_gs ? ly.moe_dn_gs : ly.moe_gs;
@@ -30148,7 +30379,7 @@ kernel void be_m5_qmm_nax_64x64(
                     } else if (can_grouped_nax) {
                         used_grouped_moe = true;
                         const uint32_t tot_slots = M * top_k;
-                        const uint32_t bm_moe = (can_moe_gguf_nax_bm64 || can_moe_aff_64x128 || can_moe_jt_64x128 || can_moe_aff_g64_bm64 || can_moe_janght_bm64 || can_moe_jh2_bm64 || can_moe_mxfp4_bm64) ? 64u : ((can_moe_aff_g64_bm16 || can_moe_janght_bm16) ? 16u : 32u);
+                        const uint32_t bm_moe = (can_moe_gguf_nax_bm64 || can_moe_aff_64x128 || can_moe_jt_64x128 || can_moe_aff_g64_bm64 || can_moe_janght_bm64 || can_moe_jh2_bm64 || can_moe_mxfp4_bm64 || can_moe_fpi_fp4_bias) ? 64u : ((can_moe_aff_g64_bm16 || can_moe_janght_bm16) ? 16u : 32u);
                         const uint32_t disp_tiles = ((tot_slots + bm_moe - 1u) / bm_moe) + num_experts;
                         struct { uint32_t M, E, H, tk, rfmt, ntk, usig, hrb, heb; } brp = {
                             M, num_experts, H, top_k, rfmt, moe_norm_topk ? 1u : 0u, ly.moe_use_sigmoid ? 1u : 0u,
@@ -30198,7 +30429,17 @@ kernel void be_m5_qmm_nax_64x64(
                         conc_barrier(enc);
 
                         if (can_moe_gguf_nax_bm64) {
-                            /* Native Grouped-3D M5 NAX BM=64 GGUF MoE (ALL 21 GGUF block formats, 0 DRAM dequant!) */
+                            /* Wave 29E: 1-Pass Double-Buffered INT8 NAX Grouped-3D GGUF MoE (IQ4_XS gt==23 automatically stays on half NAX!) */
+                            if ((getenv("BE_NO_V29E") == nullptr || atoi(getenv("BE_NO_V29E")) == 0) &&
+                                gf_eng.try_dispatch_gguf_moe_v29e(enc, g_use_conc, tot_slots, top_k, disp_tiles,
+                                                                  moe_k, ly.moe_inter, cur_act, moe_gu_gt, moe_dn_gt,
+                                                                  ly.moe_gu_bsz_row, ly.moe_dn_bsz_row,
+                                                                  ly.moe_gq, ly.moe_uq, ly.moe_dq, b_iq_grids, moe_x_in,
+                                                                  b_moe_stoks, b_moe_tiles, b_moe_ntiles, b_moe_sdn)) {
+                                cnt_disp(3);
+                                conc_barrier(enc);
+                            } else {
+                            /* Native Grouped-3D M5 NAX BM=64 GGUF MoE (half NAX — kept for IQ4_XS gt==23 & fallback!) */
                             BeGfMoeGrpP gup = { top_k, ly.moe_inter, moe_k, moe_gu_gt, ly.moe_gu_bsz_row, cur_act };
                             [enc setComputePipelineState:gf_eng.get_m5_moe_gu_gguf(moe_gu_gt)];
                             [enc setBuffer:ly.moe_gq offset:0 atIndex:0]; [enc setBuffer:ly.moe_uq offset:0 atIndex:1];
@@ -30217,6 +30458,7 @@ kernel void be_m5_qmm_nax_64x64(
                             [enc setBytes:&dnp length:sizeof(dnp) atIndex:6];
                             [enc dispatchThreadgroups:MTLSizeMake((moe_k + 63u) / 64u, disp_tiles, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)]; cnt_disp();
                             conc_barrier(enc);
+                            }
                         } else if (can_moe_aff_64x128) {
                             /* Wave 29B (Batch 4): 4-SG 100%-Overlapped DB GU 64x64 (16 KiB) + 8-SG DB DN 64x128 (16 KiB) Native BF16 NAX MoE! */
                             const bool moe_x_bf = (b_nax_x != nil) && ac.hit_bf(moe_x_in, 0, M, moe_k);
@@ -30283,6 +30525,30 @@ kernel void be_m5_qmm_nax_64x64(
                             [enc setBuffer:b_moe_tiles offset:0 atIndex:4]; [enc setBuffer:b_moe_ntiles offset:0 atIndex:5];
                             [enc setBuffer:b_moe_sdn offset:0 atIndex:6]; [enc setBytes:&dnp length:sizeof(dnp) atIndex:7];
                             [enc dispatchThreadgroups:MTLSizeMake((moe_k + 127u) / 128u, disp_tiles, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)]; cnt_disp();
+                            conc_barrier(enc);
+                        } else if (can_moe_fpi_fp4_bias) {
+                            /* Wave 29E: Sorted-MoE BM=64 MXFP4/NVFP4 NAX with per-expert bias support (e.g. gpt-oss-20b-MXFP4!) */
+                            uint32_t gu_hb = (ly.moe_g_bias ? 1u : 0u) | (ly.moe_u_bias ? 2u : 0u);
+                            BeFpiMoeFp4P gup = { top_k, ly.moe_inter, moe_k, (ly.moe_bits != 0u) ? 1u : 0u, cur_act, gu_hb };
+                            [enc setComputePipelineState:fpi_eng.p_nax_moe_gu_fp4];
+                            [enc setBuffer:ly.moe_gq offset:0 atIndex:0]; [enc setBuffer:ly.moe_gs_b offset:0 atIndex:1]; [enc setBuffer:(ly.moe_g_gm ? ly.moe_g_gm : b_dummy) offset:0 atIndex:2];
+                            [enc setBuffer:ly.moe_uq offset:0 atIndex:3]; [enc setBuffer:ly.moe_us_b offset:0 atIndex:4]; [enc setBuffer:(ly.moe_u_gm ? ly.moe_u_gm : b_dummy) offset:0 atIndex:5];
+                            [enc setBuffer:(ly.moe_g_bias ? ly.moe_g_bias : b_dummy) offset:0 atIndex:6];
+                            [enc setBuffer:(ly.moe_u_bias ? ly.moe_u_bias : b_dummy) offset:0 atIndex:7];
+                            [enc setBuffer:moe_x_in offset:0 atIndex:8]; [enc setBuffer:b_moe_stoks offset:0 atIndex:9];
+                            [enc setBuffer:b_moe_tiles offset:0 atIndex:10]; [enc setBuffer:b_moe_ntiles offset:0 atIndex:11];
+                            [enc setBuffer:b_moe_act_f32 offset:0 atIndex:12]; [enc setBytes:&gup length:sizeof(gup) atIndex:13];
+                            [enc dispatchThreadgroups:MTLSizeMake((ly.moe_inter + 31u) / 32u, disp_tiles, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)]; cnt_disp();
+                            conc_barrier(enc);
+
+                            BeFpiMoeFp4P dnp = { top_k, moe_k, ly.moe_inter, (moe_d_bits != 0u) ? 1u : 0u, 0u, ly.moe_d_bias ? 1u : 0u };
+                            [enc setComputePipelineState:fpi_eng.p_nax_moe_dn_fp4];
+                            [enc setBuffer:ly.moe_dq offset:0 atIndex:0]; [enc setBuffer:ly.moe_ds_b offset:0 atIndex:1]; [enc setBuffer:(ly.moe_d_gm ? ly.moe_d_gm : b_dummy) offset:0 atIndex:2];
+                            [enc setBuffer:(ly.moe_d_bias ? ly.moe_d_bias : b_dummy) offset:0 atIndex:3];
+                            [enc setBuffer:b_moe_act_f32 offset:0 atIndex:4]; [enc setBuffer:b_moe_tiles offset:0 atIndex:5];
+                            [enc setBuffer:b_moe_ntiles offset:0 atIndex:6]; [enc setBuffer:b_moe_sdn offset:0 atIndex:7];
+                            [enc setBytes:&dnp length:sizeof(dnp) atIndex:8];
+                            [enc dispatchThreadgroups:MTLSizeMake((moe_k + 63u) / 64u, disp_tiles, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)]; cnt_disp();
                             conc_barrier(enc);
                         } else if (can_moe_aff_g64_bm64) {
                             if (!ac.hit_i8(moe_x_in, 0, M, moe_k, 2u)) {
@@ -32928,6 +33194,14 @@ kernel void be_m5_qmm_nax_64x64(
                             [enc setBytes:&sgp length:sizeof(sgp) atIndex:8];
                             [enc dispatchThreadgroups:MTLSizeMake((ly.gate.N + 31u) / 32u, (M + 15u) / 16u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                             inv_i8(b_act);
+                        } else if ((getenv("BE_NO_V29E") == nullptr || atoi(getenv("BE_NO_V29E")) == 0) &&
+                                   (ly.gate.kind == 2u || ly.gate.kind == 3u) && ly.up.kind == ly.gate.kind &&
+                                   !ly.gate.bias && !ly.up.bias && !ly.gate.signs && !ly.up.signs &&
+                                   ly.gate.N == ly.up.N && ly.gate.K == ly.up.K &&
+                                   fpi_eng.try_dispatch_fgu(enc, (uint32_t)ly.gate.kind, ly.gate.N, ly.gate.K, cur_act,
+                                                            ly.gate.w, ly.up.w, b_norm, 0, b_act, 0, M, strict_m1_parity)) {
+                            inv_i8(b_act);
+                            used_fgu_nax = true;
                         } else {
                             enc_lin(enc, ly.gate, b_norm, 0, b_gate, 0, M);
                             if (uses_xhad(ly.gate) || uses_xhad(ly.up)) conc_barrier(enc);
