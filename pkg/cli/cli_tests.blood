@@ -345,6 +345,13 @@ priv fn write_test_exec_script(path: str, script_body: str) needs { std.sys.Fs }
     std.sys.AtomicFile.commit(move af)?
 }
 
+test "the program's own folder is known" {
+    provide { std.sys.Host, bloodengine.metal.MetalV2Sys } {
+        let dir = bloodengine.metal.program_dir()
+        assert !dir.is_empty() && std.sys.Fs.exists(dir)?
+    }
+}
+
 test "wave14i3: resolve_media_bin and dispatch_native_media_cmd return Unavailable when binaries absent" {
     provide { std.sys.Host } {
         let absent = resolve_media_bin("/nonexistent/bloodengine/no_such_bin", ["no_such_metal_bin", "no_such_spark_bin"])
@@ -359,6 +366,9 @@ test "wave14i3: resolve_media_bin and dispatch_native_media_cmd return Unavailab
         let mock_file = td.join("be_mock_runner")?
         write_test_exec_script(mock_file, "#!/bin/sh\nexit 0\n")?
         assert resolve_media_bin(mock_file, ["no_such_metal_bin"]) == mock_file
+        // Without a path, the program's own folder is searched, and no folder when it isn't known.
+        assert resolve_media_bin("", ["be_mock_runner"], td.path()) == mock_file
+        assert resolve_media_bin("", ["be_mock_runner"]) == ""
 
         let banner_off = format_media_runners_banner(ResolvedMediaRunners {
             diffusion: "",
