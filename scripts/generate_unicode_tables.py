@@ -202,17 +202,36 @@ pub fn nfc_scalars(text: [u32]) -> Vec<u32> {
         nfc_push_apart(cp, mut apart)
     }
     // marks on one letter in their order, equal ones as they came
-    let i: u64 = 1u64
+    let i: u64 = 0u64
     while i < apart.len() {
         let rank = nfc_mark_order(apart[i])
-        let at = i
-        while rank != 0u32 && at > 0u64 && nfc_mark_order(apart[at - 1u64]) > rank {
-            let held = apart[at - 1u64]
-            apart[at - 1u64] = apart[at]
-            apart[at] = held
-            at -= 1u64
+        if rank == 0u32 {
+            i += 1u64
+            continue
         }
-        i += 1u64
+        // One run of marks. Counted into its classes, because moving each mark by swaps takes minutes on 100,000 of them.
+        let ranks: Vec<u32> = [rank]
+        let sorted = true
+        let end = i + 1u64
+        while end < apart.len() {
+            let next = nfc_mark_order(apart[end])
+            if next == 0u32 { break }
+            sorted = sorted && ranks[ranks.len() - 1u64] <= next
+            ranks.push(next)
+            end += 1u64
+        }
+        if !sorted {
+            let marks = apart.slice(i, end).clone()
+            let place: Vec<u64> = Vec.filled(257u64, 0u64)
+            for r in ranks { place[r.to_u64() + 1u64] += 1u64 }
+            for r in 1u64..257u64 { place[r] += place[r - 1u64] }
+            for k in 0u64..marks.len() {
+                let class = ranks[k].to_u64()
+                apart[i + place[class]] = marks[k]
+                place[class] += 1u64
+            }
+        }
+        i = end
     }
     let out: Vec<u32> = Vec.with_capacity(apart.len())
     let base: Option<u64> = .None
