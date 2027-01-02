@@ -24487,7 +24487,11 @@ kernel void be_m5_qmm_nax_64x64(
             const int ring_rc = (ssd_ple_layers.size() <= 4u)
                 ? ple_uma_ring.init_double_buffered(dev, ple_ring_slot_bytes, (uint32_t)ssd_ple_layers.size())
                 : ple_uma_ring.init(dev, ple_ring_slot_bytes);
-            if (ring_rc == 0) {
+            if (ring_rc != 0) {
+                fprintf(stderr, "Word tables: no buffers to read them from the SSD (%d)\n", ring_rc);
+                return 1; /* without them the model would go on as if it had no tables */
+            }
+            {
                 bool all_single_shard = true;
                 for (uint32_t slid : ssd_ple_layers) {
                     if (layers[slid].ple.shards.size() != 1u) { all_single_shard = false; break; }
