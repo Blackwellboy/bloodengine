@@ -31,6 +31,7 @@
 #undef BE_ENGRAM_MODE_VRAM
 #include "spark_sampling_gpu.cuh"
 #include "spark_certified_sampler.cuh"
+#include "spark_specdec_tpos.cuh"
 #pragma pop_macro("BE_ENGRAM_MODE_VRAM")
 #pragma pop_macro("BE_ENGRAM_MODE_SSD")
 #if !defined(__CUDACC__)
@@ -4212,6 +4213,7 @@ struct be_engine {
     SparkFastExactSamplerWorkspace fast_sampler;
     bloodengine::spark::certified_sampler::SparkCertifiedSamplerWorkspace cert_sampler;
     bloodengine::spark::certified_sampler::SparkLeviathanMtpWorkspace leviathan_mtp;
+    bloodengine::spark::specdec_tpos::SparkSpecDecTposWorkspace specdec_tpos;
     bloodengine::spark::hybrids::SparkGdnWy64Scratch gdn_wy64_sc;
 #endif
     bool logged_tpos_spec_bypass = false;
@@ -11227,6 +11229,7 @@ extern "C" void be_engine_free(be_engine_t *e) {
     e->fast_sampler.destroy();
     e->cert_sampler.destroy();
     e->leviathan_mtp.destroy();
+    e->specdec_tpos.destroy();
     e->gdn_wy64_sc.free_all();
 #endif
     e->cert_head.destroy();
@@ -16444,6 +16447,19 @@ extern "C" int32_t be_engine_prefill_sampled_slot(
     return BE_OK;
 }
 
+static bool spark_ensure_tp_logits_scratch(be_engine* e, size_t need_tp) {
+    if (e->d_logits_full_tp && e->logits_full_tp_cap >= need_tp) return true;
+    if (e->d_logits_full_tp) cudaFree(e->d_logits_full_tp);
+    const size_t cap_tp = std::max<size_t>(need_tp, static_cast<size_t>(16u) * e->info.vocab_size);
+    if (cudaMalloc(&e->d_logits_full_tp, cap_tp * sizeof(float)) != cudaSuccess) {
+        e->d_logits_full_tp = nullptr;
+        e->logits_full_tp_cap = 0u;
+        return false;
+    }
+    e->logits_full_tp_cap = static_cast<uint32_t>(cap_tp);
+    return true;
+}
+
 extern "C" int32_t be_engine_decode_sampled_slot(
     be_engine_t *e,
     uint32_t slot_idx,
@@ -16480,25 +16496,41 @@ extern "C" int32_t be_engine_decode_sampled_slot(
     e->roce_fault = false;
     if (!check_roce_synced(e, "decode_sampled_slot_entry")) return BE_ERR_COMM_FAILED;
 
-    /* Wave 27B: Lossless Leviathan et al. Rejection-Sampled Native MTP at T > 0 (Qwen4)! */
+    /* Wave 28D: Universal GPU Leviathan Rejection-Sampled SpecDec at T > 0 across ALL 6 lanes,
+     * ALL model families, & TP=1..4 (simultaneous T>0, top_k/top_p/min_p, penalties, logit_bias, FSM)! */
     if (slot_idx == 0u && !greedy_unconstrained && enable_spec != 0u && max_burst >= 2u &&
-        e->frontier_kind == 1u && e->qwen4_rt && e->qwen4_rt->has_native_spec() &&
-        !e->roce && e->opts.tp_world_size <= 1u && pos + 2u < e->opts.max_seq_len) {
-        if (spark_sampled_mtp_eligible(sampling)) {
-            if (!e->step_frontier_checked) {
-                if (!prepare_frontier_rollback(e, &e->step_frontier_ok)) return BE_ERR_COMM_FAILED;
-                e->step_frontier_checked = true;
-            }
-            if (e->step_frontier_ok) {
-                int32_t emitted[2] = { 0, 0 };
-                uint32_t n_emit = 0u;
-                bool accepted = false;
-                if (e->qwen4_rt->generate_mtp_spec_sampled(
-                        e, cur_token, pos, sampling,
-                        fallback_gen_hist, fallback_gen_len,
-                        emitted, n_emit, accepted)) {
-                    if (n_emit > max_burst) n_emit = max_burst;
-                    if (n_emit > 0u) {
+        pos + 2u < e->opts.max_seq_len) {
+        using namespace bloodengine::spark::specdec_tpos;
+        if (specdec_tpos_eligible(sampling, e->opts.tp_world_size)) {
+            if (e->frontier_kind == 1u && e->qwen4_rt) {
+                if (!e->step_frontier_checked) {
+                    if (!prepare_frontier_rollback(e, &e->step_frontier_ok)) return BE_ERR_COMM_FAILED;
+                    e->step_frontier_checked = true;
+                }
+                if (e->step_frontier_ok && e->df2.loaded) {
+                    uint32_t n_emit = 0u, n_drafted = 0u, n_accepted = 0u;
+                    if (e->qwen4_rt->generate_dflash2_spec_step(
+                            e, cur_token, pos, sampling,
+                            fallback_gen_hist, fallback_gen_len, max_burst,
+                            out_tokens, n_emit, n_drafted, n_accepted) && n_emit > 0u) {
+                        if (n_emit > max_burst) n_emit = max_burst;
+                        for (uint32_t k = 0u; k < n_emit; ++k) e->step_history.push_back(out_tokens[k]);
+                        *out_count = n_emit;
+                        e->slot_recurrent_pos[0] = pos + n_emit;
+                        if (out_drafted)  *out_drafted  = n_drafted;
+                        if (out_accepted) *out_accepted = n_accepted;
+                        return BE_OK;
+                    }
+                } else if (e->step_frontier_ok && e->qwen4_rt->has_native_spec() &&
+                           !e->roce && e->opts.tp_world_size <= 1u && spark_sampled_mtp_eligible(sampling)) {
+                    int32_t emitted[2] = { 0, 0 };
+                    uint32_t n_emit = 0u;
+                    bool accepted = false;
+                    if (e->qwen4_rt->generate_mtp_spec_sampled(
+                            e, cur_token, pos, sampling,
+                            fallback_gen_hist, fallback_gen_len,
+                            emitted, n_emit, accepted) && n_emit > 0u) {
+                        if (n_emit > max_burst) n_emit = max_burst;
                         for (uint32_t k = 0u; k < n_emit; ++k) {
                             out_tokens[k] = emitted[k];
                             e->step_history.push_back(emitted[k]);
@@ -16510,10 +16542,177 @@ extern "C" int32_t be_engine_decode_sampled_slot(
                         return BE_OK;
                     }
                 }
+            } else if (e->frontier_kind == 0u && e->df2.loaded) {
+#if defined(__CUDACC__)
+                bool has_rec = false;
+                bool rec_spec_ok = true;
+                if (!prepare_step_rec_snap(e, &has_rec, &rec_spec_ok)) return BE_ERR_COMM_FAILED;
+                const uint32_t max_b = std::min<uint32_t>(max_burst, 16u);
+                const uint32_t ctx_rem = (e->opts.max_seq_len > pos + 1u) ? (e->opts.max_seq_len - 1u - pos) : 0u;
+                const uint32_t budget = std::min<uint32_t>(max_b, ctx_rem);
+                if (rec_spec_ok && budget >= 2u &&
+                    e->specdec_tpos.ensure(e->info.vocab_size, kSpecDecMaxDepth) &&
+                    e->cert_sampler.ensure()) {
+                    uint32_t K = e->df2.ctrl.choose_depth(budget, e->opts.draft_k);
+                    if (K >= budget) K = budget - 1u;
+                    if (e->roce && e->opts.tp_world_size > 1u && e->opts.draft_k == 0u) {
+                        uint32_t ctrl_k[16]{};
+                        ctrl_k[0] = K;
+                        check_roce_rc(e, be_roce_bcast_ctrl_64b(e->roce, ctrl_k), "df2_tpos_k_sync");
+                        if (e->roce_fault) return BE_ERR_COMM_FAILED;
+                        K = ctrl_k[0];
+                        if (K >= budget) K = budget - 1u;
+                    }
+                    bool used_lookup = false;
+                    double draft_ms = 0.0;
+                    std::vector<int32_t> draft;
+                    if (K > 0u && e->opts.draft_k == 0u && !e->step_history.empty()) {
+                        const uint32_t lk_cap = std::min<uint32_t>(15u, budget - 1u);
+                        const uint32_t lk = e->df2.ctrl.try_prompt_lookup(e->step_history, lk_cap, draft);
+                        if (lk >= 4u) { K = lk; used_lookup = true; }
+                    }
+                    if (K > 0u && !used_lookup) {
+                        const auto td0 = std::chrono::steady_clock::now();
+                        df2_propose(e, cur_token, K, draft);
+                        if (e->roce_fault) return BE_ERR_COMM_FAILED;
+                        draft_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
+                        K = static_cast<uint32_t>(draft.size());
+                        if (K >= budget) { K = (budget > 1u) ? (budget - 1u) : 0u; draft.resize(K); }
+                    }
+                    if (K > 0u) {
+                        const auto tv0 = std::chrono::steady_clock::now();
+                        const uint32_t W = K + 1u;
+                        e->h_tok_pin[0] = cur_token;
+                        for (uint32_t j = 0u; j < K; ++j) e->h_tok_pin[j + 1u] = draft[j];
+                        if (has_rec && !copy_step_rec_snap(e, true)) return BE_ERR_DISPATCH_FAILED;
+                        if (!put_tokens(e, e->h_tok_pin, W)) return BE_ERR_DISPATCH_FAILED;
+                        if (!forward_causal_internal(e, e->d_tok_in, W, pos, nullptr, 0u, false, true, e->h_tok_pin)) {
+                            return BE_ERR_COMM_FAILED;
+                        }
+                        const uint32_t nloops = std::max(e->num_loops, 1u);
+                        const float* head_in = e->d_x;
+                        if (nloops == 1u || e->skip_loop_final_norm) {
+                            k_eng_rmsnorm_rows<<<W, 256, 0, e->stream>>>(
+                                e->d_x, e->d_final_norm, e->d_norm, W, e->info.hidden_size, e->rms_eps, e->rmsnorm_unit_offset ? 1u : 0u);
+                            head_in = e->d_norm;
+                        }
+                        const BeMatrix& head = e->tie_embeddings ? e->embed_tokens : e->lm_head;
+                        const uint32_t v_loc = head.N;
+                        run_linear(e, head, head_in, e->d_logits, W, false);
+                        if (e->output_mult != 1.0f || e->final_softcap > 0.0f) {
+                            const size_t tot_v = static_cast<size_t>(W) * v_loc;
+                            k_eng_final_logits_post<<<static_cast<unsigned>((tot_v + 255ULL) / 256ULL), 256, 0, e->stream>>>(
+                                e->d_logits, static_cast<uint32_t>(tot_v), e->output_mult, e->final_softcap);
+                        }
+                        const float* d_target_logits = e->d_logits;
+                        const uint32_t V = e->info.vocab_size;
+                        if (e->lm_head_sharded_b16 && e->opts.tp_world_size > 1u) {
+                            const size_t need_tp = static_cast<size_t>(W) * V;
+                            if (!spark_ensure_tp_logits_scratch(e, need_tp)) {
+                                return BE_ERR_ALLOC_FAILED;
+                            }
+                            const uint32_t ctas = std::min<uint32_t>(256u, (V + 255u) >> 8u);
+                            for (uint32_t r = 0u; r < W; ++r) {
+                                bloodengine::spark::sampling::samp_launch_pdl(
+                                    e->stream, dim3(ctas), dim3(256u), true,
+                                    k_spark_unshuffle_b16_logits,
+                                    e->d_logits + static_cast<size_t>(r) * v_loc,
+                                    e->d_logits_full_tp + static_cast<size_t>(r) * V,
+                                    e->lm_head.N, V, e->opts.tp_rank, e->opts.tp_world_size);
+                            }
+                            if (!e->roce || !check_roce_rc(e, be_roce_allreduce_f32(
+                                    e->roce, e->d_logits_full_tp, static_cast<uint32_t>(need_tp), e->stream), "tp_tpos_spec_logits")) {
+                                return BE_ERR_COMM_FAILED;
+                            }
+                            d_target_logits = e->d_logits_full_tp;
+                        }
+                        if (cudaMemcpyAsync(e->specdec_tpos.d_draft_ids, draft.data(), K * sizeof(int32_t),
+                                            cudaMemcpyHostToDevice, e->stream) != cudaSuccess) {
+                            return BE_ERR_DISPATCH_FAILED;
+                        }
+                        SpecDecTposConfig tcfg = specdec_config_from_abi_v2(
+                            V, K, static_cast<uint32_t>(used_lookup ? SPEC_LANE_SAM : SPEC_LANE_DFLASH2),
+                            static_cast<uint32_t>(SPEC_DRAFT_DETERMINISTIC),
+                            e->opts.tp_world_size, e->opts.tp_rank, 0u, 0ULL, static_cast<uint64_t>(pos), sampling);
+                        const int32_t* h_hist = (sampling && sampling->gen_history_ptr != 0ULL && sampling->gen_history_len > 0u)
+                            ? reinterpret_cast<const int32_t*>(static_cast<uintptr_t>(sampling->gen_history_ptr))
+                            : fallback_gen_hist;
+                        const uint32_t h_len = (sampling && sampling->gen_history_ptr != 0ULL && sampling->gen_history_len > 0u)
+                            ? sampling->gen_history_len : fallback_gen_len;
+                        const uint32_t eff_hist = std::min<uint32_t>(h_len, e->specdec_tpos.hist_cap);
+                        if (eff_hist > 0u && h_hist != nullptr) {
+                            cudaMemcpyAsync(e->specdec_tpos.d_hist_buf, h_hist, eff_hist * sizeof(int32_t),
+                                            cudaMemcpyHostToDevice, e->stream);
+                        }
+                        const uint32_t* d_fsm = nullptr;
+                        if (sampling && sampling->fsm_bitmask_ptr != 0ULL && sampling->fsm_bitmask_words > 0u) {
+                            const uint32_t fw = std::min<uint32_t>(sampling->fsm_bitmask_words, (V + 31u) >> 5u);
+                            if (e->gpu_sampler.ensure(V, fw, 0u, 0u)) {
+                                cudaMemcpyAsync(e->gpu_sampler.d_fsm_bitmask,
+                                                reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(sampling->fsm_bitmask_ptr)),
+                                                static_cast<size_t>(fw) * sizeof(uint32_t), cudaMemcpyHostToDevice, e->stream);
+                                d_fsm = e->gpu_sampler.d_fsm_bitmask;
+                                tcfg.fsm_words = fw;
+                            }
+                        }
+                        uint32_t bias_len = 0u;
+                        if (sampling && sampling->logit_bias_ptr != 0ULL && sampling->logit_bias_len > 0u) {
+                            const auto* raw_b = reinterpret_cast<const be_logit_bias_entry_v2_t*>(static_cast<uintptr_t>(sampling->logit_bias_ptr));
+                            std::vector<SpecDecBiasEntry> sb;
+                            sb.reserve(std::min<uint32_t>(sampling->logit_bias_len, e->specdec_tpos.bias_cap));
+                            for (uint32_t bi = 0u; bi < sampling->logit_bias_len && sb.size() < e->specdec_tpos.bias_cap; ++bi) {
+                                if (raw_b[bi].token_id >= 0 && static_cast<uint32_t>(raw_b[bi].token_id) < V) {
+                                    sb.push_back(SpecDecBiasEntry{ raw_b[bi].token_id, raw_b[bi].bias });
+                                }
+                            }
+                            std::sort(sb.begin(), sb.end(), [](const SpecDecBiasEntry& a, const SpecDecBiasEntry& b) {
+                                return a.token_id < b.token_id;
+                            });
+                            bias_len = static_cast<uint32_t>(sb.size());
+                            if (bias_len > 0u) {
+                                cudaMemcpyAsync(e->specdec_tpos.d_bias_buf, sb.data(),
+                                                bias_len * sizeof(SpecDecBiasEntry), cudaMemcpyHostToDevice, e->stream);
+                            }
+                        }
+                        SpecDecTposResult tres{};
+                        if (e->specdec_tpos.enqueue_verify(
+                                e->cert_sampler, d_target_logits, nullptr, e->specdec_tpos.d_draft_ids, d_fsm,
+                                eff_hist > 0u ? e->specdec_tpos.d_hist_buf : nullptr, eff_hist,
+                                bias_len > 0u ? e->specdec_tpos.d_bias_buf : nullptr, bias_len,
+                                tcfg, e->stream, true) == cudaSuccess &&
+                            e->specdec_tpos.await_result(e->stream, &tres) == cudaSuccess &&
+                            tres.emitted_count > 0u) {
+                            const double ver_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
+                            const uint32_t accepted = tres.accepted_count;
+                            if (accepted < K && has_rec) {
+                                if (!copy_step_rec_snap(e, false) || !put_tokens(e, e->h_tok_pin, accepted + 1u)) {
+                                    return BE_ERR_DISPATCH_FAILED;
+                                }
+                                if (!forward_causal_internal(e, e->d_tok_in, accepted + 1u, pos, nullptr, 0u, false, true, e->h_tok_pin)) {
+                                    return BE_ERR_COMM_FAILED;
+                                }
+                            }
+                            df2_commit_taps(e, accepted + 1u);
+                            if (e->roce_fault) return BE_ERR_COMM_FAILED;
+                            e->df2.ctrl.observe_spec(K, accepted, draft_ms, ver_ms, used_lookup);
+                            const uint32_t n_emit = std::min<uint32_t>(tres.emitted_count, max_burst);
+                            for (uint32_t j = 0u; j < n_emit; ++j) {
+                                out_tokens[j] = tres.emitted_tokens[j];
+                                e->df2.note_token(tres.emitted_tokens[j]);
+                                e->step_history.push_back(tres.emitted_tokens[j]);
+                            }
+                            *out_count = n_emit;
+                            if (out_drafted)  *out_drafted  = K;
+                            if (out_accepted) *out_accepted = accepted;
+                            return BE_OK;
+                        }
+                    }
+                }
+#endif
             }
         } else if (!e->logged_tpos_spec_bypass) {
             fprintf(stderr,
-                    "[serve] %s T>0 request uses constraints (FSM/logprobs/top_a) incompatible with MTP SpecDec; running CUDA-graphed GPU-sampled AR\n",
+                    "[serve] %s T>0 request uses constraints (logprobs/top_a) incompatible with SpecDec; running CUDA-graphed GPU-sampled AR\n",
                     e->info.arch_name);
             e->logged_tpos_spec_bypass = true;
         }
