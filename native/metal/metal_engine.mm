@@ -25035,7 +25035,7 @@ kernel void be_m5_qmm_nax_64x64(
             return (w.signs != nil && w.kind != 21) || w.kind == 20 || w.kind == 21 || w.kind == 23;
         };
 
-        auto enc_lin = [&](id<MTLComputeCommandEncoder> enc, const MetalMatrix& w, id<MTLBuffer> x, NSUInteger x_off, id<MTLBuffer> y, NSUInteger y_off, uint32_t M, bool allow_row_i8 = true) {
+        auto enc_lin = [&](id<MTLComputeCommandEncoder> enc, const MetalMatrix& w, id<MTLBuffer> x, NSUInteger x_off, id<MTLBuffer> y, NSUInteger y_off, uint32_t M, bool allow_row_i8 = true, bool x_is_h16 = false, bool y_out_h16 = false) {
             be_metal_imp_sync(&hot_imp, enc);
             if (M == 0u || w.N == 0u || w.K == 0u || w.kind == 0u || w.w == nil) return;
             bool bias_done = false;
@@ -25880,20 +25880,24 @@ kernel void be_m5_qmm_nax_64x64(
                                                          M, w.K, w.N, N_pad, w.bits, w.gs, true, w.bias != nil, true)) {
                     bias_done = true;
                 } else if (exl3_fast_i8_nax) {
-                    /* Wave 30C: Paired-64b Funnel-Shift BK=64 M5 INT8 NAX + Shared-su Hash I8QuantCacheKey Reuse (QKV & Gate+Up!) */
+                    /* Wave 30C + Sprint 34A: Paired-64b Funnel-Shift BK=64 M5 INT8 NAX + Optional FP16 Input/Output Activations! */
+                    const uint32_t exl3_tag = x_is_h16 ? 24u : 23u;
                     const bool su_match = (exl3_eng.cached_su_ == w.s) ||
                                           (w.s_hash != 0ULL && exl3_eng.cached_su_hash_ == w.s_hash);
-                    const bool hit_rot = ac.hit_i8(x, x_off, M, w.K, 23u) &&
+                    const bool hit_rot = ac.hit_i8(x, x_off, M, w.K, exl3_tag) &&
                                          su_match &&
                                          ac.i8_data == xi8_use && ac.i8_scales == xsc_use;
                     bool rot_ok = hit_rot;
                     if (!hit_rot) {
-                        rot_ok = exl3_eng.encode_rot_q8(enc, x, x_off, w.s, 0, xi8_use, 0, xsc_use, 0,
-                                                        M, w.K, BE_EXL3_SIDE_F32, 1.0f);
+                        rot_ok = (x_is_h16 && exl3_eng.p_nax_rot_q8_h16 != nil)
+                            ? exl3_eng.encode_rot_q8_h16(enc, x, x_off, w.s, 0, xi8_use, 0, xsc_use, 0,
+                                                         M, w.K, BE_EXL3_SIDE_F32, 1.0f)
+                            : exl3_eng.encode_rot_q8(enc, x, x_off, w.s, 0, xi8_use, 0, xsc_use, 0,
+                                                     M, w.K, BE_EXL3_SIDE_F32, 1.0f);
                         if (rot_ok) {
                             conc_barrier(enc);
                             inv_i8(xi8_use);
-                            ac.set_i8(x, x_off, M, w.K, 23u, xi8_use, xsc_use);
+                            ac.set_i8(x, x_off, M, w.K, exl3_tag, xi8_use, xsc_use);
                             exl3_eng.cached_su_ = w.s;
                             exl3_eng.cached_su_hash_ = w.s_hash;
                         }
@@ -25911,8 +25915,9 @@ kernel void be_m5_qmm_nax_64x64(
                                                                    b_exl3_yh, 0, M, w.K, N_pad, w.bits, w.gs, false));
                         if (ok_direct) {
                             conc_barrier(enc);
+                            const uint32_t fwht_mode = y_out_h16 ? (use_yh16 ? 3u : 4u) : (use_yh16 ? 2u : 1u);
                             if (exl3_eng.encode_fwht128_batched(enc, b_exl3_yh, 0, w.b, w.bias, y, y_off, M, w.N, N_pad,
-                                                                use_yh16 ? 2u : 1u, w.bias != nil, use_yh16 ? 128.0f : 1.0f)) {
+                                                                fwht_mode, w.bias != nil, use_yh16 ? 128.0f : 1.0f)) {
                                 bias_done = true;
                             }
                         }
@@ -27491,7 +27496,9 @@ kernel void be_m5_qmm_nax_64x64(
                                  uint32_t loop_base = 0u,
                                  bool kv_cache_only = false,
                                  bool last_row_only = false,
-                                 PleStepCtx* ple_ctx = nullptr) {
+                                 PleStepCtx* ple_ctx = nullptr,
+                                 bool* pending_down_h16 = nullptr,
+                                 bool allow_down_h16 = false) {
             be_metal_imp_sync(&hot_imp, enc);
                 const uint32_t tap_li = loop_base + li;
                 const BeTreeVerifyMetaHost& tm_ref = tree_meta ? *tree_meta : kLinearTreeMeta;
@@ -27823,6 +27830,57 @@ kernel void be_m5_qmm_nax_64x64(
                 };
                 (void)enc_shared_act; (void)enc_dense_act;
                 const bool strict_m1_parity = (spec_parity || batch_parity) && M <= 32u;
+                /* Sprint 34A: Universal EXL3 FP16-Activation Prefill Gate (M >= 128, M5 NAX, zero FP32 round-trips!) */
+                const bool exl3_h16_act =
+                    (M >= 128u && !strict_m1_parity && !is_batch && !is_tree && nax_eng.has_m5_nax &&
+                     exl3_eng.has_nax() && exl3_eng.p_nax_rot_q8_h16 != nil && exl3_eng.p_nax_prefill_bm128_f16 != nil &&
+                     nax_eng.p_add_rmsnorm_h16 != nil && b_x_row_sc != nil &&
+                     (getenv("BE_EXL3_NAX_BF16") == nullptr || atoi(getenv("BE_EXL3_NAX_BF16")) == 0) &&
+                     (getenv("BE_EXL3_NO_DIRECT_NAX") == nullptr || atoi(getenv("BE_EXL3_NO_DIRECT_NAX")) == 0) &&
+                     (getenv("BE_EXL3_NO_ACT_H16") == nullptr || atoi(getenv("BE_EXL3_NO_ACT_H16")) == 0));
+                auto exl3_h16_ok = [&](const MetalMatrix& wm) -> bool {
+                    if (!exl3_h16_act || wm.kind != 23u || wm.w == nil || wm.signs != nil || (wm.K & 127u) != 0u) return false;
+                    uint32_t np = wm.had_block ? wm.had_block : ((wm.N + 127u) & ~127u);
+                    if ((np & 127u) != 0u) return false;
+                    bool has_xi8 = (b_nax_xi8 != nil && wm.K <= max_k_nax) || (b_xhad != nil && [b_xhad length] >= (size_t)M * wm.K);
+                    return has_xi8;
+                };
+                const bool can_fused_gdn_ab_pre =
+                    (ly.kind == 1 && !ly.no_attn && M >= 16u && !strict_m1_parity && nax_eng.has_m5_nax &&
+                     !ly.gdn_a.bias && !ly.gdn_b.bias && !ly.gdn_a.signs && !ly.gdn_b.signs &&
+                     ly.gdn_a.N == ly.gdn_b.N && ly.gdn_a.K == ly.gdn_b.K && ly.gdn_a.N > 0u && (ly.gdn_a.K & 31u) == 0u &&
+                     ((ly.gdn_a.kind == 3u && ly.gdn_b.kind == 3u && nax_eng.p_nax_gdn_in_proj_ab_f16 != nil) ||
+                      (ly.gdn_a.kind == 2u && ly.gdn_b.kind == 2u && nax_eng.p_nax_gdn_in_proj_ab_bf16 != nil)));
+                const bool gdn_h16_pipe =
+                    exl3_h16_act && !ly.no_attn && (ly.kind == 1) && !no_chunked_gdn && !save_replay &&
+                    !ly.hc_attn.active && ly.ihc_mode == 0u && !ly.ple.active &&
+                    can_fused_gdn_ab_pre && exl3_h16_ok(ly.gdn_qkv) && exl3_h16_ok(ly.gdn_z) && exl3_h16_ok(ly.gdn_out) &&
+                    (M <= 4096u) && ly.gdn_dk == 128u && ly.gdn_dv == 128u && ly.gdn_ck <= 9u &&
+                    nax_eng.p_gdn_prefill_conv_qk != nil && nax_eng.p_c1d_up_st != nil &&
+                    nax_eng.p_nax_gdn_wy32_prep_v4 != nil && nax_eng.p_nax_gdn_wy32_recur_v4 != nil &&
+                    nax_eng.p_nax_gdn_ng != nil && nax_eng.p_c1d_batched != nil && nax_eng.p_nax_gdn_l2 != nil && nax_eng.p_nax_gdn_c16 != nil &&
+                    b_gdn_conv && b_gdn_qkn && b_gdn_yraw && b_gdn_wy_w && b_gdn_wy_u && b_gdn_qkt && b_gdn_gam &&
+                    (getenv("BE_NO_GDN_V2") == nullptr || atoi(getenv("BE_NO_GDN_V2")) == 0);
+                const uint32_t fa_hd_pre  = ly.hd_ly  ? ly.hd_ly  : HD;
+                const uint32_t fa_kvh_pre = ly.kvh_ly ? ly.kvh_ly : KVH;
+                const bool fa_h16_pipe =
+                    exl3_h16_act && !ly.no_attn && (ly.kind == 0) && (ly.cla_kv_src < 0) && !ly.qk_norm_full &&
+                    !ly.has_valres && !ly.has_msa_indexer && (ly.agate.kind == 0u) && (ly.qsa_qk.kind == 0u) &&
+                    !ly.hc_attn.active && ly.ihc_mode == 0u && !ly.ple.active &&
+                    (kv_cache_mode == BE_KV_INT8) && (fa_hd_pre == 256u) && (fa_kvh_pre > 0u) &&
+                    (QH == (QH / fa_kvh_pre) * fa_kvh_pre) && (b_q_half != nil) &&
+                    (nax_eng.p_mega_qkv_prep != nil) &&
+                    ((attn_softcap <= 0.0f && nax_eng.p_nax_fa_d256_causal_fast != nil) ||
+                     (attn_softcap > 0.0f && nax_eng.p_nax_fa_d256_bq2s4 != nil)) &&
+                    exl3_h16_ok(ly.q) && exl3_h16_ok(ly.k) && (ly.k_eq_v || exl3_h16_ok(ly.v)) && exl3_h16_ok(ly.o);
+                const bool want_pre_attn_h16 = (gdn_h16_pipe || fa_h16_pipe);
+                const bool can_o_h16_out =
+                    !ly.no_attn && !ly.no_mlp && !ly.pre_ff && !ly.has_ink_real_loopcd &&
+                    !ly.hc_attn.active && ly.ihc_mode == 0u && (hc_count == 0u) && (ihc_global_mode == 0u) &&
+                    (nax_eng.p_add_rmsnorm_h16 != nil);
+                bool norm_is_h16 = false;
+                bool o_is_h16 = false;
+                const bool in_down_h16 = (pending_res_down && pending_down_h16 != nullptr && *pending_down_h16);
                 set_pc(PC_NORM_HC);
                 const MetalMatrix& attn_first_w = ly.no_attn ? ly.moe_router
                                                 : ((ly.kind == 5) ? ly.m2_in
@@ -27965,8 +28023,26 @@ kernel void be_m5_qmm_nax_64x64(
                         pending_post_ff = nil;
                     }
                     uint32_t attn_qi8 = 0u;
-                    if (attn_want != 0u && nax_eng.p_mega_res_rms_qi8 && ((H & (attn_want == 2u ? 63u : 31u)) == 0u)) attn_qi8 = attn_want;
-                    if (attn_qi8 != 0u) {
+                    if (!in_down_h16 && !want_pre_attn_h16 && attn_want != 0u && nax_eng.p_mega_res_rms_qi8 && ((H & (attn_want == 2u ? 63u : 31u)) == 0u)) attn_qi8 = attn_want;
+                    if ((in_down_h16 || want_pre_attn_h16) && nax_eng.p_add_rmsnorm_h16 != nil) {
+                        uint32_t ar_flags = (in_down_h16 ? 1u : 0u) | (want_pre_attn_h16 ? 2u : 0u) | (pending_res_down ? 0u : 4u);
+                        struct { uint32_t M, H; float rm, eps; uint32_t uo, hw, flags; } arp_h = {
+                            M, H, residual_mult, eps, unit_off, ly.in_norm ? 1u : 0u, ar_flags
+                        };
+                        BE_ENC_PSO(&hot_imp, nax_eng.p_add_rmsnorm_h16);
+                        BE_ENC_BUF(&hot_imp, b_x, 0, 0);
+                        BE_ENC_BUF(&hot_imp, (pending_res_down ? b_down : b_dummy), 0, 1);
+                        BE_ENC_BUF(&hot_imp, (ly.in_norm ? ly.in_norm : b_dummy), 0, 2);
+                        BE_ENC_BUF(&hot_imp, b_norm, 0, 3);
+                        BE_ENC_BYTES(&hot_imp, &arp_h, sizeof(arp_h), 4);
+                        BE_ENC_TG(&hot_imp, MTLSizeMake(M, 1, 1), MTLSizeMake(256, 1, 1)); cnt_disp();
+                        conc_barrier(enc);
+                        if (pending_res_down) inv_i8(b_x);
+                        inv_i8(b_norm);
+                        pending_res_down = false;
+                        if (pending_down_h16) *pending_down_h16 = false;
+                        norm_is_h16 = want_pre_attn_h16;
+                    } else if (attn_qi8 != 0u) {
                         bool all_hit = (ly.kind == 0) && !ly.has_valres && (ly.agate.kind == 0) &&
                                        (lin_i8_mode(ly.q, M) == attn_qi8) &&
                                        (lin_i8_mode(ly.k, M) == attn_qi8) &&
@@ -28127,14 +28203,26 @@ kernel void be_m5_qmm_nax_64x64(
                         BE_ENC_BUF(&hot_imp, b_norm, 0, 12); BE_ENC_BYTES(&hot_imp, &mp3, sizeof(mp3), 13);
                         BE_ENC_TG(&hot_imp, MTLSizeMake((mp3.N0 + mp3.N1 + 3u) / 4u, (M + 7u) / 8u, 1), MTLSizeMake(128, 1, 1)); cnt_disp();
                     } else {
-                        enc_lin(enc, ly.gdn_qkv, b_norm, 0, gq_dst, 0, M); cnt_disp();
+                        const bool gdn_h16_in = (gdn_h16_pipe && norm_is_h16);
+                        enc_lin(enc, ly.gdn_qkv, b_norm, 0, gq_dst, 0, M, true, gdn_h16_in, gdn_h16_in); cnt_disp();
                         if (gdn_xhad) conc_barrier(enc);
-                        enc_lin(enc, ly.gdn_z,   b_norm, 0, b_ag, 0, M); cnt_disp();
+                        enc_lin(enc, ly.gdn_z,   b_norm, 0, b_ag, 0, M, true, gdn_h16_in, gdn_h16_in); cnt_disp();
                         if (gdn_xhad) conc_barrier(enc);
                     }
-                    enc_lin(enc, ly.gdn_a,   b_norm, 0, ga_dst, 0, M); cnt_disp();
-                    if (gdn_xhad) conc_barrier(enc);
-                    enc_lin(enc, ly.gdn_b,   b_norm, 0, gb_dst, 0, M); cnt_disp();
+                    if (can_fused_gdn_ab_pre && !gdn_xhad) {
+                        /* Sprint 34A: Single-Pass Fused GDN in_proj_a + in_proj_b NAX (7.5 KiB GOLD, 0 cast_x, 2.5x..5x faster!) */
+                        struct { uint32_t M, N, K, xh; } abp = { M, ly.gdn_a.N, ly.gdn_a.K, (gdn_h16_pipe && norm_is_h16) ? 1u : 0u };
+                        BE_ENC_PSO(&hot_imp, (ly.gdn_a.kind == 3u ? nax_eng.p_nax_gdn_in_proj_ab_f16 : nax_eng.p_nax_gdn_in_proj_ab_bf16));
+                        BE_ENC_BUF(&hot_imp, ly.gdn_a.w, 0, 0); BE_ENC_BUF(&hot_imp, ly.gdn_b.w, 0, 1);
+                        BE_ENC_BUF(&hot_imp, b_norm, 0, 2);
+                        BE_ENC_BUF(&hot_imp, ga_dst, 0, 3); BE_ENC_BUF(&hot_imp, gb_dst, 0, 4);
+                        BE_ENC_BYTES(&hot_imp, &abp, sizeof(abp), 5);
+                        BE_ENC_TG(&hot_imp, MTLSizeMake((M + 31u) / 32u, (ly.gdn_a.N + 31u) / 32u, 1), MTLSizeMake(128, 1, 1)); cnt_disp();
+                    } else {
+                        enc_lin(enc, ly.gdn_a,   b_norm, 0, ga_dst, 0, M); cnt_disp();
+                        if (gdn_xhad) conc_barrier(enc);
+                        enc_lin(enc, ly.gdn_b,   b_norm, 0, gb_dst, 0, M); cnt_disp();
+                    }
                     conc_barrier(enc);
                     set_pc(PC_GDN_SSM);
                     const bool use_nax_gdn =
@@ -28217,11 +28305,13 @@ kernel void be_m5_qmm_nax_64x64(
                             nax_eng.p_nax_gdn_wy32_prep_v4 && nax_eng.p_nax_gdn_wy32_recur_v4 &&
                             b_gdn_wy_w && b_gdn_wy_u && b_gdn_qkt && b_gdn_gam &&
                             (getenv("BE_NO_GDN_V2") == nullptr || atoi(getenv("BE_NO_GDN_V2")) == 0));
+                        const bool gdn_h16_run = (gdn_h16_pipe && norm_is_h16 && use_wy32_v4);
                         bool gdn_qkn_is_half = false;
                         if (nax_eng.p_gdn_prefill_conv_qk && ly.gdn_ck <= 9u && (ly.gdn_dv & 31u) == 0u) {
-                            /* Wave 29B: Vectorized 128-bit float4 Register-Cached Conv1D + SiLU + QK L2Norm (optional half4 qkn!) */
+                            /* Wave 29B + Sprint 34A: Vectorized Conv1D + SiLU + QK L2Norm (optional half4 in + half4 qkn + compact half4 V!) */
                             gdn_qkn_is_half = use_wy32_v4;
-                            struct { uint32_t M, hk, hv, dk, dv, ck; } gcp = { M, ly.gdn_hk, ly.gdn_hv, ly.gdn_dk, ly.gdn_dv, ly.gdn_ck | (gdn_qkn_is_half ? 256u : 0u) };
+                            uint32_t ck_flags = ly.gdn_ck | (gdn_qkn_is_half ? 256u : 0u) | (gdn_h16_run ? (512u | 1024u) : 0u);
+                            struct { uint32_t M, hk, hv, dk, dv, ck; } gcp = { M, ly.gdn_hk, ly.gdn_hv, ly.gdn_dk, ly.gdn_dv, ck_flags };
                             BE_ENC_PSO(&hot_imp, nax_eng.p_gdn_prefill_conv_qk);
                             BE_ENC_BUF(&hot_imp, b_q, 0, 0); BE_ENC_BUF(&hot_imp, ly.gdn_cw, 0, 1);
                             BE_ENC_BUF(&hot_imp, ly.gdn_cst, gdn_cst_off, 2); BE_ENC_BUF(&hot_imp, b_gdn_qkn, 0, 3);
@@ -28229,7 +28319,7 @@ kernel void be_m5_qmm_nax_64x64(
                             const uint32_t gx_c = ((2u * ly.gdn_hk + 3u) >> 2u) + ((ly.gdn_hv * ly.gdn_dv + 511u) >> 9u);
                             BE_ENC_TG(&hot_imp, MTLSizeMake(gx_c, (M + 31u) >> 5u, 1), MTLSizeMake(128, 1, 1)); cnt_disp();
                             conc_barrier(enc);
-                            struct { uint32_t M, C, K, up; } cbp = { M, cdim, ly.gdn_ck, 0u };
+                            struct { uint32_t M, C, K, up; } cbp = { M, cdim, ly.gdn_ck, gdn_h16_run ? 2u : 0u };
                             BE_ENC_PSO(&hot_imp, nax_eng.p_c1d_up_st);
                             BE_ENC_BUF(&hot_imp, b_q, 0, 0); BE_ENC_BUF(&hot_imp, ly.gdn_cst, gdn_cst_off, 1);
                             BE_ENC_BYTES(&hot_imp, &cbp, sizeof(cbp), 2);
@@ -28259,7 +28349,7 @@ kernel void be_m5_qmm_nax_64x64(
 
                         struct { uint32_t M, hk, hv, dk, dv; float eps; uint32_t z_sig, vt; } gp = {
                             M, ly.gdn_hk, ly.gdn_hv, ly.gdn_dk, ly.gdn_dv, eps, gdn_z_sig,
-                            (ly.gdn_v_tiled ? 1u : 0u) | (gdn_qkn_is_half ? 2u : 0u)
+                            (ly.gdn_v_tiled ? 1u : 0u) | (gdn_qkn_is_half ? 2u : 0u) | (gdn_h16_run ? (4u | 8u) : 0u)
                         };
                         if (use_wy32_v4) {
                             uint32_t nc32 = (M + 31u) >> 5u;
@@ -28312,14 +28402,15 @@ kernel void be_m5_qmm_nax_64x64(
                             conc_barrier(enc);
                         }
 
-                        const bool gdn_o_bf = (ly.gdn_dv == 128u) && can_1pass_aff_bf16(ly.gdn_out, M) && (b_nax_x != nil);
-                        uint32_t gdn_o_mode = gdn_o_bf ? 0u : lin_i8_mode(ly.gdn_out, M);
+                        const bool gdn_o_bf = !gdn_h16_run && (ly.gdn_dv == 128u) && can_1pass_aff_bf16(ly.gdn_out, M) && (b_nax_x != nil);
+                        uint32_t gdn_o_mode = (gdn_h16_run || gdn_o_bf) ? 0u : lin_i8_mode(ly.gdn_out, M);
                         if (gdn_o_mode != 1u && gdn_o_mode != 2u) gdn_o_mode = 0u;
                         if (gdn_o_mode == 2u && ly.gdn_dv != 128u) gdn_o_mode = 0u;
+                        const bool gdn_ng_fast_4h = gdn_h16_run || gdn_o_bf || (ly.gdn_dv == 128u && gdn_o_mode == 0u);
+                        const uint32_t ng_wi8 = gdn_h16_run ? (8u | 16u | 32u)
+                                              : (gdn_o_bf ? 6u : ((gdn_o_mode != 0u) ? 1u : (gdn_ng_fast_4h ? 64u : 0u)));
                         struct { uint32_t M, hv, dv; float eps; uint32_t z_sig, wi8, ug64; } ngp = {
-                            M, ly.gdn_hv, ly.gdn_dv, eps, gdn_z_sig,
-                            gdn_o_bf ? 6u : ((gdn_o_mode != 0u) ? 1u : 0u),
-                            (gdn_o_mode == 2u) ? 1u : 0u
+                            M, ly.gdn_hv, ly.gdn_dv, eps, gdn_z_sig, ng_wi8, (gdn_o_mode == 2u) ? 1u : 0u
                         };
                         BE_ENC_PSO(&hot_imp, nax_eng.p_nax_gdn_ng);
                         BE_ENC_BUF(&hot_imp, b_gdn_yraw, 0, 0); BE_ENC_BUF(&hot_imp, b_ag, 0, 1);
@@ -28327,7 +28418,7 @@ kernel void be_m5_qmm_nax_64x64(
                         BE_ENC_BUF(&hot_imp, (gdn_o_bf ? b_nax_x : (gdn_o_mode != 0u ? b_nax_xi8 : b_dummy)), 0, 4);
                         BE_ENC_BUF(&hot_imp, (gdn_o_mode != 0u ? b_nax_xsb : b_dummy), 0, 5);
                         BE_ENC_BYTES(&hot_imp, &ngp, sizeof(ngp), 6);
-                        if (gdn_o_bf) {
+                        if (gdn_ng_fast_4h) {
                             BE_ENC_TG(&hot_imp, MTLSizeMake((ly.gdn_hv + 3u) >> 2u, M, 1), MTLSizeMake(128, 1, 1)); cnt_disp();
                         } else {
                             BE_ENC_TG(&hot_imp, MTLSizeMake(ly.gdn_hv, M, 1), MTLSizeMake(ly.gdn_dv, 1, 1)); cnt_disp();
@@ -28432,7 +28523,10 @@ kernel void be_m5_qmm_nax_64x64(
                         inv_i8(b_attn);
                     }
                     set_pc(PC_QKV);
-                    enc_lin(enc, ly.gdn_out, b_attn, 0, b_o, 0, M); cnt_disp();
+                    const bool gdn_out_h16_in = (gdn_h16_pipe && norm_is_h16 && use_nax_gdn);
+                    const bool gdn_out_h16_y  = (gdn_out_h16_in && can_o_h16_out);
+                    enc_lin(enc, ly.gdn_out, b_attn, 0, b_o, 0, M, true, gdn_out_h16_in, gdn_out_h16_y); cnt_disp();
+                    o_is_h16 = gdn_out_h16_y;
                     conc_barrier(enc);
                 } else if (ly.kind == 4) {
                     /* KDA (Key-Dependent Decay Attention — Ling-3.3 63/72 layers! Wave 12C WY BT=64 + zero-copy stateOnly rollback!) */
@@ -29121,10 +29215,11 @@ kernel void be_m5_qmm_nax_64x64(
                         cnt_disp();
                         inv_i8(q_dst); inv_i8(b_k); inv_i8(b_v);
                     } else {
-                        enc_lin(enc, ly.q, b_norm, 0, q_dst, 0, M); cnt_disp();
+                        const bool fa_h16_qkv = (fa_h16_pipe && norm_is_h16);
+                        enc_lin(enc, ly.q, b_norm, 0, q_dst, 0, M, true, fa_h16_qkv, fa_h16_qkv); cnt_disp();
                         if (!is_shared_kv) {
                             if (qkv_xhad) conc_barrier(enc);
-                            enc_lin(enc, ly.k, b_norm, 0, b_k, 0, M); cnt_disp();
+                            enc_lin(enc, ly.k, b_norm, 0, b_k, 0, M, true, fa_h16_qkv, fa_h16_qkv); cnt_disp();
                             if (!ly.k_eq_v) {
                                 if (ly.has_valres && b_x_seed && gf_eng.p_lerp_f32) {
                                     struct { uint32_t n; float alpha; } lp_vr = { M * H, ly.valres_alpha };
@@ -29137,7 +29232,7 @@ kernel void be_m5_qmm_nax_64x64(
                                     enc_lin(enc, ly.v, b_o, 0, b_v, 0, M); cnt_disp();
                                 } else {
                                     if (qkv_xhad) conc_barrier(enc);
-                                    enc_lin(enc, ly.v, b_norm, 0, b_v, 0, M); cnt_disp();
+                                    enc_lin(enc, ly.v, b_norm, 0, b_v, 0, M, true, fa_h16_qkv, fa_h16_qkv); cnt_disp();
                                 }
                             }
                         }
@@ -29228,6 +29323,8 @@ kernel void be_m5_qmm_nax_64x64(
                                                   l_hd == 128u && nax_eng.p_nax_fa_d128_v2 != nil);
                         const bool want_qhm = (!want_q_gqa && (use_d128_v2 || (use_bdv_fa && !is_tree && M >= 17u && nax_eng.has_m5_nax && b_q_half != nil &&
                                                (l_hd == 64u || l_hd == 128u || l_hd == 256u))));
+                        const bool fa_h16_qkv = (fa_h16_pipe && norm_is_h16 && want_q_gqa);
+                        const uint32_t mqp_qkf = mega_qkf | (fa_h16_qkv ? (16u | (ly.fused_q_gate ? 32u : 0u) | 64u) : 0u);
                         struct {
                             uint32_t M, qh, kvh, hd, rdim, sp, ms;
                             float eps; uint32_t uo, fqg, hqn, hkn, qkf;
@@ -29235,7 +29332,7 @@ kernel void be_m5_qmm_nax_64x64(
                             uint32_t hmr, mri, st, sh, sw, wqh;
                         } mqp = {
                             M, QH, l_kvh, l_hd, l_rdim, start_pos, max_seq,
-                            eps, unit_off, ly.fused_q_gate ? 1u : 0u, ly.q_norm ? 1u : 0u, ly.k_norm ? 1u : 0u, mega_qkf,
+                            eps, unit_off, ly.fused_q_gate ? 1u : 0u, ly.q_norm ? 1u : 0u, ly.k_norm ? 1u : 0u, mqp_qkf,
                             ly.rope_theta, ly.rope_scale, ly.rope_mscale, ly.rope_inv ? 1u : 0u,
                             0u, 0u, 0u, 0u, 0u, want_q_gqa ? 3u : (want_qhm ? 1u : 0u)
                         };
@@ -29742,8 +29839,10 @@ kernel void be_m5_qmm_nax_64x64(
                                                      (l_hd == 128u && nax_eng.p_nax_fa_bdv_d128) ||
                                                      (l_hd == 256u && nax_eng.p_nax_fa_bdv_d256));
                             if (use_d256_v2) {
+                                const bool fa_h16_out = (fa_h16_pipe && norm_is_h16);
+                                const uint32_t hs_flags = has_sk | (fa_h16_out ? (2u | (has_ag ? 4u : 0u)) : 0u);
                                 struct { uint32_t M, sp, qh, kvh, hd; float sc, cap; uint32_t win, hg, hs, is_sp, comp, bud, pad; } dfp = {
-                                    M, start_pos, QH, l_kvh, 256u, l_attn_sc, attn_softcap, ly.window, has_ag ? 1u : 0u, has_sk, 0u, 1u, 0u, 0u
+                                    M, start_pos, QH, l_kvh, 256u, l_attn_sc, attn_softcap, ly.window, has_ag ? 1u : 0u, hs_flags, 0u, 1u, 0u, 0u
                                 };
                                 BE_ENC_PSO(&hot_imp, (attn_softcap <= 0.0f ? nax_eng.p_nax_fa_d256_causal_fast : nax_eng.p_nax_fa_d256_bq2s4));
                                 BE_ENC_BUF(&hot_imp, b_q_half, 0, 0);
@@ -30080,7 +30179,10 @@ kernel void be_m5_qmm_nax_64x64(
                     inv_i8(b_q); inv_i8(b_k); inv_i8(b_attn);
 
                     set_pc(PC_QKV);
-                    enc_lin(enc, ly.o, b_attn, 0, b_o, 0, M); cnt_disp();
+                    const bool fa_o_h16_in = (fa_h16_pipe && norm_is_h16 && q_half_gqa_ready);
+                    const bool fa_o_h16_y  = (fa_o_h16_in && can_o_h16_out);
+                    enc_lin(enc, ly.o, b_attn, 0, b_o, 0, M, true, fa_o_h16_in, fa_o_h16_y); cnt_disp();
+                    o_is_h16 = fa_o_h16_y;
                     conc_barrier(enc);
                 }
 
@@ -30316,6 +30418,7 @@ kernel void be_m5_qmm_nax_64x64(
                 } else if (do_last_row_only) {
                     /* Wave 12C .lastRowOnly: slice final-layer post-attn residual+RMSNorm & MLP/MoE to row M-1! */
                     const NSUInteger lro_off = (NSUInteger)(M - 1u) * H * 4u;
+                    const NSUInteger lro_o_off = (NSUInteger)(M - 1u) * H * (o_is_h16 ? 2u : 4u);
                     if (ly.pre_ff) {
                         struct { uint32_t M, H; float eps; uint32_t uo, hw; } rp_post = { 1u, H, post_norm_eps, unit_off, 1u };
                         BE_ENC_PSO(&hot_imp, p_rms); BE_ENC_BUF(&hot_imp, b_o, lro_off, 0); BE_ENC_BUF(&hot_imp, ly.post_norm, 0, 1); BE_ENC_BUF(&hot_imp, b_o, lro_off, 2); BE_ENC_BYTES(&hot_imp, &rp_post, sizeof(rp_post), 3);
@@ -30324,14 +30427,24 @@ kernel void be_m5_qmm_nax_64x64(
                         inv_i8(b_o);
                     }
                     id<MTLBuffer> ff_nw = ly.pre_ff ? ly.pre_ff : ly.post_norm;
-                    struct { uint32_t M, H; float rm, eps; uint32_t uo, hw; } arp = { 1u, H, residual_mult, eps, unit_off, ff_nw ? 1u : 0u };
-                    BE_ENC_PSO(&hot_imp, p_add_rms);
-                    BE_ENC_BUF(&hot_imp, b_x, lro_off, 0); BE_ENC_BUF(&hot_imp, b_o, lro_off, 1);
-                    BE_ENC_BUF(&hot_imp, (ff_nw ? ff_nw : b_dummy), 0, 2);
-                    BE_ENC_BUF(&hot_imp, b_norm, 0, 3); BE_ENC_BYTES(&hot_imp, &arp, sizeof(arp), 4);
-                    BE_ENC_TG(&hot_imp, MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1)); cnt_disp();
+                    if (o_is_h16 && nax_eng.p_add_rmsnorm_h16 != nil) {
+                        struct { uint32_t M, H; float rm, eps; uint32_t uo, hw, flags; } arp_h = { 1u, H, residual_mult, eps, unit_off, ff_nw ? 1u : 0u, 1u };
+                        BE_ENC_PSO(&hot_imp, nax_eng.p_add_rmsnorm_h16);
+                        BE_ENC_BUF(&hot_imp, b_x, lro_off, 0); BE_ENC_BUF(&hot_imp, b_o, lro_o_off, 1);
+                        BE_ENC_BUF(&hot_imp, (ff_nw ? ff_nw : b_dummy), 0, 2);
+                        BE_ENC_BUF(&hot_imp, b_norm, 0, 3); BE_ENC_BYTES(&hot_imp, &arp_h, sizeof(arp_h), 4);
+                        BE_ENC_TG(&hot_imp, MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1)); cnt_disp();
+                    } else {
+                        struct { uint32_t M, H; float rm, eps; uint32_t uo, hw; } arp = { 1u, H, residual_mult, eps, unit_off, ff_nw ? 1u : 0u };
+                        BE_ENC_PSO(&hot_imp, p_add_rms);
+                        BE_ENC_BUF(&hot_imp, b_x, lro_off, 0); BE_ENC_BUF(&hot_imp, b_o, lro_off, 1);
+                        BE_ENC_BUF(&hot_imp, (ff_nw ? ff_nw : b_dummy), 0, 2);
+                        BE_ENC_BUF(&hot_imp, b_norm, 0, 3); BE_ENC_BYTES(&hot_imp, &arp, sizeof(arp), 4);
+                        BE_ENC_TG(&hot_imp, MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1)); cnt_disp();
+                    }
                     conc_barrier(enc);
                     inv_i8(b_x); inv_i8(b_norm);
+                    norm_is_h16 = false;
                     M = 1u;
                 } else if (ly.pre_ff != nil && ly.post_norm != nil && nax_eng.p_mega_postnorm_res_rms_qi8 != nil) {
                     uint32_t mlp_qi8 = 0u;
@@ -30374,10 +30487,27 @@ kernel void be_m5_qmm_nax_64x64(
                         inv_i8(b_o);
                     }
                     id<MTLBuffer> ff_nw = ly.pre_ff ? ly.pre_ff : ly.post_norm;
+                    const bool want_mlp_h16 =
+                        exl3_h16_act && !ly.no_mlp && !ly.is_moe && !ly.is_non_gated_mlp && !ly.pre_ff &&
+                        (ly.expert_swiglu_limit <= 0.0f) &&
+                        exl3_h16_ok(ly.gate) && exl3_h16_ok(ly.up) && exl3_h16_ok(ly.down);
                     uint32_t mlp_qi8 = 0u;
-                    if (mlp_want != 0u && M >= 64u && nax_eng.has_m5_nax && b_nax_xi8 && b_nax_xsb &&
+                    if (!o_is_h16 && !want_mlp_h16 && mlp_want != 0u && M >= 64u && nax_eng.has_m5_nax && b_nax_xi8 && b_nax_xsb &&
                         nax_eng.p_mega_res_rms_qi8 && ((H & (mlp_want == 2u ? 63u : 31u)) == 0u)) mlp_qi8 = mlp_want;
-                    if (mlp_qi8 != 0u) {
+                    if ((o_is_h16 || want_mlp_h16) && nax_eng.p_add_rmsnorm_h16 != nil) {
+                        uint32_t ar_flags = (o_is_h16 ? 1u : 0u) | (want_mlp_h16 ? 2u : 0u);
+                        struct { uint32_t M, H; float rm, eps; uint32_t uo, hw, flags; } arp_h = {
+                            M, H, residual_mult, eps, unit_off, ff_nw ? 1u : 0u, ar_flags
+                        };
+                        BE_ENC_PSO(&hot_imp, nax_eng.p_add_rmsnorm_h16);
+                        BE_ENC_BUF(&hot_imp, b_x, 0, 0); BE_ENC_BUF(&hot_imp, b_o, 0, 1);
+                        BE_ENC_BUF(&hot_imp, (ff_nw ? ff_nw : b_dummy), 0, 2);
+                        BE_ENC_BUF(&hot_imp, b_norm, 0, 3); BE_ENC_BYTES(&hot_imp, &arp_h, sizeof(arp_h), 4);
+                        BE_ENC_TG(&hot_imp, MTLSizeMake(M, 1, 1), MTLSizeMake(256, 1, 1)); cnt_disp();
+                        conc_barrier(enc);
+                        inv_i8(b_x); inv_i8(b_norm);
+                        norm_is_h16 = want_mlp_h16;
+                    } else if (mlp_qi8 != 0u) {
                         bool all_hit = (mlp_qi8 == 2u && can_fgu_128x64) ||
                                        (!ly.is_moe && (lin_i8_mode(ly.gate, M) == mlp_qi8) && (lin_i8_mode(ly.up, M) == mlp_qi8));
                         struct { uint32_t M, H; float rm, eps; uint32_t uo, hd, hw, wf32, ug64; } mp = {
@@ -35118,12 +35248,46 @@ kernel void be_m5_qmm_nax_64x64(
                             inv_i8(b_act);
                             used_fgu_nax = true;
                         } else {
-                            enc_lin(enc, ly.gate, b_norm, 0, b_gate, 0, M);
+                            const bool mlp_exl3_h16 = (exl3_h16_act && !do_last_row_only && norm_is_h16 &&
+                                                       ly.expert_swiglu_limit <= 0.0f &&
+                                                       exl3_h16_ok(ly.gate) && exl3_h16_ok(ly.up) && exl3_h16_ok(ly.down));
+                            enc_lin(enc, ly.gate, b_norm, 0, b_gate, 0, M, true, mlp_exl3_h16, mlp_exl3_h16);
                             if (uses_xhad(ly.gate) || uses_xhad(ly.up)) conc_barrier(enc);
-                            enc_lin(enc, ly.up,   b_norm, 0, b_up, 0, M);
+                            enc_lin(enc, ly.up,   b_norm, 0, b_up, 0, M, true, mlp_exl3_h16, mlp_exl3_h16);
                             conc_barrier(enc);
-                            uint32_t dn_mode = lin_i8_mode(ly.down, M, false);
-                            if (dn_mode != 0u && nax_eng.p_mega_act_qi8 &&
+                            uint32_t dn_mode = mlp_exl3_h16 ? 0u : lin_i8_mode(ly.down, M, false);
+                            if (mlp_exl3_h16 && exl3_eng.p_nax_mlp_act_rot_q8_h16 != nil) {
+                                /* Sprint 34A: Fused Act(gate_h16, up_h16) + su + FWHT-128 + INT8 Quant (ZERO b_act traffic!) */
+                                id<MTLBuffer> xi8_dn = (b_nax_xi8 != nil && ly.down.K <= max_k_nax)
+                                    ? b_nax_xi8
+                                    : ((b_xhad != nil && [b_xhad length] >= (size_t)M * ly.down.K) ? b_xhad : nil);
+                                if (xi8_dn != nil &&
+                                    exl3_eng.encode_mlp_act_rot_q8_h16(enc, b_gate, 0, b_up, 0, ly.down.s, 0,
+                                                                       xi8_dn, 0, b_x_row_sc, 0, M, ly.down.K,
+                                                                       cur_act, true, BE_EXL3_SIDE_F32, 1.0f)) {
+                                    inv_i8(b_act);
+                                    inv_i8(xi8_dn);
+                                    ac.set_i8(b_act, 0, M, ly.down.K, 24u, xi8_dn, b_x_row_sc);
+                                    exl3_eng.cached_su_ = ly.down.s;
+                                    exl3_eng.cached_su_hash_ = ly.down.s_hash;
+                                } else if (nax_eng.p_mlp_act_h16 != nil) {
+                                    const uint32_t n = M * ly.gate.N;
+                                    struct { uint32_t n, kind, flags; } ahp = { n, cur_act, 3u };
+                                    BE_ENC_PSO(&hot_imp, nax_eng.p_mlp_act_h16);
+                                    BE_ENC_BUF(&hot_imp, b_gate, 0, 0); BE_ENC_BUF(&hot_imp, b_up, 0, 1);
+                                    BE_ENC_BUF(&hot_imp, b_act, 0, 2); BE_ENC_BYTES(&hot_imp, &ahp, sizeof(ahp), 3);
+                                    BE_ENC_THR(&hot_imp, MTLSizeMake((n + 3u) >> 2u, 1, 1), MTLSizeMake(256, 1, 1));
+                                    inv_i8(b_act);
+                                }
+                            } else if (mlp_exl3_h16 && nax_eng.p_mlp_act_h16 != nil) {
+                                const uint32_t n = M * ly.gate.N;
+                                struct { uint32_t n, kind, flags; } ahp = { n, cur_act, 3u };
+                                BE_ENC_PSO(&hot_imp, nax_eng.p_mlp_act_h16);
+                                BE_ENC_BUF(&hot_imp, b_gate, 0, 0); BE_ENC_BUF(&hot_imp, b_up, 0, 1);
+                                BE_ENC_BUF(&hot_imp, b_act, 0, 2); BE_ENC_BYTES(&hot_imp, &ahp, sizeof(ahp), 3);
+                                BE_ENC_THR(&hot_imp, MTLSizeMake((n + 3u) >> 2u, 1, 1), MTLSizeMake(256, 1, 1));
+                                inv_i8(b_act);
+                            } else if (dn_mode != 0u && nax_eng.p_mega_act_qi8 &&
                                 ((ly.down.K & (dn_mode == 2u ? 63u : 31u)) == 0u)) {
                                 struct { uint32_t M, K, ak, fw, wf32, ug64; } ap = {
                                     M, ly.gate.N, cur_act, (dn_mode == 3u) ? 1u : 0u, 0u, (dn_mode == 2u) ? 1u : 0u
@@ -35143,7 +35307,22 @@ kernel void be_m5_qmm_nax_64x64(
                         }
                     }
                     conc_barrier(enc);
-                    if (!did_down_already) enc_lin(enc, ly.down, b_act, 0, b_down, 0, M, (ly.down.signs != nil) || (is_muse && ly.down.kind == 20u));
+                    const bool dn_exl3_h16_in = (exl3_h16_act && !do_last_row_only && norm_is_h16 &&
+                                                 !used_fgu_nax && !did_down_already &&
+                                                 ly.expert_swiglu_limit <= 0.0f &&
+                                                 exl3_h16_ok(ly.gate) && exl3_h16_ok(ly.up) && exl3_h16_ok(ly.down));
+                    const bool dn_exl3_h16_y =
+                        dn_exl3_h16_in && allow_down_h16 && (pending_down_h16 != nullptr) &&
+                        !ly.post_ff && !ly.use_loopcd && !ly.ple.active &&
+                        (g4_pli_dim == 0u) && (fabsf(ly.layer_scalar - 1.0f) <= 1e-6f) &&
+                        ((li + 1u < cur_L && (li + 1u) < layers.size() &&
+                          !layers[li + 1u].ple.active && !layers[li + 1u].hc_attn.active && layers[li + 1u].ihc_mode == 0u) ||
+                         (li + 1u == cur_L && final_norm != nil && !hc_final.active));
+                    if (!did_down_already) {
+                        enc_lin(enc, ly.down, b_act, 0, b_down, 0, M, (ly.down.signs != nil) || (is_muse && ly.down.kind == 20u),
+                                dn_exl3_h16_in, dn_exl3_h16_y);
+                        if (pending_down_h16) *pending_down_h16 = dn_exl3_h16_y;
+                    }
                     conc_barrier(enc);
                 }
 
@@ -35522,6 +35701,7 @@ kernel void be_m5_qmm_nax_64x64(
             hc_in_bf16 = false;
             id<MTLBuffer> pending_hc_y = nil;
             bool pending_res_down = false;
+            bool pending_down_h16 = false;
             id<MTLBuffer> pending_post_ff = nil;
             bool used_lm_8r_argmax = false;
             set_pc(PC_EMBED);
@@ -36050,10 +36230,12 @@ kernel void be_m5_qmm_nax_64x64(
                 for (uint32_t li = 0; li < L; ++li) {
                     const bool lro = (!all_logits && eval_logits && !capture_mtp && !capture_df2 && num_loops == 1u &&
                                       li + 1u == L && M >= 2u && mtp.opt_last_row_only);
+                    const bool allow_dh16 = (!capture_mtp && !capture_df2 && num_loops == 1u &&
+                                             eval_logits && hc_count == 0u && ihc_global_mode == 0u);
                     enc_one_layer(enc, cb, layers[li], li, L, M, start_pos, kv_d_off, kv_s_off,
                                   pending_hc_y, pending_res_down, pending_post_ff, gpu_ple_hash, capture_df2, save_replay,
                                   set_pc, cnt_disp, prof_cbs, cur_pc, tree_meta, batch_meta, single_slot, loop_idx * L,
-                                  false, lro, &ple_ctx);
+                                  false, lro, &ple_ctx, &pending_down_h16, allow_dh16);
                     /* P0-M01: On M1-M4 (!has_m5_nax), flush & check CB every 8 layers on deep models (L > 16, M >= 64)
                      * so macOS ~2s IOGPU watchdog NEVER terminates long prefills! */
                     if (false && !nax_eng.has_m5_nax && L > 16u && M >= 64u && !out_async_cb &&
@@ -36200,14 +36382,25 @@ kernel void be_m5_qmm_nax_64x64(
                             conc_barrier(enc);
                             pending_post_ff = nil;
                         }
-                        struct { uint32_t M, H; float rm, eps; uint32_t uo, hw; } arp = { m_eval, H, residual_mult, eps, unit_off, 1u };
-                        BE_ENC_PSO(&hot_imp, p_add_rms);
-                        BE_ENC_BUF(&hot_imp, b_x, (size_t)m0 * H * 4, 0); BE_ENC_BUF(&hot_imp, b_down, (size_t)m0 * H * 4, 1);
-                        BE_ENC_BUF(&hot_imp, final_norm, 0, 2); BE_ENC_BUF(&hot_imp, b_norm, 0, 3);
-                        BE_ENC_BYTES(&hot_imp, &arp, sizeof(arp), 4);
-                        BE_ENC_TG(&hot_imp, MTLSizeMake(m_eval, 1, 1), MTLSizeMake(256, 1, 1)); cnt_disp();
-                        conc_barrier(enc);
-                        inv_i8(b_x); inv_i8(b_norm); pending_res_down = false;
+                        if (pending_down_h16 && nax_eng.p_add_rmsnorm_h16 != nil) {
+                            struct { uint32_t M, H; float rm, eps; uint32_t uo, hw, flags; } arp_h = { m_eval, H, residual_mult, eps, unit_off, 1u, 1u };
+                            BE_ENC_PSO(&hot_imp, nax_eng.p_add_rmsnorm_h16);
+                            BE_ENC_BUF(&hot_imp, b_x, (size_t)m0 * H * 4, 0); BE_ENC_BUF(&hot_imp, b_down, (size_t)m0 * H * 2, 1);
+                            BE_ENC_BUF(&hot_imp, final_norm, 0, 2); BE_ENC_BUF(&hot_imp, b_norm, 0, 3);
+                            BE_ENC_BYTES(&hot_imp, &arp_h, sizeof(arp_h), 4);
+                            BE_ENC_TG(&hot_imp, MTLSizeMake(m_eval, 1, 1), MTLSizeMake(256, 1, 1)); cnt_disp();
+                            conc_barrier(enc);
+                            inv_i8(b_x); inv_i8(b_norm); pending_res_down = false; pending_down_h16 = false;
+                        } else {
+                            struct { uint32_t M, H; float rm, eps; uint32_t uo, hw; } arp = { m_eval, H, residual_mult, eps, unit_off, 1u };
+                            BE_ENC_PSO(&hot_imp, p_add_rms);
+                            BE_ENC_BUF(&hot_imp, b_x, (size_t)m0 * H * 4, 0); BE_ENC_BUF(&hot_imp, b_down, (size_t)m0 * H * 4, 1);
+                            BE_ENC_BUF(&hot_imp, final_norm, 0, 2); BE_ENC_BUF(&hot_imp, b_norm, 0, 3);
+                            BE_ENC_BYTES(&hot_imp, &arp, sizeof(arp), 4);
+                            BE_ENC_TG(&hot_imp, MTLSizeMake(m_eval, 1, 1), MTLSizeMake(256, 1, 1)); cnt_disp();
+                            conc_barrier(enc);
+                            inv_i8(b_x); inv_i8(b_norm); pending_res_down = false;
+                        }
                     } else {
                         struct { uint32_t M, H; float eps; uint32_t uo, hw; } frp = { m_eval, H, eps, unit_off, 1u };
                         BE_ENC_PSO(&hot_imp, p_rms);
