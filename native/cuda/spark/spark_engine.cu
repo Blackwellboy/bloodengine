@@ -291,6 +291,17 @@ static uint64_t read_memavailable_kb() {
     return kb;
 }
 
+/* Free bytes for cudaMalloc: a Spark shares the computer's memory, a graphics card has its own. */
+static uint64_t gpu_avail_bytes() {
+    int shared = 1;
+    size_t free_b = 0, total_b = 0;
+    if (cudaDeviceGetAttribute(&shared, cudaDevAttrIntegrated, 0) == cudaSuccess && !shared &&
+        cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+        return free_b;
+    }
+    return read_memavailable_kb() * 1024ULL;
+}
+
 /* Zero-Root GB10 UMA Fast-Page Decoy Guard:
  * Drains fragmented low-order buddy pages with temporary 1 GiB decoys before allocating persistent
  * weight/KV slabs so weights land on contiguous high-order LPDDR5X pages (+10-12% decode BW), then
