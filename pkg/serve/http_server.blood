@@ -16498,6 +16498,30 @@ priv fn fsm_bench_state(vocab: u64) -> HttpServerState {
     st
 }
 
+/// The mask runs once per written token, so with stored token texts it may not allocate.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn masked_without_allocating(mut logits: [f32], schema: CompiledJsonSchema, mut fsm: CompiledJsonSchemaFsm, state: HttpServerState, eos: [i32]) -> bool {
+    apply_compiled_fsm_mask_to_logits(mut logits, schema, mut fsm, state, eos)
+}
+
+test "the schema mask with stored token texts allocates nothing" {
+    let v: u64 = 1000u64
+    let st = fsm_bench_state(v)
+    let schema = match CompiledJsonSchema.compile("{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\",\"enum\":[\"alpha\",\"beta\"]},\"n\":{\"type\":\"integer\"}},\"additionalProperties\":false}") {
+        .Ok(s) => s,
+        .Err(_) => { assert false; return },
+    }
+    let eos: Vec<i32> = [0i32]
+    // Start, inside a key, a free string, an enum, a number and the end.
+    let prefixes: Vec<str> = ["", "{\"na", "{\"name\":\"hello", "{\"kind\":\"al", "{\"n\":12", "{\"name\":\"a\"}"]
+    for p in prefixes {
+        let fsm = CompiledJsonSchemaFsm.new(schema, false)
+        assert advance_compiled_fsm_str(mut fsm, schema, p)
+        let logits: Vec<f32> = Vec.filled(v, 1.0f32)
+        let _ = masked_without_allocating(mut logits, schema, mut fsm, st, eos)
+    }
+}
+
 test "the schema mask with stored token texts equals the mask that decodes every token" {
     let v: u64 = 6000u64
     let st = fsm_bench_state(v)
