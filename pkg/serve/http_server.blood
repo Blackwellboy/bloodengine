@@ -15268,6 +15268,14 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
                 srv.peers[pidx].stream_opt[0].prefill_cursor = if reached > cut.end_pos && reached < ptok { reached } else { cut.end_pos }
                 continue
             }
+            if part.stats.status_code != LivePrefillResult.unsupported().stats.status_code {
+                // The engine may have lost the beginning it held, so the rest alone must not follow.
+                work += 1u32
+                srv.peers[pidx].stream_opt[0].stopped_early = true
+                srv.peers[pidx].stream_opt[0].prefill_or_decode_failed = true
+                finalize_batch_stream_slot(mut srv, pidx, mut state, on_engine)
+                continue
+            }
         }
 
         let full_probe_solo = !explicit_delta

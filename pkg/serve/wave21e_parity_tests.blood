@@ -2676,7 +2676,8 @@ test "w25d-split-utf8-emoji-logprobs-emit-raw-bpe-bytes-not-fffd" {
 }
 
 /// One streamed chat with a long prompt. Returns every read the engine was asked for as (tokens passed, part end or 0).
-priv fn long_prompt_reads(parts: bool, saved: u32, by_key: bool) -> Vec<(u32, u32)> needs { std.sys.Net } fails { std.sys.IoError } {
+/// `part_code` is what reading a part returns: 0 works, -10 is an engine that doesn't know parts.
+priv fn long_prompt_reads(part_code: i32, saved: u32, by_key: bool) -> Vec<(u32, u32)> needs { std.sys.Net } fails { std.sys.IoError } {
     let reads: Vec<(u32, u32)> = []
     let tok_json: [u8] = "{\"model\":{\"type\":\"BPE\",\"unk_token\":\"<unk>\",\"ignore_merges\":false,\"vocab\":{\"<unk>\":0,\"h\":1,\"A\":2,\"B\":3},\"merges\":[]},\"added_tokens\":[{\"id\":99,\"content\":\"<|im_end|>\",\"special\":true}],\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false},\"decoder\":{\"type\":\"ByteLevel\"}}"
     let .Ok(tok) = parse_tokenizer_json(tok_json) else { assert false; return reads }
@@ -2705,8 +2706,13 @@ priv fn long_prompt_reads(parts: bool, saved: u32, by_key: bool) -> Vec<(u32, u3
         let _ = srv.poll_and_step(mut st, |cmd| match cmd {
             .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2109u64 },
             .PrefillPart { prompt_ids, end_pos, .. } => {
-                if !parts {
+                if part_code == -10i32 {
                     .Prefill { res: LivePrefillResult.unsupported() }
+                } else if part_code != 0i32 {
+                    reads.push((prompt_ids.len().to_u32(), end_pos))
+                    let s = LiveStepTelemetry.zero()
+                    s.status_code = part_code
+                    .Prefill { res: LivePrefillResult { ok: false, first_token: -1i32, stats: s } }
                 } else {
                     let first = reads.is_empty()
                     reads.push((prompt_ids.len().to_u32(), end_pos))
@@ -2730,7 +2736,7 @@ priv fn long_prompt_reads(parts: bool, saved: u32, by_key: bool) -> Vec<(u32, u3
         }, |_| .Unavailable)
         spins += 1u32
     }
-    if parts && !by_key { assert st.prefix_cache_hits == (if saved > 0u32 { 1u64 } else { 0u64 }) }
+    if part_code == 0i32 && !by_key { assert st.prefix_cache_hits == (if saved > 0u32 { 1u64 } else { 0u64 }) }
     std.sys.Net.close_quiet(move c)
     srv.close()
     reads
@@ -2739,19 +2745,19 @@ priv fn long_prompt_reads(parts: bool, saved: u32, by_key: bool) -> Vec<(u32, u3
 test "a streamed long prompt goes to the engine in parts that each carry the whole prompt" {
     provide { std.sys.Net.Live } {
         // Nothing saved: 2048, 4096, then the whole prompt for the first token.
-        let cold = long_prompt_reads(true, 0u32, false)?
+        let cold = long_prompt_reads(0i32, 0u32, false)?
         assert cold.len() == 3u64
         let whole = cold[2].0
         assert whole > 5000u32 && whole < 6144u32
         assert cold[0] == (whole, 2048u32) && cold[1] == (whole, 4096u32) && cold[2] == (whole, 0u32)
 
         // The engine finds a longer saved beginning: the server goes on from there.
-        let warm = long_prompt_reads(true, 4500u32, false)?
+        let warm = long_prompt_reads(0i32, 4500u32, false)?
         assert warm.len() == 2u64
         assert warm[0] == (whole, 2048u32) && warm[1] == (whole, 0u32)
 
         // An engine without parts still gets growing beginnings.
-        let old = long_prompt_reads(false, 0u32, false)?
+        let old = long_prompt_reads(-10i32, 0u32, false)?
         assert old.len() == 3u64
         assert old[0] == (2048u32, 0u32) && old[1] == (4096u32, 0u32) && old[2] == (whole, 0u32)
     }
@@ -2760,16 +2766,21 @@ test "a streamed long prompt goes to the engine in parts that each carry the who
 test "after a saved beginning is restored by key the prompt is not read twice" {
     provide { std.sys.Net.Live } {
         // With parts: the whole prompt, so the engine can tell what it already holds.
-        let parts = long_prompt_reads(true, 3000u32, true)?
+        let parts = long_prompt_reads(0i32, 3000u32, true)?
         assert parts.len() == 2u64
         let whole = parts[0].0
         assert parts[0].1 == 4096u32 && parts[1] == (whole, 0u32)
         // Saved beginning inside the last part: only the rest, which the engine appends.
-        let tail = long_prompt_reads(true, 4500u32, true)?
+        let tail = long_prompt_reads(0i32, 4500u32, true)?
         assert tail.len() == 1u64 && tail[0] == (whole - 4500u32, 0u32)
         // Without parts the same, in one go.
-        let old = long_prompt_reads(false, 3000u32, true)?
+        let old = long_prompt_reads(-10i32, 3000u32, true)?
         assert old.len() == 1u64 && old[0] == (whole - 3000u32, 0u32)
+        // A part that fails ends the reply. The rest alone would be read without its beginning.
+        for by_key in [true, false] {
+            let failed = long_prompt_reads(-5i32, if by_key { 3000u32 } else { 0u32 }, by_key)?
+            assert failed.len() == 1u64 && failed[0].1 > 0u32
+        }
     }
 }
 

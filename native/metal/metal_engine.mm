@@ -39413,6 +39413,13 @@ kernel void be_m5_qmm_nax_64x64(
                                         (void)save_prefix_checkpoint(pids, v2_sess_pos, 0ULL, sms, use_df2_s || use_dsp_s, false);
                                         v2_last_lcp_saved_pos = v2_sess_pos;
                                     }
+                                    /* The state has moved past what an earlier load or read left for saving. The last read
+                                     * makes a new snapshot before its last token; with one token left, that is here. */
+                                    if (plen - v2_sess_pos == 1u) {
+                                        v2_stage_prompt_snapshot(v2_sess_pos);
+                                    } else {
+                                        v2_save_pos = 0u; v2_staged_pfx.reset(); v2_staged_df_pfx.reset();
+                                    }
                                     v2_sess_tokens.assign(pids, pids + v2_sess_pos);
                                     v2_slot_owner[0] = sid;
                                     v2_sessions[sid] = V2SlotState{ 0u, v2_sess_pos, v2_sess_tokens, -1, false };
