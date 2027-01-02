@@ -8955,11 +8955,15 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                     field.c_str(), static_cast<unsigned long long>(val), mpath.c_str());
             return BE_ERR_INVALID_ARG;
         };
-        const uint64_t g_layers = ts.gguf_u64_kv[arch + ".block_count"];
+        uint64_t g_layers       = ts.gguf_u64_kv[arch + ".block_count"];
         const uint64_t g_hidden = ts.gguf_u64_kv[arch + ".embedding_length"];
         const uint64_t g_inter  = ts.gguf_u64_kv[arch + ".feed_forward_length"];
         const uint64_t g_qheads = ts.gguf_u64_kv[arch + ".attention.head_count"];
         if (g_layers == 0ULL || g_layers > (1ULL << 20)) return bad_gguf_dim(arch + ".block_count", g_layers);
+        /* Draft blocks are counted in block_count, but aren't layers of the model. */
+        const uint64_t g_draft = ts.gguf_u64_kv[arch + ".nextn_predict_layers"];
+        if (g_draft != 0ULL && g_draft < g_layers) g_layers -= g_draft;
+        while (g_layers > 1ULL && ts.get("blk." + std::to_string(g_layers - 1ULL) + ".nextn.enorm.weight")) --g_layers;
         if (g_hidden == 0ULL || g_hidden > (1ULL << 24)) return bad_gguf_dim(arch + ".embedding_length", g_hidden);
         if (g_inter  == 0ULL || g_inter  > (1ULL << 24)) return bad_gguf_dim(arch + ".feed_forward_length", g_inter);
         if (g_qheads == 0ULL || g_qheads > (1ULL << 16)) return bad_gguf_dim(arch + ".attention.head_count", g_qheads);
