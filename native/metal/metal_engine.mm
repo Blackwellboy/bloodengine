@@ -9018,7 +9018,11 @@ struct BeMetalRamPfxEntry {
     std::vector<int32_t> tokens;
     std::vector<std::shared_ptr<BeHostBytes>> slabs; /* immutable ref-counted 4K-token KV slabs */
     BeHostBytes payload; /* tail (<4K) + recurrent + SWA state, or flat payload for drafter/exact */
+    std::vector<float> last_logits; /* optional exact post-prefill logits for 0-ULP exact prompt retries */
+    int32_t first_token = -1;       /* >= 0 when this entry stores the exact post-prefill greedy prediction */
     bool is_slabs = false;
+    bool is_keyed = false;          /* true for explicit BE_V2_OP_SAVE_PFX entries (skip in token-LCP scans) */
+    bool has_real_tokens = false;   /* true when tokens[] holds real prompt token IDs */
 };
 
 struct BeMetalRamPrefixCache {
@@ -9056,7 +9060,8 @@ struct BeMetalRamPrefixCache {
         return sp;
     }
     void release_entry_bytes(const BeMetalRamPfxEntry& e) {
-        used_bytes = (used_bytes >= e.payload.size()) ? (used_bytes - e.payload.size()) : 0u;
+        const size_t flat_b = e.payload.size() + e.last_logits.size() * sizeof(float);
+        used_bytes = (used_bytes >= flat_b) ? (used_bytes - flat_b) : 0u;
         for (const auto& sp : e.slabs) {
             /* Last strong ref belongs to this entry -> freeing it reclaims slab memory */
             if (sp && sp.use_count() == 1) {
@@ -9065,15 +9070,20 @@ struct BeMetalRamPrefixCache {
         }
     }
     void put(uint64_t key, uint64_t model_tag, uint64_t lo, uint64_t hi,
-             const int32_t* toks, uint32_t n_tok, BeHostBytes&& pay) {
-        if (pay.empty() || pay.size() > budget_bytes) return;
+             const int32_t* toks, uint32_t n_tok, BeHostBytes&& pay,
+             int32_t first_tok = -1, const float* logits = nullptr, uint32_t logits_n = 0u,
+             bool is_keyed = false, bool has_real_tokens = true) {
+        const size_t logits_b = (logits && logits_n > 0u && (size_t)logits_n * sizeof(float) <= (2ULL << 20))
+            ? ((size_t)logits_n * sizeof(float)) : 0u;
+        const size_t add_b = pay.size() + logits_b;
+        if (pay.empty() || add_b > budget_bytes) return;
         auto it = by_key.find(key);
         if (it != by_key.end()) {
             release_entry_bytes(*(it->second));
             lru.erase(it->second);
             by_key.erase(it);
         }
-        while (used_bytes + pay.size() > budget_bytes && !lru.empty()) {
+        while (used_bytes + add_b > budget_bytes && !lru.empty()) {
             auto& old = lru.back();
             release_entry_bytes(old);
             by_key.erase(old.key_hash);
@@ -9084,8 +9094,12 @@ struct BeMetalRamPrefixCache {
         e.key_hash = key; e.model_tag = model_tag; e.tok_lo = lo; e.tok_hi = hi;
         e.tokens.assign(toks, toks + n_tok);
         e.payload = std::move(pay);
+        e.first_token = first_tok;
+        if (logits_b > 0u) e.last_logits.assign(logits, logits + logits_n);
         e.is_slabs = false;
-        used_bytes += e.payload.size();
+        e.is_keyed = is_keyed;
+        e.has_real_tokens = has_real_tokens;
+        used_bytes += add_b;
         lru.push_front(std::move(e));
         by_key[key] = lru.begin();
     }
@@ -9093,8 +9107,11 @@ struct BeMetalRamPrefixCache {
                      const int32_t* toks, uint32_t n_tok,
                      std::vector<std::shared_ptr<BeHostBytes>>&& slabs,
                      size_t new_slab_bytes,
-                     BeHostBytes&& tail_pay) {
-        size_t add_bytes = tail_pay.size() + new_slab_bytes;
+                     BeHostBytes&& tail_pay,
+                     int32_t first_tok = -1, const float* logits = nullptr, uint32_t logits_n = 0u) {
+        const size_t logits_b = (logits && logits_n > 0u && (size_t)logits_n * sizeof(float) <= (2ULL << 20))
+            ? ((size_t)logits_n * sizeof(float)) : 0u;
+        size_t add_bytes = tail_pay.size() + new_slab_bytes + logits_b;
         if (tail_pay.empty() && slabs.empty()) return;
         if (add_bytes > budget_bytes) return;
         auto it = by_key.find(key);
@@ -9115,7 +9132,11 @@ struct BeMetalRamPrefixCache {
         e.tokens.assign(toks, toks + n_tok);
         e.slabs = std::move(slabs);
         e.payload = std::move(tail_pay);
+        e.first_token = first_tok;
+        if (logits_b > 0u) e.last_logits.assign(logits, logits + logits_n);
         e.is_slabs = true;
+        e.is_keyed = false;
+        e.has_real_tokens = true;
         used_bytes += add_bytes;
         lru.push_front(std::move(e));
         by_key[key] = lru.begin();
@@ -9132,7 +9153,7 @@ struct BeMetalRamPrefixCache {
         auto best_it = lru.end();
         size_t best_len = 0;
         for (auto it = lru.begin(); it != lru.end(); ++it) {
-            if (it->model_tag != model_tag) continue;
+            if (it->is_keyed || it->model_tag != model_tag) continue;
             size_t n = it->tokens.size();
             if (n == 0 || n >= prompt_len || n <= best_len) continue;
             if (memcmp(it->tokens.data(), prompt, n * sizeof(int32_t)) == 0) {
@@ -39104,8 +39125,16 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
             }
         }
         const bool df2_prefix_on = metal_df2_prefix_enabled();
-        static constexpr uint64_t kDf2PfxSalt  = 0x4446324B56504658ULL;
-        static constexpr uint64_t kDspkPfxSalt = 0x4453504B4B565046ULL;
+        static constexpr uint64_t kDf2PfxSalt    = 0x4446324B56504658ULL;
+        static constexpr uint64_t kDspkPfxSalt   = 0x4453504B4B565046ULL;
+        static constexpr uint64_t kExactPredSalt = 0x517CC1B727220A95ULL;
+        static constexpr uint64_t kKeyToksSalt   = 0x6A09E667F3BCC909ULL;
+        struct BeMetalExactPred {
+            uint32_t magic;
+            uint32_t token_count;
+            int32_t  first_token;
+            uint32_t flags;
+        };
 
         /* PR #49 Metal Port: Ring-KV companion signature + active-window IOV builder (DFlash2 & DSpark). */
         auto drafter_pfx_sig = [&](bool is_dspark) -> uint64_t {
@@ -39344,11 +39373,11 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                 }
             }
         };
-        auto build_prefix_iovs = [&](uint32_t n_tok, uint32_t full_lo, PrefixScalarBag& bag, std::vector<be_ssd_iov_t>& iovs, uint32_t slot_id = 0u) {
+        auto build_prefix_iovs = [&](uint32_t n_tok, uint32_t full_lo, PrefixScalarBag& bag, std::vector<be_ssd_iov_t>& iovs, uint32_t slot_id = 0u, bool save_mtp_kv = true) {
             iovs.clear();
             const uint32_t sl = (slot_id < max_batch) ? slot_id : 0u;
             bag.dkvl = (sl == 0u) ? df2.kv_len : 0u;
-            bag.mkvl = (sl == 0u) ? mtp.kv_len : 0u;
+            bag.mkvl = (sl == 0u && save_mtp_kv) ? mtp.kv_len : 0u;
             bag.ple_hh.clear();
             bag.hy_tails.clear();
             uint32_t n_ple = 0u, n_hy_engram = 0u;
@@ -39604,10 +39633,10 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
             }
             return true;
         };
-        auto pack_prefix_state = [&](uint32_t n_tok, BeHostBytes& pay, uint32_t slot_id = 0u) {
+        auto pack_prefix_state = [&](uint32_t n_tok, BeHostBytes& pay, uint32_t slot_id = 0u, bool save_mtp_kv = true) {
             PrefixScalarBag bag;
             std::vector<be_ssd_iov_t> iovs;
-            build_prefix_iovs(n_tok, 0u, bag, iovs, slot_id);
+            build_prefix_iovs(n_tok, 0u, bag, iovs, slot_id, save_mtp_kv);
             size_t tot = 0u;
             for (const auto& v : iovs) tot += v.len;
             pay.resize(tot);
@@ -39622,12 +39651,14 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
             apply_prefix_bag(bag);
         };
         auto save_ram_slabbed = [&](uint64_t k_hash, uint64_t eff_tag, uint64_t lo, uint64_t hi,
-                                    const int32_t* toks, uint32_t n_tok) {
+                                    const int32_t* toks, uint32_t n_tok,
+                                    int32_t first_tok = -1, const float* logits = nullptr, uint32_t logits_n = 0u,
+                                    bool save_mtp_kv = true) {
             const uint32_t n_4k = n_tok / BeMetalRamPrefixCache::kRamSlabTokens;
             if (n_4k == 0u) {
                 BeHostBytes pay;
-                pack_prefix_state(n_tok, pay);
-                if (!pay.empty()) ram_cache.put(k_hash, eff_tag, lo, hi, toks, n_tok, std::move(pay));
+                pack_prefix_state(n_tok, pay, 0u, save_mtp_kv);
+                if (!pay.empty()) ram_cache.put(k_hash, eff_tag, lo, hi, toks, n_tok, std::move(pay), first_tok, logits, logits_n, false, true);
                 return;
             }
             const uint32_t full_lo = n_4k * BeMetalRamPrefixCache::kRamSlabTokens;
@@ -39656,13 +39687,13 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
             }
             PrefixScalarBag bag;
             std::vector<be_ssd_iov_t> tail_iovs;
-            build_prefix_iovs(n_tok, full_lo, bag, tail_iovs);
+            build_prefix_iovs(n_tok, full_lo, bag, tail_iovs, 0u, save_mtp_kv);
             size_t ttot = 0u;
             for (const auto& v : tail_iovs) ttot += v.len;
             BeHostBytes tail_pay(ttot);
             uint8_t* twp = tail_pay.data();
             for (const auto& v : tail_iovs) { memcpy(twp, v.ptr, v.len); twp += v.len; }
-            ram_cache.put_slabbed(k_hash, eff_tag, lo, hi, toks, n_tok, std::move(slabs), new_slab_bytes, std::move(tail_pay));
+            ram_cache.put_slabbed(k_hash, eff_tag, lo, hi, toks, n_tok, std::move(slabs), new_slab_bytes, std::move(tail_pay), first_tok, logits, logits_n);
         };
         auto restore_ram_entry = [&](uint32_t n_tok, const BeMetalRamPfxEntry& e) {
             if (!e.is_slabs) {
@@ -40122,8 +40153,189 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
             }
         };
 
+        auto lookup_prefix_exact = [&](const std::vector<int32_t>& seq, int32_t& out_first_tok, bool& out_logits_restored,
+                                       double& out_load_ms, const char*& out_tier,
+                                       bool* out_df_restored = nullptr, size_t* out_ssd_read_bytes = nullptr) -> bool {
+            out_first_tok = -1; out_logits_restored = false; out_load_ms = 0.0; out_tier = "COLD";
+            if (out_df_restored) *out_df_restored = false;
+            if (out_ssd_read_bytes) *out_ssd_read_bytes = 0u;
+            if (seq.empty() || seq.size() >= max_seq || (!use_ram_cache && !has_scache)) return false;
+            const uint64_t eff_tag = model_tag ^ v2_eff_salt_mix() ^ (vit.cur_media_hash * 0x9E3779B97F4A7C15ULL) ^ (audio_tower.cur_media_hash * 0xBF58476D1CE4E5B9ULL);
+            const uint32_t ck = (uint32_t)seq.size();
+            uint64_t lo = 0, hi = 0;
+            be_ssd_hash_tokens_128(seq.data(), seq.size(), eff_tag, &lo, &hi);
+            const uint64_t k_hash = lo ^ hi;
+            auto tl0 = std::chrono::steady_clock::now();
+            auto try_restore_drafter_ex = [&](bool from_ssd) -> bool {
+                if (!df2_prefix_on || !spec_on || (!df2.loaded && !dspark.loaded)) return false;
+                const bool is_dsp = dspark.loaded && !df2.loaded;
+                const uint64_t salt = is_dsp ? kDspkPfxSalt : kDf2PfxSalt;
+                const uint64_t dsig = drafter_pfx_sig(is_dsp);
+                if (!dsig) return false;
+                std::vector<be_ssd_iov_t> diovs;
+                const size_t dpay = build_drafter_pfx_iovs(is_dsp, ck, diovs);
+                if (!dpay) return false;
+                const uint64_t df_key = k_hash ^ salt;
+                const uint64_t df_model = eff_tag ^ dsig ^ salt;
+                if (from_ssd && has_scache) {
+                    size_t dgot_b = 0; uint32_t dgot_tok = 0;
+                    if (be_ssd_cache_get_iov(&scache, df_key, df_model, lo, hi, ck, diovs.data(), diovs.size(), &dgot_b, &dgot_tok) == 0 &&
+                        dgot_b == dpay && dgot_tok == ck) {
+                        if (out_ssd_read_bytes) *out_ssd_read_bytes += dgot_b;
+                        if (is_dsp) dspark.kv_len = ck; else df2.kv_len = ck;
+                        return true;
+                    }
+                }
+                if (use_ram_cache) {
+                    if (const BeMetalRamPfxEntry* de = ram_cache.find_exact(df_key, df_model, lo, hi, ck)) {
+                        if (de->payload.size() == dpay) {
+                            const uint8_t* rp = de->payload.data();
+                            for (const auto& v : diovs) { memcpy(v.ptr, rp, v.len); rp += v.len; }
+                            if (is_dsp) dspark.kv_len = ck; else df2.kv_len = ck;
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            };
+            if (use_ram_cache) {
+                const BeMetalRamPfxEntry* ex = ram_cache.find_exact(k_hash, eff_tag, lo, hi, ck);
+                if (ex && !ex->is_keyed && ex->has_real_tokens && ex->first_token >= 0 && (uint32_t)ex->first_token < V &&
+                    ex->tokens.size() == seq.size() && memcmp(ex->tokens.data(), seq.data(), seq.size() * sizeof(int32_t)) == 0) {
+                    restore_ram_entry(ck, *ex);
+                    if (!ex->last_logits.empty() && ex->last_logits.size() == (size_t)V && b_log != nil) {
+                        memcpy([b_log contents], ex->last_logits.data(), (size_t)V * sizeof(float));
+                        out_logits_restored = true;
+                    }
+                    bool d_ok = try_restore_drafter_ex(has_scache);
+                    if (out_df_restored) *out_df_restored = d_ok;
+                    out_first_tok = ex->first_token;
+                    ram_cache.hits++;
+                    out_tier = "RAM";
+                    out_load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tl0).count();
+                    return true;
+                }
+            }
+            if (has_scache && scache.slots) {
+                const uint64_t ep_key = k_hash ^ kExactPredSalt;
+                const uint64_t ep_tag = eff_tag ^ kExactPredSalt;
+                if (has_mflash_async) {
+                    if (mflash_async.has_key_in_flight(ep_key)) mflash_async.join_key(ep_key);
+                    if (mflash_async.has_key_in_flight(k_hash)) mflash_async.join_key(k_hash);
+                }
+                if (be_ssd_find_by_key(&scache, ep_key) != BE_SSD_NONE &&
+                    be_ssd_find_by_key(&scache, k_hash) != BE_SSD_NONE) {
+                    const uint32_t ep_si = be_ssd_find_by_key(&scache, ep_key);
+                    const uint64_t ep_pay_b = (ep_si != BE_SSD_NONE) ? scache.slots[ep_si].payload_bytes : 0ULL;
+                    const bool ep_has_logits = (b_log != nil) && (ep_pay_b == (uint64_t)(sizeof(BeMetalExactPred) + (size_t)V * sizeof(float)));
+                    BeMetalExactPred pred{};
+                    std::vector<float> ssd_logits;
+                    be_ssd_iov_t piovs[2];
+                    size_t n_piovs = 1u;
+                    piovs[0] = { &pred, sizeof(pred) };
+                    size_t want_pb = sizeof(pred);
+                    if (ep_has_logits) {
+                        ssd_logits.resize(V);
+                        piovs[1] = { ssd_logits.data(), (size_t)V * sizeof(float) };
+                        n_piovs = 2u;
+                        want_pb += (size_t)V * sizeof(float);
+                    }
+                    size_t pgot_b = 0u; uint32_t pgot_tok = 0u;
+                    if (be_ssd_cache_get_iov(&scache, ep_key, ep_tag, lo, hi, ck, piovs, n_piovs, &pgot_b, &pgot_tok) == 0 &&
+                        pgot_b == want_pb && pgot_tok == ck &&
+                        pred.magic == 0x42455850u && pred.token_count == ck &&
+                        pred.first_token >= 0 && (uint32_t)pred.first_token < V) {
+                        if (has_mflash_recycler) mflash_recycler.drain_all();
+                        const uint32_t n_4k = ck / kMFlashBlkTok;
+                        const uint32_t full_lo = n_4k * kMFlashBlkTok;
+                        PrefixScalarBag bag;
+                        std::vector<be_ssd_iov_t> tail_iovs;
+                        build_prefix_iovs(ck, full_lo, bag, tail_iovs);
+                        size_t want_b = 0u;
+                        for (const auto& v : tail_iovs) want_b += v.len;
+                        size_t got_b = 0u; uint32_t got_tok = 0u;
+                        bool tail_ok = false;
+                        if (want_b > 0u && has_mflash_recycler && mflash_recycler.contains(k_hash)) {
+                            BeMFlashRecyclerReadReq rreq{};
+                            rreq.key_hash = k_hash; rreq.expected_model_tag = eff_tag;
+                            rreq.expected_token_hash_lo = lo; rreq.expected_token_hash_hi = hi;
+                            rreq.expected_token_count = ck; rreq.iovs = tail_iovs.data();
+                            rreq.n_iovs = tail_iovs.size(); rreq.out_bytes = &got_b; rreq.out_token_count = &got_tok;
+                            tail_ok = (mflash_recycler.read_slab_iov(rreq) == 0 && got_b == want_b && got_tok == ck);
+                        }
+                        if (!tail_ok && want_b > 0u) {
+                            if (has_mflash_async) {
+                                tail_ok = (mflash_async.restore_turn_iov(
+                                    k_hash, eff_tag, lo, hi, ck, nullptr, 0u,
+                                    tail_iovs.data(), tail_iovs.size(), &got_b, &got_tok, false) == 0 &&
+                                    got_b == want_b && got_tok == ck);
+                            } else {
+                                tail_ok = (be_ssd_cache_get_iov(&scache, k_hash, eff_tag, lo, hi, ck, tail_iovs.data(), tail_iovs.size(), &got_b, &got_tok) == 0 &&
+                                           got_b == want_b && got_tok == ck);
+                            }
+                        }
+                        if (tail_ok) {
+                            bool blocks_ok = true;
+                            if (n_4k > 0u) {
+                                std::vector<std::vector<be_ssd_iov_t>> blk_iov_vecs(n_4k);
+                                std::vector<uint64_t> blk_hashes;
+                                std::vector<const be_ssd_iov_t*> blk_ptrs;
+                                std::vector<size_t> blk_cnts;
+                                blk_hashes.reserve(n_4k); blk_ptrs.reserve(n_4k); blk_cnts.reserve(n_4k);
+                                for (uint32_t b = 0u; b < n_4k; ++b) {
+                                    build_4k_block_iovs(b * kMFlashBlkTok, kMFlashBlkTok, blk_iov_vecs[b]);
+                                    if (blk_iov_vecs[b].empty()) continue;
+                                    uint64_t blo = 0, bhi = 0;
+                                    be_ssd_hash_tokens_128(seq.data(), (size_t)(b + 1u) * kMFlashBlkTok, eff_tag, &blo, &bhi);
+                                    uint64_t bh = blo ^ bhi;
+                                    if (has_mflash_async) mflash_async.join_block(bh);
+                                    blk_hashes.push_back(bh);
+                                    blk_ptrs.push_back(blk_iov_vecs[b].data());
+                                    blk_cnts.push_back(blk_iov_vecs[b].size());
+                                }
+                                if (!blk_hashes.empty()) {
+                                    blocks_ok = (be_ssd_block_get_iov_parallel(
+                                        &scache, blk_hashes.data(), eff_tag,
+                                        blk_ptrs.data(), blk_cnts.data(), blk_hashes.size()) == 0);
+                                }
+                            }
+                            if (blocks_ok) {
+                                size_t blk_bytes = 0u;
+                                if (n_4k > 0u) {
+                                    std::vector<be_ssd_iov_t> bi_tmp;
+                                    build_4k_block_iovs(0u, kMFlashBlkTok, bi_tmp);
+                                    for (const auto& v : bi_tmp) blk_bytes += v.len;
+                                    blk_bytes *= (size_t)n_4k;
+                                }
+                                if (out_ssd_read_bytes) *out_ssd_read_bytes += pgot_b + got_b + blk_bytes;
+                                apply_prefix_bag(bag);
+                                const bool got_log = ep_has_logits && ((pred.flags & 1u) != 0u) && (ssd_logits.size() == (size_t)V);
+                                if (got_log) {
+                                    memcpy([b_log contents], ssd_logits.data(), (size_t)V * sizeof(float));
+                                }
+                                if (use_ram_cache) {
+                                    save_ram_slabbed(k_hash, eff_tag, lo, hi, seq.data(), ck, pred.first_token,
+                                                     got_log ? ssd_logits.data() : nullptr, got_log ? V : 0u);
+                                }
+                                bool d_ok = try_restore_drafter_ex(true);
+                                if (out_df_restored) *out_df_restored = d_ok;
+                                out_first_tok = pred.first_token;
+                                out_logits_restored = got_log;
+                                out_tier = "SSD";
+                                out_load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tl0).count();
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            return false;
+        };
+
         auto save_prefix_checkpoint = [&](const int32_t* toks, uint32_t n_tok, uint64_t parent_h, double& out_save_ms,
-                                          bool save_drafter = false, bool async_ok = false) -> uint64_t {
+                                          bool save_drafter = false, bool async_ok = false,
+                                          int32_t exact_first_tok = -1, const float* exact_logits = nullptr, uint32_t exact_vocab = 0u,
+                                          bool save_mtp_kv = true) -> uint64_t {
             out_save_ms = 0.0;
             if (n_tok == 0u || (!use_ram_cache && !has_scache)) return 0ULL;
             if (g_mtl_gpu_faulted.load(std::memory_order_acquire)) {
@@ -40173,7 +40385,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                     blk_specs.push_back(BeMFlashBlockSpec{ blo ^ bhi, blk_iov_vecs[b].data(), blk_iov_vecs[b].size(), ssd_put_flags });
                 }
                 std::vector<be_ssd_iov_t> tail_iovs;
-                build_prefix_iovs(n_tok, full_lo, async_bag, tail_iovs);
+                build_prefix_iovs(n_tok, full_lo, async_bag, tail_iovs, 0u, save_mtp_kv);
                 for (const auto& v : tail_iovs) tail_pay_bytes += v.len;
                 if (!tail_iovs.empty() || !blk_specs.empty()) {
                     BeMFlashTurnFlushReq req{};
@@ -40218,7 +40430,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                 }
                 PrefixScalarBag bag;
                 std::vector<be_ssd_iov_t> tail_iovs;
-                build_prefix_iovs(n_tok, full_lo, bag, tail_iovs);
+                build_prefix_iovs(n_tok, full_lo, bag, tail_iovs, 0u, save_mtp_kv);
                 for (const auto& v : tail_iovs) tail_pay_bytes += v.len;
                 if (!tail_iovs.empty()) {
                     ssd_saved = (be_ssd_cache_put_iov_flags(&scache, k_hash, parent_h, n_tok, eff_tag, lo, hi, tail_iovs.data(), tail_iovs.size(), 0u, ssd_put_flags) == 0);
@@ -40251,8 +40463,26 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                     }
                 }
             }
+            if (ssd_saved && has_scache && exact_first_tok >= 0 && (uint32_t)exact_first_tok < V) {
+                const bool save_log = (exact_logits != nullptr && exact_vocab == V && (size_t)V * sizeof(float) <= (2u << 20));
+                const uint64_t ep_key = k_hash ^ kExactPredSalt;
+                const uint64_t ep_parent = parent_h ? (parent_h ^ kExactPredSalt) : 0ULL;
+                const uint64_t ep_tag = eff_tag ^ kExactPredSalt;
+                const uint64_t log_b = save_log ? ((size_t)V * sizeof(float)) : 0u;
+                const bool fits_log = save_log && (be_ssd_align_up(sizeof(be_ssd_entry_hdr_t) + sizeof(BeMetalExactPred) + log_b) <= scache.low_watermark_bytes / 4u);
+                BeMetalExactPred pred{ 0x42455850u, n_tok, exact_first_tok, fits_log ? 1u : 0u };
+                be_ssd_iov_t piovs[2];
+                piovs[0] = { &pred, sizeof(pred) };
+                size_t n_piovs = 1u;
+                if (fits_log) {
+                    piovs[1] = { const_cast<float*>(exact_logits), (size_t)log_b };
+                    n_piovs = 2u;
+                }
+                (void)be_ssd_cache_put_iov_flags(&scache, ep_key, ep_parent, n_tok, ep_tag, lo, hi,
+                                                 piovs, n_piovs, 0u, BE_SSD_FLAG_NONE);
+            }
             if (use_ram_cache) {
-                save_ram_slabbed(k_hash, eff_tag, lo, hi, toks, n_tok);
+                save_ram_slabbed(k_hash, eff_tag, lo, hi, toks, n_tok, exact_first_tok, exact_logits, exact_vocab, save_mtp_kv);
             }
             /* PR #49 Metal Port: Save companion active ring-KV window for DFlash2 / DSpark (ON by default; BE_DF2_PREFIX=0 disables). */
             if (save_drafter && df2_prefix_on && (df2.loaded || dspark.loaded)) {
@@ -40609,6 +40839,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
             bool v2_df_ready = true;
             bool v2_mtp_ready = true;
             std::vector<int32_t> v2_sess_tokens;
+            std::vector<int32_t> v2_staged_tokens;
             BeHostBytes v2_staged_pfx;
             BeHostBytes v2_staged_df_pfx;
             BeAdaptivePrefillChunker v2_pf_chunker;
@@ -40627,13 +40858,16 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                 out_hi = be_ssd_mix_64(key_hex, klen) ^ (eff_tag * 0x9E3779B97F4A7C15ULL);
                 out_kh = out_lo ^ out_hi;
             };
-            auto v2_stage_prompt_snapshot = [&](uint32_t n_tok) {
+            auto v2_stage_prompt_snapshot = [&](uint32_t n_tok, const int32_t* toks = nullptr, bool save_mtp_kv = true) {
                 v2_save_pos = n_tok;
                 v2_staged_pfx.reset();
                 v2_staged_df_pfx.reset();
+                v2_staged_tokens.clear();
                 if (n_tok == 0u || (!has_scache && !use_ram_cache)) return;
                 if (g_mtl_gpu_faulted.load(std::memory_order_acquire) || !prefix_state_is_finite(0u, n_tok)) return;
-                pack_prefix_state(n_tok, v2_staged_pfx, 0u);
+                if (toks) v2_staged_tokens.assign(toks, toks + n_tok);
+                else if (v2_sess_tokens.size() >= (size_t)n_tok) v2_staged_tokens.assign(v2_sess_tokens.data(), v2_sess_tokens.data() + n_tok);
+                pack_prefix_state(n_tok, v2_staged_pfx, 0u, save_mtp_kv);
                 if (df2_prefix_on && spec_on && v2_df_ready && (df2.loaded || dspark.loaded)) {
                     const bool is_dsp = dspark.loaded && !df2.loaded;
                     const uint32_t dkvl = is_dsp ? dspark.kv_len : df2.kv_len;
@@ -40718,6 +40952,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                             ram_cache.purge_all();
                             v2_staged_pfx.reset();
                             v2_staged_df_pfx.reset();
+                            v2_staged_tokens.clear();
                             v2_sessions.clear();
                             std::fill(v2_slot_owner.begin(), v2_slot_owner.end(), 0ULL);
                             v2_logits_row_map.clear();
@@ -40807,6 +41042,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                             v2_logits_row_map.clear();
                             v2_staged_pfx.reset();
                             v2_staged_df_pfx.reset();
+                            v2_staged_tokens.clear();
                         }
                     } else if (cur_op == BE_V2_OP_LOAD_PFX) {
                         const bool slot0_busy_other = (max_batch > 1u) &&
@@ -40834,6 +41070,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                         v2_sess_tokens.clear();
                         v2_staged_pfx.reset();
                         v2_staged_df_pfx.reset();
+                        v2_staged_tokens.clear();
                         uint32_t restored = 0u;
                         size_t read_bytes = 0u;
                         const bool bypass_rd = (v2_bridge->prefix_bypass_cache_read.load(std::memory_order_acquire) != 0u);
@@ -40879,6 +41116,28 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                                 v2_df_ready = false;
                                             }
                                         }
+                                        /* Restore companion token IDs for exact-prompt retry matching in BE_V2_OP_PREFILL */
+                                        if ((size_t)ck * sizeof(int32_t) <= (1u << 20)) {
+                                            const uint64_t kt_key = k_hash ^ kKeyToksSalt;
+                                            const uint64_t kt_tag = eff_v2_tag ^ kKeyToksSalt;
+                                            if (be_ssd_find_by_key(&scache, kt_key) != BE_SSD_NONE) {
+                                                std::vector<int32_t> tmp_toks(ck);
+                                                be_ssd_iov_t tiov = { tmp_toks.data(), tmp_toks.size() * sizeof(int32_t) };
+                                                size_t tg_b = 0u; uint32_t tg_t = 0u;
+                                                if (be_ssd_cache_get_iov(&scache, kt_key, kt_tag, k_lo, k_hi, ck, &tiov, 1u, &tg_b, &tg_t) == 0 &&
+                                                    tg_b == tmp_toks.size() * sizeof(int32_t) && tg_t == ck) {
+                                                    v2_sess_tokens = std::move(tmp_toks);
+                                                }
+                                            }
+                                        }
+                                        if (v2_sess_tokens.empty() && use_ram_cache) {
+                                            auto rit = ram_cache.by_key.find(k_hash);
+                                            if (rit != ram_cache.by_key.end() && rit->second->has_real_tokens &&
+                                                rit->second->model_tag == eff_v2_tag && rit->second->tok_lo == k_lo &&
+                                                rit->second->tok_hi == k_hi && rit->second->tokens.size() == (size_t)ck) {
+                                                v2_sess_tokens = rit->second->tokens;
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -40895,6 +41154,9 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                     read_bytes = e.payload.size();
                                     ram_cache.hits++;
                                     loaded_ok = true;
+                                    if (e.has_real_tokens && e.tokens.size() == (size_t)ck) {
+                                        v2_sess_tokens = e.tokens;
+                                    }
                                     if (df2_prefix_on && spec_on && (df2.loaded || dspark.loaded)) {
                                         const bool is_dsp = dspark.loaded && !df2.loaded;
                                         const uint64_t salt = is_dsp ? kDspkPfxSalt : kDf2PfxSalt;
@@ -40917,9 +41179,10 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                         if (loaded_ok) {
                             v2_sess_pos = restored;
                             v2_save_pos = restored;
+                            v2_staged_tokens = v2_sess_tokens;
                             v2_loaded_pfx_explicit = true;
                             v2_slot_owner[0] = v2_active_sess;
-                            v2_sessions[v2_active_sess] = V2SlotState{ 0u, restored, {}, -1, false };
+                            v2_sessions[v2_active_sess] = V2SlotState{ 0u, restored, v2_sess_tokens, -1, false };
                         }
                         double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
                         v2_bridge->out_restored_tokens = restored;
@@ -41013,13 +41276,61 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                     if (v2_sess_pos < plen) v2_sess_tokens.assign(pids, pids + v2_sess_pos);
                                     else v2_sess_tokens.clear(); /* longer than the prompt: read cold */
                                 }
+                                bool exact_retry_hit = false;
+                                int32_t exact_first_tok = -1;
+                                bool exact_logits_ok = false;
+                                std::vector<int32_t> exact_full_seq;
                                 if (explicit_delta) {
                                     hit_before = v2_sess_pos;
                                     v2_loaded_pfx_explicit = false;
-                                    if (v2_sess_pos + plen >= max_seq) rc = BE_ERR_INVALID_ARG;
+                                    if (v2_sess_pos + plen >= max_seq) {
+                                        rc = BE_ERR_INVALID_ARG;
+                                    } else if (part_end == 0u && !bypass_rd && (use_ram_cache || has_scache) &&
+                                               v2_sess_tokens.size() == (size_t)hit_before) {
+                                        exact_full_seq.reserve((size_t)hit_before + plen);
+                                        exact_full_seq.assign(v2_sess_tokens.begin(), v2_sess_tokens.end());
+                                        exact_full_seq.insert(exact_full_seq.end(), pids, pids + plen);
+                                        double ex_ms = 0.0; const char* ex_tier = "COLD"; bool ex_df_ok = false;
+                                        if (lookup_prefix_exact(exact_full_seq, exact_first_tok, exact_logits_ok, ex_ms, ex_tier, &ex_df_ok, &lcp_ssd_rd_bytes)) {
+                                            exact_retry_hit = true;
+                                            v2_sess_pos = (uint32_t)exact_full_seq.size();
+                                            v2_last_lcp_saved_pos = v2_sess_pos;
+                                            v2_sess_tokens = exact_full_seq;
+                                            if (spec_on && (df2.loaded || dspark.loaded)) {
+                                                v2_df_ready = ex_df_ok;
+                                                if (ex_df_ok && df2.loaded) df2.kv_len = v2_sess_pos;
+                                                if (ex_df_ok && dspark.loaded) dspark.kv_len = v2_sess_pos;
+                                            }
+                                            if (mtp.loaded && mtp.kv_len + 1u < v2_sess_pos) v2_mtp_ready = false;
+                                        }
+                                    }
                                 } else if (plen >= max_seq) {
                                     rc = BE_ERR_INVALID_ARG;
                                 } else {
+                                    if (part_end == 0u && !bypass_rd && (use_ram_cache || has_scache)) {
+                                        if (sid != v2_active_sess) v2_flush_slot0_lcp_checkpoint();
+                                        std::vector<int32_t> pvec_ex(pids, pids + plen);
+                                        double ex_ms = 0.0; const char* ex_tier = "COLD"; bool ex_df_ok = false;
+                                        if (lookup_prefix_exact(pvec_ex, exact_first_tok, exact_logits_ok, ex_ms, ex_tier, &ex_df_ok, &lcp_ssd_rd_bytes)) {
+                                            exact_retry_hit = true;
+                                            exact_full_seq = std::move(pvec_ex);
+                                            v2_active_sess = sid;
+                                            v2_sess_pos = plen;
+                                            v2_save_pos = 0u;
+                                            v2_last_lcp_saved_pos = plen;
+                                            v2_sess_tokens = exact_full_seq;
+                                            v2_staged_pfx.reset();
+                                            v2_staged_df_pfx.reset();
+                                            v2_staged_tokens.clear();
+                                            if (spec_on && (df2.loaded || dspark.loaded)) {
+                                                v2_df_ready = ex_df_ok;
+                                                if (ex_df_ok && df2.loaded) df2.kv_len = plen;
+                                                if (ex_df_ok && dspark.loaded) dspark.kv_len = plen;
+                                            }
+                                            if (mtp.loaded && mtp.kv_len + 1u < plen) v2_mtp_ready = false;
+                                        }
+                                    }
+                                    if (!exact_retry_hit) {
                                     uint32_t vram_lcp = 0u;
                                     if (!bypass_rd && (sid == v2_active_sess || (max_batch > 1u && v2_slot_owner[0] == sid)) && v2_sess_pos > 0u && v2_sess_tokens.size() == (size_t)v2_sess_pos) {
                                         uint32_t lim = std::min<uint32_t>(v2_sess_pos, plen - 1u);
@@ -41047,6 +41358,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                         v2_sess_tokens.clear();
                                         v2_staged_pfx.reset();
                                         v2_staged_df_pfx.reset();
+                                        v2_staged_tokens.clear();
                                         if (!bypass_rd && (use_ram_cache || has_scache) && plen > 1u) {
                                             std::vector<int32_t> pvec(pids, pids + plen);
                                             uint32_t lcp_hit = 0u;
@@ -41068,8 +41380,46 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                             }
                                         }
                                     }
+                                    } /* end !exact_retry_hit */
                                 }
-                                if (rc == BE_OK && part_end > 0u) {
+                                if (rc == BE_OK && exact_retry_hit) {
+                                    /* Issue #230 exact-prompt retry fast path: 0 GPU prefill compute, 0-ULP identical to initial M=N pass! */
+                                    const uint32_t req_save_cut = v2_bridge->prefix_save_cutoff_tokens.exchange(0u, std::memory_order_acq_rel);
+                                    uint32_t stg_n = v2_sess_pos;
+                                    if (!v2_has_rec) {
+                                        if (explicit_delta && v2_save_pos > 0u && v2_save_pos < v2_sess_pos) {
+                                            stg_n = v2_save_pos;
+                                        } else if (req_save_cut > 0u && req_save_cut < v2_sess_pos) {
+                                            stg_n = req_save_cut;
+                                        } else if (v2_sess_pos >= 2u) {
+                                            stg_n = v2_sess_pos - 1u;
+                                        }
+                                    }
+                                    v2_stage_prompt_snapshot(stg_n, exact_full_seq.data(), stg_n == v2_sess_pos);
+                                    v2_slot_owner[0] = sid;
+                                    v2_sessions[sid] = V2SlotState{ 0u, v2_sess_pos, v2_sess_tokens, exact_full_seq.back(), true };
+                                    v2_logits_row_map.clear();
+                                    if (exact_logits_ok) v2_logits_row_map[sid] = 0u;
+                                    if (df2.loaded) { df2.note_tokens(exact_full_seq.data(), v2_sess_pos); df2.note_token(exact_first_tok); }
+                                    if (dspark.loaded) { dspark.note_tokens(exact_full_seq.data(), v2_sess_pos); dspark.note_token(exact_first_tok); }
+                                    if (mtp.loaded) { mtp.note_tokens(exact_full_seq.data(), v2_sess_pos); mtp.note_token(exact_first_tok); mtp_depth_ctrl.restored_prefix = true; }
+                                    if (spec_on) {
+                                        suffix_copy.reset();
+                                        suffix_copy.push_tokens(exact_full_seq.data(), v2_sess_pos, false);
+                                        if (exact_first_tok >= 0) suffix_copy.push((uint32_t)exact_first_tok, false);
+                                    }
+                                    double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+                                    v2_bridge->out_first_token = exact_first_tok;
+                                    memset(&v2_bridge->out_stats, 0, sizeof(v2_bridge->out_stats));
+                                    v2_bridge->out_stats.emitted_count = 1u;
+                                    v2_bridge->out_stats.prefix_hit_tokens = v2_sess_pos;
+                                    v2_bridge->out_stats.ssd_read_bytes = (uint64_t)lcp_ssd_rd_bytes;
+                                    v2_bridge->out_stats.status_code = BE_OK;
+                                    v2_bridge->out_stats.ttft_or_step_us = us;
+                                    v2_bridge->out_stats.phys_footprint_bytes = be_metal_phys_footprint_u64();
+                                    v2_bridge->out_stats.kv_bytes_resident = kv_bytes;
+                                    v2_bridge->out_stats.total_tokens_in_ctx = v2_sess_pos;
+                                } else if (rc == BE_OK && part_end > 0u) {
                                     const bool use_df2_s = spec_on && df2.loaded && v2_df_ready;
                                     const bool use_dsp_s = spec_on && dspark.loaded && v2_df_ready;
                                     /* One checkpoint shortly before the end: the next turn often differs only in the last few tokens */
@@ -41106,9 +41456,9 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                     /* The state has moved past what an earlier load or read left for saving. The last read
                                      * makes a new snapshot before its last token; with one token left, that is here. */
                                     if (plen - v2_sess_pos == 1u) {
-                                        v2_stage_prompt_snapshot(v2_sess_pos);
+                                        v2_stage_prompt_snapshot(v2_sess_pos, pids, false);
                                     } else {
-                                        v2_save_pos = 0u; v2_staged_pfx.reset(); v2_staged_df_pfx.reset();
+                                        v2_save_pos = 0u; v2_staged_pfx.reset(); v2_staged_df_pfx.reset(); v2_staged_tokens.clear();
                                     }
                                     v2_sess_tokens.assign(pids, pids + v2_sess_pos);
                                     v2_slot_owner[0] = sid;
@@ -41130,15 +41480,19 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                     const bool use_df2_s = spec_on && df2.loaded && v2_df_ready;
                                     const bool use_dsp_s = spec_on && dspark.loaded && v2_df_ready;
                                     const bool use_mtp_pf = mtp.loaded && v2_mtp_ready;
+                                    /* Issue #230 Symptom B fix:
+                                     *   Never split cold prefill on pure-KV attention models (!v2_has_rec) or at N-1 on hybrid models!
+                                     *   Only split mid-prompt when v2_has_rec requires capturing recurrent state at an explicit
+                                     *   pre-<think> cutoff strictly inside (hit_before, total_end). For !v2_has_rec, KV[0..k-1]
+                                     *   is append-only so we run the EXACT SAME single pass as --prefix-cache off, then snapshot
+                                     *   both the full-N exact-match entry (with first_tok & last_logits) and any pre-<think> cutoff! */
+                                    const bool need_mid_split = v2_has_rec && (has_scache || use_ram_cache) &&
+                                                                (delta_len > 1u) &&
+                                                                (req_save_cut > hit_before && req_save_cut < total_end);
                                     int32_t first_tok = 0;
-                                    if (delta_len > 1u && (has_scache || use_ram_cache)) {
-                                        /* Wave 28A fix: if caller requested a pre-<think> save cutoff strictly
-                                         * inside `(hit_before, total_end)`, stop chunking cleanly at `save_stop`
-                                         * so `v2_staged_pfx` & LCP snapshot exclude trailing `<think>\n`! */
-                                        const uint32_t default_stop = total_end - 1u;
-                                        const uint32_t save_stop = (req_save_cut > hit_before && req_save_cut < total_end)
-                                            ? req_save_cut : default_stop;
-                                        const uint32_t first_leg_len = (save_stop > hit_before) ? (save_stop - hit_before) : 0u;
+                                    if (need_mid_split) {
+                                        const uint32_t save_stop = req_save_cut;
+                                        const uint32_t first_leg_len = save_stop - hit_before;
                                         const uint32_t tail_leg_len  = delta_len - first_leg_len;
                                         uint32_t rem = first_leg_len, cur = delta_off;
                                         while (rem > 0u) {
@@ -41167,7 +41521,13 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                                 (void)save_prefix_checkpoint(pids, v2_sess_pos, 0ULL, sms, use_df2_s || use_dsp_s, false);
                                                 v2_last_lcp_saved_pos = v2_sess_pos;
                                             }
-                                            v2_stage_prompt_snapshot(v2_sess_pos);
+                                            std::vector<int32_t> cut_toks;
+                                            if (!explicit_delta) cut_toks.assign(pids, pids + v2_sess_pos);
+                                            else if (v2_sess_tokens.size() == (size_t)hit_before) {
+                                                cut_toks.assign(v2_sess_tokens.begin(), v2_sess_tokens.end());
+                                                cut_toks.insert(cut_toks.end(), pids, pids + first_leg_len);
+                                            }
+                                            v2_stage_prompt_snapshot(v2_sess_pos, cut_toks.size() == (size_t)v2_sess_pos ? cut_toks.data() : nullptr, true);
                                             uint32_t trem = tail_leg_len;
                                             while (trem > 0u && rc == BE_OK) {
                                                 uint32_t ch = v2_pf_chunker.next(trem);
@@ -41215,14 +41575,36 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                             }
                                             v2_sess_pos += ch; cur += ch; rem -= ch;
                                         }
-                                        if (rc == BE_OK && v2_save_pos == 0u && v2_sess_pos > 0u) {
-                                            uint32_t stg_n = (!v2_has_rec && v2_sess_pos >= 2u) ? (v2_sess_pos - 1u) : v2_sess_pos;
-                                            v2_stage_prompt_snapshot(stg_n);
-                                        }
                                     }
                                     if (rc == BE_OK) {
                                         if (!explicit_delta) {
                                             v2_sess_tokens.assign(pids, pids + plen);
+                                        } else if (v2_sess_tokens.size() == (size_t)hit_before) {
+                                            v2_sess_tokens.insert(v2_sess_tokens.end(), pids, pids + plen);
+                                        }
+                                        if ((has_scache || use_ram_cache) && v2_sess_pos > 0u) {
+                                            const bool have_full_toks = (v2_sess_tokens.size() == (size_t)v2_sess_pos);
+                                            if (have_full_toks) {
+                                                double sms = 0.0;
+                                                const float* log_ptr = (b_log != nil) ? (const float*)[b_log contents] : nullptr;
+                                                (void)save_prefix_checkpoint(v2_sess_tokens.data(), v2_sess_pos, 0ULL, sms,
+                                                                             use_df2_s || use_dsp_s, false,
+                                                                             first_tok, log_ptr, log_ptr ? V : 0u, true);
+                                                v2_last_lcp_saved_pos = v2_sess_pos;
+                                            }
+                                            if (!need_mid_split) {
+                                                if (!v2_has_rec && req_save_cut > hit_before && req_save_cut < total_end) {
+                                                    if (have_full_toks) {
+                                                        double sms_c = 0.0;
+                                                        (void)save_prefix_checkpoint(v2_sess_tokens.data(), req_save_cut, 0ULL, sms_c,
+                                                                                     false, false, -1, nullptr, 0u, false);
+                                                    }
+                                                    v2_stage_prompt_snapshot(req_save_cut, have_full_toks ? v2_sess_tokens.data() : nullptr, false);
+                                                } else {
+                                                    uint32_t stg_n = (!v2_has_rec && v2_sess_pos >= 2u) ? (v2_sess_pos - 1u) : v2_sess_pos;
+                                                    v2_stage_prompt_snapshot(stg_n, (have_full_toks && v2_sess_tokens.size() >= (size_t)stg_n) ? v2_sess_tokens.data() : nullptr, stg_n == v2_sess_pos);
+                                                }
+                                            }
                                         }
                                         v2_slot_owner[0] = sid;
                                         v2_sessions[sid] = V2SlotState{ 0u, v2_sess_pos, v2_sess_tokens, pids[plen - 1u], true };
@@ -41957,6 +42339,17 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                 const uint64_t eff_v2_tag = v2_eff_model_tag();
                                 uint64_t k_lo = 0, k_hi = 0, k_hash = 0;
                                 v2_hash_key(v2_bridge->cache_key_hex, eff_v2_tag, k_lo, k_hi, k_hash);
+                                const int32_t* save_toks_ptr = nullptr;
+                                if (save_sl == 0u && v2_staged_tokens.size() == (size_t)n_tok) {
+                                    save_toks_ptr = v2_staged_tokens.data();
+                                } else if (save_sl == 0u && v2_sess_tokens.size() >= (size_t)n_tok) {
+                                    save_toks_ptr = v2_sess_tokens.data();
+                                } else {
+                                    auto sit_t = v2_sessions.find(v2_bridge->session_id);
+                                    if (sit_t != v2_sessions.end() && sit_t->second.tokens.size() >= (size_t)n_tok) {
+                                        save_toks_ptr = sit_t->second.tokens.data();
+                                    }
+                                }
                                 bool ssd_ok = false;
                                 if (has_scache && !pay_ptr->empty()) {
                                     ssd_ok = (be_ssd_cache_put_tagged_flags(&scache, k_hash, 0ULL, n_tok, eff_v2_tag, k_lo, k_hi,
@@ -41964,13 +42357,23 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                     if (ssd_ok) {
                                         written_b += pay_ptr->size();
                                         if (save_sl == 0u) v2_explicit_saved_this_turn = true;
+                                        if (save_toks_ptr && (size_t)n_tok * sizeof(int32_t) <= (1u << 20)) {
+                                            (void)be_ssd_cache_put_tagged_flags(&scache, k_hash ^ kKeyToksSalt, 0ULL, n_tok,
+                                                                                eff_v2_tag ^ kKeyToksSalt, k_lo, k_hi,
+                                                                                save_toks_ptr, (size_t)n_tok * sizeof(int32_t),
+                                                                                0u, BE_SSD_FLAG_NONE);
+                                        }
                                     }
                                 }
                                 if (use_ram_cache && !pay_ptr->empty()) {
-                                    std::vector<int32_t> dummy_t(n_tok, 0);
+                                    std::vector<int32_t> dummy_t;
+                                    const int32_t* rtoks = save_toks_ptr;
+                                    bool real_t = (save_toks_ptr != nullptr);
+                                    if (!rtoks) { dummy_t.assign(n_tok, 0); rtoks = dummy_t.data(); }
                                     BeHostBytes copy_p(pay_ptr->size());
                                     memcpy(copy_p.data(), pay_ptr->data(), pay_ptr->size());
-                                    ram_cache.put(k_hash, eff_v2_tag, k_lo, k_hi, dummy_t.data(), n_tok, std::move(copy_p));
+                                    ram_cache.put(k_hash, eff_v2_tag, k_lo, k_hi, rtoks, n_tok, std::move(copy_p),
+                                                  -1, nullptr, 0u, /*is_keyed=*/true, /*has_real_tokens=*/real_t);
                                     if (!ssd_ok) written_b += pay_ptr->size();
                                 }
                                 if (save_sl == 0u && df2_prefix_on && !v2_staged_df_pfx.empty() && (df2.loaded || dspark.loaded)) {
