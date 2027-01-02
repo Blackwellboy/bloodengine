@@ -271,9 +271,8 @@ See [`docs/CLI-FLAGS.md`](docs/CLI-FLAGS.md) for the complete CLI and environmen
 
 ---
 
-## License, Attribution & Provenance
+## License
 
-BloodEngine is released under the **MIT License with Mandatory Attribution & Provenance Terms** — see [`LICENSE`](LICENSE) and [`NOTICE.md`](NOTICE.md).
+BloodEngine is released under the **MIT License** — see [`LICENSE`](LICENSE) and [`NOTICE.md`](NOTICE.md).
 
-> [!IMPORTANT]
-> **Mandatory Attribution & Anti-Misappropriation Notice:** You are free to use, modify, benchmark, and redistribute BloodEngine in source or binary form, **strictly provided** that all copies, forks, wrappers, ports, or translations (including kernel or codec ports across Blood, C/C++, Rust, Python, CUDA/PTX/SASS, and Metal Shading Language) retain [`LICENSE`](LICENSE) and [`NOTICE.md`](NOTICE.md) intact and display clear, prominent attribution to **BloodEngine** and its original authors — **Jinho "Eric" Jang (`@jjang-ai` / `@dealignai`)** and **Blackwellboy (`@Blackwellboy`)** — with a link to [`https://github.com/jjang-ai/bloodengine`](https://github.com/jjang-ai/bloodengine). Stripping copyright headers, obscuring provenance, or presenting BloodEngine's GPU kernels, `JANG`/`JANGH`/`JANGT`/`JANGHT` codecs, speculative decoding pipelines, or runtime subsystems as uncredited third-party original work constitutes a material breach that automatically terminates all rights granted under [`LICENSE`](LICENSE).
+If you use, modify, fork, port, or build on BloodEngine (including its kernels, codecs, or runtime), please just be sure to credit **BloodEngine** and link back to [`https://github.com/jjang-ai/bloodengine`](https://github.com/jjang-ai/bloodengine).
