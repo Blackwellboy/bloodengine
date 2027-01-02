@@ -5322,17 +5322,14 @@ static inline void be_ssd_evict_all_unpinned(
     char bdir[560], rdir[560];
     snprintf(bdir, sizeof(bdir), "%s/blocks", c->dir_path);
     snprintf(rdir, sizeof(rdir), "%s/rslabs", c->dir_path);
-    int did_evict = 0;
     while (c->slots && c->active_entries > 0u) {
         if (be_ssd_evict_one_oldest(c, 0) == BE_SSD_NONE) break;
-        did_evict = 1;
     }
     while (c->blocks_bytes > 0ULL) {
         uint64_t freed = 0ULL;
         if (!be_ssd_evict_oldest_file_in_dir_ex(c, bdir, ".bkb", protect_block_name, &freed)) break;
         c->blocks_bytes = (c->blocks_bytes >= freed) ? (c->blocks_bytes - freed) : 0ULL;
         c->evictions++;
-        did_evict = 1;
     }
     if (allow_rslab_evict && !c->external_rslabs_pinned) {
         while (c->external_bytes > 0ULL) {
@@ -5340,11 +5337,9 @@ static inline void be_ssd_evict_all_unpinned(
             if (!be_ssd_evict_oldest_file_in_dir_ex(c, rdir, ".bkv", NULL, &freed)) break;
             c->external_bytes = (c->external_bytes >= freed) ? (c->external_bytes - freed) : 0ULL;
             c->evictions++;
-            did_evict = 1;
         }
     }
     /* All victims are staged via O(1) rename into `.evict.rm/`; background reaper unlinks off-lock! */
-    (void)did_evict;
 }
 
 static inline int be_ssd_enforce_unified_quota(
@@ -5361,7 +5356,6 @@ static inline int be_ssd_enforce_unified_quota(
     char bdir[560], rdir[560];
     snprintf(bdir, sizeof(bdir), "%s/blocks", c->dir_path);
     snprintf(rdir, sizeof(rdir), "%s/rslabs", c->dir_path);
-    int did_evict = 0;
 
     while (be_ssd_total_used_bytes(c) > max_allowed) {
         int progressed = 0;
@@ -5370,13 +5364,11 @@ static inline int be_ssd_enforce_unified_quota(
             if (be_ssd_evict_oldest_file_in_dir_ex(c, bdir, ".bkb", protect_block_name, &freed)) {
                 c->blocks_bytes = (c->blocks_bytes >= freed) ? (c->blocks_bytes - freed) : 0ULL;
                 c->evictions++;
-                did_evict = 1;
                 progressed = 1;
             }
         }
         if (!progressed && c->slots && c->active_entries > 0u) {
             if (be_ssd_evict_one_oldest(c, 0) != BE_SSD_NONE) {
-                did_evict = 1;
                 progressed = 1;
             }
         }
@@ -5385,7 +5377,6 @@ static inline int be_ssd_enforce_unified_quota(
             if (be_ssd_evict_oldest_file_in_dir_ex(c, bdir, ".bkb", protect_block_name, &freed)) {
                 c->blocks_bytes = (c->blocks_bytes >= freed) ? (c->blocks_bytes - freed) : 0ULL;
                 c->evictions++;
-                did_evict = 1;
                 progressed = 1;
             }
         }
@@ -5394,13 +5385,11 @@ static inline int be_ssd_enforce_unified_quota(
             if (be_ssd_evict_oldest_file_in_dir_ex(c, rdir, ".bkv", NULL, &freed)) {
                 c->external_bytes = (c->external_bytes >= freed) ? (c->external_bytes - freed) : 0ULL;
                 c->evictions++;
-                did_evict = 1;
                 progressed = 1;
             }
         }
         if (!progressed) break;
     }
-    (void)did_evict;
     return (be_ssd_total_used_bytes(c) <= max_allowed) ? 0 : -3;
 }
 
