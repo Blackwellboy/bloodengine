@@ -4521,6 +4521,16 @@ static void run_linear(
 {
     if (w.kind == MAT_NONE || M == 0) return;
 
+    /* Exact mode: the GGUF DP4A kernels take at most 16 rows, and the F32 kernels round differently. Read more rows
+     * (a batched decode of 17+ chats) in pieces of 16, so a row's output doesn't depend on how many others ride along. */
+    if (e->exact_prefill_parity && M > 16u && gguf_dp4a_ok(w) && e->d_xq8 && w.K <= e->xq8_max_k) {
+        for (uint32_t r = 0u; r < M; r += 16u) {
+            run_linear(e, w, d_x + static_cast<size_t>(r) * w.K, d_y + static_cast<size_t>(r) * w.N,
+                       std::min<uint32_t>(16u, M - r), add_bias, next_prefetch_w, x_is_pre_fwht32);
+        }
+        return;
+    }
+
     if (w.d_signs != nullptr && w.kind != MAT_JANGT && w.had_block >= 64u && (w.K % w.had_block) == 0u) {
         k_eng_prism_fwht_rows<<<dim3(w.K / w.had_block, M), 256, 0, e->stream>>>(
             d_x, w.d_signs, e->d_xhad, M, w.K, w.had_block, 0u);

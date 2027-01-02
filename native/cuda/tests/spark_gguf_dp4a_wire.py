@@ -18,14 +18,20 @@ def slice_dp4a_dispatch():
         "k_eng_add_bias_rows<<<static_cast<unsigned>((tot + 255) / 256), 256, 0, e->stream>>>(d_y, w.d_bias, M, w.N);",
         "g_bias_calls++; (void)tot;",
     )
-    return ok_fn, launch_fn
+    # The top of run_linear, up to its first kernel. What follows is replaced by a record of the piece it was given.
+    k0 = eng.index("static void run_linear(")
+    k1 = eng.index("    if (w.d_signs != nullptr && w.kind != MAT_JANGT", k0)
+    linear_fn = eng[k0:k1] + "    (void)add_bias; (void)next_prefetch_w; (void)x_is_pre_fwht32;\n    g_pieces.push_back({d_x, d_y, M});\n}\n"
+    return ok_fn, launch_fn, linear_fn
 
 
 HARNESS = r"""
+#include <algorithm>
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
 #include <string>
+#include <vector>
 
 #define __CUDACC__ 1
 
@@ -51,7 +57,13 @@ struct BeMatrix {
 struct be_engine {
     cudaStream_t stream = nullptr;
     uint64_t cur_launches = 0;
+    bool exact_prefill_parity = false;
+    int8_t* d_xq8 = nullptr;
+    uint32_t xq8_max_k = 0;
 };
+
+struct Piece { const float* x; float* y; uint32_t rows; };
+static std::vector<Piece> g_pieces;
 
 namespace bloodengine { namespace spark { namespace gguf_dp4a {
 #define DECL_5(name) static void launch_gguf_dp4a_##name(const void*, const int8_t*, const float*, const float*, float*, uint32_t, uint32_t, uint32_t, cudaStream_t, bool) { g_last_dispatched = #name; }
@@ -74,6 +86,36 @@ DECL_4(mxfp4)
 
 __OK_FN__
 __LAUNCH_FN__
+
+__LINEAR_FN__
+
+// In exact mode a GGUF layer must see at most 16 rows at a time, each row once and at its own place.
+static void check_pieces(const BeMatrix& m) {
+    std::vector<float> x(4097u * m.K), y(4097u * m.N);
+    int8_t q = 0;
+    be_engine e{};
+    for (uint32_t M : {1u, 16u, 17u, 32u, 33u, 128u, 4097u}) {
+        e.exact_prefill_parity = true; e.d_xq8 = &q; e.xq8_max_k = m.K;
+        g_pieces.clear();
+        run_linear(&e, m, x.data(), y.data(), M);
+        uint32_t row = 0;
+        for (const Piece& p : g_pieces) {
+            assert(p.rows >= 1u && p.rows <= 16u);
+            assert(p.x == x.data() + size_t(row) * m.K && p.y == y.data() + size_t(row) * m.N);
+            row += p.rows;
+        }
+        assert(row == M && g_pieces.size() == (M + 15u) / 16u);
+        // Everything else keeps its rows together: the normal mode, and layers the 8-bit kernels can't read.
+        for (int other = 0; other < 3; ++other) {
+            e.exact_prefill_parity = other != 0;
+            e.d_xq8 = other == 1 ? nullptr : &q;
+            e.xq8_max_k = other == 2 ? m.K - 1u : m.K;
+            g_pieces.clear();
+            run_linear(&e, m, x.data(), y.data(), M);
+            assert(g_pieces.size() == 1u && g_pieces[0].rows == M);
+        }
+    }
+}
 
 int main() {
     be_engine e{};
@@ -105,6 +147,7 @@ int main() {
             std::printf("MISS codec=%s ok=%d ran=%d dispatched=%s\n", c.expect, (int)ok, (int)ran, g_last_dispatched.c_str());
             ++misses;
         }
+        check_pieces(m);
     }
     // Negative controls: unaligned K and d_signs != nullptr MUST return false!
     {
@@ -129,8 +172,8 @@ int main() {
 
 
 def main():
-    ok_fn, launch_fn = slice_dp4a_dispatch()
-    src = HARNESS.replace("__OK_FN__", ok_fn).replace("__LAUNCH_FN__", launch_fn)
+    ok_fn, launch_fn, linear_fn = slice_dp4a_dispatch()
+    src = HARNESS.replace("__OK_FN__", ok_fn).replace("__LAUNCH_FN__", launch_fn).replace("__LINEAR_FN__", linear_fn)
     with TemporaryDirectory() as td:
         cpp = Path(td) / "test_gguf_dp4a_wire.cpp"
         exe = Path(td) / "test_gguf_dp4a_wire"
