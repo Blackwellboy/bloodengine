@@ -10565,6 +10565,18 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             fprintf(stderr, "Spark: skipping optional draft, no memory for its copies of the hidden states\n");
             e->df2.destroy();
         }
+        /* Drafting needs every Spark: one without its drafter would leave the others waiting in their exchange. */
+        if (e->opts.tp_world_size > 1u && e->roce) {
+            uint8_t draft_msg[64]{};
+            memcpy(draft_msg, "BE_DRAFT_READY", 14);
+            draft_msg[16] = e->df2.loaded ? 1u : 0u;
+            int same = 0;
+            if (be_roce_agree_ctrl_64b(e->roce, draft_msg, &same) != BE_OK) return BE_ERR_COMM_FAILED;
+            if (!same && e->df2.loaded) {
+                fprintf(stderr, "Spark: skipping optional draft, another Spark has none\n");
+                e->df2.destroy();
+            }
+        }
     }
 
 #ifdef BE_HAS_CUBLASLT

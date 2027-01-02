@@ -11,7 +11,7 @@ from host_loader import build_loader, dense, forward_source, shard
 STUBS = r"""
 // Swap the actual control messages between two CPU processes over local pipes.
 static int32_t peer_vote(const void* msg, int* same) {
-    if (!memcmp(msg, "BE_LOAD_READY_V1", 16) || !getenv("SEND") || !getenv("RECV")) {
+    if (!memcmp(msg, "BE_LOAD_READY_V1", 16) || !memcmp(msg, "BE_DRAFT_READY", 14) || !getenv("SEND") || !getenv("RECV")) {
         *same = 1;
         return BE_OK;
     }
