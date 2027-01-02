@@ -158,9 +158,9 @@ class Server:
 
     def start(self):
         logf = open(self.log_path, "w")
-        # cwd=REPO_ROOT: the native engine dylib/.so is discovered relative
-        # to the working directory (./native/metal/build, ./native/cuda/build),
-        # so serve must run from a source checkout root to find it.
+        # The engine library is looked for next to the program, also in
+        # native/metal/build and native/cuda/build there. A program built
+        # somewhere else needs BLOODENGINE_ENGINE_LIB.
         self.proc = subprocess.Popen(self.argv, stdout=logf,
                                      stderr=subprocess.STDOUT,
                                      cwd=REPO_ROOT)
@@ -384,6 +384,17 @@ def fmt(v, nd=1):
     return ("%.*f" % (nd, v)) if v is not None else "-"
 
 
+def split_serve_args(text):
+    """Split --serve-args, keeping backslashes in Windows paths."""
+    if os.name != "nt":
+        return shlex.split(text)
+    args = shlex.split(text, posix=False)
+    for i, arg in enumerate(args):
+        if len(arg) >= 2 and arg[0] == arg[-1] and arg[0] in ("'", '"'):
+            args[i] = arg[1:-1]
+    return args
+
+
 def main():
     ap = argparse.ArgumentParser(
         description="T6 benchmark: machine + commit + model + flags + median "
@@ -432,7 +443,7 @@ def main():
     serve_tail = ["serve", "--model", args.model, "--port", str(port),
                   "--max-context", max_ctx, "--max-batch", "1"]
     if args.serve_args:
-        serve_tail += shlex.split(args.serve_args)
+        serve_tail += split_serve_args(args.serve_args)
     serve_argv = [engine] + serve_tail
 
     log_path = os.path.join(tempfile.gettempdir(),

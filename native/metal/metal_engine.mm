@@ -19589,10 +19589,11 @@ kernel void be_m5_nax_bf16_coop(
             mt = "gguf:" + arch;
             const bool is_gguf_qwen4 = (arch == "qwen4exp");
             L   = (uint32_t)gu64[arch + ".block_count"];
+            /* Draft blocks (Qwen3.5 to 3.8, GLM, ...) are counted in block_count, but aren't layers of the model. */
+            const uint32_t n_nextn = (uint32_t)gu64[arch + ".nextn_predict_layers"];
+            if (n_nextn > 0u && L > n_nextn) L -= n_nextn;
+            while (L > 1u && ts.count("blk." + std::to_string(L - 1u) + ".nextn.enorm.weight")) --L;
             if (is_gguf_qwen4) {
-                uint32_t n_nextn = (uint32_t)gu64[arch + ".nextn_predict_layers"];
-                if (n_nextn > 0u && L > n_nextn) L -= n_nextn;
-                while (L > 1u && ts.count("blk." + std::to_string(L - 1u) + ".nextn.enorm.weight")) --L;
                 hc_count   = gu64[arch + ".hyper_connection.count"] ? (uint32_t)gu64[arch + ".hyper_connection.count"] : 4u;
                 hc_lowrank = gu64[arch + ".hyper_connection.low_rank"] ? (uint32_t)gu64[arch + ".hyper_connection.low_rank"] : 256u;
                 unit_off   = 0u;

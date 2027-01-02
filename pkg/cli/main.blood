@@ -1401,7 +1401,7 @@ pub fn build_metal_runtime_config(cfg: CliRunConfig) -> bloodengine.metal.BeRunt
         prefix_cache_dir_ptr: 0u64,
         expert_ssd_dir_ptr: 0u64,
         engram_dir_ptr: 0u64,
-        reserved_ptrs: [0u64; 3],
+        reserved_ptrs: [0u64, cfg.prefill_chunk.to_u64(), 0u64],
     }
 }
 
@@ -1715,7 +1715,7 @@ priv fn run_metal_v2_generate(
             cfg.temperature.to_f32(),
             cfg.top_p.to_f32(),
             cfg.top_k,
-            base_seed + step_idx,
+            base_seed,
             mut step_buf,
         )
         step_idx += 1u64
@@ -2763,9 +2763,9 @@ priv fn chat_off_notice(problem: str) -> str {
 
 /// Auto-discover a native media runner binary:
 /// 1) explicit path if non-empty and exists on disk,
-/// 2) candidate binary names across `./build`, `./native/metal/build`, `./native/cuda/build`, `/usr/local/bin`,
+/// 2) candidate binary names in the program's folder and its build folders, then in `/usr/local/bin`,
 /// 3) `""` when no binary is found (causing graceful `.Unavailable` fallback).
-pub fn resolve_media_bin(explicit: str, candidates: [str]) -> str needs { std.sys.Fs } {
+pub fn resolve_media_bin(explicit: str, candidates: [str], program_dir: str = "") -> str needs { std.sys.Fs } {
     let exp = explicit.trim()
     if exp == "off" || exp == "none" {
         return ""
@@ -2773,12 +2773,15 @@ pub fn resolve_media_bin(explicit: str, candidates: [str]) -> str needs { std.sy
     if !exp.is_empty() && path_is_file(exp) {
         return exp.clone()
     }
-    let search_dirs: [str] = [
-        "./build",
-        "./native/metal/build",
-        "./native/cuda/build",
-        "/usr/local/bin",
-    ]
+    // Only fixed places, not the folder the program is started from.
+    let search_dirs: Vec<str> = []
+    if !program_dir.is_empty() {
+        search_dirs.push(program_dir.clone())
+        for sub in ["build", "native/metal/build", "native/cuda/build"] {
+            search_dirs.push(std.path.join(program_dir, sub))
+        }
+    }
+    search_dirs.push("/usr/local/bin")
     for name in candidates {
         for dir in search_dirs {
             let cand = std.path.join(dir, name)
@@ -2799,12 +2802,12 @@ pub struct ResolvedMediaRunners {
 }
 
 /// Resolve all four native media runner binaries (diffusion, audio/STT, TTS, decision) across macOS Metal & CUDA builds.
-pub fn resolve_all_media_runners(cfg: CliRunConfig) -> ResolvedMediaRunners needs { std.sys.Fs } {
+pub fn resolve_all_media_runners(cfg: CliRunConfig, program_dir: str) -> ResolvedMediaRunners needs { std.sys.Fs } {
     ResolvedMediaRunners {
-        diffusion: resolve_media_bin(cfg.diffusion_bin, ["be_metal_diffusion", "be_spark_diffusion", "be_diffusion_cli"]),
-        audio: resolve_media_bin(cfg.audio_bin, ["be_metal_audio", "be_spark_audio", "be_audio_cli"]),
-        tts: resolve_media_bin(cfg.tts_bin, ["be_metal_tts", "be_spark_tts"]),
-        decision: resolve_media_bin(cfg.decision_bin, ["be_metal_decision", "be_spark_decision"]),
+        diffusion: resolve_media_bin(cfg.diffusion_bin, ["be_metal_diffusion", "be_spark_diffusion", "be_diffusion_cli"], program_dir),
+        audio: resolve_media_bin(cfg.audio_bin, ["be_metal_audio", "be_spark_audio", "be_audio_cli"], program_dir),
+        tts: resolve_media_bin(cfg.tts_bin, ["be_metal_tts", "be_spark_tts"], program_dir),
+        decision: resolve_media_bin(cfg.decision_bin, ["be_metal_decision", "be_spark_decision"], program_dir),
     }
 }
 
@@ -3547,7 +3550,7 @@ priv fn run_serve_command(args: Vec<str>) -> u8 needs {
             return 2u8
         },
     }
-    let media_runners = resolve_all_media_runners(cfg)
+    let media_runners = resolve_all_media_runners(cfg, bloodengine.metal.program_dir())
     cfg.diffusion_bin = media_runners.diffusion.clone()
     cfg.audio_bin = media_runners.audio.clone()
     cfg.tts_bin = media_runners.tts.clone()

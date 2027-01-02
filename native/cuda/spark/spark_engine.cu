@@ -291,6 +291,17 @@ static uint64_t read_memavailable_kb() {
     return kb;
 }
 
+/* Free bytes for cudaMalloc: a Spark shares the computer's memory, a graphics card has its own. */
+static uint64_t gpu_avail_bytes() {
+    int shared = 1;
+    size_t free_b = 0, total_b = 0;
+    if (cudaDeviceGetAttribute(&shared, cudaDevAttrIntegrated, 0) == cudaSuccess && !shared &&
+        cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+        return free_b;
+    }
+    return read_memavailable_kb() * 1024ULL;
+}
+
 /* Zero-Root GB10 UMA Fast-Page Decoy Guard:
  * Drains fragmented low-order buddy pages with temporary 1 GiB decoys before allocating persistent
  * weight/KV slabs so weights land on contiguous high-order LPDDR5X pages (+10-12% decode BW), then
@@ -486,6 +497,18 @@ struct TensorEntry {
 
 struct TensorLoadError { std::string name; };
 struct OutOfMemory : TensorLoadError {};
+
+/* What an allocation failed on. A smaller --max-batch or --max-context may be all it takes, so give the numbers. */
+static std::string spark_alloc_failure_detail(size_t bytes, cudaError_t rc) {
+    int dev = -1;
+    size_t free_b = 0, total_b = 0;
+    (void)cudaGetDevice(&dev);
+    (void)cudaMemGetInfo(&free_b, &total_b);
+    char text[256];
+    std::snprintf(text, sizeof(text), " (%zu MiB asked, %zu of %zu MiB free on CUDA device %d: %s)",
+                  (bytes + (1u << 20u) - 1u) >> 20u, free_b >> 20u, total_b >> 20u, dev, cudaGetErrorName(rc));
+    return text;
+}
 
 struct TensorStore {
     bool is_gguf = false;
@@ -5529,6 +5552,9 @@ static bool df2_load(be_engine* e, const std::string& mpath, bool is_gguf, uint6
     df2.output_mult       = 1.0f;
     df2.final_softcap     = 0.0f;
     df2.softcap_after_corr= false;
+    /* A drafter was trained on the plain embedding rows, without the norm Muse puts on its own input. */
+    df2.embed_scale       = e->embed_scale;
+    df2.embed_rmsnorm     = e->embed_rmsnorm && []() { const char* v = std::getenv("BE_DF2_EMBED_NORM"); return v && v[0] == '1'; }();
     df2.target_layer_ids  = { 1u, 13u, 25u, 37u, 49u };
     if (const JVal* dc = cj.get("dflash_config"); dc && dc->kind == JVal::JObj) {
         const int64_t bs  = dc->get_i64("block_size", 16);
@@ -5546,6 +5572,7 @@ static bool df2_load(be_engine* e, const std::string& mpath, bool is_gguf, uint6
         df2.selector_rank      = static_cast<uint32_t>(sr);
         // The proposal keeps 16 candidates per position, so the selector cannot look at more.
         df2.selector_top_k     = static_cast<uint32_t>(std::clamp<int64_t>(dc->get_i64("selector_top_k", 16), 1, 16));
+        df2.embed_scale        = static_cast<float>(dc->get_f64("input_embedding_scale", df2.embed_scale));
         df2.output_mult        = static_cast<float>(dc->get_f64("output_multiplier", 1.0));
         df2.final_softcap      = static_cast<float>(dc->get_f64("final_logit_softcapping", 0.0));
         df2.softcap_after_corr = (dc->get_str("selector_softcap_mode", "") == "after_correction");
@@ -5830,19 +5857,19 @@ static void df2_propose(be_engine* e, int32_t anchor_tok, uint32_t K, std::vecto
                 reinterpret_cast<const uint32_t*>(e->embed_tokens.d_w),
                 reinterpret_cast<const __nv_bfloat16*>(e->embed_tokens.d_s),
                 reinterpret_cast<const __nv_bfloat16*>(e->embed_tokens.d_b),
-                df2.d_ids, df2.d_h, rows, H, e->embed_tokens.bits, e->embed_tokens.gs, e->embed_tokens.wpr, e->embed_scale);
+                df2.d_ids, df2.d_h, rows, H, e->embed_tokens.bits, e->embed_tokens.gs, e->embed_tokens.wpr, df2.embed_scale);
         } else if (e->embed_tokens.kind == MAT_FP4_MICRO) {
             k_eng_embed_fp4_micro<<<dim3((H + 255u) / 256u, rows), 256, 0, e->stream>>>(
                 reinterpret_cast<const uint32_t*>(e->embed_tokens.d_w),
                 reinterpret_cast<const uint8_t*>(e->embed_tokens.d_s),
-                df2.d_ids, df2.d_h, rows, H, e->embed_tokens.bits, e->embed_tokens.global_mult, e->embed_scale);
+                df2.d_ids, df2.d_h, rows, H, e->embed_tokens.bits, e->embed_tokens.global_mult, df2.embed_scale);
         } else if (e->embed_tokens.kind == MAT_GGUF_Q4_0 || e->embed_tokens.kind == MAT_GGUF_Q8_0) {
             k_eng_embed_dense<<<dim3((H + 255u) / 256u, rows), 256, 0, e->stream>>>(
-                e->embed_tokens.d_w, df2.d_ids, df2.d_h, rows, H, 0u, e->embed_scale);
+                e->embed_tokens.d_w, df2.d_ids, df2.d_h, rows, H, 0u, df2.embed_scale);
         } else {
             uint32_t dt = (e->embed_tokens.kind == MAT_F32) ? 0u : ((e->embed_tokens.kind == MAT_BF16) ? 1u : 2u);
             k_eng_embed_dense<<<dim3((H + 255u) / 256u, rows), 256, 0, e->stream>>>(
-                e->embed_tokens.d_w, df2.d_ids, df2.d_h, rows, H, dt, e->embed_scale);
+                e->embed_tokens.d_w, df2.d_ids, df2.d_h, rows, H, dt, df2.embed_scale);
         }
         e->cur_launches++;
         if (e->embed_tokens.d_signs != nullptr && e->embed_tokens.had_block >= 64u && (H % e->embed_tokens.had_block) == 0u) {
@@ -5850,7 +5877,7 @@ static void df2_propose(be_engine* e, int32_t anchor_tok, uint32_t K, std::vecto
                 df2.d_h, e->embed_tokens.d_signs, df2.d_h, rows, H, e->embed_tokens.had_block, 1u);
             e->cur_launches++;
         }
-        if (e->embed_rmsnorm) {
+        if (df2.embed_rmsnorm) {
             k_eng_rmsnorm_rows<<<rows, 256, 0, e->stream>>>(df2.d_h, nullptr, df2.d_h, rows, H, e->rms_eps, 0u);
             e->cur_launches++;
         }
@@ -10656,16 +10683,18 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
     /* Allocate Zero-Copy M_PAD=8 Scratch Buffers */
     auto alloc_scratch = [](auto** p, size_t bytes) {
         if (bytes == 0) return;
-        if (cudaMalloc(p, bytes) != cudaSuccess || !*p) {
+        const cudaError_t rc = cudaMalloc(p, bytes);
+        if (rc != cudaSuccess || !*p) {
             *p = nullptr;
-            throw OutOfMemory{"scratch buffers"};
+            throw OutOfMemory{"scratch buffers" + spark_alloc_failure_detail(bytes, rc)};
         }
     };
     auto alloc_host_pin = [](auto** p, size_t bytes) {
         if (bytes == 0) return;
-        if (cudaHostAlloc(p, bytes, cudaHostAllocDefault) != cudaSuccess || !*p) {
+        const cudaError_t rc = cudaHostAlloc(p, bytes, cudaHostAllocDefault);
+        if (rc != cudaSuccess || !*p) {
             *p = nullptr;
-            throw OutOfMemory{"scratch buffers"};
+            throw OutOfMemory{"scratch buffers in the computer's own memory" + spark_alloc_failure_detail(bytes, rc)};
         }
     };
     uint32_t max_moe_act = 0;
