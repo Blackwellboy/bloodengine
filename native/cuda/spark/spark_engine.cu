@@ -11248,7 +11248,9 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
 #endif
     // Older Qwen4 snapshots counted 64-token blocks. Reject them even
     // when a short prompt happens to give both layouts the same size.
-    const uint64_t layout = e->frontier_kind == 1u ? 4ULL : 3ULL;
+    // Older Hy4.1 snapshots can hold another chat's rows: two chats at once
+    // shared one memory. Reject those too.
+    const uint64_t layout = e->frontier_kind == 1u ? 4ULL : e->frontier_kind == 2u ? 5ULL : 3ULL;
     const uint64_t identity[] = { layout, config_hash, e->opts.weight_mode, e->opts.kv_mode,
         e->opts.tp_world_size, e->opts.tp_rank, e->kv_heads_loc, e->info.head_dim,
         e->info.num_layers, e->num_loops, e->frontier_kind };
