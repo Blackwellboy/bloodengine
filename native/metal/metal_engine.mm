@@ -29944,194 +29944,292 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                         BE_ENC_THR(&hot_imp, MTLSizeMake(lat_stride, M, 1), MTLSizeMake(256, 1, 1)); cnt_disp();
                     }
 
-                    struct { uint32_t M, qh, nope, pe, kl, vd; } abp = { M, l_qh, mla_nope_dim, mla_pe_dim, mla_kv_lora, mla_v_dim };
-                    const bool use_tiled_uv = (M >= 4u) && !strict_m1_parity && (mla_kv_lora <= 512u) && ((mla_kv_lora & 63u) == 0u) &&
-                                              ((mla_nope_dim & 31u) == 0u) &&
-                                              fr_eng.p_mla_absorb_q_h8x8 && fr_eng.p_mla_proj_v_h8x8;
-                    if (use_tiled_uv) {
-                        BE_ENC_PSO(&hot_imp, fr_eng.p_mla_absorb_q_h8x8);
-                        BE_ENC_BUF(&hot_imp, b_q, 0, 0); BE_ENC_BUF(&hot_imp, ly.mla_w_uk, 0, 1);
-                        BE_ENC_BUF(&hot_imp, b_mla_qabs, 0, 2); BE_ENC_BYTES(&hot_imp, &abp, sizeof(abp), 3);
-                        BE_ENC_TG(&hot_imp, MTLSizeMake((lat_stride + 63u) / 64u, (M + 31u) / 32u, l_qh), MTLSizeMake(128, 1, 1)); cnt_disp();
-                    } else {
-                        BE_ENC_PSO(&hot_imp, fr_eng.p_mla_absorb_q);
-                        BE_ENC_BUF(&hot_imp, b_q, 0, 0); BE_ENC_BUF(&hot_imp, ly.mla_w_uk, 0, 1);
-                        BE_ENC_BUF(&hot_imp, b_mla_qabs, 0, 2); BE_ENC_BYTES(&hot_imp, &abp, sizeof(abp), 3);
-                        BE_ENC_TG(&hot_imp, MTLSizeMake((lat_stride + 3u) / 4u, l_qh, M), MTLSizeMake(128, 1, 1)); cnt_disp();
-                    }
-                    if (use_hy41_sparse) {
-                        const uint32_t g_tot = std::min<uint32_t>(ly.dsa_max_groups, (start_pos + M) >> 2u);
-                        struct { uint32_t M, start_pos, g_total, score_stride; } dsp = { M, start_pos, g_tot, ly.dsa_max_groups };
-                        BE_ENC_PSO(&hot_imp, fr_eng.p_hy41_dsa_score);
-                        BE_ENC_BUF(&hot_imp, b_dsa_q, 0, 0);
-                        BE_ENC_BUF(&hot_imp, b_dsa_w, 0, 1);
-                        BE_ENC_BUF(&hot_imp, ly.dsa_k_grp_cache, 0, 2);
-                        BE_ENC_BUF(&hot_imp, b_dsa_scores, 0, 3);
-                        BE_ENC_BYTES(&hot_imp, &dsp, sizeof(dsp), 4);
-                        BE_ENC_TG(&hot_imp, MTLSizeMake((g_tot + 31u) / 32u, M, 1), MTLSizeMake(256, 1, 1)); cnt_disp();
-                    }
-                    conc_barrier(enc);
+                    const bool env_mla_nonabs_fa2 = (getenv("BE_MLA_NONABS_FA2") == nullptr || atoi(getenv("BE_MLA_NONABS_FA2")) != 0);
+                    const bool na_is_d192 = (mla_nope_dim == 128u) && (mla_pe_dim == 64u) && (mla_v_dim == 128u);
+                    const bool na_is_d256 = (mla_nope_dim == 192u) && (mla_pe_dim == 64u) && (mla_v_dim == 256u);
+                    const uint32_t na_dqk = mla_nope_dim + mla_pe_dim;
+                    const uint32_t na_t_end = start_pos + M;
+                    const uint32_t na_t_lo  = (ly.window > 0u && (start_pos + 1u) > ly.window) ? (start_pos + 1u - ly.window) : 0u;
+                    const uint32_t na_t_span = (na_t_end > na_t_lo) ? (na_t_end - na_t_lo) : 0u;
+                    const uint32_t na_past = (na_t_span > M) ? (na_t_span - M) : 0u;
+                    const uint64_t na_abs_dim = (uint64_t)(2u * mla_kv_lora + mla_pe_dim);
+                    const uint64_t na_nonabs_dim = (uint64_t)(na_dqk + mla_v_dim);
+                    const uint64_t na_gain = (na_abs_dim > na_nonabs_dim) ? (na_abs_dim - na_nonabs_dim) : 0ULL;
+                    const uint64_t na_exp_c = 4ULL * (uint64_t)mla_kv_lora * (uint64_t)(mla_nope_dim + mla_v_dim);
+                    const bool na_flop_win = (na_gain * (uint64_t)M * (uint64_t)(na_t_span + na_past) >= na_exp_c * (uint64_t)na_past);
+                    const uint32_t na_m_pad = (M + 15u) & ~15u;
+                    const size_t na_q_hm_bytes = (((size_t)na_m_pad * l_qh * std::max<uint32_t>(1u, na_dqk) * 2u) + 255u) & ~255u;
+                    const size_t na_ml_bytes   = (size_t)M * l_qh * 2u * 4u;
+                    const uint32_t na_cap_k = (mla_nope_dim > 0u) ? (uint32_t)([b_mla_qabs length] / ((size_t)l_qh * mla_nope_dim * 2u)) : 0u;
+                    const uint32_t na_cap_v = (mla_v_dim > 0u) ? (uint32_t)([b_mla_lout length] / ((size_t)l_qh * mla_v_dim * 2u)) : 0u;
+                    const uint32_t na_slc_cap = std::max<uint32_t>(64u, (uint32_t)((32ULL << 20) / std::max<size_t>(1u, (size_t)l_qh * (mla_nope_dim + mla_v_dim) * 2u)));
+                    const uint32_t na_kv_chunk_cap = std::min<uint32_t>(std::min<uint32_t>(na_cap_k, na_cap_v), na_slc_cap) & ~63u;
+                    id<MTLComputePipelineState> na_fa2_pso = na_is_d256 ? fr_eng.p_mla_fa2_nonabs_d256_d256_nax : fr_eng.p_mla_fa2_nonabs_d192_d128_nax;
+                    const bool can_mla_nonabs_fa2 =
+                        env_mla_nonabs_fa2 && !strict_m1_parity && !use_hy41_sparse && !is_batch &&
+                        nax_eng.has_m5_nax && (M >= 64u) && (na_t_span > 0u) &&
+                        (na_is_d192 || na_is_d256) &&
+                        (mla_kv_lora > 0u) && ((mla_kv_lora & 31u) == 0u) &&
+                        na_flop_win && (na_kv_chunk_cap >= 64u) &&
+                        ([b_mla_part length] >= na_q_hm_bytes + na_ml_bytes) &&
+                        (ly.mla_w_uk != nil) && (ly.mla_w_uv != nil) &&
+                        (fr_eng.p_mla_q_pack_hm_f16 != nil) &&
+                        (fr_eng.p_mla_expand_k_nax != nil) &&
+                        (fr_eng.p_mla_expand_v_nax != nil) &&
+                        (na_fa2_pso != nil);
 
-                    const bool can_mqa16_pf = !use_hy41_sparse && !is_batch && (M >= 17u) && (mla_kv_lora <= 512u) && (mla_pe_dim <= 64u) && ((mla_kv_lora & 63u) == 0u) &&
-                                              fr_eng.p_mla_flash_pf_mqa;
-                    const bool can_h8_pf    = !use_hy41_sparse && !is_batch && (M >= 17u) && (lat_mode == 0u) && (mla_kv_lora <= 512u) &&
-                                              ((mla_kv_lora & 63u) == 0u) && fr_eng.p_mla_flash_pf_h8x8;
-                    if (use_hy41_sparse) {
-                        const uint32_t g_tot = std::min<uint32_t>(ly.dsa_max_groups, (start_pos + M) >> 2u);
-                        id<MTLBuffer> topk_dst = (dfly_target_slot >= 0 && M <= 16u && dfly2.b_last_topk[dfly_target_slot])
-                            ? dfly2.b_last_topk[dfly_target_slot] : b_dsa_topk;
-                        struct { uint32_t M, start_pos, g_total, score_stride; } dtp = { M, start_pos, g_tot, ly.dsa_max_groups };
-                        BE_ENC_PSO(&hot_imp, fr_eng.p_hy41_dsa_topk);
-                        BE_ENC_BUF(&hot_imp, b_dsa_scores, 0, 0);
-                        BE_ENC_BUF(&hot_imp, topk_dst, 0, 1);
-                        BE_ENC_BYTES(&hot_imp, &dtp, sizeof(dtp), 2);
-                        BE_ENC_TG(&hot_imp, MTLSizeMake(M, 1, 1), MTLSizeMake(256, 1, 1)); cnt_disp();
-                        if (dfly_target_slot >= 0 && dfly2.b_last_topk[dfly_target_slot]) {
-                            if (M <= 16u) {
-                                dfly2.has_last_topk[dfly_target_slot] = true;
-                                dfly2.last_topk_rows[dfly_target_slot] = M;
-                            } else {
-                                struct { uint32_t M, start_pos, g_total, score_stride; } dtp1 = { 1u, start_pos + M - 1u, g_tot, ly.dsa_max_groups };
-                                BE_ENC_BUF(&hot_imp, b_dsa_scores, (NSUInteger)(M - 1u) * ly.dsa_max_groups * 4u, 0);
-                                BE_ENC_BUF(&hot_imp, dfly2.b_last_topk[dfly_target_slot], 0, 1);
-                                BE_ENC_BYTES(&hot_imp, &dtp1, sizeof(dtp1), 2);
-                                BE_ENC_TG(&hot_imp, MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1)); cnt_disp();
-                                dfly2.has_last_topk[dfly_target_slot] = true;
-                                dfly2.last_topk_rows[dfly_target_slot] = 1u;
-                            }
+                    if (can_mla_nonabs_fa2) {
+                        if (dfly_target_slot >= 0) { dfly2.has_last_topk[dfly_target_slot] = false; dfly2.last_topk_rows[dfly_target_slot] = 0u; }
+                        /* Pack Q [M, l_qh, na_dqk] F32 -> [l_qh, M_pad, na_dqk] F16 concurrently with latent append */
+                        struct { uint32_t M, M_pad, qh, dqk; } qpp = { M, na_m_pad, l_qh, na_dqk };
+                        BE_ENC_PSO(&hot_imp, fr_eng.p_mla_q_pack_hm_f16);
+                        BE_ENC_BUF(&hot_imp, b_q, 0, 0);
+                        BE_ENC_BUF(&hot_imp, b_mla_part, 0, 1);
+                        BE_ENC_BYTES(&hot_imp, &qpp, sizeof(qpp), 2);
+                        BE_ENC_TG(&hot_imp, MTLSizeMake((na_m_pad + 3u) / 4u, l_qh, 1), MTLSizeMake(na_dqk, 1, 1)); cnt_disp();
+                        conc_barrier(enc);
+
+                        const uint32_t na_gate_mode = ly.agate.kind ? ly.gate_mode : 0u;
+                        const uint32_t na_bq = na_is_d256 ? 32u : 64u;
+                        for (uint32_t tc = na_t_lo; tc < na_t_end; tc += na_kv_chunk_cap) {
+                            const uint32_t clen = std::min<uint32_t>(na_kv_chunk_cap, na_t_end - tc);
+                            const uint32_t cflags = ((tc == na_t_lo) ? 1u : 0u) | ((tc + clen >= na_t_end) ? 2u : 0u);
+                            struct { uint32_t t_base, t_len, qh, kl, pe, lat_mode, out_dim, pad1; } exp_kp = {
+                                tc, clen, l_qh, mla_kv_lora, mla_pe_dim, lat_mode, mla_nope_dim, 0u
+                            };
+                            struct { uint32_t t_base, t_len, qh, kl, pe, lat_mode, out_dim, pad1; } exp_vp = {
+                                tc, clen, l_qh, mla_kv_lora, mla_pe_dim, lat_mode, mla_v_dim, 0u
+                            };
+                            /* Expand compressed c_kv -> ephemeral K_nope (b_mla_qabs) & V (b_mla_lout) via M5 NAX */
+                            BE_ENC_PSO(&hot_imp, fr_eng.p_mla_expand_k_nax);
+                            BE_ENC_BUF(&hot_imp, ly.mla_lat_cache, lat_loop_off, 0);
+                            BE_ENC_BUF(&hot_imp, lat_sc_buf, lat_sc_use_off, 1);
+                            BE_ENC_BUF(&hot_imp, ly.mla_w_uk, 0, 2);
+                            BE_ENC_BUF(&hot_imp, b_mla_qabs, 0, 3);
+                            BE_ENC_BYTES(&hot_imp, &exp_kp, sizeof(exp_kp), 4);
+                            BE_ENC_TG(&hot_imp, MTLSizeMake(mla_nope_dim / 64u, (clen + 63u) / 64u, l_qh), MTLSizeMake(128, 1, 1)); cnt_disp();
+
+                            BE_ENC_PSO(&hot_imp, fr_eng.p_mla_expand_v_nax);
+                            BE_ENC_BUF(&hot_imp, ly.mla_lat_cache, lat_loop_off, 0);
+                            BE_ENC_BUF(&hot_imp, lat_sc_buf, lat_sc_use_off, 1);
+                            BE_ENC_BUF(&hot_imp, ly.mla_w_uv, 0, 2);
+                            BE_ENC_BUF(&hot_imp, b_mla_lout, 0, 3);
+                            BE_ENC_BYTES(&hot_imp, &exp_vp, sizeof(exp_vp), 4);
+                            BE_ENC_TG(&hot_imp, MTLSizeMake(mla_v_dim / 64u, (clen + 63u) / 64u, l_qh), MTLSizeMake(128, 1, 1)); cnt_disp();
+                            conc_barrier(enc);
+
+                            /* Non-Absorbed NAX FlashAttention2 (D_qk=192/D_v=128 BQ=64 or D_qk=256/D_v=256 BQ=32) -> b_attn */
+                            struct {
+                                uint32_t M, sp, qh, kl, pe;
+                                float sc;
+                                uint32_t win, has_sink, gate_mode, lat_mode, chunk_t0, chunk_len, chunk_flags, M_pad, pad1, pad2;
+                            } fap = {
+                                M, start_pos, l_qh, mla_kv_lora, mla_pe_dim, eff_attn_scale,
+                                ly.window, ly.attn_sinks ? 1u : 0u, na_gate_mode, lat_mode, tc, clen, cflags, na_m_pad, 0u, 0u
+                            };
+                            BE_ENC_PSO(&hot_imp, na_fa2_pso);
+                            BE_ENC_BUF(&hot_imp, b_mla_part, 0, 0);
+                            BE_ENC_BUF(&hot_imp, b_mla_qabs, 0, 1);
+                            BE_ENC_BUF(&hot_imp, b_mla_lout, 0, 2);
+                            BE_ENC_BUF(&hot_imp, ly.mla_lat_cache, lat_loop_off, 3);
+                            BE_ENC_BUF(&hot_imp, (ly.attn_sinks ? ly.attn_sinks : b_dummy), 0, 4);
+                            BE_ENC_BUF(&hot_imp, (ly.agate.kind ? b_ag : b_dummy), 0, 5);
+                            BE_ENC_BUF(&hot_imp, b_attn, 0, 6);
+                            BE_ENC_BUF(&hot_imp, b_mla_part, (NSUInteger)na_q_hm_bytes, 7);
+                            BE_ENC_BYTES(&hot_imp, &fap, sizeof(fap), 8);
+                            BE_ENC_TG(&hot_imp, MTLSizeMake((M + na_bq - 1u) / na_bq, l_qh, 1), MTLSizeMake(128, 1, 1)); cnt_disp();
+                            conc_barrier(enc);
+                        }
+                    } else {
+                        struct { uint32_t M, qh, nope, pe, kl, vd; } abp = { M, l_qh, mla_nope_dim, mla_pe_dim, mla_kv_lora, mla_v_dim };
+                        const bool use_tiled_uv = (M >= 4u) && !strict_m1_parity && (mla_kv_lora <= 512u) && ((mla_kv_lora & 63u) == 0u) &&
+                                                  ((mla_nope_dim & 31u) == 0u) &&
+                                                  fr_eng.p_mla_absorb_q_h8x8 && fr_eng.p_mla_proj_v_h8x8;
+                        if (use_tiled_uv) {
+                            BE_ENC_PSO(&hot_imp, fr_eng.p_mla_absorb_q_h8x8);
+                            BE_ENC_BUF(&hot_imp, b_q, 0, 0); BE_ENC_BUF(&hot_imp, ly.mla_w_uk, 0, 1);
+                            BE_ENC_BUF(&hot_imp, b_mla_qabs, 0, 2); BE_ENC_BYTES(&hot_imp, &abp, sizeof(abp), 3);
+                            BE_ENC_TG(&hot_imp, MTLSizeMake((lat_stride + 63u) / 64u, (M + 31u) / 32u, l_qh), MTLSizeMake(128, 1, 1)); cnt_disp();
+                        } else {
+                            BE_ENC_PSO(&hot_imp, fr_eng.p_mla_absorb_q);
+                            BE_ENC_BUF(&hot_imp, b_q, 0, 0); BE_ENC_BUF(&hot_imp, ly.mla_w_uk, 0, 1);
+                            BE_ENC_BUF(&hot_imp, b_mla_qabs, 0, 2); BE_ENC_BYTES(&hot_imp, &abp, sizeof(abp), 3);
+                            BE_ENC_TG(&hot_imp, MTLSizeMake((lat_stride + 3u) / 4u, l_qh, M), MTLSizeMake(128, 1, 1)); cnt_disp();
+                        }
+                        if (use_hy41_sparse) {
+                            const uint32_t g_tot = std::min<uint32_t>(ly.dsa_max_groups, (start_pos + M) >> 2u);
+                            struct { uint32_t M, start_pos, g_total, score_stride; } dsp = { M, start_pos, g_tot, ly.dsa_max_groups };
+                            BE_ENC_PSO(&hot_imp, fr_eng.p_hy41_dsa_score);
+                            BE_ENC_BUF(&hot_imp, b_dsa_q, 0, 0);
+                            BE_ENC_BUF(&hot_imp, b_dsa_w, 0, 1);
+                            BE_ENC_BUF(&hot_imp, ly.dsa_k_grp_cache, 0, 2);
+                            BE_ENC_BUF(&hot_imp, b_dsa_scores, 0, 3);
+                            BE_ENC_BYTES(&hot_imp, &dsp, sizeof(dsp), 4);
+                            BE_ENC_TG(&hot_imp, MTLSizeMake((g_tot + 31u) / 32u, M, 1), MTLSizeMake(256, 1, 1)); cnt_disp();
                         }
                         conc_barrier(enc);
 
-                        const uint32_t max_sp_m = std::max<uint32_t>(1u, std::min<uint32_t>(
-                            mla_max_splits, (uint32_t)(mla_part_slots / std::max<size_t>(1u, (size_t)M * l_qh))));
-                        const uint32_t nsp_sp = (M <= 16u) ? std::min<uint32_t>(16u, max_sp_m) : 1u;
-                        struct { uint32_t M, sp, qh, kl, pe; float sc; uint32_t win, has_sink, n_sparse, n_splits, split_bs, lat_mode; } msp = {
-                            M, start_pos, l_qh, mla_kv_lora, mla_pe_dim, eff_attn_scale, 0u, ly.attn_sinks ? 1u : 0u, 2048u, nsp_sp, 0u, lat_mode
-                        };
-                        BE_ENC_PSO(&hot_imp, fr_eng.p_hy41_mla_sp_mqa16);
-                        BE_ENC_BUF(&hot_imp, b_mla_qabs, 0, 0);
-                        BE_ENC_BUF(&hot_imp, ly.mla_lat_cache, lat_loop_off, 1);
-                        BE_ENC_BUF(&hot_imp, lat_sc_buf, lat_sc_use_off, 2);
-                        BE_ENC_BUF(&hot_imp, (ly.attn_sinks ? ly.attn_sinks : b_dummy), 0, 3);
-                        BE_ENC_BUF(&hot_imp, topk_dst, 0, 4);
-                        BE_ENC_BUF(&hot_imp, b_mla_part, 0, 5);
-                        BE_ENC_BYTES(&hot_imp, &msp, sizeof(msp), 6);
-                        BE_ENC_TG(&hot_imp, MTLSizeMake(nsp_sp, (l_qh + 15u) / 16u, M), MTLSizeMake(256, 1, 1)); cnt_disp();
-                        conc_barrier(enc);
-
-                        BE_ENC_PSO(&hot_imp, fr_eng.p_mla_sdpa_merge);
-                        BE_ENC_BUF(&hot_imp, b_mla_part, 0, 0); BE_ENC_BUF(&hot_imp, b_mla_lout, 0, 1);
-                        BE_ENC_BYTES(&hot_imp, &msp, sizeof(msp), 2);
-                        BE_ENC_TG(&hot_imp, MTLSizeMake(l_qh, M, 1), MTLSizeMake(128, 1, 1)); cnt_disp();
-                    } else if (can_mqa16_pf) {
-                        if (dfly_target_slot >= 0) { dfly2.has_last_topk[dfly_target_slot] = false; dfly2.last_topk_rows[dfly_target_slot] = 0u; }
-                        const bool use_nax_mla_pf = nax_eng.has_m5_nax && nax_eng.p_nax_mla_flash_pf_mqa != nil;
-                        const bool use_bq32_pf = use_nax_mla_pf && ((l_qh & 15u) != 0u) && (M >= 64u);
-                        struct { uint32_t M, sp, qh, kl, pe; float sc; uint32_t win, has_sink, n_sparse, n_splits, split_bs, lat_mode; } msp = {
-                            M, start_pos, l_qh, mla_kv_lora, mla_pe_dim, eff_attn_scale, ly.window, ly.attn_sinks ? 1u : 0u, 0u,
-                            use_bq32_pf ? 32u : 1u, 0u, lat_mode
-                        };
-                        BE_ENC_PSO(&hot_imp, (use_nax_mla_pf ? nax_eng.p_nax_mla_flash_pf_mqa : fr_eng.p_mla_flash_pf_mqa));
-                        BE_ENC_BUF(&hot_imp, b_mla_qabs, 0, 0);
-                        BE_ENC_BUF(&hot_imp, ly.mla_lat_cache, lat_loop_off, 1);
-                        BE_ENC_BUF(&hot_imp, lat_sc_buf, lat_sc_use_off, 2);
-                        BE_ENC_BUF(&hot_imp, (ly.attn_sinks ? ly.attn_sinks : b_dummy), 0, 3);
-                        BE_ENC_BUF(&hot_imp, b_mla_lout, 0, 4);
-                        BE_ENC_BYTES(&hot_imp, &msp, sizeof(msp), 5);
-                        if (use_bq32_pf) {
-                            BE_ENC_TG(&hot_imp, MTLSizeMake(l_qh, (M + 31u) / 32u, 1), MTLSizeMake(256, 1, 1)); cnt_disp();
-                        } else {
-                            BE_ENC_TG(&hot_imp, MTLSizeMake(use_nax_mla_pf ? ((M + 1u) / 2u) : M, (l_qh + 15u) / 16u, 1), MTLSizeMake(256, 1, 1)); cnt_disp();
-                        }
-                    } else if (can_h8_pf) {
-                        if (dfly_target_slot >= 0) { dfly2.has_last_topk[dfly_target_slot] = false; dfly2.last_topk_rows[dfly_target_slot] = 0u; }
-                        struct { uint32_t M, sp, qh, kl, pe; float sc; uint32_t win, has_sink, n_sparse, n_splits, split_bs, lat_mode; } msp = {
-                            M, start_pos, l_qh, mla_kv_lora, mla_pe_dim, eff_attn_scale, ly.window, ly.attn_sinks ? 1u : 0u, 0u, 1u, 0u, 0u
-                        };
-                        BE_ENC_PSO(&hot_imp, fr_eng.p_mla_flash_pf_h8x8);
-                        BE_ENC_BUF(&hot_imp, b_mla_qabs, 0, 0);
-                        BE_ENC_BUF(&hot_imp, ly.mla_lat_cache, lat_loop_off, 1);
-                        BE_ENC_BUF(&hot_imp, (ly.attn_sinks ? ly.attn_sinks : b_dummy), 0, 2);
-                        BE_ENC_BUF(&hot_imp, b_mla_lout, 0, 3); BE_ENC_BYTES(&hot_imp, &msp, sizeof(msp), 4);
-                        BE_ENC_TG(&hot_imp, MTLSizeMake((M + 15u) / 16u, l_qh, 1), MTLSizeMake(256, 1, 1)); cnt_disp();
-                    } else {
-                        if (dfly_target_slot >= 0) { dfly2.has_last_topk[dfly_target_slot] = false; dfly2.last_topk_rows[dfly_target_slot] = 0u; }
-                        const uint32_t eff_span = (ly.window > 0u) ? std::min(max_rag_pos, ly.window) : max_rag_pos;
-                        const bool use_mqa16 = (mla_kv_lora <= 512u) && (mla_pe_dim <= 64u) && ((mla_kv_lora & 63u) == 0u) && fr_eng.p_mla_mqa16;
-                        const uint32_t max_sp_m = std::max<uint32_t>(1u, std::min<uint32_t>(
-                            mla_max_splits, (uint32_t)(mla_part_slots / std::max<size_t>(1u, (size_t)M * l_qh))));
-                        uint32_t mla_bs = 0u, nsp = 1u;
-                        if (use_mqa16) {
-                            if (strict_m1_parity) {
-                                /* Fixed session split_bs guarantees exact 0-ULP B=1 == B=8/16 and multi-turn parity! */
-                                const uint32_t min_p_bs = (max_seq + max_sp_m - 1u) / max_sp_m;
-                                mla_bs = std::max<uint32_t>(128u, ((min_p_bs + 63u) / 64u) * 64u);
-                                nsp = std::max<uint32_t>(1u, std::min<uint32_t>(max_sp_m, (eff_span + mla_bs - 1u) / mla_bs));
-                            } else {
-                                mla_bs = (eff_span <= 8192u) ? 64u : ((eff_span <= 16384u) ? 128u : 256u);
-                                const uint32_t min_bs = (eff_span + max_sp_m - 1u) / max_sp_m;
-                                if (mla_bs < min_bs) mla_bs = ((min_bs + 63u) / 64u) * 64u;
-                                nsp = std::max<uint32_t>(1u, std::min<uint32_t>(max_sp_m, (eff_span + mla_bs - 1u) / mla_bs));
+                        const bool can_mqa16_pf = !use_hy41_sparse && !is_batch && (M >= 17u) && (mla_kv_lora <= 512u) && (mla_pe_dim <= 64u) && ((mla_kv_lora & 63u) == 0u) &&
+                                                  fr_eng.p_mla_flash_pf_mqa;
+                        const bool can_h8_pf    = !use_hy41_sparse && !is_batch && (M >= 17u) && (lat_mode == 0u) && (mla_kv_lora <= 512u) &&
+                                                  ((mla_kv_lora & 63u) == 0u) && fr_eng.p_mla_flash_pf_h8x8;
+                        if (use_hy41_sparse) {
+                            const uint32_t g_tot = std::min<uint32_t>(ly.dsa_max_groups, (start_pos + M) >> 2u);
+                            id<MTLBuffer> topk_dst = (dfly_target_slot >= 0 && M <= 16u && dfly2.b_last_topk[dfly_target_slot])
+                                ? dfly2.b_last_topk[dfly_target_slot] : b_dsa_topk;
+                            struct { uint32_t M, start_pos, g_total, score_stride; } dtp = { M, start_pos, g_tot, ly.dsa_max_groups };
+                            BE_ENC_PSO(&hot_imp, fr_eng.p_hy41_dsa_topk);
+                            BE_ENC_BUF(&hot_imp, b_dsa_scores, 0, 0);
+                            BE_ENC_BUF(&hot_imp, topk_dst, 0, 1);
+                            BE_ENC_BYTES(&hot_imp, &dtp, sizeof(dtp), 2);
+                            BE_ENC_TG(&hot_imp, MTLSizeMake(M, 1, 1), MTLSizeMake(256, 1, 1)); cnt_disp();
+                            if (dfly_target_slot >= 0 && dfly2.b_last_topk[dfly_target_slot]) {
+                                if (M <= 16u) {
+                                    dfly2.has_last_topk[dfly_target_slot] = true;
+                                    dfly2.last_topk_rows[dfly_target_slot] = M;
+                                } else {
+                                    struct { uint32_t M, start_pos, g_total, score_stride; } dtp1 = { 1u, start_pos + M - 1u, g_tot, ly.dsa_max_groups };
+                                    BE_ENC_BUF(&hot_imp, b_dsa_scores, (NSUInteger)(M - 1u) * ly.dsa_max_groups * 4u, 0);
+                                    BE_ENC_BUF(&hot_imp, dfly2.b_last_topk[dfly_target_slot], 0, 1);
+                                    BE_ENC_BYTES(&hot_imp, &dtp1, sizeof(dtp1), 2);
+                                    BE_ENC_TG(&hot_imp, MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1)); cnt_disp();
+                                    dfly2.has_last_topk[dfly_target_slot] = true;
+                                    dfly2.last_topk_rows[dfly_target_slot] = 1u;
+                                }
                             }
-                        } else {
-                            nsp = (M <= 16u && eff_span >= 128u) ? std::min<uint32_t>(max_sp_m, std::max<uint32_t>(4u, eff_span / 128u)) : 1u;
-                        }
-                        struct { uint32_t M, sp, qh, kl, pe; float sc; uint32_t win, has_sink, n_sparse, n_splits, split_bs, lat_mode; } msp = {
-                            M, start_pos, l_qh, mla_kv_lora, mla_pe_dim, eff_attn_scale, ly.window, ly.attn_sinks ? 1u : 0u, 0u, nsp, mla_bs, lat_mode
-                        };
-                        if (use_mqa16) {
-                            const bool use_nax_mla_sp = nax_eng.has_m5_nax && nax_eng.p_nax_mla_mqa16 != nil;
-                            BE_ENC_PSO(&hot_imp, (use_nax_mla_sp ? nax_eng.p_nax_mla_mqa16 : fr_eng.p_mla_mqa16));
+                            conc_barrier(enc);
+
+                            const uint32_t max_sp_m = std::max<uint32_t>(1u, std::min<uint32_t>(
+                                mla_max_splits, (uint32_t)(mla_part_slots / std::max<size_t>(1u, (size_t)M * l_qh))));
+                            const uint32_t nsp_sp = (M <= 16u) ? std::min<uint32_t>(16u, max_sp_m) : 1u;
+                            struct { uint32_t M, sp, qh, kl, pe; float sc; uint32_t win, has_sink, n_sparse, n_splits, split_bs, lat_mode; } msp = {
+                                M, start_pos, l_qh, mla_kv_lora, mla_pe_dim, eff_attn_scale, 0u, ly.attn_sinks ? 1u : 0u, 2048u, nsp_sp, 0u, lat_mode
+                            };
+                            BE_ENC_PSO(&hot_imp, fr_eng.p_hy41_mla_sp_mqa16);
                             BE_ENC_BUF(&hot_imp, b_mla_qabs, 0, 0);
                             BE_ENC_BUF(&hot_imp, ly.mla_lat_cache, lat_loop_off, 1);
                             BE_ENC_BUF(&hot_imp, lat_sc_buf, lat_sc_use_off, 2);
                             BE_ENC_BUF(&hot_imp, (ly.attn_sinks ? ly.attn_sinks : b_dummy), 0, 3);
-                            BE_ENC_BUF(&hot_imp, b_mla_part, 0, 4);
+                            BE_ENC_BUF(&hot_imp, topk_dst, 0, 4);
+                            BE_ENC_BUF(&hot_imp, b_mla_part, 0, 5);
+                            BE_ENC_BYTES(&hot_imp, &msp, sizeof(msp), 6);
+                            BE_ENC_TG(&hot_imp, MTLSizeMake(nsp_sp, (l_qh + 15u) / 16u, M), MTLSizeMake(256, 1, 1)); cnt_disp();
+                            conc_barrier(enc);
+
+                            BE_ENC_PSO(&hot_imp, fr_eng.p_mla_sdpa_merge);
+                            BE_ENC_BUF(&hot_imp, b_mla_part, 0, 0); BE_ENC_BUF(&hot_imp, b_mla_lout, 0, 1);
+                            BE_ENC_BYTES(&hot_imp, &msp, sizeof(msp), 2);
+                            BE_ENC_TG(&hot_imp, MTLSizeMake(l_qh, M, 1), MTLSizeMake(128, 1, 1)); cnt_disp();
+                        } else if (can_mqa16_pf) {
+                            if (dfly_target_slot >= 0) { dfly2.has_last_topk[dfly_target_slot] = false; dfly2.last_topk_rows[dfly_target_slot] = 0u; }
+                            const bool use_nax_mla_pf = nax_eng.has_m5_nax && nax_eng.p_nax_mla_flash_pf_mqa != nil;
+                            const bool use_bq32_pf = use_nax_mla_pf && ((l_qh & 15u) != 0u) && (M >= 64u);
+                            struct { uint32_t M, sp, qh, kl, pe; float sc; uint32_t win, has_sink, n_sparse, n_splits, split_bs, lat_mode; } msp = {
+                                M, start_pos, l_qh, mla_kv_lora, mla_pe_dim, eff_attn_scale, ly.window, ly.attn_sinks ? 1u : 0u, 0u,
+                                use_bq32_pf ? 32u : 1u, 0u, lat_mode
+                            };
+                            BE_ENC_PSO(&hot_imp, (use_nax_mla_pf ? nax_eng.p_nax_mla_flash_pf_mqa : fr_eng.p_mla_flash_pf_mqa));
+                            BE_ENC_BUF(&hot_imp, b_mla_qabs, 0, 0);
+                            BE_ENC_BUF(&hot_imp, ly.mla_lat_cache, lat_loop_off, 1);
+                            BE_ENC_BUF(&hot_imp, lat_sc_buf, lat_sc_use_off, 2);
+                            BE_ENC_BUF(&hot_imp, (ly.attn_sinks ? ly.attn_sinks : b_dummy), 0, 3);
+                            BE_ENC_BUF(&hot_imp, b_mla_lout, 0, 4);
                             BE_ENC_BYTES(&hot_imp, &msp, sizeof(msp), 5);
-                            BE_ENC_BYTES(&hot_imp, &mla_bm, sizeof(mla_bm), 6);
-                            BE_ENC_TG(&hot_imp, MTLSizeMake(nsp, (l_qh + 15u) / 16u, M), MTLSizeMake(use_nax_mla_sp ? 128 : 256, 1, 1)); cnt_disp();
-                        } else if (mla_kv_lora == 512u && mla_pe_dim <= 128u && lat_mode == 0u && fr_eng.p_mla_sdpa_fast512) {
-                            BE_ENC_PSO(&hot_imp, fr_eng.p_mla_sdpa_fast512);
+                            if (use_bq32_pf) {
+                                BE_ENC_TG(&hot_imp, MTLSizeMake(l_qh, (M + 31u) / 32u, 1), MTLSizeMake(256, 1, 1)); cnt_disp();
+                            } else {
+                                BE_ENC_TG(&hot_imp, MTLSizeMake(use_nax_mla_pf ? ((M + 1u) / 2u) : M, (l_qh + 15u) / 16u, 1), MTLSizeMake(256, 1, 1)); cnt_disp();
+                            }
+                        } else if (can_h8_pf) {
+                            if (dfly_target_slot >= 0) { dfly2.has_last_topk[dfly_target_slot] = false; dfly2.last_topk_rows[dfly_target_slot] = 0u; }
+                            struct { uint32_t M, sp, qh, kl, pe; float sc; uint32_t win, has_sink, n_sparse, n_splits, split_bs, lat_mode; } msp = {
+                                M, start_pos, l_qh, mla_kv_lora, mla_pe_dim, eff_attn_scale, ly.window, ly.attn_sinks ? 1u : 0u, 0u, 1u, 0u, 0u
+                            };
+                            BE_ENC_PSO(&hot_imp, fr_eng.p_mla_flash_pf_h8x8);
                             BE_ENC_BUF(&hot_imp, b_mla_qabs, 0, 0);
                             BE_ENC_BUF(&hot_imp, ly.mla_lat_cache, lat_loop_off, 1);
                             BE_ENC_BUF(&hot_imp, (ly.attn_sinks ? ly.attn_sinks : b_dummy), 0, 2);
-                            BE_ENC_BUF(&hot_imp, b_mla_part, 0, 3); BE_ENC_BYTES(&hot_imp, &msp, sizeof(msp), 4);
-                            BE_ENC_BYTES(&hot_imp, &mla_bm, sizeof(mla_bm), 5);
-                            BE_ENC_TG(&hot_imp, MTLSizeMake(nsp, l_qh, M), MTLSizeMake(128, 1, 1)); cnt_disp();
+                            BE_ENC_BUF(&hot_imp, b_mla_lout, 0, 3); BE_ENC_BYTES(&hot_imp, &msp, sizeof(msp), 4);
+                            BE_ENC_TG(&hot_imp, MTLSizeMake((M + 15u) / 16u, l_qh, 1), MTLSizeMake(256, 1, 1)); cnt_disp();
                         } else {
-                            BE_ENC_PSO(&hot_imp, fr_eng.p_mla_sdpa_part);
-                            BE_ENC_BUF(&hot_imp, b_mla_qabs, 0, 0);
-                            BE_ENC_BUF(&hot_imp, ly.mla_lat_cache, lat_loop_off, 1);
-                            BE_ENC_BUF(&hot_imp, (ly.attn_sinks ? ly.attn_sinks : b_dummy), 0, 2);
-                            BE_ENC_BUF(&hot_imp, b_dummy, 0, 3);
-                            BE_ENC_BUF(&hot_imp, b_mla_part, 0, 4); BE_ENC_BYTES(&hot_imp, &msp, sizeof(msp), 5);
-                            BE_ENC_BYTES(&hot_imp, &mla_bm, sizeof(mla_bm), 6);
-                            BE_ENC_TG(&hot_imp, MTLSizeMake(nsp, l_qh, M), MTLSizeMake(128, 1, 1)); cnt_disp();
+                            if (dfly_target_slot >= 0) { dfly2.has_last_topk[dfly_target_slot] = false; dfly2.last_topk_rows[dfly_target_slot] = 0u; }
+                            const uint32_t eff_span = (ly.window > 0u) ? std::min(max_rag_pos, ly.window) : max_rag_pos;
+                            const bool use_mqa16 = (mla_kv_lora <= 512u) && (mla_pe_dim <= 64u) && ((mla_kv_lora & 63u) == 0u) && fr_eng.p_mla_mqa16;
+                            const uint32_t max_sp_m = std::max<uint32_t>(1u, std::min<uint32_t>(
+                                mla_max_splits, (uint32_t)(mla_part_slots / std::max<size_t>(1u, (size_t)M * l_qh))));
+                            uint32_t mla_bs = 0u, nsp = 1u;
+                            if (use_mqa16) {
+                                if (strict_m1_parity) {
+                                    /* Fixed session split_bs guarantees exact 0-ULP B=1 == B=8/16 and multi-turn parity! */
+                                    const uint32_t min_p_bs = (max_seq + max_sp_m - 1u) / max_sp_m;
+                                    mla_bs = std::max<uint32_t>(128u, ((min_p_bs + 63u) / 64u) * 64u);
+                                    nsp = std::max<uint32_t>(1u, std::min<uint32_t>(max_sp_m, (eff_span + mla_bs - 1u) / mla_bs));
+                                } else {
+                                    mla_bs = (eff_span <= 8192u) ? 64u : ((eff_span <= 16384u) ? 128u : 256u);
+                                    const uint32_t min_bs = (eff_span + max_sp_m - 1u) / max_sp_m;
+                                    if (mla_bs < min_bs) mla_bs = ((min_bs + 63u) / 64u) * 64u;
+                                    nsp = std::max<uint32_t>(1u, std::min<uint32_t>(max_sp_m, (eff_span + mla_bs - 1u) / mla_bs));
+                                }
+                            } else {
+                                nsp = (M <= 16u && eff_span >= 128u) ? std::min<uint32_t>(max_sp_m, std::max<uint32_t>(4u, eff_span / 128u)) : 1u;
+                            }
+                            struct { uint32_t M, sp, qh, kl, pe; float sc; uint32_t win, has_sink, n_sparse, n_splits, split_bs, lat_mode; } msp = {
+                                M, start_pos, l_qh, mla_kv_lora, mla_pe_dim, eff_attn_scale, ly.window, ly.attn_sinks ? 1u : 0u, 0u, nsp, mla_bs, lat_mode
+                            };
+                            if (use_mqa16) {
+                                const bool use_nax_mla_sp = nax_eng.has_m5_nax && nax_eng.p_nax_mla_mqa16 != nil;
+                                BE_ENC_PSO(&hot_imp, (use_nax_mla_sp ? nax_eng.p_nax_mla_mqa16 : fr_eng.p_mla_mqa16));
+                                BE_ENC_BUF(&hot_imp, b_mla_qabs, 0, 0);
+                                BE_ENC_BUF(&hot_imp, ly.mla_lat_cache, lat_loop_off, 1);
+                                BE_ENC_BUF(&hot_imp, lat_sc_buf, lat_sc_use_off, 2);
+                                BE_ENC_BUF(&hot_imp, (ly.attn_sinks ? ly.attn_sinks : b_dummy), 0, 3);
+                                BE_ENC_BUF(&hot_imp, b_mla_part, 0, 4);
+                                BE_ENC_BYTES(&hot_imp, &msp, sizeof(msp), 5);
+                                BE_ENC_BYTES(&hot_imp, &mla_bm, sizeof(mla_bm), 6);
+                                BE_ENC_TG(&hot_imp, MTLSizeMake(nsp, (l_qh + 15u) / 16u, M), MTLSizeMake(use_nax_mla_sp ? 128 : 256, 1, 1)); cnt_disp();
+                            } else if (mla_kv_lora == 512u && mla_pe_dim <= 128u && lat_mode == 0u && fr_eng.p_mla_sdpa_fast512) {
+                                BE_ENC_PSO(&hot_imp, fr_eng.p_mla_sdpa_fast512);
+                                BE_ENC_BUF(&hot_imp, b_mla_qabs, 0, 0);
+                                BE_ENC_BUF(&hot_imp, ly.mla_lat_cache, lat_loop_off, 1);
+                                BE_ENC_BUF(&hot_imp, (ly.attn_sinks ? ly.attn_sinks : b_dummy), 0, 2);
+                                BE_ENC_BUF(&hot_imp, b_mla_part, 0, 3); BE_ENC_BYTES(&hot_imp, &msp, sizeof(msp), 4);
+                                BE_ENC_BYTES(&hot_imp, &mla_bm, sizeof(mla_bm), 5);
+                                BE_ENC_TG(&hot_imp, MTLSizeMake(nsp, l_qh, M), MTLSizeMake(128, 1, 1)); cnt_disp();
+                            } else {
+                                BE_ENC_PSO(&hot_imp, fr_eng.p_mla_sdpa_part);
+                                BE_ENC_BUF(&hot_imp, b_mla_qabs, 0, 0);
+                                BE_ENC_BUF(&hot_imp, ly.mla_lat_cache, lat_loop_off, 1);
+                                BE_ENC_BUF(&hot_imp, (ly.attn_sinks ? ly.attn_sinks : b_dummy), 0, 2);
+                                BE_ENC_BUF(&hot_imp, b_dummy, 0, 3);
+                                BE_ENC_BUF(&hot_imp, b_mla_part, 0, 4); BE_ENC_BYTES(&hot_imp, &msp, sizeof(msp), 5);
+                                BE_ENC_BYTES(&hot_imp, &mla_bm, sizeof(mla_bm), 6);
+                                BE_ENC_TG(&hot_imp, MTLSizeMake(nsp, l_qh, M), MTLSizeMake(128, 1, 1)); cnt_disp();
+                            }
+                            conc_barrier(enc);
+
+                            BE_ENC_PSO(&hot_imp, fr_eng.p_mla_sdpa_merge);
+                            BE_ENC_BUF(&hot_imp, b_mla_part, 0, 0); BE_ENC_BUF(&hot_imp, b_mla_lout, 0, 1);
+                            BE_ENC_BYTES(&hot_imp, &msp, sizeof(msp), 2);
+                            BE_ENC_TG(&hot_imp, MTLSizeMake(l_qh, M, 1), MTLSizeMake(128, 1, 1)); cnt_disp();
                         }
                         conc_barrier(enc);
 
-                        BE_ENC_PSO(&hot_imp, fr_eng.p_mla_sdpa_merge);
-                        BE_ENC_BUF(&hot_imp, b_mla_part, 0, 0); BE_ENC_BUF(&hot_imp, b_mla_lout, 0, 1);
-                        BE_ENC_BYTES(&hot_imp, &msp, sizeof(msp), 2);
-                        BE_ENC_TG(&hot_imp, MTLSizeMake(l_qh, M, 1), MTLSizeMake(128, 1, 1)); cnt_disp();
+                        struct { uint32_t M, qh, kl, vd, gate_mode; } mvp = { M, l_qh, mla_kv_lora, mla_v_dim, ly.agate.kind ? ly.gate_mode : 0u };
+                        if (use_tiled_uv) {
+                            BE_ENC_PSO(&hot_imp, fr_eng.p_mla_proj_v_h8x8);
+                            BE_ENC_BUF(&hot_imp, b_mla_lout, 0, 0); BE_ENC_BUF(&hot_imp, ly.mla_w_uv, 0, 1);
+                            BE_ENC_BUF(&hot_imp, (ly.agate.kind ? b_ag : b_dummy), 0, 2);
+                            BE_ENC_BUF(&hot_imp, b_attn, 0, 3); BE_ENC_BYTES(&hot_imp, &mvp, sizeof(mvp), 4);
+                            BE_ENC_TG(&hot_imp, MTLSizeMake((mla_v_dim + 63u) / 64u, (M + 31u) / 32u, l_qh), MTLSizeMake(128, 1, 1)); cnt_disp();
+                        } else {
+                            BE_ENC_PSO(&hot_imp, fr_eng.p_mla_proj_v);
+                            BE_ENC_BUF(&hot_imp, b_mla_lout, 0, 0); BE_ENC_BUF(&hot_imp, ly.mla_w_uv, 0, 1);
+                            BE_ENC_BUF(&hot_imp, (ly.agate.kind ? b_ag : b_dummy), 0, 2);
+                            BE_ENC_BUF(&hot_imp, b_attn, 0, 3); BE_ENC_BYTES(&hot_imp, &mvp, sizeof(mvp), 4);
+                            BE_ENC_TG(&hot_imp, MTLSizeMake((mla_v_dim + 3u) / 4u, l_qh, M), MTLSizeMake(128, 1, 1)); cnt_disp();
+                        }
+                        conc_barrier(enc);
                     }
-                    conc_barrier(enc);
-
-                    struct { uint32_t M, qh, kl, vd, gate_mode; } mvp = { M, l_qh, mla_kv_lora, mla_v_dim, ly.agate.kind ? ly.gate_mode : 0u };
-                    if (use_tiled_uv) {
-                        BE_ENC_PSO(&hot_imp, fr_eng.p_mla_proj_v_h8x8);
-                        BE_ENC_BUF(&hot_imp, b_mla_lout, 0, 0); BE_ENC_BUF(&hot_imp, ly.mla_w_uv, 0, 1);
-                        BE_ENC_BUF(&hot_imp, (ly.agate.kind ? b_ag : b_dummy), 0, 2);
-                        BE_ENC_BUF(&hot_imp, b_attn, 0, 3); BE_ENC_BYTES(&hot_imp, &mvp, sizeof(mvp), 4);
-                        BE_ENC_TG(&hot_imp, MTLSizeMake((mla_v_dim + 63u) / 64u, (M + 31u) / 32u, l_qh), MTLSizeMake(128, 1, 1)); cnt_disp();
-                    } else {
-                        BE_ENC_PSO(&hot_imp, fr_eng.p_mla_proj_v);
-                        BE_ENC_BUF(&hot_imp, b_mla_lout, 0, 0); BE_ENC_BUF(&hot_imp, ly.mla_w_uv, 0, 1);
-                        BE_ENC_BUF(&hot_imp, (ly.agate.kind ? b_ag : b_dummy), 0, 2);
-                        BE_ENC_BUF(&hot_imp, b_attn, 0, 3); BE_ENC_BYTES(&hot_imp, &mvp, sizeof(mvp), 4);
-                        BE_ENC_TG(&hot_imp, MTLSizeMake((mla_v_dim + 3u) / 4u, l_qh, M), MTLSizeMake(128, 1, 1)); cnt_disp();
-                    }
-                    conc_barrier(enc);
                     inv_i8(b_attn);
 
                     set_pc(PC_QKV);
