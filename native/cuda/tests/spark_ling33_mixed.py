@@ -1,4 +1,4 @@
-"""Compare Ling's two grouped JANGT prefill paths, without a GPU."""
+"""Compare Ling's two grouped JANGT prefill paths with each other and with an FP64 reference, without a GPU."""
 import os
 from pathlib import Path
 import subprocess
@@ -170,6 +170,44 @@ cudaError_t be_launch_pdl(int, dim3 grid, dim3, int, bool, F kernel, A... args) 
     return cudaSuccess;
 }
 
+// A plain FP64 reference: read each weight from the packed words, one at a time, and multiply by hand.
+// Each step starts from the kernel's own input. The allowed gap is what the format itself rounds away:
+// one BF16 rounding for each weight and each stored activation, plus FP32 sums.
+constexpr double BF_ROUND = 1. / 256, SUM_ROUND = 1e-5;
+struct Exact { double v, room; };
+struct Plain {
+    U K, N;
+    vector<double> m;
+    Plain(const Weights& w, U rate) : K(w.K), N(w.N), m(size_t(w.E)*N*K) {
+        const U W = w.eff_wpr();
+        for (U e = 0; e < w.E; ++e) for (U n = 0; n < N; ++n) for (U k = 0; k < K; ++k) {
+            const size_t row = size_t(e)*w.stride_n + w.row_offset + n;
+            U code = 0;
+            for (U i = 0; i < 12; ++i) {
+                const U at = k/2*rate + i;
+                if (at/32 < W) code |= (w.words[row*W + at/32] >> at%32 & 1) << i;
+            }
+            // Two halves come out of one product. Bits 12 and 13 of each are always set, bit 14 never.
+            const U h = (code*w.jp.mul >> (k%2 ? 16 : 0) & 0x8fff) | 0x3000;
+            const double v = (h >> 15 ? -1. : 1.) * (1024 + h%1024) * std::ldexp(1., int(h >> 10 & 31) - 25);
+            m[(size_t(e)*N+n)*K+k] = (v - double(k%2 ? w.jp.mu1 : w.jp.mu0)) * double(k%2 ? w.jp.inv_sd1 : w.jp.inv_sd0);
+        }
+    }
+    template<class X, class R>
+    Exact dot(const Weights& w, U e, U n, const X* x, double scale, const R* raw) const {
+        const size_t row = size_t(e)*w.stride_n + w.row_offset + n;
+        const double by = scale * double(w.scales[row]);
+        double sum = 0, size = 0;
+        for (U k = 0; k < K; ++k) {
+            const double v = m[(size_t(e)*N+n)*K+k] * double(float(x[k])) * by;
+            sum += v; size += std::abs(v);
+        }
+        const double extra = w.d_ocol ? .125 * double(float(raw[K-1])) : 0.;
+        return {sum + extra, size*(BF_ROUND + SUM_ROUND) + std::abs(extra)*SUM_ROUND};
+    }
+};
+void near(double got, Exact want) { assert(std::abs(got - want.v) <= want.room + 1e-7); }
+
 struct Output {
     vector<int> pairs;
     vector<BF> act;
@@ -242,6 +280,36 @@ source += r'''
     for (float v : slots) assert(std::isfinite(v));
     for (float v : y) assert(std::isfinite(v));
     if (counts[1]) assert(std::any_of(y.begin(), y.end(), [](float v) { return v != 0.f; }));
+
+    const Plain pg(gate,2), pu(up,4), pd(down,4);
+    vector<Exact> want(slots.size());
+    for (U s = 0; s < counts[1]; ++s) {
+        const U row = separate ? s : U(tok[s]);
+        const float* raw = &x[size_t(tok[s])*H];
+        for (U c = 0; c < I; ++c) {
+            const Exact g = pg.dot(gate, le[s], c, &a[size_t(row)*H], scale[row], raw);
+            Exact u = pu.dot(up, le[s], c, (separate ? b : a).data() + size_t(row)*H, scale[row], raw);
+            double gated = g.v / (1 + std::exp(-g.v));
+            if (separate) { gated = std::min(gated, 10.); u.v = std::max(-10., std::min(10., u.v)); }
+            const double v = gated * u.v, g_room = 1.1*g.room; // SiLU is never steeper than 1.1.
+            near(float(act[size_t(s)*I+c]), {v, (g_room*(std::abs(u.v)+u.room) + std::abs(gated)*u.room)*(1+BF_ROUND)
+                                                + std::abs(v)*(BF_ROUND+SUM_ROUND)});
+        }
+        const BF* in = &act[size_t(s)*I];
+        for (U c = 0; c < H; ++c) {
+            Exact d = pd.dot(down, le[s], c, in, scale[s], in);
+            d.v *= wt[s]; d.room = d.room*wt[s] + std::abs(d.v)*SUM_ROUND;
+            near(slots[size_t(s)*H+c], want[size_t(s)*H+c] = d);
+        }
+    }
+    for (U r = 0; r < M; ++r) for (U c = 0; c < H; ++c) {
+        Exact sum{0, 0};
+        for (U k = 0; k < top; ++k) if (pairs[r*top+k] >= 0) {
+            const Exact& d = want[size_t(pairs[r*top+k])*H+c];
+            sum.v += d.v; sum.room += d.room + std::abs(d.v)*SUM_ROUND;
+        }
+        near(y[size_t(r)*H+c], sum);
+    }
     return {pairs, act, slots, y};
 }
 
