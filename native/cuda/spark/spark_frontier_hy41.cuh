@@ -2006,6 +2006,73 @@ struct Hy41Runtime {
         return true;
     }
 
+    bool ensure_exl3_exp_scratch(uint32_t max_me, uint32_t K_pad, uint32_t I_pad, uint32_t H_pad) {
+        if (max_me <= cap_exl3_exp_m && d_exl3_exp_x && d_exl3_exp_g && d_exl3_exp_u &&
+            d_exl3_exp_y && d_exl3_exp_tok && d_exl3_exp_wt) {
+            return true;
+        }
+        auto freep = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+        freep(d_exl3_exp_x); freep(d_exl3_exp_g); freep(d_exl3_exp_u); freep(d_exl3_exp_y);
+        freep(d_exl3_exp_tok); freep(d_exl3_exp_wt);
+        cap_exl3_exp_m = 0u;
+        const size_t mm = std::max<size_t>(max_me, 64ULL);
+        if (cudaMalloc(&d_exl3_exp_x,   mm * K_pad * sizeof(float)) != cudaSuccess ||
+            cudaMalloc(&d_exl3_exp_g,   mm * I_pad * sizeof(float)) != cudaSuccess ||
+            cudaMalloc(&d_exl3_exp_u,   mm * I_pad * sizeof(float)) != cudaSuccess ||
+            cudaMalloc(&d_exl3_exp_y,   mm * H_pad * sizeof(float)) != cudaSuccess ||
+            cudaMalloc(&d_exl3_exp_tok, mm * sizeof(int32_t)) != cudaSuccess ||
+            cudaMalloc(&d_exl3_exp_wt,  mm * sizeof(float))   != cudaSuccess) {
+            freep(d_exl3_exp_x); freep(d_exl3_exp_g); freep(d_exl3_exp_u); freep(d_exl3_exp_y);
+            freep(d_exl3_exp_tok); freep(d_exl3_exp_wt);
+            return false;
+        }
+        cap_exl3_exp_m = mm;
+        return true;
+    }
+
+    bool ensure_hy41_det_scratch(uint32_t try_mc, uint32_t H_out) {
+        const size_t t_mk = static_cast<size_t>(try_mc) * top_k;
+        const size_t t_ds = t_mk * H_out;
+        if (t_mk > cap_ids) {
+            invalidate_graphs();
+            if (!frontier_ensure_moe3d_top_ids(moe_sc, cap_ids, t_mk)) return false;
+        }
+        if (t_ds > cap_moe3d_det_slots || try_mc > cap_moe3d_det_m) {
+            if (d_moe3d_det_slots) { cudaFree(d_moe3d_det_slots); d_moe3d_det_slots = nullptr; }
+            if (d_moe3d_tok_slots) { cudaFree(d_moe3d_tok_slots); d_moe3d_tok_slots = nullptr; }
+            if (d_moe3d_tok_cnt)   { cudaFree(d_moe3d_tok_cnt);   d_moe3d_tok_cnt   = nullptr; }
+            cap_moe3d_det_slots = 0u;
+            cap_moe3d_det_m     = 0u;
+            if (cudaMalloc(&d_moe3d_det_slots, t_ds * sizeof(float)) == cudaSuccess &&
+                cudaMalloc(&d_moe3d_tok_slots, t_mk * sizeof(int32_t)) == cudaSuccess &&
+                cudaMalloc(&d_moe3d_tok_cnt,   static_cast<size_t>(try_mc) * sizeof(int32_t)) == cudaSuccess) {
+                cap_moe3d_det_slots = t_ds;
+                cap_moe3d_det_m     = try_mc;
+            } else {
+                if (d_moe3d_det_slots) { cudaFree(d_moe3d_det_slots); d_moe3d_det_slots = nullptr; }
+                if (d_moe3d_tok_slots) { cudaFree(d_moe3d_tok_slots); d_moe3d_tok_slots = nullptr; }
+                if (d_moe3d_tok_cnt)   { cudaFree(d_moe3d_tok_cnt);   d_moe3d_tok_cnt   = nullptr; }
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool ensure_hy41_exp_max_slot(
+        be_engine* e, float** d_down_exp_max_slot,
+        const bloodengine::spark::hy41::Hy41AffineProjDesc& dd)
+    {
+        if (!d_down_exp_max_slot || *d_down_exp_max_slot != nullptr) return true;
+        if (cudaMalloc(d_down_exp_max_slot, static_cast<size_t>(num_experts) * sizeof(float)) != cudaSuccess) {
+            return false;
+        }
+        (void)bloodengine::spark::hy41::hy41_launch_pdl(
+            e->stream, dim3(num_experts), dim3(256u), 0u, true,
+            bloodengine::spark::hy41::k_hy41_affine_compute_exp_max, dd, *d_down_exp_max_slot);
+        e->cur_launches++;
+        return true;
+    }
+
     /* GPU-native deterministic grouped MOE3D_EXL3 prefill (M >= 17, 0 CPU dequant, 0 FP32 atomics!) */
     bool run_moe3d_exl3_prefill_gpu(
         be_engine* e,
@@ -2022,15 +2089,7 @@ struct Hy41Runtime {
         const uint32_t H_out = down.N;
         const uint32_t E_loc = gate.E;
         const size_t   n_mk  = static_cast<size_t>(M) * top_k;
-        if (n_mk > cap_ids) {
-            if (moe_sc.d_top_ids) cudaFree(moe_sc.d_top_ids);
-            if (moe_sc.d_top_w)   cudaFree(moe_sc.d_top_w);
-            if (cudaMalloc(&moe_sc.d_top_ids, n_mk * sizeof(int32_t)) != cudaSuccess ||
-                cudaMalloc(&moe_sc.d_top_w,   n_mk * sizeof(float))   != cudaSuccess) {
-                return false;
-            }
-            cap_ids = n_mk;
-        }
+        if (!frontier_ensure_moe3d_top_ids(moe_sc, cap_ids, n_mk)) return false;
         m3::k_moe3d_route_batch<<<M, 256, 0, e->stream>>>(
             e->d_moe_grp_logits, d_router_bias, moe_sc.d_top_ids, moe_sc.d_top_w,
             M, num_experts, top_k, static_cast<uint32_t>(m3::ROUTE_SIGMOID_BIAS_TOPK),
@@ -2062,24 +2121,7 @@ struct Hy41Runtime {
         const uint32_t K_pad = gate.eff_exl3_k_pad();
         const uint32_t I_pad = gate.eff_exl3_n_pad();
         const uint32_t H_pad = down.eff_exl3_n_pad();
-        if (max_me > cap_exl3_exp_m) {
-            auto freep = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
-            freep(d_exl3_exp_x); freep(d_exl3_exp_g); freep(d_exl3_exp_u); freep(d_exl3_exp_y);
-            freep(d_exl3_exp_tok); freep(d_exl3_exp_wt);
-            cap_exl3_exp_m = 0u;
-            const size_t mm = std::max<size_t>(max_me, 64ULL);
-            if (cudaMalloc(&d_exl3_exp_x,   mm * K_pad * sizeof(float)) != cudaSuccess ||
-                cudaMalloc(&d_exl3_exp_g,   mm * I_pad * sizeof(float)) != cudaSuccess ||
-                cudaMalloc(&d_exl3_exp_u,   mm * I_pad * sizeof(float)) != cudaSuccess ||
-                cudaMalloc(&d_exl3_exp_y,   mm * H_pad * sizeof(float)) != cudaSuccess ||
-                cudaMalloc(&d_exl3_exp_tok, mm * sizeof(int32_t)) != cudaSuccess ||
-                cudaMalloc(&d_exl3_exp_wt,  mm * sizeof(float))   != cudaSuccess) {
-                freep(d_exl3_exp_x); freep(d_exl3_exp_g); freep(d_exl3_exp_u); freep(d_exl3_exp_y);
-                freep(d_exl3_exp_tok); freep(d_exl3_exp_wt);
-                return false;
-            }
-            cap_exl3_exp_m = mm;
-        }
+        if (!ensure_exl3_exp_scratch(max_me, K_pad, I_pad, H_pad)) return false;
         const size_t max_pad = std::max<size_t>(K_pad, std::max<size_t>(I_pad, H_pad));
         if (!ensure_exl3_small_scratch(static_cast<size_t>(max_me) * max_pad,
                                        static_cast<size_t>(max_me) * I_pad,
@@ -6275,9 +6317,7 @@ struct Hy41Runtime {
             const size_t need_lg = static_cast<size_t>(std::max<uint32_t>(M, e->alloc_m_rows)) * num_experts;
             if (need_lg > e->moe_grp_logits_cap) {
                 invalidate_graphs();
-                if (e->d_moe_grp_logits) cudaFree(e->d_moe_grp_logits);
-                cudaMalloc(&e->d_moe_grp_logits, need_lg * sizeof(float));
-                e->moe_grp_logits_cap = need_lg;
+                if (!spark_ensure_moe_grp_scratch(e, 0u, need_lg, 0u)) return;
             }
             hy41_run_linear(e, router, d_router_in, e->d_moe_grp_logits, M, /*add_bias=*/true);
             if (M <= 16u) {
@@ -6321,9 +6361,7 @@ struct Hy41Runtime {
         const size_t need_lg = static_cast<size_t>(std::max<uint32_t>(M, e->alloc_m_rows)) * num_experts;
         if (need_lg > e->moe_grp_logits_cap) {
             invalidate_graphs();
-            if (e->d_moe_grp_logits) cudaFree(e->d_moe_grp_logits);
-            cudaMalloc(&e->d_moe_grp_logits, need_lg * sizeof(float));
-            e->moe_grp_logits_cap = need_lg;
+            if (!spark_ensure_moe_grp_scratch(e, 0u, need_lg, 0u)) return;
         }
         hy41_run_linear(e, router, d_router_in, e->d_moe_grp_logits, M, /*add_bias=*/true);
 
@@ -6343,18 +6381,7 @@ struct Hy41Runtime {
 
         if (use_affine_fp8) {
             const size_t need_mk_full = static_cast<size_t>(M) * top_k;
-            if (need_mk_full > cap_ids) {
-                if (moe_sc.d_top_ids) cudaFree(moe_sc.d_top_ids);
-                if (moe_sc.d_top_w)   cudaFree(moe_sc.d_top_w);
-                if (cudaMalloc(&moe_sc.d_top_ids, need_mk_full * sizeof(int32_t)) == cudaSuccess &&
-                    cudaMalloc(&moe_sc.d_top_w,   need_mk_full * sizeof(float))   == cudaSuccess) {
-                    cap_ids = need_mk_full;
-                } else {
-                    if (moe_sc.d_top_ids) { cudaFree(moe_sc.d_top_ids); moe_sc.d_top_ids = nullptr; }
-                    if (moe_sc.d_top_w)   { cudaFree(moe_sc.d_top_w);   moe_sc.d_top_w   = nullptr; }
-                    cap_ids = 0u;
-                }
-            }
+            (void)frontier_ensure_moe3d_top_ids(moe_sc, cap_ids, need_mk_full);
             if (cap_ids >= need_mk_full && affine_fp8_sc.ensure(M, num_experts, top_k, gate.K, gate.N, down.N)) {
                 auto mk_desc = [](const Moe3DProj& p, const float* row_amax) -> hy::Hy41AffineProjDesc {
                     hy::Hy41AffineProjDesc d{};
@@ -6378,13 +6405,7 @@ struct Hy41Runtime {
 
                 const float* exp_max_ptr = nullptr;
                 if (d_down_exp_max_slot != nullptr) {
-                    if (*d_down_exp_max_slot == nullptr) {
-                        if (cudaMalloc(d_down_exp_max_slot, static_cast<size_t>(num_experts) * sizeof(float)) == cudaSuccess) {
-                            (void)hy::hy41_launch_pdl(e->stream, dim3(num_experts), dim3(256u), 0u, true,
-                                                      hy::k_hy41_affine_compute_exp_max, dd, *d_down_exp_max_slot);
-                            e->cur_launches++;
-                        }
-                    }
+                    (void)ensure_hy41_exp_max_slot(e, d_down_exp_max_slot, dd);
                     exp_max_ptr = *d_down_exp_max_slot;
                 }
 
@@ -6403,7 +6424,7 @@ struct Hy41Runtime {
         }
 
         /* Exact-parity fallback chunk size (default 2048u; BE_HY41_DET_CHUNK overrides for A/B validation;
-         * gracefully steps down to 512u if zero-atomic down buffer cudaMalloc fails on low-VRAM hosts). */
+         * gracefully steps down to 512u if zero-atomic down buffer allocation fails on low-VRAM hosts). */
         uint32_t kDetChunk = 2048u;
         if (const char* env_dc = std::getenv("BE_HY41_DET_CHUNK")) {
             const long v = std::strtol(env_dc, nullptr, 10);
@@ -6415,49 +6436,12 @@ struct Hy41Runtime {
         const uint32_t H_out    = down.N;
         const uint32_t E_loc    = num_experts;
 
-        auto alloc_det_bufs = [&](uint32_t try_mc) -> bool {
-            const size_t t_mk = static_cast<size_t>(try_mc) * top_k;
-            const size_t t_ds = t_mk * H_out;
-            if (t_mk > cap_ids) {
-                invalidate_graphs();
-                if (moe_sc.d_top_ids) { cudaFree(moe_sc.d_top_ids); moe_sc.d_top_ids = nullptr; }
-                if (moe_sc.d_top_w)   { cudaFree(moe_sc.d_top_w);   moe_sc.d_top_w   = nullptr; }
-                cap_ids = 0u;
-                if (cudaMalloc(&moe_sc.d_top_ids, t_mk * sizeof(int32_t)) != cudaSuccess ||
-                    cudaMalloc(&moe_sc.d_top_w,   t_mk * sizeof(float))   != cudaSuccess) {
-                    if (moe_sc.d_top_ids) { cudaFree(moe_sc.d_top_ids); moe_sc.d_top_ids = nullptr; }
-                    if (moe_sc.d_top_w)   { cudaFree(moe_sc.d_top_w);   moe_sc.d_top_w   = nullptr; }
-                    return false;
-                }
-                cap_ids = t_mk;
-            }
-            if (t_ds > cap_moe3d_det_slots || try_mc > cap_moe3d_det_m) {
-                if (d_moe3d_det_slots) { cudaFree(d_moe3d_det_slots); d_moe3d_det_slots = nullptr; }
-                if (d_moe3d_tok_slots) { cudaFree(d_moe3d_tok_slots); d_moe3d_tok_slots = nullptr; }
-                if (d_moe3d_tok_cnt)   { cudaFree(d_moe3d_tok_cnt);   d_moe3d_tok_cnt   = nullptr; }
-                cap_moe3d_det_slots = 0u;
-                cap_moe3d_det_m     = 0u;
-                if (cudaMalloc(&d_moe3d_det_slots, t_ds * sizeof(float)) == cudaSuccess &&
-                    cudaMalloc(&d_moe3d_tok_slots, t_mk * sizeof(int32_t)) == cudaSuccess &&
-                    cudaMalloc(&d_moe3d_tok_cnt,   static_cast<size_t>(try_mc) * sizeof(int32_t)) == cudaSuccess) {
-                    cap_moe3d_det_slots = t_ds;
-                    cap_moe3d_det_m     = try_mc;
-                } else {
-                    if (d_moe3d_det_slots) { cudaFree(d_moe3d_det_slots); d_moe3d_det_slots = nullptr; }
-                    if (d_moe3d_tok_slots) { cudaFree(d_moe3d_tok_slots); d_moe3d_tok_slots = nullptr; }
-                    if (d_moe3d_tok_cnt)   { cudaFree(d_moe3d_tok_cnt);   d_moe3d_tok_cnt   = nullptr; }
-                    return false;
-                }
-            }
-            return true;
-        };
-
-        if (!alloc_det_bufs(max_mc)) {
+        if (!ensure_hy41_det_scratch(max_mc, H_out)) {
             if (kDetChunk > 512u) {
                 kDetChunk = 512u;
                 max_mc    = std::min<uint32_t>(M, kDetChunk);
             }
-            if (!alloc_det_bufs(max_mc)) {
+            if (!ensure_hy41_det_scratch(max_mc, H_out)) {
                 run_moe3d_forward(
                     e, router, d_router_bias, gate, up, down, d_x_in, d_router_in, d_y_out,
                     moe_sc, cap_rg, cap_ru, cap_act, cap_ar, cap_ut, cap_ids,
@@ -8425,11 +8409,7 @@ struct Hy41Runtime {
                     nvfp4_sc.ensure(16u, L.moe_gate.N);
                 } else {
                     const size_t need_lg = static_cast<size_t>(std::max<uint32_t>(16u, e->alloc_m_rows)) * num_experts;
-                    if (need_lg > e->moe_grp_logits_cap) {
-                        if (e->d_moe_grp_logits) cudaFree(e->d_moe_grp_logits);
-                        cudaMalloc(&e->d_moe_grp_logits, need_lg * sizeof(float));
-                        e->moe_grp_logits_cap = need_lg;
-                    }
+                    (void)spark_ensure_moe_grp_scratch(e, 0u, need_lg, 0u);
                     const bool is_exl3_g = (L.moe_gate.kind == bloodengine::spark::moe3d::MOE3D_EXL3);
                     const bool is_exl3_u = (L.moe_up.kind   == bloodengine::spark::moe3d::MOE3D_EXL3);
                     const bool is_exl3_d = (L.moe_down.kind == bloodengine::spark::moe3d::MOE3D_EXL3);
