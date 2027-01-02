@@ -38830,14 +38830,14 @@ kernel void be_m5_qmm_nax_64x64(
             std::vector<BeEngramTail> tails;
         };
         auto can_fast_rec_replay_now = [&](bool has_rec) -> bool {
-            bool ok = spec_on && has_rec && nax_eng.p_gdn_m1_conv_qk && nax_eng.p_gdn_m1_recur_vrow && nax_eng.p_gdn_m1_ng && b_gdn_yraw;
+            bool ok = spec_on && has_rec && nax_eng.p_gdn_m1_conv_qk && nax_eng.p_gdn_m1_recur_vrow;
             for (const auto& ly : layers) {
                 if (ly.kind == 2 || ly.kind == 5 || ly.use_loopcd) ok = false;
                 if (ly.kind == 4 && (!fr_eng.p_kda_conv || !fr_eng.p_kda_recur || !ly.kda_r_q || !ly.kda_r_k || !ly.kda_r_v || !ly.kda_r_f || !ly.kda_r_b)) ok = false;
                 if (ly.kind == 1) {
                     const uint32_t cdim = ly.gdn_hk * ly.gdn_dk * 2u + ly.gdn_hv * ly.gdn_dv;
                     if (ly.gdn_dk != 128u || ly.gdn_dv != 128u || ly.gdn_ck > 8u || (cdim & 127u) != 0u ||
-                        ly.gdn_r_qkv == nil || ly.gdn_r_a == nil || ly.gdn_r_b == nil) ok = false;
+                        ly.gdn_r_qkv == nil || ly.gdn_r_a == nil || ly.gdn_r_b == nil || !nax_eng.p_gdn_m1_ng || !b_gdn_yraw) ok = false;
                 }
                 if (ly.ple.active && !ly.ple.is_hy41_engram && (ly.ple_r_ub == nil || nax_eng.p_ple_up_st == nil || (ly.ple.conv_k - 1u) * ly.ple.ngram_size > 16u)) ok = false;
             }
@@ -41396,7 +41396,8 @@ kernel void be_m5_qmm_nax_64x64(
                             (getenv("BE_DF2_NO_TREE") == nullptr || atoi(getenv("BE_DF2_NO_TREE")) == 0);
         if (can_df2_tree && has_recurrent && (!can_fast_rec_replay || !nax_eng.p_gdn_m1_recur_tree)) can_df2_tree = false;
         for (const auto& ly : layers) {
-            if (ly.kind == 2 || ly.kind == 3) { can_df2_tree = false; break; }
+            /* KDA reads the rows as one line of text and its replay has no path, so it can't check a tree */
+            if (ly.kind == 2 || ly.kind == 3 || ly.kind == 4) { can_df2_tree = false; break; }
             if (ly.kind == 0 && (ly.qk_norm_full || HD > 256u || (HD & 31u) != 0u)) { can_df2_tree = false; break; }
         }
         const uint32_t tree_w_fixed = getenv("BE_TREE_W") ? (uint32_t)std::max(0, std::min(32, atoi(getenv("BE_TREE_W")))) : 0u;
