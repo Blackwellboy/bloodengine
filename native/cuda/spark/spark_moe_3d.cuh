@@ -1351,6 +1351,92 @@ static __device__ __forceinline__ Moe3DAcc<C> moe3d_dot_jangh2_2b_direct_multi(
     return res;
 }
 
+template <int V> struct Moe3DInt { static constexpr int value = V; };
+
+/* 3d'. The same 2-bit dot with every word of the row asked for first, and x laid out side by side.
+ * A lane needs only K/512 words of a row (3 at K=1536). Asked for one at a time, each warp waits for
+ * memory with a single 128-byte read under way; asked for together, a row costs one wait.
+ * x comes from k_moe3d_fwht32_side: a read of the 32 lanes is 4 cache lines instead of 16.
+ * Same words, same order of additions as 3d: the same bits come out. */
+template <int NP>
+struct Moe3DJh2Row {
+    uint32_t w[NP];
+    __half   sc;
+};
+
+template <int NP>
+static __device__ __forceinline__ void moe3d_jh2_row_ask(
+    const Moe3DProj& p, size_t erow, uint32_t lane, Moe3DJh2Row<NP>& r)
+{
+    const uint32_t* wr = reinterpret_cast<const uint32_t*>(p.d_w) + erow * p.eff_wpr();
+    const uint32_t  nw = p.K >> 4u;
+    #pragma unroll
+    for (int i = 0; i < NP; ++i) {
+        const uint32_t wi = lane + 32u * static_cast<uint32_t>(i);
+        r.w[i] = (i + 1 < NP || wi < nw) ? load_u32_l1_noalloc(wr, wi) : 0u;
+    }
+    r.sc = __ldg(&reinterpret_cast<const __half*>(p.d_s)[erow]);
+}
+
+template <int C, int NP>
+static __device__ __forceinline__ Moe3DAcc<C> moe3d_dot_jh2_row(
+    const Moe3DJh2Row<NP>& row, uint32_t K, uint32_t lane,
+    const float* __restrict__ x_rot, const uint16_t* s_rows, uint32_t s0, uint32_t cnt)
+{
+    const uint32_t nw = K >> 4u;
+    const float*   xp[C];
+    #pragma unroll
+    for (int c = 0; c < C; ++c) {
+        const uint32_t rw = s_rows[(s0 + c < cnt) ? (s0 + c) : s0];
+        xp[c] = x_rot + static_cast<size_t>(rw) * K + (static_cast<size_t>(lane) << 2u);
+    }
+    Moe3DAcc<C> acc{};
+    uint32_t q[NP];
+    #pragma unroll
+    for (int i = 0; i < NP; ++i) q[i] = row.w[i];
+    /* a real loop that hands the words down one register: unrolled, the reads of x pile up and spill */
+    #pragma unroll 1
+    for (uint32_t wi = lane, b4 = 0u; wi < nw; wi += 32u, b4 += 128u) {
+        const uint32_t w  = q[0];
+        #pragma unroll
+        for (int i = 0; i + 1 < NP; ++i) q[i] = q[i + 1];
+        const uint32_t lo = (w ^ (w >> 1u)) & 0x55555555u;
+        auto val = [&](uint32_t n) -> float {
+            const float mag = (lo & (1u << (2u * n))) ? 0.45283125f : 1.51044375f;
+            return (w & (2u << (2u * n))) ? mag : -mag;
+        };
+        const uint32_t step = min(32u, nw - (wi - lane)); /* lanes at work here, see k_moe3d_fwht32_side */
+        auto do_j = [&](uint32_t j) {
+            const float d0 = val(4u * j), d1 = val(4u * j + 1u), d2 = val(4u * j + 2u), d3 = val(4u * j + 3u);
+            #define JH2_RW(IDX, VFIELD, OFIELD) \
+                { \
+                    const float4 a = reinterpret_cast<const float4*>(xp[IDX])[b4 + j * step]; \
+                    float r = acc.VFIELD; \
+                    r = fmaf(d0, a.x, r); \
+                    r = fmaf(d1, a.y, r); \
+                    r = fmaf(d2, a.z, r); \
+                    r = fmaf(d3, a.w, r); \
+                    acc.VFIELD = r; \
+                }
+            MOE3D_APPLY_C(C, JH2_RW);
+            #undef JH2_RW
+        };
+        if constexpr (C <= 2) {
+            #pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) do_j(j);
+        } else {
+            #pragma unroll 1
+            for (uint32_t j = 0u; j < 4u; ++j) do_j(j);
+        }
+    }
+    const float sc = __half2float(row.sc);
+    Moe3DAcc<C> res{};
+    #define JH2_RR(IDX, VFIELD, OFIELD) res.VFIELD = warp_reduce_sum(acc.VFIELD) * sc;
+    MOE3D_APPLY_C(C, JH2_RR);
+    #undef JH2_RR
+    return res;
+}
+
 /* 3e. Generic fallback dot primitives (non-aligned K, 2b/3b affine, 3b/4b JANGH2, legacy batch kernels) */
 template <int C>
 static __device__ __forceinline__ Moe3DAcc<C> moe3d_dot_jangt_generic_multi(
@@ -1848,6 +1934,34 @@ static __global__ __launch_bounds__(128, 4) void k_moe3d_fwht32_batch(
         if (c < K) x_had[off] = hv;
     }
     BE_PDL_TAIL();
+}
+
+/* k_moe3d_fwht32_batch with the output laid out for 3d'. In plain order lane l of a 32-lane dot reads
+ * 16 values at 16 l, so each float4 read of a warp touches 16 cache lines. Here, inside each 512 values,
+ * the j-th float4 of all lanes lie next to each other: 4 cache lines. Not in place. K a multiple of 16. */
+static __global__ __launch_bounds__(128, 4) void k_moe3d_fwht32_side(
+    const float* __restrict__ x,      /* [num_rows, K] */
+    float*       __restrict__ x_side, /* [num_rows, K], not x */
+    uint32_t num_rows, uint32_t K)
+{
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t c    = ((blockIdx.x * 4u + (threadIdx.x >> 5u)) << 5u) + lane;
+    const uint32_t row  = blockIdx.y;
+    BE_PDL_ENTRY();
+    if (row < num_rows && c - lane < K) {
+        const size_t   r0 = static_cast<size_t>(row) * K;
+        const float    hv = warp_fwht32((c < K) ? x[r0 + c] : 0.0f, lane);
+        const uint32_t b0 = c & ~511u, in = c & 511u;
+        const uint32_t n_lanes = min(512u, K - b0) >> 4u;
+        if (c < K) x_side[r0 + b0 + ((((in >> 2u) & 3u) * n_lanes + (in >> 4u)) << 2u) + (in & 3u)] = hv;
+    }
+    BE_PDL_TAIL();
+}
+
+/* Words of a 2-bit JANGH2 row each lane needs (1 to 4), or 0 when 3d' doesn't fit. */
+static inline int moe3d_jh2_row_words(const Moe3DProj& p) {
+    if (p.kind != MOE3D_JANGH2 || p.bits != 2u || p.K == 0u || (p.K & 31u) != 0u || p.K > 2048u) return 0;
+    return static_cast<int>(((p.K >> 4u) + 31u) >> 5u);
 }
 
 static __global__ __launch_bounds__(256, 4) void k_moe3d_quant_q8_g64(
@@ -3148,6 +3262,151 @@ static __global__ __launch_bounds__(128, 4) void k_moe3d_down_coop_jangh2(
                         const auto dv = moe3d_dot_jangh2_generic_multi<4>(down, erow, act_rot, xr, lane);
                         if (lane == 0u) moe3d_store_slots_c<4>(dst_out, s_slots, s0, cnt, down.N, row, dv);
                     }
+                }
+            }
+        }
+    }
+    __syncthreads();
+    BE_PDL_TAIL();
+}
+
+/* --- 6d'. 6d for 2 bits and K <= 2048: all words of a row asked for together, x side by side (3d') --- */
+template <class ActParams, int NP>
+static __global__ __launch_bounds__(128, 6) void k_moe3d_gu_coop_jh2_row(
+    Moe3DProj gate, Moe3DProj up,
+    const Moe3DUniqueExp* __restrict__ d_uniq, const uint32_t* __restrict__ d_n_uniq,
+    const int32_t*        __restrict__ top_ids,
+    const float*          __restrict__ x_rot_g,
+    const float*          __restrict__ x_rot_u,
+    float*                __restrict__ act_out,
+    uint32_t top_k, uint32_t act_kind, ActParams act_params, uint32_t ep_start, uint32_t ep_end)
+{
+    BE_PDL_ENTRY();
+    __shared__ uint16_t s_slots[16];
+    __shared__ uint16_t s_rows[16];
+    __shared__ float    s_gv[4][8];
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    const uint32_t row  = blockIdx.x * 4u + warp;
+    const uint32_t u    = blockIdx.y;
+    const float*   xru  = x_rot_u ? x_rot_u : x_rot_g;
+
+    uint32_t local_e = 0u, cnt = 0u;
+    if (d_uniq) {
+        if (u < *d_n_uniq) {
+            const Moe3DUniqueExp& ue = d_uniq[u];
+            local_e = ue.local_e;
+            cnt     = ue.count;
+            if (tid < 16u) {
+                const uint16_t ms = ue.slots[tid];
+                s_slots[tid] = ms;
+                s_rows[tid]  = static_cast<uint16_t>(ms / top_k);
+            }
+        }
+    } else if (u < top_k) {
+        const int32_t gid = top_ids[u];
+        local_e = static_cast<uint32_t>(gid) - ep_start;
+        if (gid < static_cast<int32_t>(ep_start) || gid >= static_cast<int32_t>(ep_end) || local_e >= gate.E || local_e >= up.E) {
+            if (row < gate.N && lane == 0u) act_out[static_cast<size_t>(u) * gate.N + row] = 0.0f;
+        } else {
+            cnt = 1u;
+            if (tid == 0u) { s_slots[0] = static_cast<uint16_t>(u); s_rows[0] = 0u; }
+        }
+    }
+    __syncthreads();
+    if (cnt != 0u && row < gate.N) {
+        Moe3DJh2Row<NP> rg, ru;
+        moe3d_jh2_row_ask<NP>(gate, static_cast<size_t>(local_e) * gate.eff_stride_n() + gate.row_offset + row, lane, rg);
+        moe3d_jh2_row_ask<NP>(up,   static_cast<size_t>(local_e) * up.eff_stride_n()   + up.row_offset   + row, lane, ru);
+        auto step = [&](auto c_tag, uint32_t s0) {
+            constexpr int C = decltype(c_tag)::value;
+            const auto gv = moe3d_dot_jh2_row<C, NP>(rg, gate.K, lane, x_rot_g, s_rows, s0, cnt);
+            if (lane == 0u) moe3d_save_gv_c<C>(s_gv[warp], gv);
+            const auto uv = moe3d_dot_jh2_row<C, NP>(ru, up.K, lane, xru, s_rows, s0, cnt);
+            if (lane == 0u) moe3d_store_gu_act_c<C>(act_out, s_slots, s0, cnt, gate.N, row, s_gv[warp], uv, act_kind, act_params);
+        };
+        for (uint32_t s0 = 0u; s0 < cnt; s0 += 4u) {
+            const uint32_t rem = cnt - s0;
+            if      (rem == 1u) step(Moe3DInt<1>{}, s0);
+            else if (rem == 2u) step(Moe3DInt<2>{}, s0);
+            else                step(Moe3DInt<4>{}, s0);
+        }
+    }
+    __syncthreads();
+    BE_PDL_TAIL();
+}
+
+template <int NP>
+static __global__ __launch_bounds__(128, (NP == 1) ? 6 : 8) void k_moe3d_down_coop_jh2_row(
+    Moe3DProj down,
+    const Moe3DUniqueExp* __restrict__ d_uniq, const uint32_t* __restrict__ d_n_uniq,
+    const int32_t*        __restrict__ top_ids, const float* __restrict__ top_w,
+    const float*          __restrict__ act_rot,
+    float*                __restrict__ dst_out,
+    uint32_t top_k, uint32_t ep_start, uint32_t ep_end)
+{
+    BE_PDL_ENTRY();
+    __shared__ uint16_t s_slots[32];
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    const uint32_t row  = blockIdx.x * 4u + warp;
+    const uint32_t sn   = down.eff_stride_n();
+
+    if (!d_uniq) {
+        if (tid < 32u) s_slots[tid] = static_cast<uint16_t>(tid);
+        __syncthreads();
+        if (row < down.N) {
+            auto ask = [&](uint32_t slot, Moe3DJh2Row<NP>& r) -> bool {
+                if (slot >= top_k) return false;
+                const int32_t gid = top_ids[slot];
+                if (gid < static_cast<int32_t>(ep_start) || gid >= static_cast<int32_t>(ep_end)) return false;
+                const uint32_t le = static_cast<uint32_t>(gid) - ep_start;
+                if (le >= down.E) return false;
+                moe3d_jh2_row_ask<NP>(down, static_cast<size_t>(le) * sn + down.row_offset + row, lane, r);
+                return true;
+            };
+            float tot = 0.0f;
+            /* two experts at a time, added in the order of 6d */
+            for (uint32_t slot = 0u; slot < top_k; slot += 2u) {
+                Moe3DJh2Row<NP> r0, r1;
+                const bool h0 = ask(slot, r0);
+                const bool h1 = ask(slot + 1u, r1);
+                if (h0) {
+                    const float d = moe3d_dot_jh2_row<1, NP>(r0, down.K, lane, act_rot, s_slots, slot, top_k).v0;
+                    if (lane == 0u) tot = fmaf(d, top_w[slot], tot);
+                }
+                if (h1) {
+                    const float d = moe3d_dot_jh2_row<1, NP>(r1, down.K, lane, act_rot, s_slots, slot + 1u, top_k).v0;
+                    if (lane == 0u) tot = fmaf(d, top_w[slot + 1u], tot);
+                }
+            }
+            if (lane == 0u) dst_out[row] = tot;
+        }
+    } else {
+        const uint32_t u = blockIdx.y;
+        if (u < *d_n_uniq) {
+            const Moe3DUniqueExp& ue = d_uniq[u];
+            const uint32_t local_e = ue.local_e;
+            const uint32_t cnt     = ue.count;
+            if (tid < 16u) s_slots[tid] = ue.slots[tid];
+            __syncthreads();
+            if (row < down.N) {
+                Moe3DJh2Row<NP> r;
+                moe3d_jh2_row_ask<NP>(down, static_cast<size_t>(local_e) * sn + down.row_offset + row, lane, r);
+                auto step = [&](auto c_tag, uint32_t s0) {
+                    constexpr int C = decltype(c_tag)::value;
+                    const auto dv = moe3d_dot_jh2_row<C, NP>(r, down.K, lane, act_rot, s_slots, s0, cnt);
+                    if (lane == 0u) moe3d_store_slots_c<C>(dst_out, s_slots, s0, cnt, down.N, row, dv);
+                };
+                for (uint32_t s0 = 0u; s0 < cnt; s0 += 4u) {
+                    const uint32_t rem = cnt - s0;
+                    if      (rem == 1u) step(Moe3DInt<1>{}, s0);
+                    else if (rem == 2u) step(Moe3DInt<2>{}, s0);
+                    else                step(Moe3DInt<4>{}, s0);
                 }
             }
         }
@@ -8060,14 +8319,17 @@ inline cudaError_t launch_moe3d_forward_m1_16(
         }
     }
 
+    int gu_row_words = 0; /* > 0: the 2-bit kernels of 6d', with x side by side */
     if (gate.kind == MOE3D_JANGH2 || up.kind == MOE3D_JANGH2) {
         float* h32_buf = (gate.kind == MOE3D_JANGH2) ? sc.d_x_rot_g
                        : (sc.d_x_rot_u ? sc.d_x_rot_u : ((gate.kind != MOE3D_JANGT) ? sc.d_x_rot_g : nullptr));
         if (!h32_buf) return cudaErrorInvalidValue;
         const uint32_t nb32 = (gate.K + 31u) >> 5u;
+        gu_row_words = (gate.kind == up.kind && (M == 1u || can_coop) && h32_buf != d_x
+                        && moe3d_jh2_row_words(up) == moe3d_jh2_row_words(gate)) ? moe3d_jh2_row_words(gate) : 0;
         err = be_launch_pdl(
             stream, dim3((nb32 + 3u) >> 2u, M), dim3(128u), 0, enable_pdl,
-            k_moe3d_fwht32_batch, d_x, h32_buf, M, gate.K);
+            (gu_row_words != 0) ? k_moe3d_fwht32_side : k_moe3d_fwht32_batch, d_x, h32_buf, M, gate.K);
         if (err != cudaSuccess) return err;
         if (gate.kind == MOE3D_JANGH2) x_rot_g = h32_buf;
         if (up.kind   == MOE3D_JANGH2) x_rot_u = h32_buf;
@@ -8135,7 +8397,11 @@ inline cudaError_t launch_moe3d_forward_m1_16(
         } else if (gate.kind == MOE3D_JANGH2) {
             err = be_launch_pdl(
                 stream, dim3((gate.N + 3u) >> 2u, y_grid), dim3(128u), 0, enable_pdl,
-                k_moe3d_gu_coop_jangh2<ActParams>,
+                (gu_row_words == 4) ? k_moe3d_gu_coop_jh2_row<ActParams, 4>
+                : (gu_row_words == 3) ? k_moe3d_gu_coop_jh2_row<ActParams, 3>
+                : (gu_row_words == 2) ? k_moe3d_gu_coop_jh2_row<ActParams, 2>
+                : (gu_row_words == 1) ? k_moe3d_gu_coop_jh2_row<ActParams, 1>
+                : k_moe3d_gu_coop_jangh2<ActParams>,
                 gate, up, uniq_ptr, n_u_ptr, sc.d_top_ids, x_rot_g, x_rot_u, sc.d_act,
                 top_k, static_cast<uint32_t>(act_kind), act_params, ep_start, eff_ep_end);
         } else if (gate.kind == MOE3D_NVFP4) {
@@ -8208,6 +8474,7 @@ inline cudaError_t launch_moe3d_forward_m1_16(
 
     /* Stage 4: Activation transform / quantization for Down */
     const float* act_rot = nullptr;
+    int down_row_words = 0; /* as gu_row_words, for down */
     if (down.kind == MOE3D_JANGT) {
         if (!sc.d_act_rot) return cudaErrorInvalidValue;
         err = be_launch_pdl(
@@ -8220,9 +8487,10 @@ inline cudaError_t launch_moe3d_forward_m1_16(
     } else if (down.kind == MOE3D_JANGH2) {
         float* dst_h32 = sc.d_act_rot ? sc.d_act_rot : sc.d_act;
         const uint32_t nb32 = (down.K + 31u) >> 5u;
+        down_row_words = ((M == 1u || can_coop) && dst_h32 != sc.d_act) ? moe3d_jh2_row_words(down) : 0;
         err = be_launch_pdl(
             stream, dim3((nb32 + 3u) >> 2u, n_mk), dim3(128u), 0, enable_pdl,
-            k_moe3d_fwht32_batch, sc.d_act, dst_h32, n_mk, down.K);
+            (down_row_words != 0) ? k_moe3d_fwht32_side : k_moe3d_fwht32_batch, sc.d_act, dst_h32, n_mk, down.K);
         if (err != cudaSuccess) return err;
         act_rot = dst_h32;
     } else if (down.kind == MOE3D_EXL3) {
@@ -8266,7 +8534,11 @@ inline cudaError_t launch_moe3d_forward_m1_16(
         } else if (down.kind == MOE3D_JANGH2) {
             err = be_launch_pdl(
                 stream, dim3((down.N + 3u) >> 2u, dn_y), dim3(128u), 0, enable_pdl,
-                k_moe3d_down_coop_jangh2,
+                (down_row_words == 4) ? k_moe3d_down_coop_jh2_row<4>
+                : (down_row_words == 3) ? k_moe3d_down_coop_jh2_row<3>
+                : (down_row_words == 2) ? k_moe3d_down_coop_jh2_row<2>
+                : (down_row_words == 1) ? k_moe3d_down_coop_jh2_row<1>
+                : k_moe3d_down_coop_jangh2,
                 down, uniq_ptr, n_u_ptr, sc.d_top_ids, sc.d_top_w, act_rot, dn_dst,
                 top_k, ep_start, eff_ep_end);
         } else if (down.kind == MOE3D_NVFP4) {
