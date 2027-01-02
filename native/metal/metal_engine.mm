@@ -39311,7 +39311,8 @@ kernel void be_m5_qmm_nax_64x64(
                                         v2_sess_tokens.resize(vram_lcp);
                                         if (df2.loaded && df2.kv_len != vram_lcp) v2_df_ready = false;
                                         if (dspark.loaded && dspark.kv_len != vram_lcp) v2_df_ready = false;
-                                        if (mtp.loaded && mtp.kv_len < vram_lcp) v2_mtp_ready = false;
+                                        /* The draft layer is always one word behind: it needs the next word to go on */
+                                        if (mtp.loaded && mtp.kv_len + 1u < vram_lcp) v2_mtp_ready = false;
                                     } else {
                                         v2_flush_slot0_lcp_checkpoint();
                                         if (max_batch > 1u) reset_slot_state(0u, true);
@@ -39342,7 +39343,7 @@ kernel void be_m5_qmm_nax_64x64(
                                                     if (lcp_df_ok && df2.loaded) df2.kv_len = lcp_hit;
                                                     if (lcp_df_ok && dspark.loaded) dspark.kv_len = lcp_hit;
                                                 }
-                                                if (mtp.loaded && mtp.kv_len < lcp_hit) v2_mtp_ready = false;
+                                                if (mtp.loaded && mtp.kv_len + 1u < lcp_hit) v2_mtp_ready = false;
                                             }
                                         }
                                     }
