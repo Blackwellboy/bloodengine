@@ -1169,6 +1169,7 @@ struct BeMatrix {
     uint32_t* d_bf12_shadow = nullptr; /* optional lossless per-row BF12 decode shadow [N, (K/8)*3] (M <= 8) */
     uint8_t*  d_bf12_ebase  = nullptr; /* per-row exponent window base [N] for lossless BF12 shadow */
     uint64_t bytes = 0;
+    bool keep_f32_x = false; /* another path multiplies these weights with the unrounded input: no Q8 input here */
 
     void free_gpu() {
         if (d_w) cudaFree(d_w);
@@ -1186,7 +1187,7 @@ struct BeMatrix {
         d_w = d_s = d_b = nullptr; d_signs = nullptr; d_exl3_su = nullptr; d_exl3_sv = nullptr;
         d_jt_cs = nullptr; d_jt_ocol = nullptr; d_bias = nullptr; d_fp8_sw = nullptr;
         d_bf12_shadow = nullptr; d_bf12_ebase = nullptr;
-        exl3_n_pad = 0; exl3_variant = 0; kind = MAT_NONE; bytes = 0;
+        exl3_n_pad = 0; exl3_variant = 0; kind = MAT_NONE; bytes = 0; keep_f32_x = false;
     }
 };
 
@@ -4476,7 +4477,7 @@ static inline bool fp4_dp4a_ok(const BeMatrix& m) {
         const char* env = std::getenv("BE_NO_FP4_DP4A");
         return env && env[0] == '1';
     }();
-    return !off && m.kind == MAT_FP4_MICRO && !m.d_signs && (m.K & 31u) == 0u;
+    return !off && m.kind == MAT_FP4_MICRO && !m.keep_f32_x && !m.d_signs && (m.K & 31u) == 0u;
 }
 
 static uint8_t moe_mat_kind_to_gpu_fmt(MatKind k, uint32_t K) {

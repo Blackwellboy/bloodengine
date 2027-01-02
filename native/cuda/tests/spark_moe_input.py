@@ -90,9 +90,28 @@ static int check() {
         if (!ok) { ++bad; if (g == u && u == d) fprintf(stderr, "%s, activation %u: an expert read the wrong input\n", names[g], act_kind); }
     }
     fprintf(stderr, "%d of %d type combinations wrong\n", bad, cases);
+    // Qwen4's planar head scores one row with the unrounded input, so several rows of that head must do the same.
+    for (bool keep : {false, true}) for (uint32_t rows : {1u, 2u, 3u, 16u, 17u}) for (bool exact : {false, true}) {
+        BeMatrix w{};
+        w.kind = MAT_FP4_MICRO; w.bits = 1; w.N = 512; w.K = 512; w.d_w = &weights[0][0]; w.keep_f32_x = keep;
+        static float many[17 * 512], out[17 * 512];
+        e->exact_prefill_parity = exact;
+        held.clear();
+        run_linear(e, w, many, out, rows, false);
+        const bool rounded = !keep && (rows <= 16u || exact);
+        if (held.empty() == rounded) { ++bad; fprintf(stderr, "NVFP4, %u rows, kept %d: wrong input\n", rows, keep); }
+    }
+    BeMatrix gone{};
+    gone.keep_f32_x = true;
+    gone.free_gpu();
+    bad += gone.keep_f32_x;
     return bad != 0;
 }
 """
+qwen4 = (Path(__file__).resolve().parents[1] / "spark/spark_frontier_qwen4.cuh").read_text()
+build = qwen4.index("if (planar_head.build(pl_desc")
+assert build < qwen4.index("head_mat.keep_f32_x = true;", build) < qwen4.index("prewarm_specdec(e)", build)
+
 with TemporaryDirectory() as directory:
     tmp = Path(directory)
     build_loader(tmp, extra=RECORD + source + CHECK, setup="return check();")

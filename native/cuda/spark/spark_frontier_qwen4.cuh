@@ -6797,12 +6797,14 @@ struct Qwen4Runtime {
         }
         /* Wave 28D: 0-ULP Planar Screened Exact LM Head (`-0.81 ms/step`, 0-ULP greedy exact!) */
         if (ws == 1u && !e->roce && bloodengine::spark::qwen4::Qwen4PlanarLmHead::env_enabled()) {
-            const BeMatrix& head_mat = e->tie_embeddings ? e->embed_tokens : e->lm_head;
+            BeMatrix& head_mat = e->tie_embeddings ? e->embed_tokens : e->lm_head;
             const auto pl_desc = qwen4_rt_detail::q4_make_planar_desc(head_mat, e->output_mult, e->final_softcap);
             if (pl_desc.kind != bloodengine::spark::qwen4::Q4_PLANAR_NONE && pl_desc.V >= 32768u) {
                 if (planar_head.build(pl_desc, e->stream, frontier_pdl_enabled()) == cudaSuccess &&
                     planar_head.ready()) {
                     tot_bytes += planar_head.table_bytes;
+                    /* It scores with the unrounded input. The drafter's check and full logits must do the same. */
+                    head_mat.keep_f32_x = true;
                 }
             }
         }
