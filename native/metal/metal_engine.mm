@@ -9143,6 +9143,7 @@ struct BeV2ServiceBridge {
     uint64_t session_id = 0ULL;
     const int32_t* prompt_ids = nullptr;
     uint32_t prompt_len = 0u;
+    uint32_t part_end = 0u; /* PREFILL: 0 = the whole prompt, else stop at this position without a first token */
     int32_t last_token = 0;
     float temperature = 0.0f;
     float top_p = 1.0f;
@@ -12943,26 +12944,35 @@ static int be_metal_run_deepseek_v41(
                 ds41_reset(); cur_pos = 0u; last_pf_tok = -1; just_pf = false; v2_toks.clear(); was_loaded = false;
             } else if (op == BE_V2_OP_PREFILL && v2_bridge->prompt_ids && v2_bridge->prompt_len > 0u) {
                 g_mtl_gpu_faulted.store(false, std::memory_order_release);
-                const bool goes_on = was_loaded && loaded_sid == v2_bridge->session_id;
+                const uint32_t pl = v2_bridge->prompt_len;
+                const uint32_t stop = (v2_bridge->part_end > 0u && v2_bridge->part_end < pl) ? v2_bridge->part_end : pl;
+                const bool after_load = was_loaded && loaded_sid == v2_bridge->session_id;
                 was_loaded = false;
-                if (!goes_on) { ds41_reset(); cur_pos = 0u; v2_toks.clear(); }
-                if (v2_bridge->prompt_len >= max_seq - cur_pos) rc = BE_ERR_INVALID_ARG;
-                uint32_t rem = v2_bridge->prompt_len, off = 0u; int32_t tok = -1;
+                uint32_t off = 0u; /* where the new tokens start in prompt_ids */
+                if (!after_load || stop < pl) {
+                    /* The whole prompt: read only what the state doesn't hold yet */
+                    const bool goes_on = cur_pos > 0u && cur_pos < pl && v2_toks.size() == cur_pos &&
+                                         memcmp(v2_toks.data(), v2_bridge->prompt_ids, (size_t)cur_pos * sizeof(int32_t)) == 0;
+                    if (!goes_on) { ds41_reset(); cur_pos = 0u; v2_toks.clear(); }
+                    off = cur_pos;
+                }
+                if (pl - off >= max_seq - cur_pos) rc = BE_ERR_INVALID_ARG;
+                uint32_t rem = (stop > off) ? stop - off : 0u; int32_t tok = -1;
                 while (rc == BE_OK && rem > 0u) {
                     uint32_t ch = ds_pf_chunker.next(rem);
                     auto tc0 = std::chrono::steady_clock::now();
-                    tok = ds41_forward(v2_bridge->prompt_ids + off, ch, cur_pos, ch == rem, false, true);
+                    tok = ds41_forward(v2_bridge->prompt_ids + off, ch, cur_pos, ch == rem && stop == pl, false, true);
                     double dt_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tc0).count();
                     ds_pf_chunker.observe(ch, dt_s);
                     if (g_mtl_gpu_faulted.load(std::memory_order_acquire)) {
-                        rc = BE_ERR_DISPATCH_FAILED; tok = -1; break;
+                        rc = BE_ERR_DISPATCH_FAILED; tok = -1; cur_pos = 0u; v2_toks.clear(); break;
                     }
                     v2_toks.insert(v2_toks.end(), v2_bridge->prompt_ids + off, v2_bridge->prompt_ids + off + ch);
                     cur_pos += ch; off += ch; rem -= ch;
                 }
-                v2_bridge->out_first_token = tok;
-                last_pf_tok = v2_bridge->prompt_ids[v2_bridge->prompt_len - 1u];
-                just_pf = (rc == BE_OK);
+                v2_bridge->out_first_token = (stop == pl) ? tok : -1;
+                last_pf_tok = (off > 0u) ? v2_bridge->prompt_ids[off - 1u] : -1;
+                just_pf = (rc == BE_OK && stop == pl);
             } else if (op == BE_V2_OP_DECODE) {
                 int32_t tin = v2_bridge->last_token;
                 was_loaded = false;
@@ -15527,6 +15537,7 @@ static int be_metal_run_nemochonk(
         int32_t last_pf_tok = -1;
         NSUInteger last_pf_x_off = 0u;
         bool just_pf = false;
+        std::vector<int32_t> v2_toks; /* the cur_pos tokens the state holds; another length when they aren't known */
         bool was_loaded = false; uint64_t loaded_sid = 0ULL; /* the chat whose saved beginning was just loaded: its next prompt is only what follows */
 
         auto nc_eff_tag = [&]() -> uint64_t {
@@ -15706,29 +15717,40 @@ static int be_metal_run_nemochonk(
                 v2_bridge->out_first_token = -1;
             } else if (op == BE_V2_OP_RESET) {
                 g_mtl_gpu_faulted.store(false, std::memory_order_release);
-                nc_reset(); cur_pos = 0u; last_pf_tok = -1; last_pf_x_off = 0u; just_pf = false; was_loaded = false;
+                nc_reset(); cur_pos = 0u; last_pf_tok = -1; last_pf_x_off = 0u; just_pf = false; v2_toks.clear(); was_loaded = false;
             } else if (op == BE_V2_OP_PREFILL && v2_bridge->prompt_ids && v2_bridge->prompt_len > 0u) {
                 g_mtl_gpu_faulted.store(false, std::memory_order_release);
-                const bool goes_on = was_loaded && loaded_sid == v2_bridge->session_id;
+                const uint32_t pl = v2_bridge->prompt_len;
+                const uint32_t stop = (v2_bridge->part_end > 0u && v2_bridge->part_end < pl) ? v2_bridge->part_end : pl;
+                const bool after_load = was_loaded && loaded_sid == v2_bridge->session_id;
                 was_loaded = false;
-                if (!goes_on) { nc_reset(); cur_pos = 0u; }
-                if (v2_bridge->prompt_len >= max_seq - cur_pos) rc = BE_ERR_INVALID_ARG;
-                uint32_t rem = v2_bridge->prompt_len, off = 0u; int32_t tok = -1;
+                uint32_t off = 0u; /* where the new tokens start in prompt_ids */
+                if (!after_load || stop < pl) {
+                    /* The whole prompt: read only what the state doesn't hold yet */
+                    if (after_load && cur_pos < pl) v2_toks.assign(v2_bridge->prompt_ids, v2_bridge->prompt_ids + cur_pos);
+                    const bool goes_on = cur_pos > 0u && cur_pos < pl && v2_toks.size() == cur_pos &&
+                                         memcmp(v2_toks.data(), v2_bridge->prompt_ids, (size_t)cur_pos * sizeof(int32_t)) == 0;
+                    if (!goes_on) { nc_reset(); cur_pos = 0u; v2_toks.clear(); }
+                    off = cur_pos;
+                }
+                if (pl - off >= max_seq - cur_pos) rc = BE_ERR_INVALID_ARG;
+                uint32_t rem = (stop > off) ? stop - off : 0u; int32_t tok = -1;
                 while (rc == BE_OK && rem > 0u) {
                     uint32_t ch = nc_pf_chunker.next(rem);
                     auto tc0 = std::chrono::steady_clock::now();
-                    tok = nc_forward(v2_bridge->prompt_ids + off, ch, cur_pos, ch == rem);
+                    tok = nc_forward(v2_bridge->prompt_ids + off, ch, cur_pos, ch == rem && stop == pl);
                     double dt_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tc0).count();
                     nc_pf_chunker.observe(ch, dt_s);
                     if (g_mtl_gpu_faulted.load(std::memory_order_acquire)) {
-                        rc = BE_ERR_DISPATCH_FAILED; tok = -1; break;
+                        rc = BE_ERR_DISPATCH_FAILED; tok = -1; cur_pos = 0u; v2_toks.clear(); break;
                     }
                     last_pf_x_off = (NSUInteger)(ch - 1u) * D * 4u;
+                    v2_toks.insert(v2_toks.end(), v2_bridge->prompt_ids + off, v2_bridge->prompt_ids + off + ch);
                     cur_pos += ch; off += ch; rem -= ch;
                 }
-                v2_bridge->out_first_token = tok;
-                last_pf_tok = v2_bridge->prompt_ids[v2_bridge->prompt_len - 1u];
-                just_pf = (rc == BE_OK);
+                v2_bridge->out_first_token = (stop == pl) ? tok : -1;
+                last_pf_tok = (off > 0u) ? v2_bridge->prompt_ids[off - 1u] : -1;
+                just_pf = (rc == BE_OK && stop == pl);
             } else if (op == BE_V2_OP_DECODE) {
                 int32_t tin = v2_bridge->last_token;
                 was_loaded = false;
@@ -15736,7 +15758,7 @@ static int be_metal_run_nemochonk(
                 if (g_mtl_gpu_faulted.load(std::memory_order_acquire)) {
                     rc = BE_ERR_DISPATCH_FAILED; tok = -1;
                 } else {
-                    cur_pos += 1u; just_pf = false;
+                    cur_pos += 1u; just_pf = false; v2_toks.push_back(tin);
                     if (v2_bridge->out_tokens && v2_bridge->max_out_tokens > 0u) v2_bridge->out_tokens[0] = tok;
                     v2_bridge->out_first_token = tok;
                     v2_bridge->out_stats.emitted_count = 1u;
@@ -15748,7 +15770,7 @@ static int be_metal_run_nemochonk(
                         was_loaded = false;
                         (void)nc_forward(&tin, 1u, cur_pos, true, true);
                         if (g_mtl_gpu_faulted.load(std::memory_order_acquire)) rc = BE_ERR_DISPATCH_FAILED;
-                        else cur_pos += 1u;
+                        else { cur_pos += 1u; v2_toks.push_back(tin); }
                     } else if (head.kind == 2u || head.kind == 3u || head.kind == 7u || head.kind == 1u) {
                         id<MTLCommandBuffer> cb = [queue commandBufferWithUnretainedReferences];
                         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
@@ -15791,7 +15813,7 @@ static int be_metal_run_nemochonk(
                     v2_bridge->out_restored_tokens = cur_pos;
                 }
             } else if (op == BE_V2_OP_LOAD_PFX) {
-                nc_reset(); cur_pos = 0u; last_pf_tok = -1; last_pf_x_off = 0u; just_pf = false; was_loaded = false;
+                nc_reset(); cur_pos = 0u; last_pf_tok = -1; last_pf_x_off = 0u; just_pf = false; v2_toks.clear(); was_loaded = false;
                 bool loaded = false;
                 if (v2_bridge->prefix_bypass_cache_read.load(std::memory_order_acquire) == 0u) {
                     const uint64_t eff_tag = nc_eff_tag();
@@ -39465,6 +39487,7 @@ kernel void be_m5_qmm_nax_64x64(
                             const uint64_t sid = v2_bridge->session_id;
                             const bool bypass_rd = (v2_bridge->prefix_bypass_cache_read.load(std::memory_order_acquire) != 0u);
                             g_mtl_gpu_faulted.store(false, std::memory_order_release);
+                            const uint32_t part_end = v2_bridge->part_end < plen ? v2_bridge->part_end : 0u;
                             bool is_new_slot = false;
                             uint32_t sl = (max_batch > 1u && sid != 0ULL) ? v2_get_or_alloc_slot(sid, is_new_slot) : 0u;
                             if (sl > 0u) {
@@ -39486,11 +39509,12 @@ kernel void be_m5_qmm_nax_64x64(
                                     if (lcp == 0u) reset_slot_state(sl, true);
                                     uint32_t hit_before = lcp;
                                     uint32_t cur = hit_before;
-                                    uint32_t rem = plen - hit_before;
-                                    int32_t first_tok = 0;
+                                    const uint32_t stop = part_end > 0u ? std::max(part_end, hit_before) : plen;
+                                    uint32_t rem = stop - hit_before;
+                                    int32_t first_tok = part_end > 0u ? -1 : 0;
                                     while (rem > 0u) {
                                         uint32_t ch = v2_pf_chunker.next(rem);
-                                        bool is_last = (ch == rem);
+                                        bool is_last = (ch == rem) && part_end == 0u;
                                         auto tc0 = std::chrono::steady_clock::now();
                                         first_tok = step_multi(pids + cur, ch, cur, false, nullptr, is_last,
                                                                nullptr, nil, 0, nil, 0, false, false, false, false,
@@ -39500,10 +39524,11 @@ kernel void be_m5_qmm_nax_64x64(
                                         cur += ch; rem -= ch;
                                     }
                                     if (rc == BE_OK) {
-                                        st.pos = plen;
-                                        st.tokens.assign(pids, pids + plen);
-                                        st.last_prefill_token = pids[plen - 1u];
-                                        st.just_prefilled = true;
+                                        if (part_end > 0u) first_tok = -1;
+                                        st.pos = stop;
+                                        st.tokens.assign(pids, pids + stop);
+                                        st.last_prefill_token = pids[stop - 1u];
+                                        st.just_prefilled = part_end == 0u;
                                         v2_logits_row_map.clear();
                                         v2_logits_row_map[sid] = 0u;
                                         double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
@@ -39527,6 +39552,13 @@ kernel void be_m5_qmm_nax_64x64(
                                 size_t lcp_ssd_rd_bytes = 0u;
                                 bool explicit_delta = (!bypass_rd && v2_loaded_pfx_explicit && sid == v2_active_sess);
                                 v2_explicit_saved_this_turn = false;
+                                if (explicit_delta && part_end > 0u) {
+                                    /* Parts carry the whole prompt: the restored state is its beginning, not something before it */
+                                    explicit_delta = false;
+                                    v2_loaded_pfx_explicit = false;
+                                    if (v2_sess_pos < plen) v2_sess_tokens.assign(pids, pids + v2_sess_pos);
+                                    else v2_sess_tokens.clear(); /* longer than the prompt: read cold */
+                                }
                                 if (explicit_delta) {
                                     hit_before = v2_sess_pos;
                                     v2_loaded_pfx_explicit = false;
@@ -39583,7 +39615,60 @@ kernel void be_m5_qmm_nax_64x64(
                                         }
                                     }
                                 }
-                                if (rc == BE_OK) {
+                                if (rc == BE_OK && part_end > 0u) {
+                                    const bool use_df2_s = spec_on && df2.loaded && v2_df_ready;
+                                    const bool use_dsp_s = spec_on && dspark.loaded && v2_df_ready;
+                                    /* One checkpoint shortly before the end: the next turn often differs only in the last few tokens */
+                                    const bool keep_point = (has_scache || use_ram_cache) && plen - part_end <= 2048u;
+                                    const uint32_t df_end = keep_point ? part_end : plen;
+                                    const bool use_mtp_pf = mtp.loaded && v2_mtp_ready;
+                                    while (v2_sess_pos < part_end) {
+                                        const uint32_t ch = v2_pf_chunker.next(part_end - v2_sess_pos);
+                                        const bool need_df = (use_df2_s && (v2_sess_pos + ch + df2.sliding_window > df_end)) ||
+                                                             (use_dsp_s && (dspark.sliding_window == 0u || (v2_sess_pos + ch + dspark.sliding_window > df_end)));
+                                        auto tc0 = std::chrono::steady_clock::now();
+                                        (void)step_multi(pids + v2_sess_pos, ch, v2_sess_pos, false, nullptr, false, nullptr, nil, 0, nil, 0, false, need_df, false, use_mtp_pf);
+                                        v2_pf_chunker.observe(ch, std::chrono::duration<double>(std::chrono::steady_clock::now() - tc0).count());
+                                        if (g_mtl_gpu_faulted.load(std::memory_order_acquire)) { rc = BE_ERR_DISPATCH_FAILED; break; }
+                                        if (use_df2_s) { if (need_df) df2_commit_taps(ch); else df2.kv_len += ch; }
+                                        if (use_dsp_s) { if (need_df) dspark_commit_taps(ch); else dspark.kv_len += ch; }
+                                        if (use_mtp_pf) {
+                                            if (v2_sess_pos > 0u && mtp.kv_len >= v2_sess_pos - 1u) {
+                                                mtp_commit(1u, mtp.b_h_last, 0, pids + v2_sess_pos, v2_sess_pos - 1u);
+                                            }
+                                            if (ch > 1u) mtp_commit(ch - 1u, mtp.b_h_cap, 0, pids + v2_sess_pos + 1u, v2_sess_pos);
+                                            mtp_copy_row_to_last(mtp.b_h_cap, ch - 1u);
+                                        }
+                                        v2_sess_pos += ch;
+                                    }
+                                    if (rc != BE_OK) {
+                                        v2_sess_pos = 0u; v2_sess_tokens.clear(); /* the next read starts cold */
+                                    } else {
+                                    if (keep_point && v2_sess_pos > v2_last_lcp_saved_pos) {
+                                        double sms = 0.0;
+                                        (void)save_prefix_checkpoint(pids, v2_sess_pos, 0ULL, sms, use_df2_s || use_dsp_s, false);
+                                        v2_last_lcp_saved_pos = v2_sess_pos;
+                                    }
+                                    /* The state has moved past what an earlier load or read left for saving. The last read
+                                     * makes a new snapshot before its last token; with one token left, that is here. */
+                                    if (plen - v2_sess_pos == 1u) {
+                                        v2_stage_prompt_snapshot(v2_sess_pos);
+                                    } else {
+                                        v2_save_pos = 0u; v2_staged_pfx.reset(); v2_staged_df_pfx.reset();
+                                    }
+                                    v2_sess_tokens.assign(pids, pids + v2_sess_pos);
+                                    v2_slot_owner[0] = sid;
+                                    v2_sessions[sid] = V2SlotState{ 0u, v2_sess_pos, v2_sess_tokens, -1, false };
+                                    v2_bridge->out_first_token = -1;
+                                    memset(&v2_bridge->out_stats, 0, sizeof(v2_bridge->out_stats));
+                                    v2_bridge->out_stats.prefix_hit_tokens = hit_before;
+                                    v2_bridge->out_stats.status_code = BE_OK;
+                                    v2_bridge->out_stats.ttft_or_step_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+                                    v2_bridge->out_stats.phys_footprint_bytes = be_metal_phys_footprint_u64();
+                                    v2_bridge->out_stats.kv_bytes_resident = kv_bytes;
+                                    v2_bridge->out_stats.total_tokens_in_ctx = v2_sess_pos;
+                                    }
+                                } else if (rc == BE_OK) {
                                     const uint32_t delta_off = explicit_delta ? 0u : hit_before;
                                     const uint32_t delta_len = explicit_delta ? plen : (plen - hit_before);
                                     const uint32_t total_end = explicit_delta ? (hit_before + plen) : plen;
@@ -43095,11 +43180,32 @@ BE_V2_EXPORT int32_t be_engine_v2_prefill_ids(
     engine->bridge.session_id = session_id;
     engine->bridge.prompt_ids = prompt_ids;
     engine->bridge.prompt_len = prompt_len;
+    engine->bridge.part_end = 0u;
     int32_t rc = be_v2_dispatch_sync(engine, BE_V2_OP_PREFILL);
     if (rc == BE_OK) {
         *out_first_token = engine->bridge.out_first_token;
         if (out_stats) *out_stats = engine->bridge.out_stats;
     }
+    return rc;
+}
+
+BE_V2_EXPORT int32_t be_engine_v2_prefill_part(
+    be_engine_v2_t *engine,
+    uint64_t session_id,
+    const int32_t *prompt_ids,
+    uint32_t prompt_len,
+    uint32_t end_pos,
+    be_session_step_out_v2_t *out_stats)
+{
+    if (!engine || !prompt_ids || end_pos == 0u || end_pos >= prompt_len) return BE_ERR_INVALID_ARG;
+    std::lock_guard<std::mutex> clk(engine->call_mu);
+    engine->bridge.session_id = session_id;
+    engine->bridge.prompt_ids = prompt_ids;
+    engine->bridge.prompt_len = prompt_len;
+    engine->bridge.part_end = end_pos;
+    int32_t rc = be_v2_dispatch_sync(engine, BE_V2_OP_PREFILL);
+    engine->bridge.part_end = 0u;
+    if (rc == BE_OK && out_stats) *out_stats = engine->bridge.out_stats;
     return rc;
 }
 
