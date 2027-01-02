@@ -39,7 +39,9 @@
 #include <vector>
 
 #if defined(__CUDACC__)
+#ifdef BE_HAS_CUBLASLT
 #include <cublasLt.h>
+#endif
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include "spark_roce.h"
@@ -1381,6 +1383,9 @@ struct Ds41VisionLtLayoutKeyHash {
     }
 };
 
+#ifdef BE_HAS_CUBLASLT
+using Ds41VisionLtHandle = cublasLtHandle_t;
+
 struct Ds41VisionLtAlgoCache {
     cublasLtHandle_t           bound_lt   = nullptr;
     cublasLtMatmulDesc_t       op_desc    = nullptr;
@@ -1452,6 +1457,13 @@ struct Ds41VisionLtAlgoCache {
         return desc;
     }
 };
+#else
+using Ds41VisionLtHandle = void*;
+
+struct Ds41VisionLtAlgoCache {
+    void destroy() noexcept {}
+};
+#endif
 
 struct Ds41VisionWorkspace {
     uint32_t       max_patches_cap = 0u;
@@ -1568,7 +1580,7 @@ struct Ds41VisionWorkspace {
 /* cuBLASLt BF16 Row-Major GEMM with persistent (M_bucket, N, K, dtype) heuristic & descriptor cache:
  *   Y[M, N] = X[M, K] @ W[N, K]^T (+ optional BF16 bias[N]). */
 static inline bool ds41v_cublaslt_bf16_linear(
-    cublasLtHandle_t       lt,
+    Ds41VisionLtHandle     lt,
     void*                  d_lt_ws,
     size_t                 lt_ws_bytes,
     const __nv_bfloat16*   d_x,
@@ -1579,6 +1591,11 @@ static inline bool ds41v_cublaslt_bf16_linear(
     const __nv_bfloat16*   d_bias = nullptr,
     Ds41VisionLtAlgoCache* lt_cache = nullptr)
 {
+#ifndef BE_HAS_CUBLASLT
+    (void)lt; (void)d_lt_ws; (void)lt_ws_bytes; (void)d_x; (void)d_w; (void)d_y;
+    (void)M; (void)N; (void)K; (void)stream; (void)d_bias; (void)lt_cache;
+    return false;
+#else
     if (!lt || !d_x || !d_w || !d_y || M <= 0 || N <= 0 || K <= 0) return false;
     Ds41VisionLtAlgoCache local_cache;
     Ds41VisionLtAlgoCache& cache = lt_cache ? *lt_cache : local_cache;
@@ -1635,6 +1652,7 @@ static inline bool ds41v_cublaslt_bf16_linear(
                          k_ds41_vit_add_bias_bf16_pdl, d_y, d_bias, M, N);
     }
     return ok;
+#endif
 }
 
 #endif /* __CUDACC__ */
@@ -1651,7 +1669,7 @@ static inline bool ds41v_cublaslt_bf16_linear(
 struct Ds41VisionRuntime {
     bloodengine::spark::ds41_vision::Ds41VisionWeights   weights{};
     bloodengine::spark::ds41_vision::Ds41VisionWorkspace ws{};
-    cublasLtHandle_t                                     lt_handle  = nullptr;
+    bloodengine::spark::ds41_vision::Ds41VisionLtHandle  lt_handle  = nullptr;
     uint32_t                                             tp_rank    = 0u;
     uint32_t                                             tp_ws      = 1u;
     bool                                                 has_affine = false;
@@ -1662,7 +1680,7 @@ struct Ds41VisionRuntime {
     Ds41VisionRuntime& operator=(const Ds41VisionRuntime&) = delete;
 
     bool init(
-        cublasLtHandle_t                                          lt,
+        bloodengine::spark::ds41_vision::Ds41VisionLtHandle       lt,
         const bloodengine::spark::ds41_vision::Ds41VisionWeights& w,
         uint32_t                                                  rank,
         uint32_t                                                  world_size) noexcept

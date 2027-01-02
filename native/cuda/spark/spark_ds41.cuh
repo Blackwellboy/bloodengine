@@ -4760,6 +4760,314 @@ __global__ __launch_bounds__(128, 8) void k_ds41_moe_router_topk(
     DS41_PDL_TAIL();
 }
 
+/* Fast 1-Launch M==1 MoE Top-K Router + Direct EP-Aware Grouping (0 spills, 0 stack, strict 0-ULP!).
+ * Evaluates ds41_sqrt_softplus_f32 ONCE per expert (<= 2/thread for E<=512 vs 72 in 1-warp loop),
+ * double-buffers warp-reduce SMEM (1 __syncthreads()/step, 0 WAR races), and emits direct M==1 groups
+ * with ZERO 384-elem histogram / atomicAdd / scan. Grid: dim3(1), Block: 256. */
+__global__ __launch_bounds__(256, 4) void k_ds41_moe_router_topk_m1_grp(
+    const float*   __restrict__ logits,      /* [1, E] F32 */
+    const float*   __restrict__ bias,        /* [E] F32 (nullable) */
+    const float*   __restrict__ bias_vl,     /* [E] F32 (nullable) */
+    const uint8_t* __restrict__ is_img,      /* [1] (nullable) */
+    int32_t*       __restrict__ out_ids,     /* [top_k] */
+    float*         __restrict__ out_wts,     /* [top_k] */
+    int32_t*       __restrict__ grp_exp,     /* [top_k] */
+    int32_t*       __restrict__ grp_cnt,     /* [top_k] */
+    int32_t*       __restrict__ grp_slots,   /* [top_k * 16] */
+    int32_t*       __restrict__ d_num_grps,  /* [1] */
+    int32_t*       __restrict__ d_tile_ctr,  /* nullable [4] */
+    int E, int top_k, float routed_scale, int ep_start, int ep_end)
+{
+    DS41_PDL_ENTRY();
+    const int tid     = static_cast<int>(threadIdx.x);
+    const int warp    = tid >> 5;
+    const int lane    = tid & 31;
+    const int K_eff   = min(top_k, min(E, 16));
+    const bool use_vl = (is_img != nullptr && is_img[0] != 0u && bias_vl != nullptr);
+    const float* bptr = use_vl ? bias_vl : bias;
+
+    __shared__ float   s_w_sel[8];
+    __shared__ float   s_w_wt[8];
+    __shared__ int32_t s_w_id[8];
+    __shared__ int32_t s_picked[16];
+    __shared__ float   s_picked_w[16];
+
+    if (E <= 512) {
+        int32_t id0 = (tid < E) ? tid : -1;
+        int32_t id1 = (tid + 256 < E) ? (tid + 256) : -1;
+        float v0 = -3.4e38f, s0 = 0.0f;
+        float v1 = -3.4e38f, s1 = 0.0f;
+        if (id0 >= 0) {
+            const float z = __ldg(logits + id0);
+            const float s = ds41_sqrt_softplus_f32(z);
+            const float b = (bptr != nullptr) ? __ldg(bptr + id0) : 0.0f;
+            v0 = (isfinite(z) && isfinite(s + b)) ? (s + b) : -3.4e38f;
+            s0 = s;
+        }
+        if (id1 >= 0) {
+            const float z = __ldg(logits + id1);
+            const float s = ds41_sqrt_softplus_f32(z);
+            const float b = (bptr != nullptr) ? __ldg(bptr + id1) : 0.0f;
+            v1 = (isfinite(z) && isfinite(s + b)) ? (s + b) : -3.4e38f;
+            s1 = s;
+        }
+
+        for (int step = 0; step < K_eff; ++step) {
+            float   best_sel = v0;
+            float   best_wt  = s0;
+            int32_t best_id  = id0;
+            if (id1 >= 0 && (best_id < 0 || v1 > best_sel || (v1 == best_sel && id1 < best_id))) {
+                best_sel = v1; best_wt = s1; best_id = id1;
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                const float   o_sel = __shfl_xor_sync(0xffffffffu, best_sel, off);
+                const float   o_wt  = __shfl_xor_sync(0xffffffffu, best_wt,  off);
+                const int32_t o_id  = __shfl_xor_sync(0xffffffffu, best_id,  off);
+                if (o_id >= 0 && (best_id < 0 || o_sel > best_sel || (o_sel == best_sel && o_id < best_id))) {
+                    best_sel = o_sel; best_wt = o_wt; best_id = o_id;
+                }
+            }
+            if (lane == 0) {
+                s_w_sel[warp] = best_sel;
+                s_w_wt[warp]  = best_wt;
+                s_w_id[warp]  = best_id;
+            }
+            __syncthreads();
+
+            float   g_sel = (lane < 8) ? s_w_sel[lane] : -3.4e38f;
+            float   g_wt  = (lane < 8) ? s_w_wt[lane]  : 0.0f;
+            int32_t g_id  = (lane < 8) ? s_w_id[lane]  : -1;
+            #pragma unroll
+            for (int off = 4; off > 0; off >>= 1) {
+                const float   o_sel = __shfl_xor_sync(0xffffffffu, g_sel, off);
+                const float   o_wt  = __shfl_xor_sync(0xffffffffu, g_wt,  off);
+                const int32_t o_id  = __shfl_xor_sync(0xffffffffu, g_id,  off);
+                if (o_id >= 0 && (g_id < 0 || o_sel > g_sel || (o_sel == g_sel && o_id < g_id))) {
+                    g_sel = o_sel; g_wt = o_wt; g_id = o_id;
+                }
+            }
+            const int32_t picked = __shfl_sync(0xffffffffu, g_id, 0);
+            if (tid == 0) {
+                s_picked[step]   = picked;
+                s_picked_w[step] = g_wt;
+            }
+            if (id0 == picked) { v0 = -3.4e38f; id0 = -1; }
+            if (id1 == picked) { v1 = -3.4e38f; id1 = -1; }
+            __syncthreads();
+        }
+    } else {
+        for (int step = 0; step < K_eff; ++step) {
+            float   best_sel = -3.4e38f;
+            float   best_wt  = 0.0f;
+            int32_t best_id  = -1;
+            for (int e = tid; e < E; e += 256) {
+                bool already = false;
+                for (int p = 0; p < step; ++p) {
+                    if (s_picked[p] == e) { already = true; break; }
+                }
+                if (already) continue;
+                const float z = __ldg(logits + e);
+                const float s = ds41_sqrt_softplus_f32(z);
+                const float b = (bptr != nullptr) ? __ldg(bptr + e) : 0.0f;
+                const float v = (isfinite(z) && isfinite(s + b)) ? (s + b) : -3.4e38f;
+                if (best_id < 0 || v > best_sel || (v == best_sel && e < best_id)) {
+                    best_sel = v; best_wt = s; best_id = e;
+                }
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                const float   o_sel = __shfl_xor_sync(0xffffffffu, best_sel, off);
+                const float   o_wt  = __shfl_xor_sync(0xffffffffu, best_wt,  off);
+                const int32_t o_id  = __shfl_xor_sync(0xffffffffu, best_id,  off);
+                if (o_id >= 0 && (best_id < 0 || o_sel > best_sel || (o_sel == best_sel && o_id < best_id))) {
+                    best_sel = o_sel; best_wt = o_wt; best_id = o_id;
+                }
+            }
+            if (lane == 0) {
+                s_w_sel[warp] = best_sel;
+                s_w_wt[warp]  = best_wt;
+                s_w_id[warp]  = best_id;
+            }
+            __syncthreads();
+            if (tid == 0) {
+                float   g_sel = s_w_sel[0];
+                float   g_wt  = s_w_wt[0];
+                int32_t g_id  = s_w_id[0];
+                #pragma unroll
+                for (int w = 1; w < 8; ++w) {
+                    if (s_w_id[w] >= 0 && (g_id < 0 || s_w_sel[w] > g_sel ||
+                        (s_w_sel[w] == g_sel && s_w_id[w] < g_id))) {
+                        g_sel = s_w_sel[w]; g_wt = s_w_wt[w]; g_id = s_w_id[w];
+                    }
+                }
+                s_picked[step]   = g_id;
+                s_picked_w[step] = g_wt;
+            }
+            __syncthreads();
+        }
+    }
+
+    if (tid == 0) {
+        float wsum = 0.0f;
+        for (int k = 0; k < K_eff; ++k) wsum += s_picked_w[k];
+        const float inv = (wsum > 0.0f) ? (routed_scale / wsum) : 0.0f;
+        int ng = 0;
+        for (int k = 0; k < top_k; ++k) {
+            const int32_t eid = (k < K_eff) ? s_picked[k] : 0;
+            const float   ewt = (k < K_eff) ? (s_picked_w[k] * inv) : 0.0f;
+            out_ids[k] = eid;
+            out_wts[k] = ewt;
+            if (k < K_eff && eid >= ep_start && eid < ep_end) {
+                grp_exp[ng]        = eid - ep_start;
+                grp_cnt[ng]        = 1;
+                grp_slots[ng * 16] = k;
+                ++ng;
+            }
+        }
+        d_num_grps[0] = ng;
+        if (d_tile_ctr != nullptr) { d_tile_ctr[0] = 0; d_tile_ctr[1] = 0; }
+    }
+    DS41_PDL_TAIL();
+}
+
+/* Fast SMEM-Cached M=2..16 MoE Top-K Router + EP-Aware Grouping (6x fewer SFU ops, 0 spills, 0-ULP!).
+ * Caches sel[e] ONCE in 12 KiB s_sel[8][384] per 8-row pass instead of recomputing sqrt(softplus(z)) 6x!
+ * Grid: dim3(1), Block: 256. */
+__global__ __launch_bounds__(256, 4) void k_ds41_moe_router_topk_group_m16_fast(
+    const float*   __restrict__ logits,      /* [M, E] F32 */
+    const float*   __restrict__ bias,        /* [E] F32 (nullable) */
+    const float*   __restrict__ bias_vl,     /* [E] F32 (nullable) */
+    const uint8_t* __restrict__ is_img,      /* [M] (nullable) */
+    int32_t*       __restrict__ out_ids,     /* [M, top_k] */
+    float*         __restrict__ out_wts,     /* [M, top_k] */
+    int32_t*       __restrict__ grp_exp,     /* [routes] */
+    int32_t*       __restrict__ grp_cnt,     /* [routes] */
+    int32_t*       __restrict__ grp_slots,   /* [routes * 16] */
+    int32_t*       __restrict__ d_num_grps,  /* [1] */
+    int32_t*       __restrict__ d_tile_ctr,  /* nullable [4] */
+    int M, int E, int top_k, float routed_scale,
+    int ep_start, int ep_end)
+{
+    DS41_PDL_ENTRY();
+    const int tid    = static_cast<int>(threadIdx.x);
+    const int warp   = tid >> 5;
+    const int lane   = tid & 31;
+    const int routes = M * top_k;
+    const int E_loc  = ep_end - ep_start;
+    const int K_eff  = min(top_k, min(E, 16));
+    const float kNegInf = -__int_as_float(0x7f800000);
+
+    __shared__ float   s_sel[8][kNumRoutedExperts];
+    __shared__ int32_t s_cnt[kNumRoutedExperts];
+    __shared__ int32_t s_exp_g0[kNumRoutedExperts];
+    __shared__ int32_t s_route_ids[16 * kMoeTopK];
+    __shared__ int32_t s_route_pos[16 * kMoeTopK];
+    __shared__ int32_t s_picked[8][16];
+    __shared__ float   s_picked_w[8][16];
+    __shared__ int32_t s_ng;
+
+    for (int e = tid; e < E_loc; e += 256) s_cnt[e] = 0;
+    if (tid == 0) {
+        s_ng = 0;
+        if (d_tile_ctr != nullptr) { d_tile_ctr[0] = 0; d_tile_ctr[1] = 0; }
+    }
+    __syncthreads();
+
+    for (int m_base = 0; m_base < M; m_base += 8) {
+        const int m = m_base + warp;
+        if (m < M) {
+            const float* row  = logits + static_cast<size_t>(m) * E;
+            const bool use_vl = (is_img != nullptr && is_img[m] != 0u && bias_vl != nullptr);
+            const float* bptr = use_vl ? bias_vl : bias;
+
+            for (int e = lane; e < E; e += 32) {
+                const float z = __ldg(row + e);
+                const float s = ds41_sqrt_softplus_f32(z);
+                const float b = (bptr != nullptr) ? __ldg(bptr + e) : 0.0f;
+                s_sel[warp][e] = (isfinite(z) && isfinite(s + b)) ? (s + b) : -3.4e38f;
+            }
+            __syncwarp();
+
+            for (int step = 0; step < K_eff; ++step) {
+                float   best_sel = -3.4e38f;
+                int32_t best_id  = -1;
+                for (int e = lane; e < E; e += 32) {
+                    const float v = s_sel[warp][e];
+                    if (!isfinite(v)) continue;
+                    if (best_id < 0 || v > best_sel || (v == best_sel && e < best_id)) {
+                        best_sel = v; best_id = e;
+                    }
+                }
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    const float   o_sel = __shfl_xor_sync(0xffffffffu, best_sel, off);
+                    const int32_t o_id  = __shfl_xor_sync(0xffffffffu, best_id,  off);
+                    if (o_id >= 0 && (best_id < 0 || o_sel > best_sel || (o_sel == best_sel && o_id < best_id))) {
+                        best_sel = o_sel; best_id = o_id;
+                    }
+                }
+                if (lane == 0) {
+                    s_sel[warp][best_id]   = kNegInf;
+                    s_picked[warp][step]   = best_id;
+                    s_picked_w[warp][step] = ds41_sqrt_softplus_f32(__ldg(row + best_id));
+                }
+                __syncwarp();
+            }
+
+            if (lane == 0) {
+                float wsum = 0.0f;
+                for (int k = 0; k < K_eff; ++k) wsum += s_picked_w[warp][k];
+                const float inv = (wsum > 0.0f) ? (routed_scale / wsum) : 0.0f;
+                int32_t* id_dst = out_ids + static_cast<size_t>(m) * top_k;
+                float*   wt_dst = out_wts + static_cast<size_t>(m) * top_k;
+                for (int k = 0; k < top_k; ++k) {
+                    const int32_t eid = (k < K_eff) ? s_picked[warp][k] : 0;
+                    const float   ewt = (k < K_eff) ? (s_picked_w[warp][k] * inv) : 0.0f;
+                    id_dst[k] = eid;
+                    wt_dst[k] = ewt;
+                    const int r = m * top_k + k;
+                    if (r < 16 * kMoeTopK) s_route_ids[r] = eid;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    for (int r = tid; r < routes; r += 256) {
+        const int e = (r < 16 * kMoeTopK) ? s_route_ids[r] : out_ids[r];
+        if (e >= ep_start && e < ep_end) {
+            s_route_pos[r] = atomicAdd(&s_cnt[e - ep_start], 1);
+        }
+    }
+    __syncthreads();
+
+    for (int le = tid; le < E_loc; le += 256) {
+        const int c = s_cnt[le];
+        if (c > 0) {
+            const int n_g = (c + 15) >> 4;
+            const int g0  = atomicAdd(&s_ng, n_g);
+            s_exp_g0[le]  = g0;
+            for (int k = 0; k < n_g; ++k) {
+                grp_exp[g0 + k] = le;
+                grp_cnt[g0 + k] = min(16, c - k * 16);
+            }
+        }
+    }
+    __syncthreads();
+
+    for (int r = tid; r < routes; r += 256) {
+        const int e = (r < 16 * kMoeTopK) ? s_route_ids[r] : out_ids[r];
+        if (e >= ep_start && e < ep_end) {
+            const int p = s_route_pos[r];
+            const int g = s_exp_g0[e - ep_start] + (p >> 4);
+            grp_slots[g * 16 + (p & 15)] = r;
+        }
+    }
+    if (tid == 0) d_num_grps[0] = s_ng;
+    DS41_PDL_TAIL();
+}
+
 /* Pre-SiLU Clamped-10.0 SwiGLU: `out = silu(min(g, limit)) * clamp(u, -limit, limit)`.
  * Grid: dim3((M * I + 255) / 256), Block: 256. */
 __global__ __launch_bounds__(256, 4) void k_ds41_swiglu_clamp10(

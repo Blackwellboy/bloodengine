@@ -17383,7 +17383,11 @@ extern "C" int32_t be_engine_step_multi_slot_async(
             const uint32_t lm_chunk = (e->cert_head_ready || num_reqs <= 16u || e->exact_prefill_parity) ? 16u : 32u;
             for (uint32_t b0 = 0u; b0 < num_reqs; b0 += lm_chunk) {
                 const uint32_t wb = std::min<uint32_t>(lm_chunk, num_reqs - b0);
-                run_lm_head_argmax(e, e->d_norm + static_cast<size_t>(b0) * H, wb);
+                if (ds41_batched_ok) {
+                    e->ds41_rt->run_lm_head_argmax(e, e->d_norm + static_cast<size_t>(b0) * H, wb);
+                } else {
+                    run_lm_head_argmax(e, e->d_norm + static_cast<size_t>(b0) * H, wb);
+                }
                 if (e->roce_fault) return BE_ERR_COMM_FAILED;
                 if (cudaMemcpyAsync(&out_tokens_pinned[b0], e->d_argmax,
                                     static_cast<size_t>(wb) * sizeof(int32_t),
@@ -17718,7 +17722,11 @@ extern "C" int32_t be_engine_step_multi_slot_sampled(
             const uint32_t lm_chunk = (e->cert_head_ready || num_slots <= 16u || e->exact_prefill_parity) ? 16u : 32u;
             for (uint32_t b0 = 0u; b0 < num_slots; b0 += lm_chunk) {
                 const uint32_t wb = std::min<uint32_t>(lm_chunk, num_slots - b0);
-                run_lm_head_argmax(e, e->d_norm + static_cast<size_t>(b0) * H, wb);
+                if (ds41_batched_ok) {
+                    e->ds41_rt->run_lm_head_argmax(e, e->d_norm + static_cast<size_t>(b0) * H, wb);
+                } else {
+                    run_lm_head_argmax(e, e->d_norm + static_cast<size_t>(b0) * H, wb);
+                }
                 if (e->roce_fault) return BE_ERR_COMM_FAILED;
                 if (cudaMemcpyAsync(&e->h_batch_out_pin[b0], e->d_argmax,
                                     static_cast<size_t>(wb) * sizeof(int32_t),
