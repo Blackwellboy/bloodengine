@@ -11263,6 +11263,12 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
     if (e->frontier_kind == 4u && e->ds41_rt != nullptr && e->ds41_rt->d_ctrl_i8_slab != nullptr) {
         model ^= 0x4938445334314938ULL; /* "I8DS41I8" */
     }
+#ifdef BE_HAS_CUBLASLT
+    /* A prompt read in BF16 (BE_PREFILL_FP8=0) leaves another chat memory than one read with FP8 copies. */
+    if (bloodengine::spark::prefill::SparkFp8PrefillEngine::prefill_in_bf16()) {
+        model ^= 0x4246313650524546ULL; /* "BF16PREF" */
+    }
+#endif
 #endif
     for (const auto& entry : ts.dio.fds) {
         const auto& file = entry.second;
