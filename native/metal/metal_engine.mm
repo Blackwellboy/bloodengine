@@ -40085,9 +40085,14 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
             }
         };
 
+        bool has_hy41_dsa_cache = false;
+        for (const auto& ly : layers) has_hy41_dsa_cache = has_hy41_dsa_cache || ly.has_hy41_dsa_idx;
         auto v2_eff_salt_mix = [&]() -> uint64_t {
             const uint64_t s = v2_bridge ? v2_bridge->prefix_cache_salt_hash.load(std::memory_order_acquire) : 0ULL;
-            return s ? (s * 0x94D049BB133111EBULL) : 0ULL;
+            /* Older Metal Hy4.1 snapshots could hold mixed DSA indexer caches written while two chats shared
+             * dsa_k_tok_cache/dsa_k_grp_cache. Every saved prompt's tag goes through here: reject those. */
+            const uint64_t hy41_iso_salt = has_hy41_dsa_cache ? 0x48593431534C4F54ULL : 0ULL;
+            return (s ? (s * 0x94D049BB133111EBULL) : 0ULL) ^ hy41_iso_salt;
         };
 
         auto lookup_prefix_lcp = [&](const std::vector<int32_t>& seq, uint32_t& out_hit, double& out_load_ms, const char*& out_tier,
@@ -40991,15 +40996,30 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                 int32_t last_prefill_token = -1;
                 bool just_prefilled = false;
             };
+            /* The shared step has GDN kernels for the released head sizes only. Other sizes would run through the kernels of one
+             * chat and mix the chats' states: those models take their steps one chat at a time. */
+            bool v2_shared_step_ok = true;
+            for (const auto& ly : layers) {
+                if (ly.gdn_hv == 0u) continue;
+                const uint32_t cd = 2u * ly.gdn_hk * ly.gdn_dk + ly.gdn_hv * ly.gdn_dv;
+                v2_shared_step_ok = v2_shared_step_ok && nax_eng.p_gdn_rag_conv_qk && nax_eng.p_gdn_rag_recur && nax_eng.p_gdn_m1_ng &&
+                                    b_gdn_yraw && ly.gdn_dk == 128u && ly.gdn_dv == 128u && ly.gdn_ck <= 8u && (cd & 127u) == 0u;
+            }
+            bool v2_has_single_slot_state = false;
+            for (const auto& ly : layers) {
+                if (ly.use_loopcd) { v2_has_single_slot_state = true; }
+                if (ly.has_hy41_dsa_idx) { v2_has_single_slot_state = true; }
+            }
+            const uint32_t v2_eff_batch_slots = v2_has_single_slot_state ? 1u : std::max<uint32_t>(1u, max_batch);
             std::unordered_map<uint64_t, V2SlotState> v2_sessions;
-            std::vector<uint64_t> v2_slot_owner(std::max<uint32_t>(1u, max_batch), 0ULL);
+            std::vector<uint64_t> v2_slot_owner(v2_eff_batch_slots, 0ULL);
             std::unordered_map<uint64_t, uint32_t> v2_logits_row_map;
             auto v2_get_or_alloc_slot = [&](uint64_t sid, bool& out_is_new) -> uint32_t {
                 auto it = v2_sessions.find(sid);
                 if (it != v2_sessions.end()) { out_is_new = false; return it->second.slot_id; }
                 out_is_new = true;
                 uint32_t pick = 0u;
-                for (uint32_t s = 0u; s < max_batch; ++s) {
+                for (uint32_t s = 0u; s < v2_eff_batch_slots; ++s) {
                     if (v2_slot_owner[s] == 0ULL) { pick = s; break; }
                 }
                 if (v2_slot_owner[pick] != 0ULL) {
@@ -41018,6 +41038,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
             bool v2_loaded_pfx_explicit = false;
             bool v2_df_ready = true;
             bool v2_mtp_ready = true;
+            bool v2_mtp_catch_up = false; /* the draft layer's last hidden state is older than the chat */
             std::vector<int32_t> v2_sess_tokens;
             std::vector<int32_t> v2_staged_tokens;
             BeHostBytes v2_staged_pfx;
@@ -41065,22 +41086,26 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                     (use_ram_cache || has_scache) && v2_sess_pos > v2_last_lcp_saved_pos &&
                     v2_sess_tokens.size() == (size_t)v2_sess_pos && v2_sess_pos > 1u) {
                     double sms = 0.0;
-                    const bool can_df_save = spec_on && v2_df_ready && (df2.loaded || dspark.loaded);
+                    const uint32_t df_kvl = (dspark.loaded && !df2.loaded) ? dspark.kv_len : df2.kv_len;
+                    const bool can_df_save = spec_on && v2_df_ready && (df2.loaded || dspark.loaded) && (df_kvl == v2_sess_pos);
                     (void)save_prefix_checkpoint(v2_sess_tokens.data(), v2_sess_pos, 0ULL, sms, can_df_save, false);
                     v2_last_lcp_saved_pos = v2_sess_pos;
                 }
             };
 
             BeMetalCertifiedSampler v2_cert_sampler;
+            /* Slot 0 has taken a step that fed no drafter. DFlash and DSpark need every step's taps and stop until a prompt is
+             * read cold. The MTP layer needs the last hidden state: the next single step fetches it, then drafting goes on. */
+            auto v2_slot0_stepped_plain = [&]() {
+                v2_df_ready = false;
+                if (!mtp.loaded || !v2_mtp_ready) return;
+                mtp.kv_len = v2_sess_pos - 1u;
+                v2_mtp_catch_up = true;
+            };
             auto v2_ensure_cert_sampler = [&]() -> bool {
                 if (v2_cert_sampler.ready) return true;
                 return v2_cert_sampler.init(dev, &aot_cache);
             };
-            bool v2_has_single_slot_state = false;
-            for (const auto& ly : layers) {
-                if (ly.use_loopcd) { v2_has_single_slot_state = true; break; }
-            }
-            const uint32_t v2_eff_batch_slots = v2_has_single_slot_state ? 1u : std::max<uint32_t>(1u, max_batch);
             v2_bridge->reported_batch_slots.store(v2_eff_batch_slots, std::memory_order_release);
             v2_bridge->supports_cert_sampler_ops.store(true, std::memory_order_release);
             v2_bridge->spsc_enabled.store(true, std::memory_order_release);
@@ -41246,7 +41271,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                         v2_explicit_saved_this_turn = false;
                         v2_loaded_pfx_explicit = false;
                         v2_df_ready = true;
-                        v2_mtp_ready = true;
+                        v2_mtp_ready = true; v2_mtp_catch_up = false;
                         v2_sess_tokens.clear();
                         v2_staged_pfx.reset();
                         v2_staged_df_pfx.reset();
@@ -41534,7 +41559,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                         v2_save_pos = 0u;
                                         v2_last_lcp_saved_pos = 0u;
                                         v2_df_ready = true;
-                                        v2_mtp_ready = true;
+                                        v2_mtp_ready = true; v2_mtp_catch_up = false;
                                         v2_sess_tokens.clear();
                                         v2_staged_pfx.reset();
                                         v2_staged_df_pfx.reset();
@@ -41854,7 +41879,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                             const bool spec_temp_ok = (sample_temp <= 1e-6f) || exact_spec_sampler.ready;
                             const bool use_df2_s = spec_on && df2.loaded && v2_df_ready && spec_temp_ok;
                             const bool use_dsp_s = spec_on && dspark.loaded && v2_df_ready && spec_temp_ok;
-                            const bool use_mtp_s = spec_on && mtp.loaded && v2_mtp_ready && !use_df2_s && !use_dsp_s && spec_temp_ok;
+                            const bool use_mtp_s = spec_on && mtp.loaded && v2_mtp_ready && !v2_mtp_catch_up && !use_df2_s && !use_dsp_s && spec_temp_ok;
                             uint32_t emitted = 0u, acc_cnt = 0u;
                             const uint32_t cap_out = std::min<uint32_t>(v2_bridge->max_out_tokens, (max_seq > v2_sess_pos + 2u) ? (max_seq - v2_sess_pos - 2u) : 1u);
                             int32_t cur_tok = v2_bridge->last_token;
@@ -42016,6 +42041,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                 if (mtp.loaded) {
                                     if (v2_sess_pos > 0u) mtp_commit(1u, mtp.b_h_last, 0, &cur_tok, v2_sess_pos - 1u);
                                     mtp_copy_row_to_last(mtp.b_h_cap, 0u);
+                                    v2_mtp_catch_up = false;
                                     mtp.note_token(nt);
                                     mtp_depth_ctrl.observe_ar(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ta0).count());
                                 }
@@ -42110,6 +42136,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                     if (v2_sess_tokens.size() == (size_t)v2_sess_pos) v2_sess_tokens.push_back(tok_v);
                                     v2_sess_pos += 1u;
                                     cur_pos = v2_sess_pos;
+                                    v2_slot0_stepped_plain();
                                 } else {
                                     cur_pos += 1u;
                                 }
@@ -42143,6 +42170,8 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                         if (sc == 0u || sc > 64u || !v2_bridge->batch_session_ids ||
                             !v2_bridge->batch_last_tokens || !v2_bridge->batch_out_tokens) {
                             rc = BE_ERR_INVALID_ARG;
+                        } else if (sc > v2_eff_batch_slots) {
+                            rc = BE_ERR_UNSUPPORTED;
                         } else {
                             uint32_t total_ctx = 0u;
                             for (uint32_t i = 0u; i < sc; ++i) {
@@ -42152,7 +42181,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                     break;
                                 }
                             }
-                            bool can_ragged = (rc == BE_OK && sc > 1u && max_batch >= sc && sc <= 32u);
+                            bool can_ragged = (rc == BE_OK && sc > 1u && v2_shared_step_ok && v2_eff_batch_slots >= sc && sc <= 32u);
                             if (can_ragged) {
                                 for (uint32_t i = 0u; i < sc; ++i) {
                                     auto it = v2_sessions.find(v2_bridge->batch_session_ids[i]);
@@ -42194,6 +42223,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                     if (st.slot_id == 0u) {
                                         v2_sess_pos = st.pos;
                                         v2_sess_tokens = st.tokens;
+                                        v2_slot0_stepped_plain();
                                     }
                                     v2_logits_row_map[sid] = i;
                                     total_ctx += st.pos;
@@ -42222,6 +42252,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                     if (sl == 0u) {
                                         if (v2_sess_tokens.size() == (size_t)v2_sess_pos) v2_sess_tokens.push_back(tok_v);
                                         v2_sess_pos = cur_pos;
+                                        v2_slot0_stepped_plain();
                                     }
                                     v2_logits_row_map.clear();
                                     v2_logits_row_map[sid] = 0u;
@@ -42282,7 +42313,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                     if (v2_sess_tokens.size() == (size_t)v2_sess_pos) v2_sess_tokens.push_back(tok_v);
                                     v2_sess_pos += 1u;
                                     cur_pos = v2_sess_pos;
-                                    v2_df_ready = false;
+                                    v2_slot0_stepped_plain();
                                 } else {
                                     cur_pos += 1u;
                                 }
@@ -42327,6 +42358,8 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                             !v2_bridge->batch_last_tokens || !v2_bridge->batch_slot_params ||
                             !v2_bridge->batch_out_tokens) {
                             rc = BE_ERR_INVALID_ARG;
+                        } else if (sc > v2_eff_batch_slots) {
+                            rc = BE_ERR_UNSUPPORTED;
                         } else {
                             uint32_t total_ctx = 0u;
                             bool any_needs_cert = false;
@@ -42351,7 +42384,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                             if (rc == BE_OK && any_needs_cert && !v2_ensure_cert_sampler()) {
                                 rc = BE_ERR_COMPILE_FAILED;
                             }
-                            bool can_ragged = (rc == BE_OK && sc > 1u && max_batch >= sc && sc <= 32u);
+                            bool can_ragged = (rc == BE_OK && sc > 1u && v2_shared_step_ok && v2_eff_batch_slots >= sc && sc <= 32u);
                             if (can_ragged) {
                                 for (uint32_t i = 0u; i < sc; ++i) {
                                     auto it = v2_sessions.find(v2_bridge->batch_session_ids[i]);
@@ -42416,7 +42449,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                     if (st.slot_id == 0u) {
                                         v2_sess_pos = st.pos;
                                         v2_sess_tokens = st.tokens;
-                                        v2_df_ready = false;
+                                        v2_slot0_stepped_plain();
                                     }
                                     v2_logits_row_map[sid] = i;
                                     total_ctx += st.pos;
@@ -42463,7 +42496,7 @@ kernel void be_m5_g4_fa_q8_d512_bq32(
                                     if (sl == 0u) {
                                         if (v2_sess_tokens.size() == (size_t)v2_sess_pos) v2_sess_tokens.push_back(tok_v);
                                         v2_sess_pos = cur_pos;
-                                        v2_df_ready = false;
+                                        v2_slot0_stepped_plain();
                                     }
                                     v2_logits_row_map.clear();
                                     v2_logits_row_map[sid] = 0u;
