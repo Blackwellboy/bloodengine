@@ -3098,6 +3098,7 @@ static inline bool w26d_samp_graph_enabled() {
     return en;
 }
 
+#ifdef BE_HAS_CUBLASLT
 static inline bool w26d_fused_qkva_pf_enabled() {
     static const bool en = []() {
         const char* v = std::getenv("BE_W26D_FUSED_QKVA_PF");
@@ -3105,6 +3106,7 @@ static inline bool w26d_fused_qkva_pf_enabled() {
     }();
     return en;
 }
+#endif
 
 #if defined(__CUDACC__)
 /* ============================================================================
@@ -4363,6 +4365,7 @@ static inline float spark_layer_eff_rope_theta(const CausalLayer& L, uint32_t rd
     return static_cast<float>(static_cast<double>(L.rope_theta) * std::pow(ratio, exp_d));
 }
 
+#ifdef BE_HAS_CUBLASLT
 /* Long-context SDPA Split-K partition planner (graph-constant & M-invariant for 0-ULP SpecDec verify, capped <= 256). */
 static constexpr uint32_t kSparkMaxSdpaSplits = 256u;
 static inline uint32_t spark_plan_sdpa_splits(uint32_t head_dim, uint32_t max_seq, uint32_t window) {
@@ -4371,6 +4374,7 @@ static inline uint32_t spark_plan_sdpa_splits(uint32_t head_dim, uint32_t max_se
     const uint32_t ctx_s   = (eff_ctx > 8192u) ? ((eff_ctx + 255u) >> 8u) : base_s;
     return std::min<uint32_t>(kSparkMaxSdpaSplits, std::max<uint32_t>(base_s, ctx_s));
 }
+#endif
 
 /* Cooperative prefill cancellation check (TP-lockstep safe when e->roce is active). */
 static inline bool spark_is_cancelled(be_engine* e, be_cancel_cb_t override_cb = nullptr, void* override_ctx = nullptr) {
@@ -7156,15 +7160,15 @@ static bool forward_causal_internal(
             auto is_h32_m = [](const BeMatrix& m) {
                 return m.kind == MAT_JANGH2 && m.bits == 2u && m.had_block == 32u && !m.d_signs && (m.K & 31u) == 0u;
             };
-            const uint32_t gqa_pf = e->q_heads_loc / e->kv_heads_loc;
             bool bf16_attn_pf = false;
+            bool attn_q8_ready    = false;
+#ifdef BE_HAS_CUBLASLT
+            const uint32_t gqa_pf = e->q_heads_loc / e->kv_heads_loc;
             bool fused_qkva_pf = false;
             int  fused_qkva_sw = 0;
             uint32_t fused_qkva_ntot = 0u;
             bool attn_out_is_bf16 = false;
             bool attn_out_is_fp8  = false;
-            bool attn_q8_ready    = false;
-#ifdef BE_HAS_CUBLASLT
             if (!e->exact_prefill_parity && M >= 17u && !L.qk_norm_full_row && !L.interleaved_rope && !d_start_pos &&
                 (e->opts.kv_mode == BE_KV_FP8_DEFAULT || e->opts.kv_mode == BE_KV_BF16) &&
                 HD == 128u && ((gqa_pf % 16u) == 0u || (gqa_pf % 8u) == 0u) &&
@@ -7571,22 +7575,27 @@ static bool forward_causal_internal(
                     }
                     bool ran_split = false;
 #ifdef BE_HAS_CUBLASLT
-                    if (M <= 16u && HD == 128u) {
+                    if (M <= 16u && HD <= 256u && (HD & 31u) == 0u) {
                         const uint32_t num_splits = spark_plan_sdpa_splits(HD, max_seq, win);
-                        float* sbuf = e->fp8_pf.ensure_split_buf(static_cast<size_t>(M) * e->q_heads_loc * num_splits * 130u);
+                        float* sbuf = e->fp8_pf.ensure_split_buf(static_cast<size_t>(M) * e->q_heads_loc * num_splits * (2u + HD));
                         if (sbuf) {
                             using namespace bloodengine::spark::prefill;
                             const uint32_t gqa = e->q_heads_loc / e->kv_heads_loc;
                             const uint32_t h_tiles = (gqa + 15u) >> 4u;
-                            if (!e->exact_prefill_parity && e->attn_tiles && gqa >= 16u && (gqa & 15u) == 0u) {
+                            if (!e->exact_prefill_parity && HD == 128u && e->attn_tiles && gqa >= 16u && (gqa & 15u) == 0u) {
                                 k_tc_sdpa_tiles_part_d128<false><<<dim3(num_splits, e->kv_heads_loc * h_tiles, (M + 6u) >> 2u), 128, 0, e->stream>>>(
                                     e->d_q, lk_cache, nullptr, lv_cache, nullptr, sbuf,
                                     M, e->q_heads_loc, e->kv_heads_loc, start_pos, d_start_pos,
                                     max_seq, slot, attn_scale, e->attn_softcap, win, num_splits);
-                            } else {
+                            } else if (HD == 128u) {
                                 k_mega_sdpa_splitkv_part_d128<false><<<dim3(num_splits, e->kv_heads_loc * h_tiles, M), 256, 0, e->stream>>>(
                                     e->d_q, lk_cache, nullptr, lv_cache, nullptr, sbuf,
                                     M, e->q_heads_loc, e->kv_heads_loc, start_pos, d_start_pos,
+                                    max_seq, slot, attn_scale, e->attn_softcap, win, num_splits);
+                            } else {
+                                k_mega_sdpa_splitkv_part<false><<<dim3(num_splits, e->kv_heads_loc * h_tiles, M), 256, 0, e->stream>>>(
+                                    e->d_q, lk_cache, nullptr, lv_cache, nullptr, sbuf,
+                                    M, e->q_heads_loc, e->kv_heads_loc, HD, start_pos, d_start_pos,
                                     max_seq, slot, attn_scale, e->attn_softcap, win, num_splits);
                             }
                             const bool fuse_o_q8 = !e->post_norm_only && e->d_xq8 &&
@@ -11254,6 +11263,12 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
     if (e->frontier_kind == 4u && e->ds41_rt != nullptr && e->ds41_rt->d_ctrl_i8_slab != nullptr) {
         model ^= 0x4938445334314938ULL; /* "I8DS41I8" */
     }
+#ifdef BE_HAS_CUBLASLT
+    /* A prompt read in BF16 (BE_PREFILL_FP8=0) leaves another chat memory than one read with FP8 copies. */
+    if (bloodengine::spark::prefill::SparkFp8PrefillEngine::prefill_in_bf16()) {
+        model ^= 0x4246313650524546ULL; /* "BF16PREF" */
+    }
+#endif
 #endif
     for (const auto& entry : ts.dio.fds) {
         const auto& file = entry.second;
