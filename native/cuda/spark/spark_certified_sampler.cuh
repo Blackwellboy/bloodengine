@@ -329,6 +329,20 @@ BE_CERT_HD double cert_philox_gumbel_f64(
 #endif
 }
 
+/* Deterministic TP=1..4 rank-invariant Philox-4x32-10 draw keyed strictly on
+ * (seed, req_id, step_pos, slot_id, tag) — NEVER mixes tp_rank so every rank draws
+ * the bit-identical uniform value at every SpecDec step! */
+BE_CERT_HD double cert_philox_tp_sync_uniform01(
+    uint64_t seed,
+    uint64_t req_id,
+    uint64_t step_pos,
+    uint32_t slot_id,
+    uint32_t tag) noexcept
+{
+    const uint64_t slot_req = req_id ^ (static_cast<uint64_t>(slot_id) * 0x9E3779B97F4A7C15ULL);
+    return cert_philox_uniform_open01(seed, slot_req, step_pos, tag);
+}
+
 inline CertSampleConfig make_cert_config(
     uint32_t vocab_size,
     uint32_t fsm_words,
@@ -2070,18 +2084,38 @@ struct LeviathanDecision {
     int32_t  token_out;  /* draft_tok if accepted, else exact norm(max(0, p - q)) sample */
 };
 
-BE_CERT_HD double cert_eval_nucleus_prob(
-    float x, uint32_t idx, const CertNucleusMeta& m, const CertSampleConfig& cfg) noexcept
+BE_CERT_HD double cert_eval_nucleus_prob_fsm(
+    float x,
+    uint32_t idx,
+    const uint32_t* fsm_mask,
+    uint32_t fsm_words,
+    const CertNucleusMeta& m,
+    const CertSampleConfig& cfg) noexcept
 {
     if (!cert_is_finite(x) || m.z_nuc <= 0.0) return 0.0;
+    if (!cert_fsm_allows(fsm_mask, fsm_words, idx)) return 0.0;
+    if (cfg.temperature <= 0.0f || cfg.top_k == 1u) {
+        return (static_cast<int32_t>(idx) == m.sampled_tok) ? 1.0 : 0.0;
+    }
     const double raw_d = static_cast<double>(x) - static_cast<double>(m.max_val);
     if (cfg.min_p > 0.0f && raw_d < static_cast<double>(m.minp_cut_f)) return 0.0;
     if (m.has_cut != 0u) {
         const uint32_t kk = cert_float_to_ord(x);
         if (kk < m.cut_ord || (kk == m.cut_ord && idx > m.cut_tie_id)) return 0.0;
     }
-    const double w = exp(raw_d / static_cast<double>(cfg.temperature));
+    const double scaled = raw_d / static_cast<double>(cfg.temperature);
+#if defined(__CUDA_ARCH__)
+    const double w = exp(scaled);
+#else
+    const double w = std::exp(scaled);
+#endif
     return w / m.z_nuc;
+}
+
+BE_CERT_HD double cert_eval_nucleus_prob(
+    float x, uint32_t idx, const CertNucleusMeta& m, const CertSampleConfig& cfg) noexcept
+{
+    return cert_eval_nucleus_prob_fsm(x, idx, nullptr, 0u, m, cfg);
 }
 
 #if BE_CERT_HAS_CUDA
@@ -2836,9 +2870,9 @@ struct SparkLeviathanMtpWorkspace {
 
 #endif /* BE_CERT_HAS_CUDA */
 
-/* Bit-exact FP64 host reference mirror for CertNucleusMeta + Leviathan rejection sampling. */
-inline CertNucleusMeta cert_compute_nucleus_host_ref(
-    const float* raw_logits, const CertSampleConfig& cfg)
+/* Bit-exact FP64 host reference mirror for CertNucleusMeta + FSM + Leviathan rejection sampling. */
+inline CertNucleusMeta cert_compute_nucleus_fsm_host_ref(
+    const float* raw_logits, const uint32_t* fsm_mask, const CertSampleConfig& cfg)
 {
     CertNucleusMeta m{};
     m.max_val     = cert_neg_inf();
@@ -2853,10 +2887,23 @@ inline CertNucleusMeta cert_compute_nucleus_host_ref(
     struct Cand { float val; int32_t id; };
     std::vector<Cand> valid;
     valid.reserve(cfg.vocab_size);
+    uint64_t fb_canon = 0ULL;
     for (uint32_t i = 0u; i < cfg.vocab_size; ++i) {
-        if (cert_is_finite(raw_logits[i])) valid.push_back(Cand{ raw_logits[i], static_cast<int32_t>(i) });
+        const float xv = raw_logits[i];
+        const uint32_t gi = cfg.vocab_offset + i;
+        if (cert_is_finite(xv)) {
+            const uint64_t ck = cert_pack_canon(xv, gi);
+            if (ck > fb_canon) fb_canon = ck;
+            if (cert_fsm_allows(fsm_mask, cfg.fsm_words, gi)) {
+                valid.push_back(Cand{ xv, static_cast<int32_t>(gi) });
+            }
+        }
     }
-    if (valid.empty()) return m;
+    if (valid.empty()) {
+        m.sampled_tok = (fb_canon != 0ULL) ? cert_unpack_id(fb_canon) : 0;
+        m.z_nuc       = 0.0;
+        return m;
+    }
     std::sort(valid.begin(), valid.end(), [](const Cand& a, const Cand& b) {
         return cert_better_pair(a.val, a.id, b.val, b.id);
     });
@@ -2929,6 +2976,12 @@ inline CertNucleusMeta cert_compute_nucleus_host_ref(
     m.sampled_tok = best_id;
     m.z_nuc       = (z_sum > 0.0) ? z_sum : 1.0;
     return m;
+}
+
+inline CertNucleusMeta cert_compute_nucleus_host_ref(
+    const float* raw_logits, const CertSampleConfig& cfg)
+{
+    return cert_compute_nucleus_fsm_host_ref(raw_logits, nullptr, cfg);
 }
 
 inline LeviathanDecision spark_leviathan_mtp_host_ref(

@@ -25,6 +25,7 @@
 #pragma GCC diagnostic ignored "-Wunknown-pragmas"
 #endif
 #include "spark_certified_sampler.cuh"
+#include "spark_specdec_tpos.cuh"
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC diagnostic pop
 #endif
@@ -1349,11 +1350,18 @@ static int32_t decode_session_locked(
             engine->last_emitted_token = rec.last_token;
         }
     } else {
-        /* GPU-sampled (`T > 0`, penalties, bias, FSM bitmask, logprobs) or multi-slot (`slot_idx > 0`):
+        /* GPU-sampled (`T >= 0`, penalties, `min_p`, bias, JSON-FSM bitmask) or multi-slot (`slot_idx > 0`):
          * Zero 1 MB D2H logits copy — executes entirely on GPU via `be_engine_decode_sampled_slot`!
-         * On live Qwen4 slot 0 with SpecDec enabled, runs lossless Leviathan rejection-sampled MTP! */
+         * Universal Wave 28D Leviathan et al. rejection-sampled GPU SpecDec across ALL model families,
+         * ALL 6 SpecDec lanes (`DFlash2`/`DFly2.1`/`DSpark`/`MTP`/`SAM`/`EditCopy`), Rule-0 depth K=1..16,
+         * and `TP=1..4` (deterministic per-step Philox-4x32-10 PRNG synced across ranks)! */
         auto samp_burst_matches = [&](const be_sampling_desc_v2_t *a, const be_sampling_desc_v2_t &b) -> bool {
             if (!a) return false;
+            /* Dynamic per-token JSON-FSM masks advance after each emitted token: never reuse stale burst. */
+            if ((a->fsm_bitmask_words != 0u && a->fsm_bitmask_ptr != 0ULL) ||
+                (b.fsm_bitmask_words != 0u && b.fsm_bitmask_ptr != 0ULL)) {
+                return false;
+            }
             return a->temperature == b.temperature &&
                    a->top_p == b.top_p &&
                    a->top_k == b.top_k &&
@@ -1368,17 +1376,10 @@ static int32_t decode_session_locked(
                    a->fsm_bitmask_words == b.fsm_bitmask_words &&
                    a->logit_bias_len == b.logit_bias_len;
         };
-        const bool is_qwen4_arch =
-            (std::strncmp(engine->info.arch_name, "qwen4", 5) == 0);
         const bool sampled_mtp_ok =
             engine->has_verified_pool && engine->spec_enabled &&
-            (rec.slot_idx == 0u) && is_qwen4_arch &&
-            (eff_samp != nullptr) &&
-            std::isfinite(eff_samp->temperature) && (eff_samp->temperature > 0.0f) &&
-            (eff_samp->top_k != 1u) &&
-            (!std::isfinite(eff_samp->top_a) || eff_samp->top_a <= 0.0f) &&
-            (eff_samp->want_logprobs == 0u) && (eff_samp->top_logprobs == 0u) &&
-            (eff_samp->fsm_bitmask_words == 0u || eff_samp->fsm_bitmask_ptr == 0ULL);
+            (rec.slot_idx == 0u) &&
+            bloodengine::spark::specdec_tpos::specdec_tpos_eligible(eff_samp, engine->tp_world_size);
 
         if (sampled_mtp_ok && rec.burst_is_sampled && rec.burst_available() > 0u &&
             last_token == rec.last_token && samp_burst_matches(eff_samp, rec.burst_samp_sig)) {
@@ -1414,8 +1415,14 @@ static int32_t decode_session_locked(
 
             const uint32_t ctx_rem = engine->max_seq_len - rec.emitted_pos;
             const bool single_q4 = engine->is_qwen4 && max_out_tokens == 1u;
+            const bool has_fsm = (eff_samp != nullptr) &&
+                                 (eff_samp->fsm_bitmask_words > 0u) &&
+                                 (eff_samp->fsm_bitmask_ptr != 0ULL);
             const uint32_t use_spec = (sampled_mtp_ok && !single_q4 && ctx_rem >= 2u) ? 1u : 0u;
-            const uint32_t req_burst = use_spec ? std::min<uint32_t>(2u, ctx_rem) : 1u;
+            const uint32_t burst_lim = has_fsm
+                ? std::min<uint32_t>(kSparkMaxSpecBurst, max_out_tokens)
+                : kSparkMaxSpecBurst;
+            const uint32_t req_burst = use_spec ? std::min<uint32_t>(burst_lim, ctx_rem) : 1u;
 
             int32_t step_toks[kSparkBurstBufCap]{};
             uint32_t step_count = 0u;

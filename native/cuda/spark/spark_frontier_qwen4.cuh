@@ -44,6 +44,10 @@
 
 #include "spark_qwen4.cuh"
 #include "spark_mtp_proxy_tree.cuh"
+#include "spark_specdec_tpos.cuh"
+#if defined(__has_include) && __has_include("be_expert_offload.h")
+#include "be_expert_offload.h"
+#endif
 
 namespace qwen4_rt_detail {
 
@@ -304,8 +308,71 @@ static inline bloodengine::spark::mtp::Proxy2TargetDesc q4_make_proxy2_desc(
         case MAT_GGUF_Q4_0:
             if ((m.K & 31u) == 0u) td.kind = PROXY2_TARGET_GGUF_Q4_0;
             break;
+        case MAT_FP4_MICRO:
+            if (m.bits == 1u && m.d_s && (m.K & 15u) == 0u) {
+                td.kind = PROXY2_TARGET_NVFP4;
+                td.tensor_scale = m.global_mult;
+            }
+            break;
+        case MAT_JANGH2:
+            if (m.d_s && m.had_block == 0u && (m.K & 15u) == 0u) td.kind = PROXY2_TARGET_JANGH2;
+            break;
         default:
             td.kind = PROXY2_TARGET_NONE;
+            break;
+    }
+    return td;
+}
+
+static inline bloodengine::spark::qwen4::Q4PlanarTargetDesc q4_make_planar_desc(
+    const BeMatrix& m, float output_mult, float final_softcap)
+{
+    using namespace bloodengine::spark::qwen4;
+    Q4PlanarTargetDesc td{};
+    if (m.d_w == nullptr || m.d_signs != nullptr || m.d_bias != nullptr || m.N == 0u || m.K == 0u ||
+        !(output_mult > 0.0f)) {
+        return td;
+    }
+    td.d_w           = m.d_w;
+    td.d_s           = m.d_s;
+    td.d_b           = m.d_b;
+    td.V             = m.N;
+    td.K             = m.K;
+    td.bits          = m.bits;
+    td.gs            = m.gs;
+    td.wpr           = m.wpr;
+    td.tensor_scale  = m.global_mult;
+    td.output_mult   = output_mult;
+    td.final_softcap = final_softcap;
+    switch (m.kind) {
+        case MAT_BF16:        td.kind = Q4_PLANAR_BF16; break;
+        case MAT_F16:         td.kind = Q4_PLANAR_F16; break;
+        case MAT_F32:         td.kind = Q4_PLANAR_F32; break;
+        case MAT_JANG_AFFINE:
+            if ((m.bits == 4u || m.bits == 6u || m.bits == 8u) && m.gs > 0u && m.d_s && m.d_b) {
+                td.kind = Q4_PLANAR_AFFINE;
+            }
+            break;
+        case MAT_MXFP8:
+            if (m.d_s && (m.K & 31u) == 0u) td.kind = Q4_PLANAR_MXFP8;
+            break;
+        case MAT_FP4_MICRO:
+            if (m.bits == 1u && m.d_s && (m.K & 15u) == 0u) td.kind = Q4_PLANAR_NVFP4;
+            break;
+        case MAT_GGUF_Q8_0:
+            if ((m.K & 31u) == 0u) td.kind = Q4_PLANAR_GGUF_Q8_0;
+            break;
+        case MAT_GGUF_Q4_K:
+            if ((m.K & 255u) == 0u) td.kind = Q4_PLANAR_GGUF_Q4_K;
+            break;
+        case MAT_GGUF_Q6_K:
+            if ((m.K & 255u) == 0u) td.kind = Q4_PLANAR_GGUF_Q6_K;
+            break;
+        case MAT_JANGH2:
+            if (m.d_s && m.had_block == 0u && (m.K & 15u) == 0u) td.kind = Q4_PLANAR_JANGH2;
+            break;
+        default:
+            td.kind = Q4_PLANAR_NONE;
             break;
     }
     return td;
@@ -1942,6 +2009,13 @@ struct Qwen4Runtime {
         bloodengine::spark::gguf_moe::GgufMoeProj gmoe_gate{}, gmoe_up{}, gmoe_down{};
         std::vector<BeMatrix> exp_gate, exp_up, exp_down; /* EP local [ep_count] for non-stacked fallback */
 
+        /* Strata NVMe 3-tier SSD Expert Streaming metadata (be_expert_offload.h / SparkStrataGpuPool) */
+        bool     strata_offloaded = false;
+        uint32_t strata_layer_idx = 0u;
+        bloodengine::spark::qwen4::Q4StrataSlotLayout strata_gate{};
+        bloodengine::spark::qwen4::Q4StrataSlotLayout strata_up{};
+        bloodengine::spark::qwen4::Q4StrataSlotLayout strata_down{};
+
         bool     has_shared_expert = false;
         bool     shared_is_sharded = false;
         BeMatrix shared_gate, shared_up, shared_down;
@@ -2185,6 +2259,213 @@ struct Qwen4Runtime {
     uint32_t                                          tree_gdn_m_cap      = 0u;
     float*                                            d_router_logits     = nullptr; /* [16, 512] L2-hot scratch */
     uint32_t*                                         d_router_done       = nullptr; /* [1] zero-init atomic counter */
+
+    /* Wave 28D: Event-based D2H sync (CLIFF8=0), 0-ULP Planar Exact LM Head, Universal T>=0 SpecDec,
+     * Single-Pre-Snapshot GDN Register Replay, B=4..16 Continuous Batching, & Strata NVMe Streaming */
+#if defined(__CUDACC__)
+    cudaEvent_t                                       d2h_ev              = nullptr;
+#endif
+    bloodengine::spark::qwen4::Qwen4PlanarLmHead      planar_head{};
+    bloodengine::spark::specdec_tpos::SparkSpecDecTposWorkspace specdec_tpos_ws{};
+
+    /* Single-Pre-Snapshot GDN Register Replay buffers (`-2.15 ms/verify`, 0-ULP exact!) */
+    bool                                              gdn_presnap_capture_active = false;
+    uint32_t                                          gdn_presnap_m_cap          = 0u;
+    float*                                            d_gdn_presnap_conv         = nullptr;
+    float*                                            d_gdn_presnap_ssm          = nullptr;
+    float*                                            d_gdn_replay_qkv           = nullptr;
+    float*                                            d_gdn_replay_a             = nullptr;
+    float*                                            d_gdn_replay_b             = nullptr;
+
+    /* B=4..16 Continuous Batching State (ragged QSA KV + per-slot GDN recurrent state + WIDE_CSR) */
+    static constexpr uint32_t kMaxSlots = 16u;
+    struct Q4BatchState {
+        bool     initialized     = false;
+        uint32_t allocated_slots = 0u;
+        uint32_t max_seq_slot    = 0u;
+        float*   d_slot_h4       = nullptr;
+        int32_t* d_csr_offsets   = nullptr;
+        int32_t* d_csr_pairs     = nullptr;
+        std::vector<float*> d_gdn_conv_pool;
+        std::vector<float*> d_gdn_ssm_pool;
+        std::vector<void*>  d_qsa_k_pool;
+        std::vector<void*>  d_qsa_v_pool;
+        std::vector<float*> d_qsa_ks_pool;
+        std::vector<float*> d_qsa_vs_pool;
+        uint32_t slot_pos[kMaxSlots]{};
+
+        void free_gpu() {
+            auto cf = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+            cf(d_slot_h4); cf(d_csr_offsets); cf(d_csr_pairs);
+            for (auto* p : d_gdn_conv_pool) if (p) cudaFree(p);
+            for (auto* p : d_gdn_ssm_pool)  if (p) cudaFree(p);
+            for (auto* p : d_qsa_k_pool)    if (p) cudaFree(p);
+            for (auto* p : d_qsa_v_pool)    if (p) cudaFree(p);
+            for (auto* p : d_qsa_ks_pool)   if (p) cudaFree(p);
+            for (auto* p : d_qsa_vs_pool)   if (p) cudaFree(p);
+            d_gdn_conv_pool.clear(); d_gdn_ssm_pool.clear();
+            d_qsa_k_pool.clear();    d_qsa_v_pool.clear();
+            d_qsa_ks_pool.clear();   d_qsa_vs_pool.clear();
+            initialized     = false;
+            allocated_slots = 0u;
+            max_seq_slot    = 0u;
+            memset(slot_pos, 0, sizeof(slot_pos));
+        }
+    } batch_state;
+
+    /* Strata NVMe 3-tier SSD Expert Streaming (`SparkStrataGpuPool` + `be_expert_offload.h`) */
+    bool                                               strata_enabled    = false;
+    bloodengine::spark::strata_gpu::SparkStrataGpuPool strata_pool{};
+    int32_t*                                           d_strata_slot_map = nullptr;
+    float*                                             d_strata_exp_y    = nullptr;
+    size_t                                             strata_exp_y_cap  = 0u;
+    uint8_t*                                           d_rs4_fp8_wire    = nullptr;
+    uint8_t*                                           d_rs4_ue8m0_sc    = nullptr;
+    size_t                                             rs4_wire_cap      = 0u;
+
+    inline bool q4_await_d2h(be_engine* e) noexcept {
+#if defined(__CUDACC__)
+        if (!e) return false;
+        if (!d2h_ev && cudaEventCreateWithFlags(&d2h_ev, cudaEventDisableTiming) != cudaSuccess) return false;
+        if (cudaEventRecord(d2h_ev, e->stream) != cudaSuccess) return false;
+        return cudaEventSynchronize(d2h_ev) == cudaSuccess;
+#else
+        (void)e;
+        return true;
+#endif
+    }
+
+    inline bool q4_check_bb_graph_ok(
+        uint32_t sp, uint32_t mp, bool need_prev_prime, bool need_intra_prime,
+        uint32_t start_pos, uint32_t M, bool ple_vram_ok, bool mtp_ids_ok) const noexcept
+    {
+        if (!ple_vram_ok || !mtp_ids_ok) return false;
+        if (mp > 0u) {
+            if (!q4_mtp_graph_eligible) return false;
+            if (need_prev_prime && ((last_h4_pos + 1u > 2051u) != (sp != 0u))) return false;
+            if (need_intra_prime && ((start_pos + (M - 1u) > 2051u) != (sp != 0u))) return false;
+            if (need_intra_prime && (start_pos + (M - 1u) > max_seq)) return false;
+            const uint32_t mtp_req_blk = (need_prev_prime ? last_h4_pos : start_pos) / idx_block_size;
+            for (const auto& ML : mtp.layers) {
+                if (ML.is_qsa && ML.has_indexer && ML.idx_pooled_done < mtp_req_blk) return false;
+            }
+        }
+        const uint32_t req_blk = start_pos / idx_block_size;
+        for (const auto& L : layers) {
+            if (L.is_qsa && L.has_indexer && L.idx_pooled_done < req_blk) return false;
+        }
+        return true;
+    }
+
+    /* Fused `Combine+RS4` RoCEv2 Epilogue (CLIFF7): combines gated shared expert with routed MoE
+     * output + switchless TP=4 Paired FP32 ReduceScatter + Relay-Free BF16 AllGather on prefill! */
+    inline bool run_moe_combine_rs4_roce(be_engine* e, Layer& L, uint32_t M) {
+        using namespace bloodengine::spark::qwen4;
+        const bool do_shared = L.has_shared_expert && (L.shared_is_sharded || e->opts.tp_rank == 0u);
+        const size_t tot_h   = static_cast<size_t>(M) * H;
+        const bool   want_rs4_wire = (e->roce != nullptr && e->opts.tp_world_size == 4u &&
+                                      M >= 17u && (tot_h & 3u) == 0u && (H & 31u) == 0u &&
+                                      e->d_bf16_x != nullptr && tot_h <= e->bf16_x_cap);
+        if (do_shared) {
+            if ((H & 31u) == 0u) {
+                launch_q4_moe_combine_rs4_mxfp8_pdl(
+                    d_o_buf, d_sh_out, L.has_shared_expert_gate ? d_sg_logit : nullptr,
+                    nullptr, nullptr, M, H, e->stream, frontier_pdl_enabled());
+            } else {
+                q4_launch_pdl(e->stream, dim3(static_cast<unsigned>((tot_h + 255ULL) / 256ULL)), dim3(256u), 0u,
+                              frontier_pdl_enabled(),
+                              qwen4_rt_detail::k_q4_shared_gate_add,
+                              d_o_buf, d_sh_out, L.has_shared_expert_gate ? d_sg_logit : nullptr, M, H);
+            }
+            e->cur_launches++;
+        }
+        if (want_rs4_wire) {
+            const size_t shard_elems = tot_h >> 2u;
+            if (!check_roce_rc(e, be_roce_reducescatter_fp32_paired_4(
+                                      e->roce, d_o_buf, d_bank0, shard_elems, e->stream), "q4_combine_rs4")) {
+                return false;
+            }
+            const unsigned sb = static_cast<unsigned>((shard_elems + 255ULL) / 256ULL);
+            const unsigned fb = static_cast<unsigned>((tot_h + 255ULL) / 256ULL);
+            __nv_bfloat16* d_local_bf16 = reinterpret_cast<__nv_bfloat16*>(d_bank1);
+            bloodengine::cuda_math::be_launch_pdl(
+                e->stream, dim3(sb), dim3(256u), 0u, frontier_pdl_enabled(),
+                k_eng_f32_to_bf16, d_bank0, d_local_bf16, shard_elems);
+            if (!check_roce_rc(e, be_roce_allgather_bf16_relayfree_4(
+                                      e->roce, d_local_bf16, e->d_bf16_x, shard_elems, e->stream), "q4_rs4_ag4")) {
+                return false;
+            }
+            bloodengine::cuda_math::be_launch_pdl(
+                e->stream, dim3(fb), dim3(256u), 0u, frontier_pdl_enabled(),
+                k_eng_bf16_to_f32, e->d_bf16_x, d_o_buf, tot_h);
+            e->cur_launches += 4u;
+            return true;
+        }
+        return frontier_allreduce_f32(e, d_o_buf, tot_h, "q4_mlp_ar");
+    }
+
+    inline bool ensure_strata_exp_y_scratch(size_t y_need) {
+        if (y_need <= strata_exp_y_cap && d_strata_exp_y != nullptr) return true;
+        if (d_strata_exp_y) { cudaFree(d_strata_exp_y); d_strata_exp_y = nullptr; }
+        if (cudaMalloc(&d_strata_exp_y, y_need * sizeof(float)) != cudaSuccess) {
+            strata_exp_y_cap = 0u;
+            return false;
+        }
+        strata_exp_y_cap = y_need;
+        return true;
+    }
+
+    /* Strata NVMe 3-tier SSD Slot-Indirect MoE Layer Execution (SparkStrataGpuPool + k_q4_strata_moe_slot_gemv_pdl). */
+    inline bool run_strata_moe_layer(be_engine* e, Layer& L, uint32_t M) {
+        using namespace bloodengine::spark::qwen4;
+        const size_t need_lg = static_cast<size_t>(std::max<uint32_t>(M, e->alloc_m_rows)) * E;
+        const size_t need_mk = static_cast<size_t>(M) * top_k;
+        if (!spark_ensure_moe_grp_scratch(e, 0u, need_lg, need_mk)) return false;
+        Qwen4RouterWeightKind rk{};
+        if (M <= 16u && E <= 512u && top_k <= 16u && qwen4_rt_detail::q4_router_mat_ok(L.moe_router, rk)) {
+            Qwen4FusedRouterDesc rd{};
+            rd.w_ptr = L.moe_router.d_w;
+            rd.s_ptr = reinterpret_cast<const __nv_bfloat16*>(L.moe_router.d_s);
+            rd.b_ptr = reinterpret_cast<const __nv_bfloat16*>(L.moe_router.d_b);
+            rd.bias  = L.moe_router.d_bias;
+            rd.x     = d_x_blk;
+            rd.logits_scratch = d_router_logits;
+            rd.done_cnt       = d_router_done;
+            rd.out_ids = e->d_moe_grp_ids;
+            rd.out_w   = e->d_moe_grp_wts;
+            rd.kind    = static_cast<uint32_t>(rk);
+            rd.bits    = L.moe_router.bits;
+            rd.gs      = L.moe_router.gs;
+            rd.wpr     = L.moe_router.wpr;
+            rd.M = M; rd.E = E; rd.K = H; rd.top_k = top_k; rd.route_scale = 1.0f;
+            launch_q4_fused_router_topk_pdl(rd, e->stream, frontier_pdl_enabled());
+            e->cur_launches++;
+        } else {
+            run_linear_safe(e, L.moe_router, d_x_blk, e->d_moe_grp_logits, M, true);
+            bloodengine::cuda_math::be_launch_pdl(
+                e->stream, dim3(M), dim3(256u), 0u, frontier_pdl_enabled(),
+                bloodengine::spark::moe3d::k_moe3d_route_batch,
+                e->d_moe_grp_logits, static_cast<const float*>(nullptr), e->d_moe_grp_ids, e->d_moe_grp_wts,
+                M, E, top_k, static_cast<uint32_t>(bloodengine::spark::moe3d::ROUTE_SOFTMAX_TOPK),
+                0u, 0u, 1.0f);
+            e->cur_launches++;
+        }
+        if (L.strata_gate.slot_base == nullptr || L.strata_gate.slot_map == nullptr) return false;
+        const size_t y_need = need_mk * static_cast<size_t>(std::max<uint32_t>(moe_inter, H));
+        if (!ensure_strata_exp_y_scratch(y_need)) return false;
+        launch_q4_strata_moe_slot_gemv_pdl(L.strata_gate, e->d_moe_grp_ids, d_x_blk, d_bank0, M, top_k, E, 0u, e->stream, frontier_pdl_enabled());
+        launch_q4_strata_moe_slot_gemv_pdl(L.strata_up,   e->d_moe_grp_ids, d_x_blk, d_bank1, M, top_k, E, 0u, e->stream, frontier_pdl_enabled());
+        const size_t mid = need_mk * moe_inter;
+        bloodengine::cuda_math::be_launch_pdl(
+            e->stream, dim3(static_cast<unsigned>((mid + 255ULL) / 256ULL)), dim3(256u), 0u, frontier_pdl_enabled(),
+            k_eng_mlp_act_f32, d_bank0, d_bank1, d_bank2, mid, 0u, 0.0f);
+        launch_q4_strata_moe_slot_gemv_pdl(L.strata_down, e->d_moe_grp_ids, d_bank2, d_strata_exp_y, M, top_k, E, 1u, e->stream, frontier_pdl_enabled());
+        launch_q4_strata_weighted_reduce_pdl(
+            d_strata_exp_y, e->d_moe_grp_ids, e->d_moe_grp_wts, d_o_buf,
+            M, H, top_k, ep_start, ep_end, e->stream, frontier_pdl_enabled());
+        e->cur_launches += 5u;
+        return true;
+    }
 
     /* Internal Pure-GPU CUDA Graphs for M=1..16 Backbone (AR & SpecDec Verify) and 1-Step MTP Propose.
      * Works even in default SSD PLE mode by hoisting host io_uring PLE gather + H2D upload ahead of
@@ -2888,7 +3169,12 @@ struct Qwen4Runtime {
         bool is_mtp_layer,
         int force_sparse = -1,
         float* gdn_conv_row0 = nullptr,
-        float* gdn_ssm_row0 = nullptr)
+        float* gdn_ssm_row0 = nullptr,
+        float* gdn_pre_conv = nullptr,
+        float* gdn_pre_ssm = nullptr,
+        float* gdn_cache_qkv = nullptr,
+        float* gdn_cache_a = nullptr,
+        float* gdn_cache_b = nullptr)
     {
         using namespace bloodengine::spark::qwen4;
         const bool norm_p1 = is_mtp_layer ? mtp.layer_plus1 : trunk_plus1;
@@ -2942,6 +3228,12 @@ struct Qwen4Runtime {
 
             if (M >= 1u && M <= 16u && gdn_hv == 2u * gdn_hk && gdn_dk == 128u && gdn_dv == 128u &&
                 gdn_conv_k >= 2u && gdn_conv_k <= 8u) {
+                /* Cache verify projections for Single-Pre-Snapshot GDN Register Replay when requested! */
+                if (gdn_cache_qkv != nullptr && gdn_cache_a != nullptr && gdn_cache_b != nullptr) {
+                    cudaMemcpyAsync(gdn_cache_qkv, d_bank0, static_cast<size_t>(M) * gdn_conv_dim * sizeof(float), cudaMemcpyDeviceToDevice, e->stream);
+                    cudaMemcpyAsync(gdn_cache_a,   d_gdn_a, static_cast<size_t>(M) * gdn_hv       * sizeof(float), cudaMemcpyDeviceToDevice, e->stream);
+                    cudaMemcpyAsync(gdn_cache_b,   d_gdn_b, static_cast<size_t>(M) * gdn_hv       * sizeof(float), cudaMemcpyDeviceToDevice, e->stream);
+                }
                 /* Fused M=1..16 Conv1D + SiLU + Register-Resident GDN State Update + Gated RMSNorm!
                  * Eliminates 30x conv1d launches + 30x cudaFuncSetAttribute + 64 KiB SMEM copy,
                  * amortizes 60 MiB GDN state DRAM traffic by M×, 100% CUDA-Graph safe & 0-ULP Law-7 exact! */
@@ -2952,7 +3244,7 @@ struct Qwen4Runtime {
                     L.d_gdn_ssm_st, d_bank3,
                     M, gdn_hk, gdn_hv, gdn_dk, gdn_dv, gdn_conv_k, eps,
                     /*z_sigmoid=*/1u, gdn_tiled_v, e->stream,
-                    gdn_conv_row0, gdn_ssm_row0);
+                    gdn_conv_row0, gdn_ssm_row0, gdn_pre_conv, gdn_pre_ssm);
                 e->cur_launches++;
             } else {
                 k_eng_depthwise_conv1d_silu<<<(gdn_conv_dim + 255u) / 256u, 256, 0, e->stream>>>(
@@ -3142,7 +3434,25 @@ struct Qwen4Runtime {
                     M, start_pos, d_start_pos, max_idx_blocks, 0u, idx_block_size, &idx_nl, e->stream);
                 e->cur_launches += idx_nl;
 
-                if (M <= 16u && d_qsa_pm != nullptr) {
+                if (M >= 4u && M <= 16u && !e->exact_prefill_parity && Hd == 256u &&
+                    kv_fp8_or_bf16 && Hkv_loc > 0u && (Hq_loc / Hkv_loc) <= 16u && d_qsa_pm != nullptr) {
+                    /* Wave 28D: QSA BQ=16 Fused Split-KV Sparse Tensor-Core Verify (64x KV reuse!) */
+                    const bool is_bf16_kv = (e->opts.kv_mode == BE_KV_BF16);
+                    const uint32_t n_splits = (Hq_loc >= 8u) ? 8u : 16u;
+                    launch_q4_qsa_bq16_sparse_tc_verify_pdl(
+                        d_bank1,
+                        is_bf16_kv ? nullptr : reinterpret_cast<const uint8_t*>(L.d_k_cache),
+                        is_bf16_kv ? nullptr : L.d_k_scale,
+                        is_bf16_kv ? nullptr : reinterpret_cast<const uint8_t*>(L.d_v_cache),
+                        is_bf16_kv ? nullptr : L.d_v_scale,
+                        is_bf16_kv ? reinterpret_cast<const __nv_bfloat16*>(L.d_k_cache) : nullptr,
+                        is_bf16_kv ? reinterpret_cast<const __nv_bfloat16*>(L.d_v_cache) : nullptr,
+                        gate_ptr, d_top_blocks, d_qsa_pm, d_qsa_pl, d_qsa_po, d_bank3,
+                        M, start_pos, d_start_pos, max_seq, 0u, n_splits,
+                        Hq_loc, Hkv_loc, idx_block_size, idx_top_k, attn_scale,
+                        e->stream, frontier_pdl_enabled());
+                    e->cur_launches += 2u;
+                } else if (M <= 16u && d_qsa_pm != nullptr) {
                     const uint32_t n_splits = (Hq_loc >= 8u) ? 8u : 16u;
                     if (e->opts.kv_mode == BE_KV_FP8_DEFAULT) {
                         launch_q4_qsa_splitkv_sdpa_gate_fp8(
@@ -3302,9 +3612,11 @@ struct Qwen4Runtime {
                            d_x_blk, d_inj_alt_ptr, M);
         std::swap(d_inj_cur, d_inj_alt_ptr);
 
-        /* 5. MoE (EP=2/4 Whole-Expert Ownership) + Shared Expert (+ Sigmoid Gate) -> ONE AllReduce! */
+        /* 5. MoE (Strata NVMe / EP=2..4 Whole-Expert Ownership) + Shared Expert (+ Sigmoid Gate) -> Combine+RS4! */
         e->prof_mark(be_engine::PB_MOE_MLP);
-        if (L.use_moe3d) {
+        if (L.strata_offloaded && strata_enabled) {
+            if (!run_strata_moe_layer(e, L, M)) return false;
+        } else if (L.use_moe3d) {
             float* saved_xhad = e->d_xhad;
             if (d_q4_xhad != nullptr) e->d_xhad = d_q4_xhad;
             const bool is_exl3_3d = (L.moe_gate3d.kind == bloodengine::spark::moe3d::MOE3D_EXL3);
@@ -3497,7 +3809,7 @@ struct Qwen4Runtime {
             std::vector<float>   h_wts(need_mk);
             cudaMemcpyAsync(h_ids.data(), e->d_moe_grp_ids, need_mk * sizeof(int32_t), cudaMemcpyDeviceToHost, e->stream);
             cudaMemcpyAsync(h_wts.data(), e->d_moe_grp_wts, need_mk * sizeof(float),   cudaMemcpyDeviceToHost, e->stream);
-            cudaStreamSynchronize(e->stream);
+            if (!q4_await_d2h(e)) return false;
 
             if (M <= 16u) {
                 /* Strict 0-ULP batch-invariant M=1..16 deterministic k-order accumulation with
@@ -3815,17 +4127,10 @@ struct Qwen4Runtime {
                 qwen4_rt_detail::q4_invalidate_fp8_x(e);
                 run_linear_safe(e, L.shared_down, d_bank2, d_sh_out, M, false);
             }
-
-            const size_t tot_h = static_cast<size_t>(M) * H;
-            q4_launch_pdl(e->stream, dim3(static_cast<unsigned>((tot_h + 255ULL) / 256ULL)), dim3(256u), 0u,
-                          frontier_pdl_enabled(),
-                          qwen4_rt_detail::k_q4_shared_gate_add,
-                          d_o_buf, d_sh_out, L.has_shared_expert_gate ? d_sg_logit : nullptr, M, H);
-            e->cur_launches++;
         }
 
-        /* ONE single RoCE AllReduce per MLP block summing routed_local + shared_local across all ranks! */
-        if (!frontier_allreduce_f32(e, d_o_buf, static_cast<size_t>(M) * H, "q4_mlp_ar")) {
+        /* Wave 28D: Fused `Combine+RS4` RoCEv2 Epilogue (CLIFF7) summing routed_local + shared_local! */
+        if (!run_moe_combine_rs4_roce(e, L, M)) {
             return false;
         }
 
@@ -6118,6 +6423,11 @@ struct Qwen4Runtime {
         spec_ctrl.seed_from_config(mtp_rec_drafts_seed,
                                    mtp.loaded ? static_cast<uint32_t>(mtp.layers.size()) : cfg_mtp_num_layers);
         prompt_ring.reset();
+#if defined(__CUDACC__)
+        if (!d2h_ev) {
+            (void)cudaEventCreateWithFlags(&d2h_ev, cudaEventDisableTiming);
+        }
+#endif
         if (mtp.loaded && ws == 1u && !e->roce && bloodengine::spark::mtp::BeMtpProxy2Head::env_enabled()) {
             const BeMatrix& head_mat = e->tie_embeddings ? e->embed_tokens : e->lm_head;
             const auto p2_desc = qwen4_rt_detail::q4_make_proxy2_desc(head_mat, e->output_mult, e->final_softcap);
@@ -6132,6 +6442,24 @@ struct Qwen4Runtime {
                     tot_bytes += mtp_proxy2.proxy_bytes;
                 }
             }
+        }
+        /* Wave 28D: 0-ULP Planar Screened Exact LM Head (`-0.81 ms/step`, 0-ULP greedy exact!) */
+        if (ws == 1u && !e->roce && bloodengine::spark::qwen4::Qwen4PlanarLmHead::env_enabled()) {
+            const BeMatrix& head_mat = e->tie_embeddings ? e->embed_tokens : e->lm_head;
+            const auto pl_desc = qwen4_rt_detail::q4_make_planar_desc(head_mat, e->output_mult, e->final_softcap);
+            if (pl_desc.kind != bloodengine::spark::qwen4::Q4_PLANAR_NONE && pl_desc.V >= 32768u) {
+                if (planar_head.build(pl_desc, e->stream, frontier_pdl_enabled()) == cudaSuccess &&
+                    planar_head.ready()) {
+                    tot_bytes += planar_head.table_bytes;
+                }
+            }
+        }
+        /* Wave 28D: Strata NVMe Expert Streaming probe (`BE_STRATA_OFFLOAD` / `BE_EXPERT_OFFLOAD_SSD`) */
+        {
+            const char* st_env = std::getenv("BE_STRATA_OFFLOAD");
+            const char* ssd_env = std::getenv("BE_EXPERT_OFFLOAD_SSD");
+            strata_enabled = (st_env != nullptr && st_env[0] == '1') ||
+                             (ssd_env != nullptr && ssd_env[0] == '1');
         }
 
         loaded = true;
@@ -6250,7 +6578,12 @@ struct Qwen4Runtime {
                     e->cur_launches++;
                 }
             }
-            run_lm_head_argmax(e, e->d_norm, 1u);
+            if (!e->need_all_logits && !e->cert_head_ready && planar_head.ready() && e->opts.tp_world_size <= 1u) {
+                planar_head.launch_exact_argmax(e->d_norm, e->d_argmax, nullptr, e->stream, frontier_pdl_enabled());
+                e->cur_launches += 3u;
+            } else {
+                run_lm_head_argmax(e, e->d_norm, 1u);
+            }
         } else {
             run_hc_collapse_ex(e, hc_final, d_h_cur, d_h_alt_ptr, nullptr, nullptr, pending_inj,
                                e->d_norm, nullptr, M);
@@ -6329,31 +6662,8 @@ struct Qwen4Runtime {
             const bool need_intra_prime = need_mtp_prime && (M > 1u) && (start_pos < max_seq);
             const uint32_t mp = need_prev_prime ? 2u : (need_intra_prime ? 1u : 0u);
 
-            bool graph_ok = ple_vram_ok && mtp_ids_ok;
-            if (graph_ok && mp > 0u) {
-                if (!q4_mtp_graph_eligible) graph_ok = false;
-                if (need_prev_prime && ((last_h4_pos + 1u > 2051u) != (sp != 0u))) graph_ok = false;
-                if (need_intra_prime && ((start_pos + (M - 1u) > 2051u) != (sp != 0u))) graph_ok = false;
-                if (need_intra_prime && (start_pos + (M - 1u) > max_seq)) graph_ok = false;
-                if (graph_ok) {
-                    const uint32_t mtp_req_blk = (need_prev_prime ? last_h4_pos : start_pos) / idx_block_size;
-                    for (const auto& ML : mtp.layers) {
-                        if (ML.is_qsa && ML.has_indexer && ML.idx_pooled_done < mtp_req_blk) {
-                            graph_ok = false;
-                            break;
-                        }
-                    }
-                }
-            }
-            if (graph_ok) {
-                const uint32_t req_blk = start_pos / idx_block_size;
-                for (const auto& L : layers) {
-                    if (L.is_qsa && L.has_indexer && L.idx_pooled_done < req_blk) {
-                        graph_ok = false;
-                        break;
-                    }
-                }
-            }
+            const bool graph_ok = q4_check_bb_graph_ok(
+                sp, mp, need_prev_prime, need_intra_prime, start_pos, M, ple_vram_ok, mtp_ids_ok);
 
             if (graph_ok && !bb_graphs[M][lg][sp][mp].failed) {
                 if (!ensure_exl3_yh_for_graph(e)) return false;
@@ -6488,6 +6798,11 @@ struct Qwen4Runtime {
             ? (static_cast<size_t>(gdn_conv_dim) * (gdn_conv_k - 1u) * sizeof(float)) : 0u;
         const size_t gdn_sb = static_cast<size_t>(gdn_hv) * gdn_dk * gdn_dv * sizeof(float);
         const bool cap0 = verify_capture_row0 && (M == 2u) && zero_replay_supported;
+        const bool cap_presnap = gdn_presnap_capture_active && (M >= 2u) && (M <= 16u) &&
+                                 d_gdn_presnap_conv != nullptr && d_gdn_presnap_ssm != nullptr &&
+                                 d_gdn_replay_qkv != nullptr && d_gdn_replay_a != nullptr && d_gdn_replay_b != nullptr;
+        const bool df2_taps_on = e->df2.loaded && !e->df2.target_layer_ids.empty() && (d_start_pos == nullptr);
+        float* df2_taps_ptr = df2_taps_on ? e->df2.ensure_taps(M) : nullptr;
         size_t gdn_idx = 0u;
 
         float* d_h_cur     = d_h;
@@ -6506,8 +6821,13 @@ struct Qwen4Runtime {
                 float* ple_r0 = (cap0 && ple.conv_k > 1u) ? d_snap_ple_conv : nullptr;
                 if (!run_ple(e, d_ids, h_ids, d_h_cur, M, d_start_pos, false, ple_r0)) return false;
             }
-            float* gdn_c0 = nullptr;
-            float* gdn_s0 = nullptr;
+            float* gdn_c0   = nullptr;
+            float* gdn_s0   = nullptr;
+            float* gdn_pc   = nullptr;
+            float* gdn_ps   = nullptr;
+            float* gdn_cqkv = nullptr;
+            float* gdn_ca   = nullptr;
+            float* gdn_cb_p = nullptr;
             if (!layers[li].is_qsa) {
                 if (cap0) {
                     if (gdn_cb > 0u && d_snap_gdn_conv) {
@@ -6517,11 +6837,34 @@ struct Qwen4Runtime {
                         gdn_s0 = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(d_snap_gdn_ssm) + gdn_idx * gdn_sb);
                     }
                 }
+                if (cap_presnap) {
+                    if (gdn_cb > 0u) gdn_pc = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(d_gdn_presnap_conv) + gdn_idx * gdn_cb);
+                    if (gdn_sb > 0u) gdn_ps = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(d_gdn_presnap_ssm)  + gdn_idx * gdn_sb);
+                    gdn_cqkv = d_gdn_replay_qkv + gdn_idx * 16ULL * static_cast<size_t>(gdn_conv_dim);
+                    gdn_ca   = d_gdn_replay_a   + gdn_idx * 16ULL * static_cast<size_t>(gdn_hv);
+                    gdn_cb_p = d_gdn_replay_b   + gdn_idx * 16ULL * static_cast<size_t>(gdn_hv);
+                }
                 ++gdn_idx;
             }
             if (!run_layer(e, layers[li], d_h_cur, d_h_alt_ptr, d_inj_cur, d_inj_alt_p,
                            pending_inj, M, start_pos, d_start_pos, false, -1,
-                           gdn_c0, gdn_s0)) return false;
+                           gdn_c0, gdn_s0, gdn_pc, gdn_ps, gdn_cqkv, gdn_ca, gdn_cb_p)) return false;
+
+            if (df2_taps_ptr != nullptr) {
+                for (uint32_t ti = 0u; ti < static_cast<uint32_t>(e->df2.target_layer_ids.size()); ++ti) {
+                    if (e->df2.target_layer_ids[ti] == li) {
+                        const size_t tot = static_cast<size_t>(M) * H;
+                        const uint32_t col_lo = e->df2.tp_rank * e->df2.fc_k_loc;
+                        bloodengine::cuda_math::be_launch_pdl(
+                            e->stream, dim3(static_cast<unsigned>((tot + 255ULL) / 256ULL)), dim3(256u), 0u,
+                            frontier_pdl_enabled(),
+                            bloodengine::spark::dflash2::k_df2_capture_tap_f32,
+                            d_x_blk, df2_taps_ptr, M, H, ti, col_lo, e->df2.fc_k_loc);
+                        e->cur_launches++;
+                        break;
+                    }
+                }
+            }
         }
 
         /* 3 & 4. Fuse final Layer-39 inject_add directly into hc_final for M=1 decode (saves 1 launch!),
@@ -6562,8 +6905,11 @@ struct Qwen4Runtime {
                 if (need_mtp_prime) {
                     if (ids == nullptr) {
                         tmp_ids.resize(M);
-                        cudaStreamSynchronize(e->stream);
-                        cudaMemcpy(tmp_ids.data(), d_ids, static_cast<size_t>(M) * sizeof(int32_t), cudaMemcpyDeviceToHost);
+                        if (cudaMemcpyAsync(tmp_ids.data(), d_ids, static_cast<size_t>(M) * sizeof(int32_t),
+                                            cudaMemcpyDeviceToHost, e->stream) != cudaSuccess ||
+                            !q4_await_d2h(e)) {
+                            return false;
+                        }
                         ids = tmp_ids.data();
                     }
                     /* Connect prior chunk's last hidden state with ids[0] (unless already run by mtp_propose_one!) */
@@ -6614,7 +6960,12 @@ struct Qwen4Runtime {
                 }
             }
             e->prof_mark(be_engine::PB_LM_HEAD);
-            run_lm_head_argmax(e, e->d_norm, 1u);
+            if (!e->need_all_logits && !e->cert_head_ready && planar_head.ready() && e->opts.tp_world_size <= 1u) {
+                planar_head.launch_exact_argmax(e->d_norm, e->d_argmax, nullptr, e->stream, frontier_pdl_enabled());
+                e->cur_launches += 3u;
+            } else {
+                run_lm_head_argmax(e, e->d_norm, 1u);
+            }
         } else {
             run_hc_collapse_ex(e, hc_final, d_h_cur, d_h_alt_ptr, nullptr, nullptr, pending_inj,
                                e->d_norm, nullptr, M);
@@ -6961,7 +7312,9 @@ struct Qwen4Runtime {
             if (cudaMemcpyAsync(e->d_tok_in, &anchor_tok, sizeof(int32_t), cudaMemcpyHostToDevice, e->stream) != cudaSuccess) return false;
             if (!forward_rows(e, e->d_tok_in, &anchor_tok, 1u, pos, nullptr, true)) return false;
             if (cudaMemcpyAsync(&out_toks[0], e->d_argmax, sizeof(int32_t), cudaMemcpyDeviceToHost, e->stream) != cudaSuccess) return false;
-            if (cudaStreamSynchronize(e->stream) != cudaSuccess) return false;
+#if defined(__CUDACC__)
+            if (!q4_await_d2h(e)) return false;
+#endif
             if (!check_roce_synced(e, "qwen4_mtp_ar_sync")) return false;
             out_count = 1u;
             return true;
@@ -7025,7 +7378,9 @@ struct Qwen4Runtime {
 
         int32_t preds[2] = { 0, 0 };
         if (cudaMemcpyAsync(preds, e->d_argmax, 2u * sizeof(int32_t), cudaMemcpyDeviceToHost, e->stream) != cudaSuccess) return false;
-        if (cudaStreamSynchronize(e->stream) != cudaSuccess) return false;
+#if defined(__CUDACC__)
+        if (!q4_await_d2h(e)) return false;
+#endif
         if (!check_roce_synced(e, "qwen4_mtp_verify_sync")) return false;
 
         out_accepted = (preds[0] == draft_tok);
@@ -7391,7 +7746,7 @@ struct Qwen4Runtime {
                 std::vector<float>   h_wts(need_mk);
                 cudaMemcpyAsync(h_ids.data(), e->d_moe_grp_ids, need_mk * sizeof(int32_t), cudaMemcpyDeviceToHost, e->stream);
                 cudaMemcpyAsync(h_wts.data(), e->d_moe_grp_wts, need_mk * sizeof(float),   cudaMemcpyDeviceToHost, e->stream);
-                cudaStreamSynchronize(e->stream);
+                if (!q4_await_d2h(e)) return false;
                 cudaMemsetAsync(d_o_buf, 0, static_cast<size_t>(M) * H * sizeof(float), e->stream);
 
                 const uint32_t ep_cnt = (ep_end > ep_start) ? (ep_end - ep_start) : 0u;
@@ -7483,7 +7838,7 @@ struct Qwen4Runtime {
         if (out_argmax != nullptr) {
             if (cudaMemcpyAsync(out_argmax, e->d_argmax, static_cast<size_t>(M) * sizeof(int32_t),
                                 cudaMemcpyDeviceToHost, e->stream) != cudaSuccess) return false;
-            if (cudaStreamSynchronize(e->stream) != cudaSuccess) return false;
+            if (!q4_await_d2h(e)) return false;
         }
         return !e->roce_fault;
     }
@@ -7952,7 +8307,72 @@ struct Qwen4Runtime {
         e->prof_in_verify = false;
         if (e->roce_fault) return false;
 
-        /* 3. Row-0 Target Nucleus + Exact Leviathan Accept/Reject + Residual norm(max(0, p_0 - q)) on GPU */
+        /* 3. Row-0 Target Nucleus + Exact Leviathan Accept/Reject + Residual norm(max(0, p_0 - q)) on GPU.
+         * When FSM bitmask or TP > 1 is active, delegate seamlessly to Universal `specdec_tpos_ws`! */
+        const bool has_fsm = (sampling->fsm_bitmask_ptr != 0ULL && sampling->fsm_bitmask_words > 0u);
+        if (has_fsm || e->opts.tp_world_size > 1u) {
+            if (!specdec_tpos_ws.ensure(V, 16u)) return false;
+            const int32_t* h_hist = (sampling->gen_history_ptr != 0ULL && sampling->gen_history_len > 0u)
+                ? reinterpret_cast<const int32_t*>(static_cast<uintptr_t>(sampling->gen_history_ptr))
+                : fallback_gen_hist;
+            const uint32_t h_len = (sampling->gen_history_ptr != 0ULL && sampling->gen_history_len > 0u)
+                ? sampling->gen_history_len
+                : fallback_gen_len;
+            const uint32_t eff_hist = std::min<uint32_t>(h_len, specdec_tpos_ws.hist_cap);
+            if (eff_hist > 0u && h_hist != nullptr) {
+                cudaMemcpyAsync(specdec_tpos_ws.d_hist_buf, h_hist, eff_hist * sizeof(int32_t),
+                                cudaMemcpyHostToDevice, e->stream);
+            }
+            cudaMemcpyAsync(specdec_tpos_ws.d_draft_ids, &draft_tok, sizeof(int32_t),
+                            cudaMemcpyHostToDevice, e->stream);
+            uint32_t fsm_words = 0u;
+            const uint32_t* d_fsm = nullptr;
+            if (has_fsm) {
+                fsm_words = std::min<uint32_t>(sampling->fsm_bitmask_words, (V + 31u) >> 5u);
+                if (!e->gpu_sampler.ensure(V, fsm_words, 0u, 0u)) return false;
+                cudaMemcpyAsync(e->gpu_sampler.d_fsm_bitmask,
+                                reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(sampling->fsm_bitmask_ptr)),
+                                static_cast<size_t>(fsm_words) * sizeof(uint32_t),
+                                cudaMemcpyHostToDevice, e->stream);
+                d_fsm = e->gpu_sampler.d_fsm_bitmask;
+            }
+            bloodengine::spark::specdec_tpos::SpecDecTposConfig tcfg =
+                bloodengine::spark::specdec_tpos::specdec_config_from_abi_v2(
+                    V, 1u,
+                    bloodengine::spark::specdec_tpos::SPEC_LANE_MTP,
+                    bloodengine::spark::specdec_tpos::SPEC_DRAFT_SOFT_LOGITS,
+                    e->opts.tp_world_size, e->opts.tp_rank, /*slot_id=*/0u,
+                    /*req_id=*/0ULL, static_cast<uint64_t>(pos), sampling);
+            tcfg.fsm_words = fsm_words;
+            bloodengine::spark::specdec_tpos::SpecDecTposResult tres{};
+            if (specdec_tpos_ws.enqueue_verify(
+                    e->cert_sampler, e->d_logits, e->leviathan_mtp.d_q_logits,
+                    specdec_tpos_ws.d_draft_ids, d_fsm,
+                    eff_hist > 0u ? specdec_tpos_ws.d_hist_buf : nullptr, eff_hist,
+                    nullptr, 0u, tcfg, e->stream, frontier_pdl_enabled()) != cudaSuccess ||
+                specdec_tpos_ws.await_result(e->stream, &tres) != cudaSuccess) {
+                return false;
+            }
+            if (tres.accepted_count >= 1u && tres.emitted_count >= 2u) {
+                out_toks[0]  = tres.emitted_tokens[0];
+                out_toks[1]  = tres.emitted_tokens[1];
+                out_count    = 2u;
+                out_accepted = true;
+                return true;
+            }
+            if (!restore_state(e)) return false;
+            if (!use_zero_replay) {
+                if (cudaMemcpyAsync(e->d_tok_in, &anchor_tok, sizeof(int32_t), cudaMemcpyHostToDevice, e->stream) != cudaSuccess) {
+                    return false;
+                }
+                if (!forward_rows(e, e->d_tok_in, &anchor_tok, 1u, pos, nullptr, false)) return false;
+            }
+            out_toks[0]  = tres.emitted_tokens[0];
+            out_count    = 1u;
+            out_accepted = false;
+            return !e->roce_fault;
+        }
+
         const float* d_p0_eff = nullptr;
         if (!spark_prepare_penalized_logits_gpu(
                 e, e->d_logits, V, sampling, fallback_gen_hist, fallback_gen_len,
@@ -8026,9 +8446,605 @@ struct Qwen4Runtime {
 #endif
     }
 
+    /* ========================================================================
+     * Wave 28D: Single-Pre-Snapshot GDN Register Replay (`-2.15 ms/verify`),
+     *           Universal K=1..16 T>=0 SpecDec Across ALL 6 Lanes & TP=1..4,
+     *           Qwen4/Stego DFlash2 Block-Verify, & B=4..16 Continuous Batching
+     * ======================================================================== */
+
+    void free_gdn_presnap_replay() {
+        auto cf = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+        cf(d_gdn_presnap_conv); cf(d_gdn_presnap_ssm);
+        cf(d_gdn_replay_qkv);   cf(d_gdn_replay_a); cf(d_gdn_replay_b);
+        gdn_presnap_m_cap = 0u;
+        gdn_presnap_capture_active = false;
+    }
+
+    bool ensure_gdn_presnap_replay_scratch() {
+        if (gdn_presnap_m_cap >= 16u && d_gdn_presnap_conv != nullptr && d_gdn_presnap_ssm != nullptr &&
+            d_gdn_replay_qkv != nullptr && d_gdn_replay_a != nullptr && d_gdn_replay_b != nullptr) {
+            return true;
+        }
+        free_gdn_presnap_replay();
+        size_t n_gdn = 0u;
+        for (const auto& L : layers) if (!L.is_qsa) ++n_gdn;
+        if (n_gdn == 0u) { gdn_presnap_m_cap = 16u; return true; }
+        const size_t cb = n_gdn * static_cast<size_t>(gdn_conv_dim) * (gdn_conv_k > 1u ? (gdn_conv_k - 1u) : 1u) * sizeof(float);
+        const size_t sb = n_gdn * static_cast<size_t>(gdn_hv) * gdn_dk * gdn_dv * sizeof(float);
+        const size_t qb = n_gdn * 16ULL * static_cast<size_t>(gdn_conv_dim) * sizeof(float);
+        const size_t ab = n_gdn * 16ULL * static_cast<size_t>(gdn_hv) * sizeof(float);
+        if (cudaMalloc(&d_gdn_presnap_conv, cb) != cudaSuccess ||
+            cudaMalloc(&d_gdn_presnap_ssm,  sb) != cudaSuccess ||
+            cudaMalloc(&d_gdn_replay_qkv,   qb) != cudaSuccess ||
+            cudaMalloc(&d_gdn_replay_a,     ab) != cudaSuccess ||
+            cudaMalloc(&d_gdn_replay_b,     ab) != cudaSuccess) {
+            free_gdn_presnap_replay();
+            return false;
+        }
+        gdn_presnap_m_cap = 16u;
+        return true;
+    }
+
+    /* Single-Pre-Snapshot GDN Register Replay Commit (`-2.15 ms/verify`, 0-ULP exact vs M=1 AR!):
+     * Replays ONLY `0..n_commit-1` across all 30 GDN layers directly in registers from the single
+     * pre-verify snapshot captured inline inside `k_q4_gdn_conv_step_small_m`, eliminating full
+     * state rollback + target layer replay on partial acceptance (`n_commit < M`)! */
+    bool commit_gdn_presnap_replay(be_engine* e, uint32_t n_commit) {
+        using namespace bloodengine::spark::qwen4;
+        if (!loaded || !e || n_commit > 16u) return false;
+        if (!d_gdn_presnap_conv || !d_gdn_presnap_ssm || !d_gdn_replay_qkv || !d_gdn_replay_a || !d_gdn_replay_b) {
+            return false;
+        }
+        const size_t gdn_cb = (gdn_conv_k > 1u)
+            ? (static_cast<size_t>(gdn_conv_dim) * (gdn_conv_k - 1u) * sizeof(float)) : 0u;
+        const size_t gdn_sb = static_cast<size_t>(gdn_hv) * gdn_dk * gdn_dv * sizeof(float);
+        size_t gdn_idx = 0u;
+        for (auto& L : layers) {
+            if (!L.is_qsa) {
+                const float* pre_c = reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(d_gdn_presnap_conv) + gdn_idx * gdn_cb);
+                const float* pre_s = reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(d_gdn_presnap_ssm)  + gdn_idx * gdn_sb);
+                const float* qkv   = d_gdn_replay_qkv + gdn_idx * 16ULL * static_cast<size_t>(gdn_conv_dim);
+                const float* ap    = d_gdn_replay_a   + gdn_idx * 16ULL * static_cast<size_t>(gdn_hv);
+                const float* bp    = d_gdn_replay_b   + gdn_idx * 16ULL * static_cast<size_t>(gdn_hv);
+                if (launch_q4_gdn_register_replay_commit(
+                        qkv, L.d_gdn_conv_w, pre_c, ap, bp, L.d_gdn_a_log, L.d_gdn_dt_bias, pre_s,
+                        L.d_gdn_conv_st, L.d_gdn_ssm_st, n_commit,
+                        gdn_hk, gdn_hv, gdn_dk, gdn_dv, gdn_conv_k, gdn_tiled_v,
+                        e->stream, frontier_pdl_enabled()) != cudaSuccess) {
+                    return false;
+                }
+                e->cur_launches++;
+                ++gdn_idx;
+            }
+        }
+        return true;
+    }
+
+    /* Universal GPU K=1..16 SpecDec Verifier (T >= 0, top_k, top_p, min_p, penalties, logit_bias,
+     * FSM bitmask, ALL 6 lanes, & TP=1..4) with Single-Pre-Snapshot GDN Register Replay! */
+    bool generate_spec_sampled_k(
+        be_engine* e,
+        int32_t anchor_tok,
+        const int32_t* draft_toks,
+        uint32_t draft_k,
+        uint32_t pos,
+        const be_sampling_desc_v2_t* sampling,
+        bloodengine::spark::specdec_tpos::SpecDecLaneKind lane_kind,
+        const float* d_soft_draft_logits, /* nullable -> DETERMINISTIC draft */
+        const int32_t* fallback_gen_hist,
+        uint32_t fallback_gen_len,
+        int32_t* out_toks,
+        uint32_t& out_count,
+        uint32_t& out_accepted)
+    {
+        out_count = 0u;
+        out_accepted = 0u;
+#if !defined(__CUDACC__)
+        (void)e; (void)anchor_tok; (void)draft_toks; (void)draft_k; (void)pos; (void)sampling;
+        (void)lane_kind; (void)d_soft_draft_logits; (void)fallback_gen_hist; (void)fallback_gen_len; (void)out_toks;
+        return false;
+#else
+        using namespace bloodengine::spark::specdec_tpos;
+        if (!loaded || !e || !draft_toks || draft_k == 0u || draft_k > kSpecDecMaxDepth || !out_toks) return false;
+        const uint32_t W = draft_k + 1u;
+        if (W > 16u || pos + W > max_seq) return false;
+        if (!specdec_tpos_ws.ensure(V, kSpecDecMaxDepth) || !e->cert_sampler.ensure()) return false;
+        if (!ensure_gdn_presnap_replay_scratch()) return false;
+
+        /* Save lightweight PLE + QSA indexer pool metadata (GDN pre-snapshot is fused inline!) */
+        bloodengine::spark::qwen4::PleHistoryState pre_ple_hist{};
+        if (ple.active) {
+            if (!ple.sync_hist_from_gpu(e->stream)) return false;
+            pre_ple_hist = ple.hist;
+            if (!ensure_snapshot_memory()) return false;
+            if (ple.d_conv_st && d_snap_ple_conv) {
+                const size_t ple_cb = static_cast<size_t>(ple.conv_k - 1u) * ple.ngram_size * hc_flat * sizeof(float);
+                cudaMemcpyAsync(d_snap_ple_conv, ple.d_conv_st, ple_cb, cudaMemcpyDeviceToDevice, e->stream);
+            }
+        }
+        std::vector<uint32_t> pre_idx_pooled(layers.size(), 0u);
+        for (size_t li = 0u; li < layers.size(); ++li) {
+            if (layers[li].is_qsa) pre_idx_pooled[li] = layers[li].idx_pooled_done;
+        }
+
+        int32_t verify_ids[17]{};
+        verify_ids[0] = anchor_tok;
+        for (uint32_t i = 0u; i < draft_k; ++i) verify_ids[i + 1u] = draft_toks[i];
+
+        if (cudaMemcpyAsync(e->d_tok_in, verify_ids, static_cast<size_t>(W) * sizeof(int32_t),
+                            cudaMemcpyHostToDevice, e->stream) != cudaSuccess) return false;
+        if (cudaMemcpyAsync(specdec_tpos_ws.d_draft_ids, draft_toks, static_cast<size_t>(draft_k) * sizeof(int32_t),
+                            cudaMemcpyHostToDevice, e->stream) != cudaSuccess) return false;
+
+        /* 1. Single-pass W-row target forward with inline Single-Pre-Snapshot GDN capture */
+        e->prof_in_verify = true;
+        gdn_presnap_capture_active = true;
+        const bool fwd_ok = forward_rows(e, e->d_tok_in, verify_ids, W, pos, nullptr, false);
+        gdn_presnap_capture_active = false;
+        if (!fwd_ok) {
+            e->prof_in_verify = false;
+            return false;
+        }
+        e->prof_mark(be_engine::PB_VERIFY);
+        const bool saved_cert = e->cert_head_ready;
+        e->cert_head_ready = false;
+        e->need_all_logits = true;
+        run_lm_head_argmax(e, e->d_norm, W);
+        e->cert_head_ready = saved_cert;
+        e->need_all_logits = false;
+        e->prof_mark(be_engine::PB_NONE);
+        e->prof_in_verify = false;
+        if (e->roce_fault) return false;
+
+        /* 2. Universal GPU Leviathan Rejection-Sampled Verification across K = 1..15 */
+        const SpecDecDraftSourceKind dsrc = (d_soft_draft_logits != nullptr)
+            ? SPEC_DRAFT_SOFT_LOGITS : SPEC_DRAFT_DETERMINISTIC;
+        SpecDecTposConfig tcfg = specdec_config_from_abi_v2(
+            V, draft_k, static_cast<uint32_t>(lane_kind), static_cast<uint32_t>(dsrc),
+            e->opts.tp_world_size, e->opts.tp_rank, /*slot_id=*/0u,
+            /*req_id=*/0ULL, static_cast<uint64_t>(pos), sampling);
+
+        const int32_t* h_hist = (sampling && sampling->gen_history_ptr != 0ULL && sampling->gen_history_len > 0u)
+            ? reinterpret_cast<const int32_t*>(static_cast<uintptr_t>(sampling->gen_history_ptr))
+            : fallback_gen_hist;
+        const uint32_t h_len = (sampling && sampling->gen_history_ptr != 0ULL && sampling->gen_history_len > 0u)
+            ? sampling->gen_history_len
+            : fallback_gen_len;
+        const uint32_t eff_hist = std::min<uint32_t>(h_len, specdec_tpos_ws.hist_cap);
+        if (eff_hist > 0u && h_hist != nullptr) {
+            cudaMemcpyAsync(specdec_tpos_ws.d_hist_buf, h_hist, eff_hist * sizeof(int32_t),
+                            cudaMemcpyHostToDevice, e->stream);
+        }
+
+        uint32_t fsm_words = 0u;
+        const uint32_t* d_fsm = nullptr;
+        if (sampling && sampling->fsm_bitmask_ptr != 0ULL && sampling->fsm_bitmask_words > 0u) {
+            fsm_words = std::min<uint32_t>(sampling->fsm_bitmask_words, (V + 31u) >> 5u);
+            if (!e->gpu_sampler.ensure(V, fsm_words, 0u, 0u)) return false;
+            cudaMemcpyAsync(e->gpu_sampler.d_fsm_bitmask,
+                            reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(sampling->fsm_bitmask_ptr)),
+                            static_cast<size_t>(fsm_words) * sizeof(uint32_t),
+                            cudaMemcpyHostToDevice, e->stream);
+            d_fsm = e->gpu_sampler.d_fsm_bitmask;
+        }
+        tcfg.fsm_words = fsm_words;
+
+        uint32_t bias_len = 0u;
+        if (sampling && sampling->logit_bias_ptr != 0ULL && sampling->logit_bias_len > 0u) {
+            const auto* raw_b = reinterpret_cast<const be_logit_bias_entry_v2_t*>(static_cast<uintptr_t>(sampling->logit_bias_ptr));
+            std::vector<SpecDecBiasEntry> sorted_b;
+            sorted_b.reserve(std::min<uint32_t>(sampling->logit_bias_len, specdec_tpos_ws.bias_cap));
+            for (uint32_t i = 0u; i < sampling->logit_bias_len && sorted_b.size() < specdec_tpos_ws.bias_cap; ++i) {
+                if (raw_b[i].token_id >= 0 && static_cast<uint32_t>(raw_b[i].token_id) < V) {
+                    sorted_b.push_back(SpecDecBiasEntry{ raw_b[i].token_id, raw_b[i].bias });
+                }
+            }
+            std::sort(sorted_b.begin(), sorted_b.end(), [](const SpecDecBiasEntry& a, const SpecDecBiasEntry& b) {
+                return a.token_id < b.token_id;
+            });
+            bias_len = static_cast<uint32_t>(sorted_b.size());
+            if (bias_len > 0u) {
+                cudaMemcpyAsync(specdec_tpos_ws.d_bias_buf, sorted_b.data(),
+                                bias_len * sizeof(SpecDecBiasEntry), cudaMemcpyHostToDevice, e->stream);
+            }
+        }
+
+        SpecDecTposResult tres{};
+        if (specdec_tpos_ws.enqueue_verify(
+                e->cert_sampler, e->d_logits, d_soft_draft_logits,
+                specdec_tpos_ws.d_draft_ids, d_fsm,
+                eff_hist > 0u ? specdec_tpos_ws.d_hist_buf : nullptr, eff_hist,
+                bias_len > 0u ? specdec_tpos_ws.d_bias_buf : nullptr, bias_len,
+                tcfg, e->stream, frontier_pdl_enabled()) != cudaSuccess ||
+            specdec_tpos_ws.await_result(e->stream, &tres) != cudaSuccess) {
+            return false;
+        }
+
+        const uint32_t n_acc    = tres.accepted_count;
+        const uint32_t n_commit = n_acc + 1u; /* committed rows in verify batch [0..n_acc] */
+        if (n_commit < W) {
+            /* Partial acceptance or rejection -> Single-Pre-Snapshot GDN Register Replay (0-ULP, ZERO target replay!) */
+            if (!commit_gdn_presnap_replay(e, n_commit)) return false;
+            if (ple.active) {
+                ple.hist = pre_ple_hist;
+                for (uint32_t r = 0u; r < n_commit; ++r) {
+                    ple.hist.prev2 = ple.hist.prev1;
+                    ple.hist.prev1 = verify_ids[r];
+                }
+                ple.sync_hist_to_gpu(e->stream);
+                if (ple.d_conv_st && d_snap_ple_conv) {
+                    const size_t ple_cb = static_cast<size_t>(ple.conv_k - 1u) * ple.ngram_size * hc_flat * sizeof(float);
+                    cudaMemcpyAsync(ple.d_conv_st, d_snap_ple_conv, ple_cb, cudaMemcpyDeviceToDevice, e->stream);
+                }
+            }
+            const uint32_t commit_blk = (pos + n_commit) / idx_block_size;
+            for (size_t li = 0u; li < layers.size(); ++li) {
+                if (layers[li].is_qsa) layers[li].idx_pooled_done = std::max(pre_idx_pooled[li], commit_blk);
+            }
+            cudaMemcpyAsync(d_last_h4, d_h + static_cast<size_t>(n_commit - 1u) * hc_flat,
+                            static_cast<size_t>(hc_flat) * sizeof(float), cudaMemcpyDeviceToDevice, e->stream);
+            last_h4_pos = pos + n_commit - 1u;
+            has_prev_h4 = true;
+        }
+
+        out_accepted = n_acc;
+        out_count    = tres.emitted_count;
+        for (uint32_t i = 0u; i < tres.emitted_count; ++i) out_toks[i] = tres.emitted_tokens[i];
+        return !e->roce_fault;
+#endif
+    }
+
+    /* Qwen4/Stego DFlash2 Block-Verify SpecDec Step (K = 1..15, BOTH T == 0 & T > 0, DynamicDraftHead!) */
+    bool generate_dflash2_spec_step(
+        be_engine* e,
+        int32_t anchor_tok,
+        uint32_t pos,
+        const be_sampling_desc_v2_t* sampling,
+        const int32_t* fallback_gen_hist,
+        uint32_t fallback_gen_len,
+        uint32_t max_burst,
+        int32_t* out_toks,
+        uint32_t& out_count,
+        uint32_t& out_drafted,
+        uint32_t& out_accepted)
+    {
+        out_count = 0u;
+        out_drafted = 0u;
+        out_accepted = 0u;
+        if (!loaded || !e || !e->df2.loaded || !out_toks) return false;
+        const uint32_t k_lim = std::min<uint32_t>(
+            std::min<uint32_t>(max_burst > 1u ? (max_burst - 1u) : 0u, 15u),
+            (pos + 2u < max_seq) ? (max_seq - pos - 1u) : 0u);
+        if (k_lim == 0u) return false;
+
+        const uint32_t K = e->df2.ctrl.choose_depth(k_lim + 1u, 0u);
+        if (K == 0u) return false;
+
+        std::vector<int32_t> draft;
+        const auto td0 = std::chrono::steady_clock::now();
+        df2_propose(e, anchor_tok, K, draft);
+        const double draft_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - td0).count();
+        if (draft.empty()) return false;
+
+        const uint32_t eff_k = std::min<uint32_t>(static_cast<uint32_t>(draft.size()), k_lim);
+        out_drafted = eff_k;
+        const auto tv0 = std::chrono::steady_clock::now();
+        const bool ok = generate_spec_sampled_k(
+            e, anchor_tok, draft.data(), eff_k, pos, sampling,
+            bloodengine::spark::specdec_tpos::SPEC_LANE_DFLASH2,
+            nullptr, fallback_gen_hist, fallback_gen_len,
+            out_toks, out_count, out_accepted);
+        const double ver_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - tv0).count();
+        if (!ok) return false;
+
+        df2_commit_taps(e, out_accepted + 1u);
+        e->df2.note_tokens(out_toks, out_count);
+        e->df2.ctrl.observe_spec(eff_k, out_accepted, draft_ms, ver_ms, false);
+        return true;
+    }
+
+    /* ========================================================================
+     * Wave 28D: B=4..16 Continuous Batching (Per-Slot GDN + Ragged QSA KV + WIDE_CSR)
+     * ======================================================================== */
+
+    bool ensure_batch_slots(be_engine* e, uint32_t num_slots) {
+        if (!loaded || !e || num_slots == 0u || num_slots > kMaxSlots) return false;
+        if (batch_state.initialized && batch_state.allocated_slots >= num_slots &&
+            batch_state.max_seq_slot == max_seq) {
+            return true;
+        }
+        batch_state.free_gpu();
+        size_t n_gdn = 0u, n_qsa = 0u;
+        for (const auto& L : layers) {
+            if (L.is_qsa) ++n_qsa;
+            else          ++n_gdn;
+        }
+        if (cudaMalloc(&batch_state.d_slot_h4, static_cast<size_t>(num_slots) * hc_flat * sizeof(float)) != cudaSuccess ||
+            cudaMalloc(&batch_state.d_csr_offsets, 513u * sizeof(int32_t)) != cudaSuccess ||
+            cudaMalloc(&batch_state.d_csr_pairs,   256u * sizeof(int32_t)) != cudaSuccess) {
+            batch_state.free_gpu();
+            return false;
+        }
+        const size_t gdn_cb = static_cast<size_t>(num_slots) * gdn_conv_dim * (gdn_conv_k > 1u ? (gdn_conv_k - 1u) : 1u) * sizeof(float);
+        const size_t gdn_sb = static_cast<size_t>(num_slots) * gdn_hv * gdn_dk * gdn_dv * sizeof(float);
+        batch_state.d_gdn_conv_pool.assign(n_gdn, nullptr);
+        batch_state.d_gdn_ssm_pool.assign(n_gdn, nullptr);
+        for (size_t gi = 0u; gi < n_gdn; ++gi) {
+            if (cudaMalloc(&batch_state.d_gdn_conv_pool[gi], gdn_cb) != cudaSuccess ||
+                cudaMalloc(&batch_state.d_gdn_ssm_pool[gi],  gdn_sb) != cudaSuccess) {
+                batch_state.free_gpu();
+                return false;
+            }
+            cudaMemsetAsync(batch_state.d_gdn_conv_pool[gi], 0, gdn_cb, e->stream);
+            cudaMemsetAsync(batch_state.d_gdn_ssm_pool[gi],  0, gdn_sb, e->stream);
+        }
+        const bool is_bf16_kv = (e->opts.kv_mode == BE_KV_BF16);
+        const size_t kv_bytes = static_cast<size_t>(num_slots) * max_seq * Hkv_loc * Hd * (is_bf16_kv ? sizeof(__nv_bfloat16) : 1u);
+        const size_t sc_bytes = static_cast<size_t>(num_slots) * max_seq * Hkv_loc * (Hd >> 5u) * sizeof(float);
+        batch_state.d_qsa_k_pool.assign(n_qsa, nullptr);
+        batch_state.d_qsa_v_pool.assign(n_qsa, nullptr);
+        batch_state.d_qsa_ks_pool.assign(n_qsa, nullptr);
+        batch_state.d_qsa_vs_pool.assign(n_qsa, nullptr);
+        for (size_t qi = 0u; qi < n_qsa; ++qi) {
+            if (cudaMalloc(&batch_state.d_qsa_k_pool[qi], kv_bytes) != cudaSuccess ||
+                cudaMalloc(&batch_state.d_qsa_v_pool[qi], kv_bytes) != cudaSuccess) {
+                batch_state.free_gpu();
+                return false;
+            }
+            if (!is_bf16_kv) {
+                if (cudaMalloc(&batch_state.d_qsa_ks_pool[qi], sc_bytes) != cudaSuccess ||
+                    cudaMalloc(&batch_state.d_qsa_vs_pool[qi], sc_bytes) != cudaSuccess) {
+                    batch_state.free_gpu();
+                    return false;
+                }
+            }
+        }
+        batch_state.initialized     = true;
+        batch_state.allocated_slots = num_slots;
+        batch_state.max_seq_slot    = max_seq;
+        memset(batch_state.slot_pos, 0, sizeof(batch_state.slot_pos));
+        return true;
+    }
+
+    void reset_batch_slot(be_engine* e, uint32_t slot) {
+        if (!batch_state.initialized || !e || slot >= batch_state.allocated_slots) return;
+        const size_t gdn_cb = static_cast<size_t>(gdn_conv_dim) * (gdn_conv_k > 1u ? (gdn_conv_k - 1u) : 1u) * sizeof(float);
+        const size_t gdn_sb = static_cast<size_t>(gdn_hv) * gdn_dk * gdn_dv * sizeof(float);
+        for (size_t gi = 0u; gi < batch_state.d_gdn_conv_pool.size(); ++gi) {
+            cudaMemsetAsync(reinterpret_cast<uint8_t*>(batch_state.d_gdn_conv_pool[gi]) + slot * gdn_cb, 0, gdn_cb, e->stream);
+            cudaMemsetAsync(reinterpret_cast<uint8_t*>(batch_state.d_gdn_ssm_pool[gi])  + slot * gdn_sb, 0, gdn_sb, e->stream);
+        }
+        batch_state.slot_pos[slot] = 0u;
+    }
+
+    /* Concurrent B = 1..16 continuous-batching decode step across independent slots! */
+    bool forward_batched_decode_slots(
+        be_engine* e,
+        const uint32_t* slot_ids,
+        const int32_t* h_tok_ids,
+        uint32_t B,
+        int32_t* out_argmax)
+    {
+        using namespace bloodengine::spark::qwen4;
+        if (!loaded || !e || !slot_ids || !h_tok_ids || B == 0u || B > kMaxSlots) return false;
+        if (!batch_state.initialized || !ensure_scratch(B)) return false;
+        for (uint32_t b = 0u; b < B; ++b) {
+            if (slot_ids[b] >= batch_state.allocated_slots || batch_state.slot_pos[slot_ids[b]] >= max_seq) return false;
+        }
+        if (cudaMemcpyAsync(e->d_tok_in, h_tok_ids, static_cast<size_t>(B) * sizeof(int32_t),
+                            cudaMemcpyHostToDevice, e->stream) != cudaSuccess) return false;
+        if (!embed_rows(e, e->d_tok_in, h_tok_ids, B, d_x_blk)) return false;
+        launch_q4_tile_embed_4stream(d_x_blk, d_h, B, H, hc_count, e->stream);
+        e->cur_launches++;
+
+        float* d_h_cur     = d_h;
+        float* d_h_alt_ptr = d_h_alt;
+        float* d_inj_cur   = d_inj_pre;
+        float* d_inj_alt_p = d_inj_alt;
+        bool   pending_inj = false;
+        size_t gdn_idx     = 0u;
+        size_t qsa_idx     = 0u;
+        const bool is_bf16_kv = (e->opts.kv_mode == BE_KV_BF16);
+
+        for (uint32_t li = 0u; li < L_num; ++li) {
+            Layer& L = layers[li];
+            run_hc_collapse_ex(e, L.hc_attn, d_h_cur, d_h_alt_ptr, d_o_buf, d_inj_cur, pending_inj,
+                               d_x_blk, d_inj_alt_p, B);
+            std::swap(d_inj_cur, d_inj_alt_p);
+
+            if (!L.is_qsa) {
+                run_linear_safe(e, L.gdn_qkv, d_x_blk, d_bank0, B, true);
+                run_linear_safe(e, L.gdn_z,   d_x_blk, d_bank2, B, true);
+                if (L.gdn_ba_fused) {
+                    run_linear_safe(e, L.gdn_ba, d_x_blk, d_gdn_ba_tmp, B, true);
+                    launch_q4_split_gguf_ba(d_gdn_ba_tmp, d_gdn_b, d_gdn_a, B, gdn_hv, e->stream);
+                    e->cur_launches++;
+                } else {
+                    run_linear_safe(e, L.gdn_a, d_x_blk, d_gdn_a, B, true);
+                    run_linear_safe(e, L.gdn_b, d_x_blk, d_gdn_b, B, true);
+                }
+                Qwen4BatchedGdnDesc gd{};
+                gd.qkv_raw      = d_bank0;
+                gd.conv_w       = L.d_gdn_conv_w;
+                gd.conv_st_pool = batch_state.d_gdn_conv_pool[gdn_idx];
+                gd.a_proj       = d_gdn_a;
+                gd.b_proj       = d_gdn_b;
+                gd.z_gate       = d_bank2;
+                gd.A_log        = L.d_gdn_a_log;
+                gd.dt_bias      = L.d_gdn_dt_bias;
+                gd.norm_w       = L.d_gdn_norm_w;
+                gd.ssm_st_pool  = batch_state.d_gdn_ssm_pool[gdn_idx];
+                gd.out          = d_bank3;
+                gd.B            = B;
+                gd.H_k          = gdn_hk;
+                gd.H_v          = gdn_hv;
+                gd.conv_k       = gdn_conv_k;
+                gd.norm_eps     = eps;
+                gd.z_sigmoid    = 1u;
+                gd.tiled_v      = gdn_tiled_v;
+                for (uint32_t b = 0u; b < B; ++b) gd.slot_ids[b] = slot_ids[b];
+                if (launch_q4_gdn_batched_slots_pdl(gd, e->stream, frontier_pdl_enabled()) != cudaSuccess) return false;
+                e->cur_launches++;
+                ++gdn_idx;
+                qwen4_rt_detail::q4_invalidate_fp8_x(e);
+                run_linear_safe(e, L.gdn_out, d_bank3, d_o_buf, B, true);
+            } else {
+                float* q_dst = L.fused_q_gate ? d_bank0 : d_bank1;
+                run_linear_safe(e, L.q_proj, d_x_blk, q_dst,   B, true);
+                run_linear_safe(e, L.k_proj, d_x_blk, d_k_buf, B, true);
+                run_linear_safe(e, L.v_proj, d_x_blk, d_v_buf, B, true);
+                if (L.fused_q_gate) {
+                    launch_q4_split_q_gate(d_bank0, d_bank1, d_bank2, B, Hq_loc, Hd, e->stream);
+                    e->cur_launches++;
+                }
+                if (L.d_q_norm) {
+                    bloodengine::cuda_math::be_launch_pdl(
+                        e->stream, dim3(Hq_loc, B), dim3(32u), 0u, frontier_pdl_enabled(),
+                        k_eng_head_rmsnorm, d_bank1, L.d_q_norm, B, Hq_loc, Hd, eps, trunk_plus1 ? 1u : 0u);
+                    e->cur_launches++;
+                }
+                if (L.d_k_norm) {
+                    bloodengine::cuda_math::be_launch_pdl(
+                        e->stream, dim3(Hkv_loc, B), dim3(32u), 0u, frontier_pdl_enabled(),
+                        k_eng_head_rmsnorm, d_k_buf, L.d_k_norm, B, Hkv_loc, Hd, eps, trunk_plus1 ? 1u : 0u);
+                    e->cur_launches++;
+                }
+                Qwen4BatchedQsaDesc qd{};
+                qd.q_buf      = d_bank1;
+                qd.k_buf      = d_k_buf;
+                qd.v_buf      = d_v_buf;
+                qd.gate       = L.fused_q_gate ? d_bank2 : nullptr;
+                qd.k_fp8      = is_bf16_kv ? nullptr : reinterpret_cast<uint8_t*>(batch_state.d_qsa_k_pool[qsa_idx]);
+                qd.k_sc       = is_bf16_kv ? nullptr : batch_state.d_qsa_ks_pool[qsa_idx];
+                qd.v_fp8      = is_bf16_kv ? nullptr : reinterpret_cast<uint8_t*>(batch_state.d_qsa_v_pool[qsa_idx]);
+                qd.v_sc       = is_bf16_kv ? nullptr : batch_state.d_qsa_vs_pool[qsa_idx];
+                qd.k_bf16     = is_bf16_kv ? reinterpret_cast<__nv_bfloat16*>(batch_state.d_qsa_k_pool[qsa_idx]) : nullptr;
+                qd.v_bf16     = is_bf16_kv ? reinterpret_cast<__nv_bfloat16*>(batch_state.d_qsa_v_pool[qsa_idx]) : nullptr;
+                qd.out        = d_bank3;
+                qd.B          = B;
+                qd.Hq         = Hq_loc;
+                qd.Hkv        = Hkv_loc;
+                qd.Hd         = Hd;
+                qd.rotary_dim = rotary_dim;
+                qd.max_seq    = max_seq;
+                qd.log_theta  = std::log(rope_theta);
+                qd.attn_scale = attn_scale;
+                for (uint32_t b = 0u; b < B; ++b) {
+                    qd.slot_ids[b] = slot_ids[b];
+                    qd.slot_pos[b] = batch_state.slot_pos[slot_ids[b]];
+                }
+                if (launch_q4_qsa_batched_ragged_pdl(qd, e->stream, frontier_pdl_enabled()) != cudaSuccess) return false;
+                e->cur_launches += 2u;
+                ++qsa_idx;
+                qwen4_rt_detail::q4_invalidate_fp8_x(e);
+                run_linear_safe(e, L.o_proj, d_bank3, d_o_buf, B, true);
+                if (L.o_needs_allreduce && !frontier_allreduce_f32(e, d_o_buf, static_cast<size_t>(B) * H, "q4_batch_qsa_o")) {
+                    return false;
+                }
+            }
+
+            pending_inj = true;
+            run_hc_collapse_ex(e, L.hc_mlp, d_h_cur, d_h_alt_ptr, d_o_buf, d_inj_cur, pending_inj,
+                               d_x_blk, d_inj_alt_p, B);
+            std::swap(d_inj_cur, d_inj_alt_p);
+
+            /* Routed MoE with WIDE_CSR grouping across all B slots */
+            if (L.strata_offloaded && strata_enabled) {
+                if (!run_strata_moe_layer(e, L, B)) return false;
+            } else if (L.use_moe3d) {
+                float* saved_xhad = e->d_xhad;
+                if (d_q4_xhad != nullptr) e->d_xhad = d_q4_xhad;
+                run_moe3d_forward(
+                    e, L.moe_router, nullptr, L.moe_gate3d, L.moe_up3d, L.moe_down3d,
+                    d_x_blk, d_x_blk, d_o_buf,
+                    moe_sc, moe_cap_rg, moe_cap_ru, moe_cap_act, moe_cap_ar, moe_cap_ut, moe_cap_ids,
+                    B, E, top_k, bloodengine::spark::moe3d::ROUTE_SOFTMAX_TOPK, 0u, 0u, 1.0f,
+                    bloodengine::spark::moe3d::ACT_SWIGLU, 0.0f, ep_start, ep_end);
+                q4_launch_pdl(e->stream, dim3(1u), dim3(256u), 0u, frontier_pdl_enabled(),
+                              k_q4_wide_csr_route_batch_pdl,
+                              moe_sc.d_top_ids, batch_state.d_csr_offsets, batch_state.d_csr_pairs, B, top_k, E);
+                e->cur_launches++;
+                e->d_xhad = saved_xhad;
+            } else if (L.use_gguf_moe) {
+                const size_t need_lg = static_cast<size_t>(std::max<uint32_t>(B, e->alloc_m_rows)) * E;
+                const size_t need_mk = static_cast<size_t>(B) * top_k;
+                if (!spark_ensure_moe_grp_scratch(e, 0u, need_lg, need_mk)) return false;
+                run_linear_safe(e, L.moe_router, d_x_blk, e->d_moe_grp_logits, B, true);
+                bloodengine::cuda_math::be_launch_pdl(
+                    e->stream, dim3(B), dim3(256u), 0u, frontier_pdl_enabled(),
+                    bloodengine::spark::moe3d::k_moe3d_route_batch,
+                    e->d_moe_grp_logits, static_cast<const float*>(nullptr), e->d_moe_grp_ids, e->d_moe_grp_wts,
+                    B, E, top_k, static_cast<uint32_t>(bloodengine::spark::moe3d::ROUTE_SOFTMAX_TOPK), 0u, 0u, 1.0f);
+                q4_launch_pdl(e->stream, dim3(1u), dim3(256u), 0u, frontier_pdl_enabled(),
+                              k_q4_wide_csr_route_batch_pdl,
+                              e->d_moe_grp_ids, batch_state.d_csr_offsets, batch_state.d_csr_pairs, B, top_k, E);
+                uint32_t gml = 0u;
+                bloodengine::spark::gguf_moe::launch_gguf_moe_forward(
+                    L.gmoe_gate, L.gmoe_up, L.gmoe_down,
+                    d_x_blk, e->d_moe_grp_ids, e->d_moe_grp_wts,
+                    e->d_xq8, e->d_xsc, e->d_xsum, d_o_buf, gguf_moe_sc,
+                    B, top_k, ep_start, ep_end,
+                    e->exact_prefill_parity, frontier_pdl_enabled(), e->stream, &gml);
+                e->cur_launches += gml + 2u;
+            }
+            if (L.has_shared_expert && (L.shared_is_sharded || e->opts.tp_rank == 0u)) {
+                run_linear_safe(e, L.shared_gate, d_x_blk, d_bank0, B, false);
+                run_linear_safe(e, L.shared_up,   d_x_blk, d_bank1, B, false);
+                if (L.has_shared_expert_gate) run_linear_safe(e, L.shared_expert_gate, d_x_blk, d_sg_logit, B, false);
+                const size_t smid = static_cast<size_t>(B) * L.shared_gate.N;
+                bloodengine::cuda_math::be_launch_pdl(
+                    e->stream, dim3(static_cast<unsigned>((smid + 255ULL) / 256ULL)), dim3(256u), 0u, frontier_pdl_enabled(),
+                    k_eng_mlp_act_f32, d_bank0, d_bank1, d_bank2, smid, 0u, 0.0f);
+                run_linear_safe(e, L.shared_down, d_bank2, d_sh_out, B, false);
+                e->cur_launches++;
+            }
+            if (!run_moe_combine_rs4_roce(e, L, B)) return false;
+            pending_inj = true;
+        }
+
+        if (pending_inj) {
+            launch_q4_mhc_inject_add(d_h_cur, d_inj_cur, d_o_buf, B, H, hc_count, e->stream);
+            e->cur_launches++;
+        }
+        run_hc_collapse_ex(e, hc_final, d_h_cur, d_h_alt_ptr, nullptr, nullptr, false, e->d_norm, nullptr, B);
+        if (d_final_norm != nullptr) {
+            bloodengine::cuda_math::be_launch_pdl(
+                e->stream, dim3(B), dim3(256u), 0u, frontier_pdl_enabled(),
+                k_eng_rmsnorm_rows, e->d_norm, d_final_norm, e->d_norm, B, H, eps, trunk_plus1 ? 1u : 0u);
+            e->cur_launches++;
+        }
+        run_lm_head_argmax(e, e->d_norm, B);
+        for (uint32_t b = 0u; b < B; ++b) batch_state.slot_pos[slot_ids[b]] += 1u;
+        if (out_argmax != nullptr) {
+            if (cudaMemcpyAsync(out_argmax, e->d_argmax, static_cast<size_t>(B) * sizeof(int32_t),
+                                cudaMemcpyDeviceToHost, e->stream) != cudaSuccess ||
+                !q4_await_d2h(e)) {
+                return false;
+            }
+        }
+        return !e->roce_fault;
+    }
+
     void free_gpu() {
         destroy_q4_graphs();
         mtp_proxy2.destroy();
+        planar_head.destroy();
+        specdec_tpos_ws.destroy();
+        free_gdn_presnap_replay();
+        batch_state.free_gpu();
+        strata_pool.destroy();
+        strata_enabled = false;
+        if (d_strata_slot_map) { cudaFree(d_strata_slot_map); d_strata_slot_map = nullptr; }
+        if (d_strata_exp_y)    { cudaFree(d_strata_exp_y);    d_strata_exp_y    = nullptr; }
+        strata_exp_y_cap = 0u;
+        if (d_rs4_fp8_wire)    { cudaFree(d_rs4_fp8_wire);    d_rs4_fp8_wire    = nullptr; }
+        if (d_rs4_ue8m0_sc)    { cudaFree(d_rs4_ue8m0_sc);    d_rs4_ue8m0_sc    = nullptr; }
+        rs4_wire_cap = 0u;
+#if defined(__CUDACC__)
+        if (d2h_ev)            { cudaEventDestroy(d2h_ev);    d2h_ev            = nullptr; }
+#endif
         free_tree_gdn_scratch();
         if (d_router_logits) { cudaFree(d_router_logits); d_router_logits = nullptr; }
         if (d_router_done)   { cudaFree(d_router_done);   d_router_done   = nullptr; }

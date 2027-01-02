@@ -299,18 +299,21 @@ enum Proxy2TargetKind : uint32_t {
     PROXY2_TARGET_GGUF_Q6_K = 7u,
     PROXY2_TARGET_GGUF_Q4_K = 8u,
     PROXY2_TARGET_GGUF_Q4_0 = 9u,
+    PROXY2_TARGET_NVFP4     = 10u, /* FP4 E2M1 nibbles + E4M3 block-16 scales + tensor_scale */
+    PROXY2_TARGET_JANGH2    = 11u, /* 2-bit Hadamard Lloyd-Max + FP16 per-row scale */
 };
 
 struct Proxy2TargetDesc {
     uint32_t             kind = PROXY2_TARGET_NONE;
     const void*          d_w  = nullptr;
-    const void*          d_s  = nullptr; /* BF16* (Affine) or uint8_t* (MXFP8 UE8M0) */
+    const void*          d_s  = nullptr; /* BF16* (Affine), uint8_t* (MXFP8/NVFP4), __half* (JANGH2) */
     const void*          d_b  = nullptr; /* BF16* (Affine) */
     uint32_t             V    = 0u;
     uint32_t             K    = 0u;
     uint32_t             bits = 0u;
     uint32_t             gs   = 0u;
     uint32_t             wpr  = 0u;
+    float                tensor_scale  = 1.0f;
     float                output_mult   = 1.0f;
     float                final_softcap = 0.0f;
 };
@@ -427,6 +430,33 @@ static __device__ __forceinline__ float proxy2_target_elem_f32(
             const float d = half_bits_to_f32(__ldg(&blk->d));
             const int8_t scv = __ldg(&blk->scales[h * 8u + is]);
             return d * static_cast<float>(scv) * static_cast<float>(q);
+        }
+        case PROXY2_TARGET_NVFP4: {
+            const uint32_t bpr = t.K >> 1u;
+            const uint32_t gpr = t.K >> 4u;
+            const uint8_t  pb  = __ldg(reinterpret_cast<const uint8_t*>(t.d_w) +
+                                       static_cast<size_t>(row) * bpr + (col >> 1u));
+            const uint32_t nib = (col & 1u) ? (pb >> 4u) : (pb & 15u);
+            const uint32_t mag = nib & 7u;
+            float v = 0.0f;
+            if (mag == 1u) v = 0.5f;
+            else if (mag == 2u) v = 1.0f;
+            else if (mag == 3u) v = 1.5f;
+            else if (mag == 4u) v = 2.0f;
+            else if (mag == 5u) v = 3.0f;
+            else if (mag == 6u) v = 4.0f;
+            else if (mag == 7u) v = 6.0f;
+            if (nib & 8u) v = -v;
+            const uint8_t sb = __ldg(reinterpret_cast<const uint8_t*>(t.d_s) +
+                                     static_cast<size_t>(row) * gpr + (col >> 4u));
+            return v * fp8_e4m3_to_f32(sb) * t.tensor_scale;
+        }
+        case PROXY2_TARGET_JANGH2: {
+            const uint32_t* wp = reinterpret_cast<const uint32_t*>(t.d_w) + static_cast<size_t>(row) * t.wpr;
+            const uint32_t  q  = (__ldg(&wp[col >> 4u]) >> ((col & 15u) * 2u)) & 3u;
+            const float mag    = (((q ^ (q >> 1u)) & 1u) != 0u) ? 0.45283125f : 1.51044375f;
+            const float rsc    = __half2float(__ldg(reinterpret_cast<const __half*>(t.d_s) + row));
+            return (((q & 2u) != 0u) ? mag : -mag) * rsc;
         }
         default:
             return 0.0f;
@@ -2343,14 +2373,16 @@ inline cudaError_t launch_q4_tree_kv_gather(
 /* ----------------------------------------------------------------------------
  * 4D. Tree Branching GDN Recurrent Step (`k_q4_tree_gdn_branch_step_pdl`) +
  *     1-Launch Winning-Tail State Commit (`k_q4_tree_gdn_commit_pdl`)
- *     - Exact 0-ULP operation order of `k_q4_gdn_conv_step_m1` on EVERY tree branch!
- *     - Supports arbitrary Y-Tree topology (M <= 16, up to 4 fork points); keeps linear
- *       parent==m-1 continuations 100% register-resident (zero reload!) and switches
- *       cleanly to `node_ssm[parent[m]]` / `node_conv[parent[m]]` on fork children!
- *     - Strict single-exit PDL, 0 register spills, 0 stack frame!
- * Grid: [H_k], Block: 512.
+ *     - Block = 256 (`__launch_bounds__(256, 2)` -> 128 regs/th, 2 CTAs/SM, 0 spills, 0 stack!).
+ *     - Stage 1 computes causal depthwise conv1d + SiLU + L2-norm across all tree nodes `m < M <= 16`
+ *       into SMEM (`s_q[16][128], s_k[16][128], s_v[2][16][128]`, 33.5 KiB); Stage 2 loops `vi = 0, 1`
+ *       reusing `rS0[32], rS1[32]` in exact 0-ULP operation order of `k_q4_gdn_conv_step_m1`!
+ *     - Keeps linear `parent == m - 1` continuations 100% register-resident (zero reload!) and
+ *       switches cleanly to `node_ssm[parent[m]]` on fork children!
+ *     - Strict single-exit PDL, 0 register spills, 0 stack frame, WAR=0!
+ * Grid: [H_k], Block: 256.
  * ---------------------------------------------------------------------------- */
-__global__ __launch_bounds__(512, 1) void k_q4_tree_gdn_branch_step_pdl(
+__global__ __launch_bounds__(256, 2) void k_q4_tree_gdn_branch_step_pdl(
     const float* __restrict__ qkv_raw,      /* [M, conv_dim] PRE-conv */
     const float* __restrict__ conv_w,       /* [conv_dim, conv_k] */
     const float* __restrict__ init_conv_st, /* [conv_dim, conv_k - 1] read-only pre-tree */
@@ -2375,171 +2407,183 @@ __global__ __launch_bounds__(512, 1) void k_q4_tree_gdn_branch_step_pdl(
     uint32_t tiled_v)
 {
     BE_PDL_ENTRY();
-    __shared__ float s_q[128];
-    __shared__ float s_k[128];
-    __shared__ float s_v[2][128];
-    __shared__ float s_red[2][128];
-    __shared__ float s_wsum[4][4];
+    __shared__ float s_q[16][128];
+    __shared__ float s_k[16][128];
+    __shared__ float s_v[2][16][128];
+    __shared__ float s_red[128];
+    __shared__ float s_bdel[128];
+    __shared__ float s_y[128];
+    __shared__ float s_wsum[2][4];
 
     const uint32_t hk = blockIdx.x;
     if (hk < H_k && meta.num_nodes > 0u && meta.num_nodes <= BeYTreePlan::kMaxNodes &&
         H_v == 2u * H_k && D_k == 128u && D_v == 128u && conv_k >= 2u && conv_k <= 8u) {
         const uint32_t tid   = threadIdx.x;
-        const uint32_t grp   = tid >> 7u;
+        const uint32_t hi    = tid >> 7u; /* 0: q, v0, j=0..63; 1: k, v1, j=64..127 */
         const uint32_t col   = tid & 127u;
         const uint32_t warp  = col >> 5u;
         const uint32_t lane  = col & 31u;
+        const uint32_t j0    = hi << 6u;
         const uint32_t q_dim = H_k * 128u;
         const uint32_t km1   = conv_k - 1u;
         const uint32_t hv0   = (tiled_v != 0u) ? hk         : (2u * hk);
         const uint32_t hv1   = (tiled_v != 0u) ? (hk + H_k) : (2u * hk + 1u);
-
-        uint32_t ch = 0u;
-        if (grp == 0u)      ch = hk * 128u + col;
-        else if (grp == 1u) ch = q_dim + hk * 128u + col;
-        else if (grp == 2u) ch = 2u * q_dim + hv0 * 128u + col;
-        else                ch = 2u * q_dim + hv1 * 128u + col;
-
-        const uint32_t vi = grp >> 1u;
-        const uint32_t hi = grp & 1u;
-        const uint32_t hv = (vi == 0u) ? hv0 : hv1;
-        const uint32_t j0 = hi << 6u;
+        const uint32_t ch_qk = (hi == 0u) ? (hk * 128u + col) : (q_dim + hk * 128u + col);
+        const uint32_t ch_v  = 2u * q_dim + ((hi == 0u) ? hv0 : hv1) * 128u + col;
 
         const size_t conv_dim   = static_cast<size_t>(2u * q_dim + H_v * 128u);
         const size_t conv_elems = conv_dim * km1;
         const size_t ssm_elems  = static_cast<size_t>(H_v) * (128u * 128u);
         const size_t v_dim      = static_cast<size_t>(H_v) * 128u;
 
-        float rS0[32];
-        float rS1[32];
-        int32_t loaded_state_node = -2; /* -1 = init_ssm_st, >=0 = node_ssm_st[node] */
-
+        /* Stage 1: Causal depthwise conv1d + SiLU + L2-norm across all tree nodes m = 0..num_nodes-1 */
         #pragma unroll 1
         for (uint32_t m = 0u; m < meta.num_nodes; ++m) {
             const int32_t par = meta.parent[m];
-
-            /* Load recurrent state ONLY when parent differs from currently register-resident state */
-            if (loaded_state_node != par) {
-                const float* src_S = (par < 0)
-                    ? (init_ssm_st + static_cast<size_t>(hv) * (128u * 128u))
-                    : (node_ssm_st + static_cast<size_t>(par) * ssm_elems + static_cast<size_t>(hv) * (128u * 128u));
-                #pragma unroll
-                for (uint32_t u = 0u; u < 32u; ++u) rS0[u] = src_S[(j0 + u) * 128u + col];
-                #pragma unroll
-                for (uint32_t u = 0u; u < 32u; ++u) rS1[u] = src_S[(j0 + 32u + u) * 128u + col];
-                loaded_state_node = par;
+            {
+                const float  x_cur  = __ldg(&qkv_raw[static_cast<size_t>(m) * conv_dim + ch_qk]);
+                const float* cw     = conv_w + static_cast<size_t>(ch_qk) * conv_k;
+                const float* cs_in  = (par < 0)
+                    ? (init_conv_st + static_cast<size_t>(ch_qk) * km1)
+                    : (node_conv_st + static_cast<size_t>(par) * conv_elems + static_cast<size_t>(ch_qk) * km1);
+                float* cs_out = node_conv_st + static_cast<size_t>(m) * conv_elems + static_cast<size_t>(ch_qk) * km1;
+                float cacc = 0.0f;
+                for (uint32_t k = 0u; k < km1; ++k) {
+                    const float sv = cs_in[k];
+                    cacc = fmaf(sv, __ldg(&cw[k]), cacc);
+                    if (k + 1u < km1) cs_out[k] = cs_in[k + 1u];
+                }
+                cacc = fmaf(x_cur, __ldg(&cw[km1]), cacc);
+                cs_out[km1 - 1u] = x_cur;
+                const float act_v = detail::silu_f32(cacc);
+                if (hi == 0u) {
+                    s_q[m][col] = act_v;
+                    const float ws = detail::warp_sum_f32(act_v * act_v);
+                    if (lane == 0u) s_wsum[0][warp] = ws;
+                } else {
+                    s_k[m][col] = act_v;
+                    const float ws = detail::warp_sum_f32(act_v * act_v);
+                    if (lane == 0u) s_wsum[1][warp] = ws;
+                }
             }
-
-            /* Step 1: Causal depthwise conv1d + SiLU reading from parent's conv_st -> writing node_conv_st[m] */
-            const float  x_cur  = __ldg(&qkv_raw[static_cast<size_t>(m) * conv_dim + ch]);
-            const float* cw     = conv_w + static_cast<size_t>(ch) * conv_k;
-            const float* cs_in  = (par < 0)
-                ? (init_conv_st + static_cast<size_t>(ch) * km1)
-                : (node_conv_st + static_cast<size_t>(par) * conv_elems + static_cast<size_t>(ch) * km1);
-            float* cs_out = node_conv_st + static_cast<size_t>(m) * conv_elems + static_cast<size_t>(ch) * km1;
-
-            float cacc = 0.0f;
-            for (uint32_t k = 0u; k < km1; ++k) {
-                const float sv = cs_in[k];
-                cacc = fmaf(sv, __ldg(&cw[k]), cacc);
-                if (k + 1u < km1) cs_out[k] = cs_in[k + 1u];
-            }
-            cacc = fmaf(x_cur, __ldg(&cw[km1]), cacc);
-            cs_out[km1 - 1u] = x_cur;
-            const float act_v = detail::silu_f32(cacc);
-
-            if (grp == 0u) {
-                s_q[col] = act_v;
-                const float ws = detail::warp_sum_f32(act_v * act_v);
-                if (lane == 0u) s_wsum[0][warp] = ws;
-            } else if (grp == 1u) {
-                s_k[col] = act_v;
-                const float ws = detail::warp_sum_f32(act_v * act_v);
-                if (lane == 0u) s_wsum[1][warp] = ws;
-            } else if (grp == 2u) {
-                s_v[0][col] = act_v;
-            } else {
-                s_v[1][col] = act_v;
+            {
+                const float  x_cur  = __ldg(&qkv_raw[static_cast<size_t>(m) * conv_dim + ch_v]);
+                const float* cw     = conv_w + static_cast<size_t>(ch_v) * conv_k;
+                const float* cs_in  = (par < 0)
+                    ? (init_conv_st + static_cast<size_t>(ch_v) * km1)
+                    : (node_conv_st + static_cast<size_t>(par) * conv_elems + static_cast<size_t>(ch_v) * km1);
+                float* cs_out = node_conv_st + static_cast<size_t>(m) * conv_elems + static_cast<size_t>(ch_v) * km1;
+                float cacc = 0.0f;
+                for (uint32_t k = 0u; k < km1; ++k) {
+                    const float sv = cs_in[k];
+                    cacc = fmaf(sv, __ldg(&cw[k]), cacc);
+                    if (k + 1u < km1) cs_out[k] = cs_in[k + 1u];
+                }
+                cacc = fmaf(x_cur, __ldg(&cw[km1]), cacc);
+                cs_out[km1 - 1u] = x_cur;
+                s_v[hi][m][col] = detail::silu_f32(cacc);
             }
             __syncthreads();
 
-            if (grp == 0u) {
+            if (hi == 0u) {
                 const float q_tot = (s_wsum[0][0] + s_wsum[0][1]) + (s_wsum[0][2] + s_wsum[0][3]);
-                s_q[col] *= rsqrtf(q_tot + 1e-6f) * 0.08838834764831845f;
-            } else if (grp == 1u) {
+                s_q[m][col] *= rsqrtf(q_tot + 1e-6f) * 0.08838834764831845f;
+            } else {
                 const float k_tot = (s_wsum[1][0] + s_wsum[1][1]) + (s_wsum[1][2] + s_wsum[1][3]);
-                s_k[col] *= rsqrtf(k_tot + 1e-6f);
+                s_k[m][col] *= rsqrtf(k_tot + 1e-6f);
             }
             __syncthreads();
+        }
 
-            /* Step 2: Exact GDN decay + rank-1 update + readout */
-            const float a_val = __ldg(&a_proj[static_cast<size_t>(m) * H_v + hv]) + __ldg(&dt_bias[hv]);
-            const float sp    = (a_val > 20.0f) ? a_val : log1pf(expf(a_val));
-            const float dec   = expf(-expf(__ldg(&A_log[hv])) * sp);
-            const float beta  = detail::sigmoid_f32(__ldg(&b_proj[static_cast<size_t>(m) * H_v + hv]));
+        /* Stage 2: Tree-branching GDN recurrence across vi = 0, 1 reusing rS0[32], rS1[32] */
+        float rS0[32];
+        float rS1[32];
+        #pragma unroll 1
+        for (uint32_t vi = 0u; vi < 2u; ++vi) {
+            const uint32_t hv = (vi == 0u) ? hv0 : hv1;
+            int32_t loaded_state_node = -2;
 
-            float pred_h = 0.0f;
-            #pragma unroll
-            for (uint32_t u = 0u; u < 32u; ++u) {
-                const float sv = rS0[u] * dec;
-                rS0[u] = sv;
-                pred_h = fmaf(s_k[j0 + u], sv, pred_h);
+            #pragma unroll 1
+            for (uint32_t m = 0u; m < meta.num_nodes; ++m) {
+                const int32_t par = meta.parent[m];
+                if (loaded_state_node != par) {
+                    const float* src_S = (par < 0)
+                        ? (init_ssm_st + static_cast<size_t>(hv) * (128u * 128u))
+                        : (node_ssm_st + static_cast<size_t>(par) * ssm_elems + static_cast<size_t>(hv) * (128u * 128u));
+                    #pragma unroll
+                    for (uint32_t u = 0u; u < 32u; ++u) rS0[u] = src_S[(j0 + u) * 128u + col];
+                    #pragma unroll
+                    for (uint32_t u = 0u; u < 32u; ++u) rS1[u] = src_S[(j0 + 32u + u) * 128u + col];
+                    loaded_state_node = par;
+                }
+
+                const float a_val = __ldg(&a_proj[static_cast<size_t>(m) * H_v + hv]) + __ldg(&dt_bias[hv]);
+                const float sp    = (a_val > 20.0f) ? a_val : log1pf(expf(a_val));
+                const float dec   = expf(-expf(__ldg(&A_log[hv])) * sp);
+                const float beta  = detail::sigmoid_f32(__ldg(&b_proj[static_cast<size_t>(m) * H_v + hv]));
+
+                float pred_h = 0.0f;
+                #pragma unroll
+                for (uint32_t u = 0u; u < 32u; ++u) {
+                    const float sv = rS0[u] * dec;
+                    rS0[u] = sv;
+                    pred_h = fmaf(s_k[m][j0 + u], sv, pred_h);
+                }
+                #pragma unroll
+                for (uint32_t u = 0u; u < 32u; ++u) {
+                    const float sv = rS1[u] * dec;
+                    rS1[u] = sv;
+                    pred_h = fmaf(s_k[m][j0 + 32u + u], sv, pred_h);
+                }
+
+                if (hi == 1u) s_red[col] = pred_h;
+                __syncthreads();
+                if (hi == 0u) s_bdel[col] = beta * (s_v[vi][m][col] - (pred_h + s_red[col]));
+                __syncthreads();
+                const float bdel = s_bdel[col];
+                __syncthreads();
+
+                float* dst_S = node_ssm_st + static_cast<size_t>(m) * ssm_elems + static_cast<size_t>(hv) * (128u * 128u);
+                float y_h = 0.0f;
+                #pragma unroll
+                for (uint32_t u = 0u; u < 32u; ++u) {
+                    const float sv = fmaf(s_k[m][j0 + u], bdel, rS0[u]);
+                    rS0[u] = sv;
+                    dst_S[(j0 + u) * 128u + col] = sv;
+                    y_h = fmaf(s_q[m][j0 + u], sv, y_h);
+                }
+                #pragma unroll
+                for (uint32_t u = 0u; u < 32u; ++u) {
+                    const float sv = fmaf(s_k[m][j0 + 32u + u], bdel, rS1[u]);
+                    rS1[u] = sv;
+                    dst_S[(j0 + 32u + u) * 128u + col] = sv;
+                    y_h = fmaf(s_q[m][j0 + 32u + u], sv, y_h);
+                }
+                loaded_state_node = static_cast<int32_t>(m);
+
+                if (hi == 1u) s_red[col] = y_h;
+                __syncthreads();
+
+                if (hi == 0u) {
+                    const float y  = y_h + s_red[col];
+                    const float ws = detail::warp_sum_f32(y * y);
+                    if (lane == 0u) s_wsum[0][warp] = ws;
+                    s_y[col] = y;
+                }
+                __syncthreads();
+
+                if (hi == 0u) {
+                    const float y_tot   = (s_wsum[0][0] + s_wsum[0][1]) +
+                                          (s_wsum[0][2] + s_wsum[0][3]);
+                    const float inv_rms = rsqrtf(y_tot * (1.0f / 128.0f) + norm_eps);
+                    const float nw      = norm_w ? __ldg(&norm_w[col]) : 1.0f;
+                    const size_t oidx   = static_cast<size_t>(m) * v_dim + static_cast<size_t>(hv) * 128u + col;
+                    const float zv      = __ldg(&z_gate[oidx]);
+                    const float gv      = (z_sigmoid != 0u) ? detail::sigmoid_f32(zv) : detail::silu_f32(zv);
+                    out[oidx] = (s_y[col] * inv_rms * nw) * gv;
+                }
+                __syncthreads();
             }
-            #pragma unroll
-            for (uint32_t u = 0u; u < 32u; ++u) {
-                const float sv = rS1[u] * dec;
-                rS1[u] = sv;
-                pred_h = fmaf(s_k[j0 + 32u + u], sv, pred_h);
-            }
-
-            if (hi == 1u) s_red[vi][col] = pred_h;
-            __syncthreads();
-            if (hi == 0u) s_red[vi][col] = beta * (s_v[vi][col] - (pred_h + s_red[vi][col]));
-            __syncthreads();
-            const float bdel = s_red[vi][col];
-            __syncthreads();
-
-            float* dst_S = node_ssm_st + static_cast<size_t>(m) * ssm_elems + static_cast<size_t>(hv) * (128u * 128u);
-            float y_h = 0.0f;
-            #pragma unroll
-            for (uint32_t u = 0u; u < 32u; ++u) {
-                const float sv = fmaf(s_k[j0 + u], bdel, rS0[u]);
-                rS0[u] = sv;
-                dst_S[(j0 + u) * 128u + col] = sv;
-                y_h = fmaf(s_q[j0 + u], sv, y_h);
-            }
-            #pragma unroll
-            for (uint32_t u = 0u; u < 32u; ++u) {
-                const float sv = fmaf(s_k[j0 + 32u + u], bdel, rS1[u]);
-                rS1[u] = sv;
-                dst_S[(j0 + 32u + u) * 128u + col] = sv;
-                y_h = fmaf(s_q[j0 + 32u + u], sv, y_h);
-            }
-            loaded_state_node = static_cast<int32_t>(m);
-
-            if (hi == 1u) s_red[vi][col] = y_h;
-            __syncthreads();
-
-            /* Step 3: Gated RMSNorm on hi == 0 */
-            if (hi == 0u) {
-                const float y  = y_h + s_red[vi][col];
-                const float ws = detail::warp_sum_f32(y * y);
-                if (lane == 0u) s_wsum[2u + vi][warp] = ws;
-                s_v[vi][col] = y;
-            }
-            __syncthreads();
-
-            if (hi == 0u) {
-                const float y_tot   = (s_wsum[2u + vi][0] + s_wsum[2u + vi][1]) +
-                                      (s_wsum[2u + vi][2] + s_wsum[2u + vi][3]);
-                const float inv_rms = rsqrtf(y_tot * (1.0f / 128.0f) + norm_eps);
-                const float nw      = norm_w ? __ldg(&norm_w[col]) : 1.0f;
-                const size_t oidx   = static_cast<size_t>(m) * v_dim + static_cast<size_t>(hv) * 128u + col;
-                const float zv      = __ldg(&z_gate[oidx]);
-                const float gv      = (z_sigmoid != 0u) ? detail::sigmoid_f32(zv) : detail::silu_f32(zv);
-                out[oidx] = (s_v[vi][col] * inv_rms * nw) * gv;
-            }
-            if (m + 1u < meta.num_nodes) __syncthreads();
         }
     }
     BE_PDL_TAIL();
@@ -2583,7 +2627,7 @@ inline cudaError_t launch_q4_tree_gdn_branch_step(
     if (plan.num_nodes == 0u || H_k == 0u) return cudaSuccess;
     const BeYTreeDevMeta meta = make_ytree_dev_meta(plan);
     return mtp_launch_pdl(
-        stream, dim3(H_k), dim3(512u), 0u, enable_pdl,
+        stream, dim3(H_k), dim3(256u), 0u, enable_pdl,
         k_q4_tree_gdn_branch_step_pdl,
         qkv_raw, conv_w, init_conv_st, a_proj, b_proj, z_gate,
         A_log, dt_bias, norm_w, init_ssm_st, node_conv_st, node_ssm_st, out,
