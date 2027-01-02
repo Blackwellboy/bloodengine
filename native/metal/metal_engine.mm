@@ -10276,6 +10276,8 @@ static int be_metal_run_deepseek_v41(
     id<MTLBuffer> b_wi       = [dev newBufferWithLength:(size_t)max_m * SWA * 4u options:MTLResourceStorageModeShared];
     id<MTLBuffer> b_ci       = [dev newBufferWithLength:(size_t)max_m * idx_topk * 4u options:MTLResourceStorageModeShared];
     id<MTLBuffer> b_ci_tmp   = [dev newBufferWithLength:(size_t)max_m * ((max_pool + 1023u) / 1024u) * idx_topk * 4u options:MTLResourceStorageModeShared];
+    /* Two scratch buffers for the merges: b_ci holds one list per row, and a merge can't write where it reads */
+    id<MTLBuffer> b_ci_tmp2  = (max_pool > 2048u) ? [dev newBufferWithLength:(size_t)max_m * ((max_pool + 2047u) / 2048u) * idx_topk * 4u options:MTLResourceStorageModeShared] : nil;
     id<MTLBuffer> b_raw_cat  = [dev newBufferWithLength:(size_t)(SWA + max_m) * HD * 2u options:MTLResourceStorageModeShared];
     id<MTLBuffer> b_swa_undo = dspark_h.loaded ? [dev newBufferWithLength:(size_t)L * 16u * HD * 2u options:MTLResourceStorageModeShared] : lin.b_dummy;
     id<MTLBuffer> b_sp_stats = [dev newBufferWithLength:(size_t)16u * QH * 32u * 8u options:MTLResourceStorageModeShared];
@@ -11391,7 +11393,7 @@ static int be_metal_run_deepseek_v41(
                 while (cur_lists > 1u) {
                     conc_bar(enc, allow_conc);
                     uint32_t next_lists = (cur_lists + 1u) >> 1u;
-                    id<MTLBuffer> dst = (next_lists == 1u) ? b_ci : ((cur_in == b_ci_tmp) ? b_ci : b_ci_tmp);
+                    id<MTLBuffer> dst = (next_lists == 1u) ? b_ci : ((cur_in == b_ci_tmp) ? b_ci_tmp2 : b_ci_tmp);
                     BeDS41MergeP mp{ M, pool_rows, cur_lists, idx_topk, idx_topk };
                     [enc setComputePipelineState:ds41.p_dsa_select_merge];
                     [enc setBuffer:b_idx_sc offset:0 atIndex:0]; [enc setBuffer:cur_in offset:0 atIndex:1];
