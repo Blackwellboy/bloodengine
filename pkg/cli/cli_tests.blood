@@ -1142,3 +1142,14 @@ test "serve: a folder with config.json and pre-packed rank weights (.ds41j) is a
         assert model_path_problem(td.path()) is .None
     }
 }
+
+test "--backend takes any spelling of its names and refuses others" {
+    provide { std.sys.Host } {
+        let upper = parse_run_config(["serve", "--model", "/m", "--backend", "Metal"], true)
+        assert upper is .Ok(u) && u.backend == "metal"
+        // No engine, for trying the server alone.
+        assert parse_run_config(["serve", "--model", "/m", "--backend", "cpu"], true) is .Ok(c) && c.backend == "cpu"
+        let wrong = parse_run_config(["serve", "--model", "/m", "--backend", "mettal"], true)
+        assert wrong is .Err(w) && w.contains("mettal") && w.contains("vulkan")
+    }
+}
