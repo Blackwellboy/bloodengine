@@ -15709,9 +15709,12 @@ struct Ds41Runtime {
      *     certified sampling, and strict Law-7 `0-ULP` parity vs `B = 1`!
      * ======================================================================== */
 
+    /* One chat at a time. Reading a prompt and every single-chat step run on the one solo KV, whatever the
+     * slot, and rows are only copied from there into a slot, never back. With two chats the second prompt
+     * overwrites the first, which then goes on in the wrong chat. Once each slot keeps its own memory:
+     * loaded && !use_int4_mla_kv && !strata_enabled && num_layers == ds41::kNumLayers. */
     bool supports_multi_slot() const noexcept {
-        return loaded && !use_int4_mla_kv && !strata_enabled &&
-               (num_layers == static_cast<uint32_t>(bloodengine::spark::ds41::kNumLayers));
+        return false;
     }
 
     uint32_t max_batch_slots() const noexcept {

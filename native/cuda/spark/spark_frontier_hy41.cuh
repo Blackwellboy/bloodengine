@@ -470,8 +470,12 @@ struct Hy41Runtime {
     bool     cert_head_checked = false;
     std::vector<uint8_t> h_row_image_mask;
 
+    /* One chat at a time. Reading a prompt and every single-chat step run on the one solo KV, whatever the
+     * slot, and rows are only copied from there into a slot, never back. With two chats the second prompt
+     * overwrites the first, which then goes on in the wrong chat. Once each slot keeps its own memory:
+     * loaded && use_bf16_act && (tp_ws == 1u). */
     bool supports_multi_slot() const noexcept {
-        return loaded && use_bf16_act && (tp_ws == 1u);
+        return false;
     }
 
     static inline uint64_t hy41_host_avail_bytes() noexcept {
